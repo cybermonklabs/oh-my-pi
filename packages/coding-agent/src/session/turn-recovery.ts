@@ -820,6 +820,14 @@ type RecoveryHostView = Omit<TurnRecoveryHost, "sessionManager" | "appendSession
 	readonly sessionManager: RecoverySessionView;
 };
 
+/** A recovery compaction's options: `place` is the deciding end's own ({@link JournalPlace}), where the turn goes back. */
+export interface RecoveryCompactionOptions {
+	autoContinue: boolean;
+	triggerContextTokens?: number;
+	excludeMediaMethods?: boolean;
+	place: JournalPlace;
+}
+
 /** What the {@link RecoveryJournal} holds of the host: the whole session, its message write and its leaf moves. */
 type RecoveryJournalHost = Pick<
 	TurnRecoveryHost,
@@ -870,6 +878,9 @@ export interface JournalGuard {
 	readonly owns: () => boolean;
 	readonly place: JournalPlace;
 }
+
+/** How many unwritten empty turns' places a session keeps ({@link TurnRecovery} `#unwrittenEmptyTurnPlaces`). */
+const UNWRITTEN_EMPTY_TURN_PLACES_KEPT = 32;
 
 /**
  * The owner of rows whose ownership nothing takes back once held: a retry close took its saga before its first await
@@ -951,6 +962,31 @@ export class RecoveryJournal {
 		return this.#row(guard, () => this.#host.appendSessionMessage(message));
 	}
 
+	/**
+	 * A failed turn its message_end did not write, appended in its own place: after `after`, where the stored branch
+	 * ended as the session's persistence reached the turn (its input and the run's earlier rows). Checked as
+	 * {@link appendTurn} is, against the decision's place. A message stored on the branch past `after` and before the
+	 * decision's place (a reply from outside the run, written at its own message_end while the turn waited for its end)
+	 * stays after the turn, as the live context holds them: in one step the leaf moves back to the entry before the
+	 * first such message, the turn is appended, and each row from that message on is copied back after it, as
+	 * {@link moveLeaf} keeps later rows. With no such message, or `after` not on the branch read, the turn is appended.
+	 */
+	appendTurnAt(guard: JournalGuard, message: AssistantMessage, after: string | undefined): boolean {
+		return this.#row(guard, () => {
+			// `after` was read in this process: the part of the branch the manager holds has it, as in moveLeaf.
+			const branch = this.#host.sessionManager.getLoadedBranch();
+			const at = after === undefined ? -1 : branch.findLastIndex(entry => entry.id === after);
+			const first = at < 0 ? -1 : branch.findIndex((entry, index) => index > at && lastMessageOf(entry));
+			if (first < 0) {
+				this.#host.appendSessionMessage(message);
+				return;
+			}
+			this.#moveLeaf(branch[first - 1]!.id);
+			this.#host.appendSessionMessage(message);
+			this.#host.sessionManager.appendEntryCopies(branch.slice(first));
+		});
+	}
+
 	/** A hidden reminder, or a failed turn restored after a recovery compaction that committed nothing. */
 	appendMessage(guard: JournalGuard, message: Message): boolean {
 		return this.#row(guard, () => {
@@ -995,13 +1031,30 @@ export class RecoveryJournal {
 	}
 
 	/**
-	 * Moves the branch's leaf back to `parentId` (the session's root when null), nothing kept after it: an accepted
-	 * terminal empty stop and its prompt, a tool replay's cut to its anchor. The caller found `parentId` on the branch
-	 * it read; the move records no outcome at a place, so only ownership is checked.
+	 * Moves the branch's leaf back to `parentId` (the session's root when null), taking out the rows after it: an
+	 * accepted terminal empty stop and its prompt, a tool replay's failed results. The caller found `parentId` on the
+	 * branch it read ending at `guard.place`; the move is checked in its own step. While the branch still ends at the
+	 * place, every row after `parentId` goes, as the decision read them. Past the place, a row was stored since (a newer
+	 * turn's input, stored during the decision's waits), and no decision takes it out: with `keepLater`, the leaf moves
+	 * and each row stored after the place's end is copied back in its place, as {@link discardTurn} keeps the rows after
+	 * a taken-out turn; without it, nothing moves. False when nothing moved.
 	 */
-	moveLeaf(owns: () => boolean, parentId: string | null): boolean {
-		if (!owns()) return false;
+	moveLeaf(guard: JournalGuard, parentId: string | null, keepLater: boolean): boolean {
+		if (!guard.owns()) return false;
+		if (this.admits(guard)) {
+			this.#moveLeaf(parentId);
+			return true;
+		}
+		const { end } = guard.place;
+		if (!keepLater || end === undefined || end instanceof Promise) return false;
+		// The place's end was read in this process, so the part of the branch the manager holds has it, with no
+		// history read: of a session read from its newest compaction on, the whole branch's view would need one.
+		const branch = this.#host.sessionManager.getLoadedBranch();
+		const at = branch.findLastIndex(entry => entry.id === end);
+		if (at < 0) return false;
+		const later = branch.slice(at + 1);
 		this.#moveLeaf(parentId);
+		this.#host.sessionManager.appendEntryCopies(later);
 		return true;
 	}
 
@@ -2196,13 +2249,13 @@ export class TurnRecovery {
 	 * Handles empty terminal assistant turns and schedules bounded recovery. At the cap, an open attempt closes only when
 	 * the stop's end routine `end` owns it. `cancelled`: the end was cancelled while the stop's drop was written, and
 	 * nothing was appended or scheduled. `place` is the end's own ({@link JournalPlace}, `FailureRoute.branchEnd`, read
-	 * behind the run's own writes as the end began): the retry's reminder is written there, past the dropped turn, or
-	 * not at all. Without one (no run's end), the reminder goes to the live context only; no place is read for it later.
+	 * behind the run's own writes as the end began), and every caller passes it: the retry's reminder is written there,
+	 * past the dropped turn, or not at all; nothing reads it again after an await.
 	 */
 	handleEmptyAssistantStop(
 		message: AssistantMessage,
-		end?: number,
-		place?: JournalPlace,
+		end: number | undefined,
+		place: JournalPlace,
 	): Promise<"continue" | "terminal" | "cancelled" | undefined> {
 		return this.#handleEmptyAssistantStop(message, end, place);
 	}
@@ -2422,13 +2475,28 @@ export class TurnRecovery {
 		this.#journal.appendCustomMessageEntry({ owns: HELD, place: journalPlace(last?.entryId) }, reminder);
 	}
 
-	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
-	async dropPersistedAssistantTurn(message: AssistantMessage): Promise<void> {
+	/**
+	 * Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}).
+	 * `place`, when given, is the caller's end's own ({@link JournalPlace}, read as the end began): it is settled, never
+	 * read again, and moves past the turn only while the branch still ends there. `reminder`, the hidden message the
+	 * caller's retry sends after the dropped turn (the length-stop retry's), is written at that place in the same step,
+	 * so it is refused once a newer turn's input is stored during the end's waits or this drop's.
+	 */
+	async dropPersistedAssistantTurn(
+		message: AssistantMessage,
+		place?: JournalPlace,
+		reminder?: Message,
+	): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
 		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
 		// read first.
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
-		this.#discardAssistantTurn(message, this.#journal.here());
+		const reading = place && this.#journal.settle(place);
+		if (reading) await reading;
+		// The drop is made in the step that reads the branch; without a given place, that read is its place.
+		const at = place ?? this.#journal.here();
+		this.#discardAssistantTurn(message, at);
+		if (reminder) this.#journal.appendMessage({ owns: HELD, place: at }, reminder);
 	}
 
 	/**
@@ -2469,11 +2537,14 @@ export class TurnRecovery {
 		await this.#recordRetryReplacedTurn(message, { dropped: true });
 	}
 
-	/** Runs recovery compaction and restores the failed turn when no rewrite occurs. */
+	/**
+	 * Runs recovery compaction and restores the failed turn when no rewrite occurs: at `options.place`, the end's own
+	 * ({@link JournalPlace}), only while the branch still ends there.
+	 */
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: RecoveryCompactionOptions,
 	): Promise<RecoveryCompactionResult> {
 		return this.#runRecoveryCompactionWithRollback(reason, message, options);
 	}
@@ -2805,6 +2876,31 @@ export class TurnRecovery {
 	readonly #stopRecordsTaken = new WeakSet<AssistantMessage>();
 
 	/**
+	 * Where each content-less error turn its message_end did not write belongs ({@link noteUnwrittenEmptyTurn}), by the
+	 * turn's persistence key: the stored branch's end as the session's persistence reached the turn. Keyed by the turn,
+	 * not by its message object: the end that writes it later holds the run's settled copy of the turn, another object
+	 * than the one its message_end carried. A key leaves when its turn is written, and the oldest past
+	 * {@link UNWRITTEN_EMPTY_TURN_PLACES_KEPT} (turns a retry replaced, never written).
+	 */
+	readonly #unwrittenEmptyTurnPlaces = new Map<string, string | undefined>();
+
+	/**
+	 * Notes the place of `message`, a content-less error turn its message_end does not write, as that write's step on
+	 * the session's persistence tail runs: the branch ends at the turn's input and the run's earlier rows, and nothing
+	 * the tail stores later (a reply from outside the run) is there yet. A later writer of the turn
+	 * ({@link #persistTerminalEmptyErrorTurn}) puts it there, before those rows. The first note holds.
+	 */
+	noteUnwrittenEmptyTurn(message: AssistantMessage): void {
+		const key = sessionMessagePersistenceKey(message);
+		if (key === undefined || this.#unwrittenEmptyTurnPlaces.has(key)) return;
+		this.#unwrittenEmptyTurnPlaces.set(key, this.#journal.branchEnd());
+		if (this.#unwrittenEmptyTurnPlaces.size > UNWRITTEN_EMPTY_TURN_PLACES_KEPT) {
+			const [oldest] = this.#unwrittenEmptyTurnPlaces.keys();
+			if (oldest !== undefined) this.#unwrittenEmptyTurnPlaces.delete(oldest);
+		}
+	}
+
+	/**
 	 * Durably record a terminal empty error turn (`stopReason: "error"` with no
 	 * substantive content) that `#persistSessionMessageIfMissing` skipped, so the
 	 * session JSONL keeps a record of why the run stopped instead of ending at the
@@ -2814,7 +2910,9 @@ export class TurnRecovery {
 	 * never replayed on the wire. Used by the retry-lifecycle dead-ends and the
 	 * non-retry terminal error tail. Written through the journal under `guard`,
 	 * checked after every wait here: a writer that lost its decision, or a branch
-	 * that no longer ends at the decision's place, gets nothing appended.
+	 * that no longer ends at the decision's place, gets nothing appended. The turn
+	 * goes in its own place, the one its message_end left it
+	 * ({@link noteUnwrittenEmptyTurn}), before any row stored since.
 	 */
 	async #persistTerminalEmptyErrorTurn(message: AssistantMessage, guard: JournalGuard): Promise<void> {
 		await this.#journal.settle(guard.place);
@@ -2826,7 +2924,14 @@ export class TurnRecovery {
 		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
 		await settleRequestCapture(message);
 		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
-		this.#journal.appendTurn(guard, message);
+		const key = sessionMessagePersistenceKey(message);
+		if (key !== undefined && this.#unwrittenEmptyTurnPlaces.has(key)) {
+			if (this.#journal.appendTurnAt(guard, message, this.#unwrittenEmptyTurnPlaces.get(key))) {
+				this.#unwrittenEmptyTurnPlaces.delete(key);
+			}
+		} else {
+			this.#journal.appendTurn(guard, message);
+		}
 	}
 
 	#retryRecoveryKind(
@@ -3030,7 +3135,7 @@ export class TurnRecovery {
 	async #handleEmptyAssistantStop(
 		assistantMessage: AssistantMessage,
 		end: number | undefined,
-		place: JournalPlace | undefined,
+		place: JournalPlace,
 	): Promise<"continue" | "terminal" | "cancelled" | undefined> {
 		const providerEmptyOutput = this.#isRecoverableProviderEmptyOutput(assistantMessage);
 		if (!isEmptyAssistantStop(assistantMessage) && !providerEmptyOutput) {
@@ -3040,7 +3145,7 @@ export class TurnRecovery {
 
 		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
 			this.#acceptTerminalEmptyStopForPrompt = false;
-			await this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+			await this.#discardAcceptedTerminalEmptyStop(assistantMessage, place);
 			this.#emptyStopRetryCount = 0;
 			return undefined;
 		}
@@ -3121,12 +3226,10 @@ export class TurnRecovery {
 		this.#host.agent.appendMessage(reminder);
 		// It follows the drop, at the place the drop left: a newer turn's input stored during the end's waits or the
 		// drop's, or a cancellation of this end, gets no reminder appended.
-		if (place) {
-			this.#journal.appendMessage(
-				{ owns: () => end === undefined || !this.#ownership.isCancelled(end), place },
-				reminder,
-			);
-		}
+		this.#journal.appendMessage(
+			{ owns: () => end === undefined || !this.#ownership.isCancelled(end), place },
+			reminder,
+		);
 		this.#host.scheduleAgentContinue({
 			source: "empty-stop-retry",
 			generation: this.#host.promptGeneration(),
@@ -3291,16 +3394,19 @@ export class TurnRecovery {
 	async #runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		assistantMessage: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: RecoveryCompactionOptions,
 	): Promise<RecoveryCompactionResult> {
 		// The compactions and the turn's entry are read on the whole stored branch: the entries before the newest
 		// compaction's cut are read first.
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		await this.#host.waitForSessionMessagePersistence(assistantMessage);
-		// The failed turn's place: where the branch ends once the turn is out. The turn goes back only while the branch
-		// still ends there, after the compaction's waits.
-		const place = this.#journal.here();
+		// The failed turn's place is its end's own, read as the end began; it is settled here, never read again. The
+		// take-out moves it past the turn only while the branch ends there, so a newer turn's input stored during the
+		// end's waits or this one leaves no place for the turn to go back to.
+		const { place } = options;
+		const reading = this.#journal.settle(place);
+		if (reading) await reading;
 		const droppedEntryId = this.#discardAssistantTurn(assistantMessage, place);
 		const assistantEntry =
 			droppedEntryId === undefined ? undefined : this.#host.sessionManager.getEntry(droppedEntryId);
@@ -3322,8 +3428,10 @@ export class TurnRecovery {
 		assistantEntry: SessionEntry | undefined,
 		place: JournalPlace,
 	): void {
+		// One admission for the stored and the live restore: after a newer turn's input, neither puts the turn back.
+		const guard: JournalGuard = { owns: HELD, place };
+		if (!this.#journal.admits(guard)) return;
 		if (!isEmptyErrorTurn(assistantMessage)) {
-			const guard: JournalGuard = { owns: HELD, place };
 			if (assistantEntry?.type === "message") {
 				this.#journal.appendEntryCopies(guard, [{ ...assistantEntry, message: assistantMessage }]);
 			} else {
@@ -3340,7 +3448,15 @@ export class TurnRecovery {
 		this.#host.agent.appendMessage(assistantMessage);
 	}
 
-	async #discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): Promise<void> {
+	/**
+	 * Takes an accepted terminal empty reply, and the custom prompt it answered, out of the live context and the stored
+	 * branch. `place` is the end's own ({@link JournalPlace}, read as the end began): the branch moves back past the two
+	 * only as {@link RecoveryJournal.moveLeaf} allows there, so a newer turn's input stored during the end's waits or
+	 * this one's stays on the branch.
+	 */
+	async #discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage, place: JournalPlace): Promise<void> {
+		const reading = this.#journal.settle(place);
+		if (reading) await reading;
 		const replyIndex = (branch: readonly SessionEntry[]) =>
 			branch.findLastIndex(
 				entry =>
@@ -3365,8 +3481,9 @@ export class TurnRecovery {
 
 		if (!branchEntry) return;
 		const targetParentId = prunePrompt ? parentEntry.parentId : branchEntry.parentId;
-		this.#journal.moveLeaf(HELD, targetParentId);
-		this.#journal.appendMark(HELD, "accepted-terminal-empty-stop");
+		if (this.#journal.moveLeaf({ owns: HELD, place }, targetParentId, true)) {
+			this.#journal.appendMark(HELD, "accepted-terminal-empty-stop");
+		}
 	}
 
 	/**
@@ -6379,13 +6496,22 @@ export class TurnRecovery {
 				: decision.turnEnd !== undefined
 					? decision.selected
 					: (decision.selected ?? decision.stored);
-		if (decision.replayStart !== undefined) await this.#awaitToolReplayBoundary(messages);
-		else if (marked) await this.#recordRetryReplacedTurnReads(marked);
+		// A tool replay's cut is checked at the place the stored branch ends once the batch's boundary is stored.
+		const replay =
+			decision.replayStart === undefined
+				? undefined
+				: { start: decision.replayStart, ...this.#toolReplayPlace(messages) };
+		if (replay) {
+			await replay.stored;
+			const reading = this.#journal.settle(replay.place);
+			if (reading) await reading;
+		} else if (marked) await this.#recordRetryReplacedTurnReads(marked);
 		if (!unchanged()) return false;
-		if (decision.replayStart !== undefined) {
+		if (replay) {
 			// The intact failed batch is the tail (in a restored session too, whose boundary is already gone from
-			// active context): replay the tools directly.
-			this.#stripForToolReplay(messages, decision.replayStart);
+			// active context): replay the tools directly. A newer input stored past the decision's place makes it
+			// stale, as a newer prompt does: nothing is written.
+			if (!this.#stripForToolReplay(messages, replay.start, replay.place)) return false;
 		} else if (decision.turnEnd !== undefined) {
 			// Durably record that Retry replaced this failed turn so a later reopen
 			// never resurrects it even when a non-turn custom row sits between them.
@@ -6616,13 +6742,32 @@ export class TurnRecovery {
 	 * on replay — then cut the active context to the same point. Trailing eval
 	 * snapshots go too: none may sit between the calls and their re-run results.
 	 * Synchronous: the boundary's persistence is awaited before
-	 * ({@link #awaitToolReplayBoundary}).
+	 * ({@link #awaitToolReplayBoundary}). The leaf moves only while the stored
+	 * branch still ends at `place`, the decision's ({@link #toolReplayPlace}):
+	 * a row kept past the anchor would sit between the calls and their re-run
+	 * results, so a newer input stored since leaves the decision stale, and
+	 * false is returned with nothing written.
 	 */
-	#stripForToolReplay(messages: readonly AgentMessage[], replayStart: number): void {
+	#stripForToolReplay(messages: readonly AgentMessage[], replayStart: number, place: JournalPlace): boolean {
 		const anchor = messages[replayStart - 1] as AssistantMessage;
 		const anchorEntry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), anchor);
-		if (anchorEntry) this.#journal.moveLeaf(HELD, anchorEntry.id);
+		if (anchorEntry && !this.#journal.moveLeaf({ owns: HELD, place }, anchorEntry.id, false)) return false;
 		this.#host.agent.replaceMessages(messages.slice(0, replayStart));
+		return true;
+	}
+
+	/**
+	 * A tool replay's decision's place ({@link JournalPlace}): where the stored branch ends once the failed batch's
+	 * boundary (the aborted turn at the context's end) is stored. Read now when it is stored already, else in the step
+	 * its persistence settles (`stored`), so a row stored during Retry's later waits is never read as the decision's.
+	 */
+	#toolReplayPlace(messages: readonly AgentMessage[]): { place: JournalPlace; stored: Promise<void> } {
+		const stored = this.#awaitToolReplayBoundary(messages);
+		const tail = messages[conversationEnd(messages) - 1];
+		if (tail?.role !== "assistant" || this.#host.sessionMessageAlreadyPersisted(tail)) {
+			return { place: this.#journal.here(), stored };
+		}
+		return { place: journalPlace(stored.then(() => this.#journal.branchEnd())), stored };
 	}
 
 	/** Waits for the persistence of the failed batch's boundary, the assistant turn at the context's end. */

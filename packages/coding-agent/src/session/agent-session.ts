@@ -1112,7 +1112,7 @@ type FailureRoute = {
 	 * every close of an attempt those policies begin write only while the branch still ends there, or past the rows
 	 * they wrote themselves ({@link AgentSession} `#appendEndFailure`, `RetryPolicyOptions.journalPlace`).
 	 */
-	readonly branchEnd: JournalPlace | undefined;
+	readonly branchEnd: JournalPlace;
 	readonly ttsrAbortPendingAtAgentEnd: boolean;
 	readonly emptyOutputRecovery: "continue" | "terminal" | undefined;
 	readonly activeGoal: boolean;
@@ -4919,7 +4919,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#handoff.generateDocument(customInstructions, options),
 			removeAssistantMessageFromActiveContext: message =>
 				this.#recovery.removeAssistantMessageFromActiveContext(message),
-			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
+			dropPersistedAssistantTurn: (message, place, reminder) =>
+				this.#recovery.dropPersistedAssistantTurn(message, place, reminder),
 			dropPersistedAssistantTurnDurably: message => this.#recovery.dropPersistedAssistantTurnDurably(message),
 			retainTerminalFailure: message => {
 				this.#prunedTerminalFailure = message;
@@ -7344,6 +7345,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return;
 		}
+		// A content-less error turn is not written here; a later writer records it in the place it has now.
+		if (message.role === "assistant" && isEmptyErrorTurn(message)) this.#recovery.noteUnwrittenEmptyTurn(message);
 		await this.#persistSessionMessageIfMissing(message, promptGeneration);
 	}
 
@@ -7964,6 +7967,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Check auto-retry and auto-compaction after agent completes
 		if (event.type === "agent_end" && endSnapshot) {
+			// An agent_end always has its place: read above, as its end began.
+			if (!branchEnd) throw new Error("agent_end has no branch place");
 			// The calls a restored turn skips are its first batch's; nothing later can repeat their ids.
 			this.#restoreSkippedCalls = undefined;
 			this.#restoreSkippedResults.clear();
@@ -8165,7 +8170,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							? "successful-yield-active-goal-checkCompaction"
 							: "post-yield-trailing-stop-active-goal-checkCompaction",
 					);
-					const compactionTask = this.#maintenance.checkCompaction(successfulYieldMessage);
+					const compactionTask = this.#maintenance.checkCompaction(successfulYieldMessage, branchEnd);
 					this.#trackPostPromptTask(compactionTask);
 					await compactionTask;
 				} else if (successfulYieldMessage) {
@@ -8519,7 +8524,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return "done";
 		}
 		route.log("active-goal-pre-empt-checkCompaction");
-		const compactionTask = this.#maintenance.checkCompaction(msg);
+		const compactionTask = this.#maintenance.checkCompaction(msg, route.branchEnd);
 		this.#trackPostPromptTask(compactionTask);
 		const compactionResult = await compactionTask;
 		if (this.#routeCancelled(route)) {
@@ -8629,7 +8634,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			route.log("bottom-checkCompaction");
-			const compactionTask = this.#maintenance.checkCompaction(msg);
+			const compactionTask = this.#maintenance.checkCompaction(msg, route.branchEnd);
 			this.#trackPostPromptTask(compactionTask);
 			route.compactionResult = await compactionTask;
 		}
@@ -15249,7 +15254,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				if (preparation.replaceSystemPromptPrefix) this.#visibleCompactionRecoveryGeneration = generation;
 				try {
-					await this.#maintenance.checkCompaction(lastAssistant, false, false);
+					await this.#maintenance.checkCompaction(
+						lastAssistant,
+						journalPlace(this.#recovery.storedBranchEnd()),
+						false,
+						false,
+					);
 				} finally {
 					if (this.#visibleCompactionRecoveryGeneration === generation) {
 						this.#visibleCompactionRecoveryGeneration = undefined;

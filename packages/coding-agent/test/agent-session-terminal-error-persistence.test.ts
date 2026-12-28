@@ -139,4 +139,51 @@ describe("AgentSession terminal error persistence", () => {
 		// keeps it via the normal path (one persisted copy, not two).
 		expect(persistedErrorTurns(sessionManager)).toHaveLength(1);
 	});
+
+	// A content-less error turn is not written at its message_end; the terminal step writes it later. A reply from
+	// outside the run that arrives at that message_end is stored at its own message_end, first: the failed turn written
+	// after it read as the reply's outcome, in the order no live context held. The failed turn goes in its own place,
+	// after its input and before the reply, as the live context holds them.
+	it.each([false, true])(
+		"stores the terminal empty error turn in its own place, before a reply from outside the run (outside reply: %p)",
+		async outside => {
+			const { session, sessionManager } = await createHarness([
+				{ content: [], stopReason: "error", errorMessage: "400 Bad Request: invalid_request_error" },
+			]);
+			let sent = false;
+			session.subscribe(event => {
+				if (!outside || sent || event.type !== "message_end" || event.message.role !== "assistant") return;
+				sent = true;
+				session.agent.emitExternalEvent({
+					type: "message_end",
+					message: {
+						...structuredClone(event.message),
+						content: [{ type: "text", text: "Outside note." }],
+						stopReason: "stop",
+						errorMessage: undefined,
+						timestamp: event.message.timestamp + 7,
+					},
+				});
+			});
+
+			await session.prompt("fail beside an outside reply");
+			await session.waitForIdle();
+			await sessionManager.flush();
+
+			const rows = (messages: readonly AgentMessage[]) =>
+				messages.flatMap(message => {
+					if (message.role === "user") return ["user"];
+					if (message.role !== "assistant") return [];
+					const text = message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+					return [`${message.stopReason}: ${text}`];
+				});
+			const stored = rows(
+				sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : [])),
+			);
+			expect({ stored, live: rows(session.agent.state.messages) }).toEqual({
+				stored: outside ? ["user", "error: ", "stop: Outside note."] : ["user", "error: "],
+				live: outside ? ["user", "error: ", "stop: Outside note."] : ["user", "error: "],
+			});
+		},
+	);
 });

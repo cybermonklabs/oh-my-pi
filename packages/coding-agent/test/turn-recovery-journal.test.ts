@@ -183,11 +183,31 @@ describe("RecoveryJournal", () => {
 		const { sessionManager, journal } = journalOnInput();
 		const input = journal.branchEnd()!;
 		expect(journal.appendTurn({ owns: () => true, place: journal.here() }, failedTurn("the failed turn"))).toBe(true);
-		expect(journal.moveLeaf(() => false, input)).toBe(false);
+		expect(journal.moveLeaf({ owns: () => false, place: journal.here() }, input, true)).toBe(false);
 		expect(storedRows(sessionManager)).toEqual(["user", "assistant"]);
-		expect(journal.moveLeaf(() => true, input)).toBe(true);
+		expect(journal.moveLeaf({ owns: () => true, place: journal.here() }, input, true)).toBe(true);
 		expect(storedRows(sessionManager)).toEqual(["user"]);
-		expect(journal.moveLeaf(() => true, null)).toBe(true);
+		expect(journal.moveLeaf({ owns: () => true, place: journal.here() }, null, true)).toBe(true);
 		expect(storedRows(sessionManager)).toEqual([]);
+	});
+
+	// A leaf move takes out the rows its decision read, the branch ending at the decision's place. A newer turn's input
+	// stored past that place since is no row of the decision's: it is copied back after the move, or nothing moves.
+	const PAST_PLACE = [
+		["keeps", true, ["user", "user"]],
+		["refuses", false, ["user", "assistant", "user"]],
+	] as const;
+	it.each(PAST_PLACE)("%s a newer input stored past the decision's place", (_name, keepLater, rows) => {
+		const { sessionManager, journal } = journalOnInput();
+		const input = journal.branchEnd()!;
+		expect(journal.appendTurn({ owns: () => true, place: journal.here() }, failedTurn("the failed turn"))).toBe(true);
+		// The decision read the branch ending at the failed turn; the newer input is stored after that read.
+		const decided: JournalGuard = { owns: () => true, place: journal.here() };
+		sessionManager.appendMessage({ role: "user", content: "New prompt.", timestamp: Date.now() });
+		expect(journal.moveLeaf(decided, input, keepLater)).toBe(keepLater);
+		expect(storedRows(sessionManager)).toEqual([...rows]);
+		const last = sessionManager.getBranch().at(-1);
+		const content = last?.type === "message" && last.message.role === "user" ? last.message.content : undefined;
+		expect(content).toBe("New prompt.");
 	});
 });

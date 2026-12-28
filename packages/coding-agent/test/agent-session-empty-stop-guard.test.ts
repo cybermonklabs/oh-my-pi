@@ -981,3 +981,108 @@ describe("AgentSession empty-stop reminder place", () => {
 		}
 	}
 });
+
+/** The stored branch's rows in order: inputs, the newer input, reminders, custom prompts, replies (reason, text). */
+function storedRows(session: AgentSession): string[] {
+	const stored: string[] = [];
+	for (const entry of session.sessionManager.getBranch()) {
+		if (entry.type === "custom_message") stored.push(`custom: ${entry.customType}`);
+		if (entry.type !== "message") continue;
+		const { message } = entry;
+		if (message.role === "user" && message.content === NEWER_INPUT) stored.push(NEWER_INPUT);
+		else if (message.role === "user") stored.push("user");
+		else if (message.role === "developer") stored.push("reminder");
+		else if (message.role === "assistant") stored.push(`reply: ${message.stopReason}: ${assistantText([message])}`);
+	}
+	return stored;
+}
+
+/**
+ * Holds the first call of `TurnRecovery.prototype[method]` until `release`, once the writes in flight are stored (the
+ * end has read its place by then), and resolves `entered` as it holds.
+ */
+function holdFirstCall(
+	session: AgentSession,
+	method: "handleEmptyAssistantStop" | "dropPersistedAssistantTurn",
+): { entered: Promise<void>; release: () => void } {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let held = false;
+	const original = TurnRecovery.prototype[method] as (...args: unknown[]) => Promise<unknown>;
+	vi.spyOn(TurnRecovery.prototype, method).mockImplementation(async function (this: TurnRecovery, ...args: unknown[]) {
+		if (!held) {
+			held = true;
+			await session.settleInFlightMessagePersistence();
+			entered.resolve();
+			await release.promise;
+		}
+		return original.apply(this, args);
+	} as never);
+	return { entered: entered.promise, release: () => release.resolve() };
+}
+
+// An accepted terminal empty stop takes its empty reply and the custom prompt it answered off the stored branch by
+// moving the leaf back past them (`RecoveryJournal.moveLeaf`), at the end's own place. A newer turn's input stored
+// while the end waits sits after the reply: it stays on the branch, and only the reply and its prompt leave. The
+// control (no newer input) takes both off and stores nothing in their place.
+describe("AgentSession accepted empty stop place", () => {
+	for (const newerInput of [false, true]) {
+		it(`keeps a newer input on the branch when an accepted empty stop leaves it (newer: ${newerInput})`, async () => {
+			const { session } = await createHarness(
+				[emptyStop(), { content: ["spare"], stopReason: "stop" }],
+				{},
+				{ persistSession: true },
+			);
+			const hold = holdFirstCall(session, "handleEmptyAssistantStop");
+			const sent = session.sendCustomMessage(
+				{ customType: "test.accept", content: "Run an accepted empty turn", display: false, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+			);
+			try {
+				await withTimeout(hold.entered, 5_000, "The accepted empty stop's end did not run");
+				if (newerInput) {
+					session.sessionManager.appendMessage({ role: "user", content: NEWER_INPUT, timestamp: Date.now() });
+				}
+			} finally {
+				hold.release();
+				await sent.catch(() => undefined);
+				await session.waitForIdle();
+			}
+			expect(storedRows(session)).toEqual(newerInput ? [NEWER_INPUT] : []);
+		});
+	}
+});
+
+// The length-stop retry's reminder (`SessionMaintenance.checkCompaction`, a `length` stop below the threshold) is
+// stored through the recovery journal after the dropped turn, at the end's own place. A newer turn's input stored
+// while the drop waits gets no reminder after it. The control (no newer input) stores the reminder once.
+describe("AgentSession length-stop reminder place", () => {
+	for (const newerInput of [false, true]) {
+		it(`writes no length-stop reminder after a newer input (newer: ${newerInput})`, async () => {
+			const { session } = await createHarness(
+				[
+					{ content: [], stopReason: "length", usage: { output: 50, cacheRead: 100 } },
+					{ content: ["done"], stopReason: "stop" },
+					{ content: ["spare"], stopReason: "stop" },
+				],
+				{ "compaction.enabled": true, "compaction.methodOrder": ["shake"], "contextPromotion.enabled": false },
+				{ persistSession: true },
+			);
+			const hold = holdFirstCall(session, "dropPersistedAssistantTurn");
+			const prompt = session.prompt("Answer the question.");
+			try {
+				await withTimeout(hold.entered, 5_000, "The length stop's drop did not run");
+				if (newerInput) {
+					session.sessionManager.appendMessage({ role: "user", content: NEWER_INPUT, timestamp: Date.now() });
+				}
+			} finally {
+				hold.release();
+				await prompt.catch(() => undefined);
+				await session.waitForIdle();
+			}
+			expect(storedRows(session)).toEqual(
+				newerInput ? ["user", NEWER_INPUT, "reply: stop: done"] : ["user", "reminder", "reply: stop: done"],
+			);
+		});
+	}
+});

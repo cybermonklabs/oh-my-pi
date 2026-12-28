@@ -40,7 +40,7 @@ import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/mode
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { unpackOrigins, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
-import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { journalPlace, TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, copiesIn, toolCallAnswer } from "../helpers/anthropic-gateway";
@@ -430,10 +430,14 @@ const DROPS: Record<
 	// The live context no longer holds the turn: the drop is recorded by a mark.
 	recordDroppedTurn: (manager, prompt, turn) => recoveryOver(manager, [prompt]).recordDroppedTurn(turn),
 	// No compaction runs: the turn is taken out, then restored.
-	runRecoveryCompactionWithRollback: (manager, prompt, turn) =>
-		recoveryOver(manager, [prompt, turn]).runRecoveryCompactionWithRollback("overflow", turn, {
+	runRecoveryCompactionWithRollback: (manager, prompt, turn) => {
+		const recovery = recoveryOver(manager, [prompt, turn]);
+		// The end's place, read as the end begins: the branch ends at the stored turn.
+		return recovery.runRecoveryCompactionWithRollback("overflow", turn, {
 			autoContinue: false,
-		}),
+			place: journalPlace(recovery.storedBranchEnd()),
+		});
+	},
 };
 
 /** A turn that started a checkpoint: the request, the reply that called `checkpoint`, and the call's result. */
@@ -1237,7 +1241,8 @@ describe("release readers after a partial resume", () => {
 	 * `#discardAcceptedTerminalEmptyStop` waits on the stored branch it searches (`storedBranchFor`): in the wait on the
 	 * branch from the cut, also with another reader reading that branch again before the recovery goes on; in the wait on
 	 * the branch view of a session read whole; and as the history load resolves that a compaction past the reply needs.
-	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about.
+	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about. The
+	 * request and the reply land after the end's place, so they are no rows of the end's: they stay on the branch.
 	 */
 	const EMPTY_STOP_INTERLEAVINGS = {
 		"from the cut": { storage: "partial", hook: "getBranchFromCut", rereads: false },
@@ -1338,9 +1343,11 @@ describe("release readers after a partial resume", () => {
 					expect(
 						active.some(entry => entry.type === "custom" && entry.customType === "accepted-terminal-empty-stop"),
 					).toBe(true);
-					// The empty reply the recovery was asked about left the branch, with the request and reply after it.
+					// The empty reply the recovery was asked about left the branch. The request and reply stored after it
+					// while the recovery waited stay, copied back in their place after the leaf's move.
 					expect(active.some(entry => entry.id === originalId)).toBe(false);
 					expect(active.some(entry => entry.id === laterId)).toBe(false);
+					expect(active.some(entry => entry.copyOf === laterId)).toBe(true);
 				} finally {
 					await opened.close();
 				}
