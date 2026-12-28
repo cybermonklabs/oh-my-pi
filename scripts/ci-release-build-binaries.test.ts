@@ -94,23 +94,56 @@ it("runs code behind a lazy import() from a split chunk of the compiled binary",
 	expect(result.text().trim()).toBe("lazy chunk");
 }, 30_000);
 /**
- * The entitlements a signer reads from an XML property list: the keys of the
- * top-level dict and their boolean values. A comment holds no entry. Any other
- * shape throws, so a plist that a signer would read differently fails here.
+ * The entitlements the signer reads from an XML property list: the keys of the top-level dict and their boolean
+ * values, as Python's plistlib reads them. scripts/ci-macos-sign.sh signs with rcodesign 0.29.0, which reads the
+ * plist with the Rust `plist` crate (`plist::Value::from_reader_xml`, plist 1.7.0); plistlib agrees with it on what
+ * this test needs: text other than whitespace outside the elements (before the XML declaration too) is refused, a
+ * comment holds no entry, and a key's character references are decoded. They part on whitespace before the
+ * declaration, which rcodesign skips and plistlib refuses, so this test may refuse a plist the signer takes, never
+ * the reverse. A value other than a boolean throws, so an entry of a shape this test does not know fails it. With
+ * no python3 on PATH it throws: the test fails, it never skips.
  */
 function readEntitlements(plist: string): Map<string, boolean> {
-	const body = plist.replace(/<!--[\s\S]*?-->/g, "");
-	const dict = /<plist\b[^>]*>\s*<dict>([\s\S]*)<\/dict>\s*<\/plist>\s*$/.exec(body)?.[1];
-	if (dict === undefined) throw new Error("entitlements: the plist holds no top-level <dict>");
-	const entry = /\s*<key>([^<]+)<\/key>\s*<(true|false)\s*\/>/y;
+	const python = Bun.which("python3");
+	if (python === null) throw new Error("entitlements: no python3 on PATH, so plistlib cannot read the plist");
+	const read = Bun.spawnSync([python, "-I", "-c", PLISTLIB_READ], {
+		stdin: Buffer.from(plist),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	if (read.exitCode !== 0) {
+		throw new Error(`entitlements: plistlib refuses the plist: ${read.stderr.toString().trim()}`);
+	}
+	const dict: unknown = JSON.parse(read.stdout.toString());
+	if (typeof dict !== "object" || dict === null || Array.isArray(dict)) {
+		throw new Error(`entitlements: the plist's top level is no dict: ${read.stdout.toString()}`);
+	}
 	const entitlements = new Map<string, boolean>();
-	while (dict.slice(entry.lastIndex).trim() !== "") {
-		const from = entry.lastIndex;
-		const match = entry.exec(dict);
-		if (!match) throw new Error(`entitlements: unreadable entry at ${JSON.stringify(dict.slice(from, from + 80))}`);
-		entitlements.set(match[1], match[2] === "true");
+	for (const [key, value] of Object.entries(dict)) {
+		if (typeof value !== "boolean") {
+			throw new Error(`entitlements: ${key} holds ${JSON.stringify(value)}, no boolean`);
+		}
+		entitlements.set(key, value);
 	}
 	return entitlements;
+}
+
+/** plistlib's reading of the XML plist on stdin, as JSON; a value JSON has no form for is written as its repr. */
+const PLISTLIB_READ =
+	"import json, plistlib, sys; json.dump(plistlib.load(sys.stdin.buffer, fmt=plistlib.FMT_XML), sys.stdout, default=repr)";
+
+/** An XML property list whose top-level dict holds `lines`. */
+function plistOf(...lines: string[]): string {
+	return [
+		'<?xml version="1.0" encoding="UTF-8"?>',
+		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+		'<plist version="1.0">',
+		"<dict>",
+		...lines,
+		"</dict>",
+		"</plist>",
+		"",
+	].join("\n");
 }
 
 describe("macOS release binary entitlements", () => {
@@ -120,5 +153,35 @@ describe("macOS release binary entitlements", () => {
 		);
 
 		expect(entitlements.get("com.apple.security.automation.apple-events")).toBe(true);
+	});
+
+	describe("read as the signer reads them", () => {
+		const KEY = "com.apple.security.automation.apple-events";
+
+		it("refuses text before the XML declaration: rcodesign (plist::Value::from_reader_xml) refuses it; plistlib agrees", () => {
+			const plist = `entitlements\n${plistOf(`<key>${KEY}</key>`, "<true/>")}`;
+
+			expect(() => readEntitlements(plist)).toThrow("plistlib refuses");
+		});
+
+		it("reads a key written with a character reference as that key: rcodesign decodes it; plistlib agrees", () => {
+			const plist = plistOf("<key>com.apple.security.automation.apple&#45;events</key>", "<true/>");
+
+			expect([...readEntitlements(plist)]).toEqual([[KEY, true]]);
+		});
+
+		it("reads <false/> as false: rcodesign reads it so; plistlib agrees", () => {
+			expect([...readEntitlements(plistOf(`<key>${KEY}</key>`, "<false/>"))]).toEqual([[KEY, false]]);
+		});
+
+		it("reads no entry inside a comment: rcodesign skips comments; plistlib agrees", () => {
+			expect([...readEntitlements(plistOf("<!--", `<key>${KEY}</key>`, "<true/>", "-->"))]).toEqual([]);
+		});
+
+		it("refuses an entry that is no boolean, which rcodesign signs as it reads it: this test knows only booleans", () => {
+			const plist = plistOf(`<key>${KEY}</key>`, "<true/>", "<key>groups</key>", "<array/>");
+
+			expect(() => readEntitlements(plist)).toThrow("groups holds [], no boolean");
+		});
 	});
 });
