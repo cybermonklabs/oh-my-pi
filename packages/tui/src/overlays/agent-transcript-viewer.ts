@@ -105,6 +105,11 @@ export interface AgentTranscriptViewerDeps {
 	hideThinkingBlock?: () => boolean;
 	proseOnlyThinking?: () => boolean;
 	expandThinkingBlocks?: () => boolean;
+	/**
+	 * Text of an artifact of the agent's session tree (subagents share their parent's artifacts), for bash replays of
+	 * whole trace histories; absent for a collab guest, whose artifacts live on the host.
+	 */
+	readArtifact?: (url: string) => Promise<string | null>;
 	expandKeys: KeyId[];
 	/** Keys that toggle the whole hub closed (app.agents.hub + app.session.observe). */
 	hubKeys: KeyId[];
@@ -217,6 +222,7 @@ export class AgentTranscriptViewer implements Component {
 			expandThinkingBlocks: deps.expandThinkingBlocks,
 			// Charts are for the main session's answers, not parked subagent, advisor, or guest transcripts.
 			tableCharts: false,
+			readArtifact: deps.readArtifact,
 			requestRender: deps.requestRender,
 		});
 		this.#browser = new TranscriptBrowser({

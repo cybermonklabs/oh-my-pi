@@ -87,6 +87,12 @@ export interface BashExecutorOptions {
 	 */
 	onTrace?: (trace: ShellTrace) => void;
 	/**
+	 * Saves a settled run's whole trace snapshot (its JSON) when the result keeps only the newest history
+	 * ({@link settleRunTrace}); the caller keeps where it saved it. Called at most once per run, never for a run
+	 * whose history the result keeps whole.
+	 */
+	saveTrace?: (json: string) => Promise<void>;
+	/**
 	 * Invoked once the embedded shell starts the command, with a probe of the
 	 * live pids it spawned (empty once the run ends). Not called on the
 	 * user-shell paths.
@@ -154,7 +160,7 @@ export interface BashResult extends OutputSummary {
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
 	timedOut?: boolean;
-	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
+	/** The final trace snapshot of an embedded-shell run started with `onTrace`, bounded ({@link settleRunTrace}). */
 	trace?: ShellTrace;
 	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
 	minimized?: MinimizedMeta;
@@ -202,8 +208,32 @@ export function boundSettledTrace(trace: ShellTrace): ShellTrace {
 }
 
 /**
+ * The trace a settled run's result keeps: its newest history within {@link SETTLED_TRACE_HISTORY_BYTES}
+ * ({@link boundSettledTrace}). When that cut history, `save` is first given the whole snapshot, once, so a replay
+ * can load all of it; the caller keeps where it saved it. A trace whose history fits is kept whole and nothing is
+ * saved; a failed `save` is logged and leaves the bounded trace.
+ */
+export async function settleRunTrace(
+	trace: ShellTrace | undefined,
+	save: ((json: string) => Promise<void>) | undefined,
+): Promise<ShellTrace | undefined> {
+	if (!trace) return undefined;
+	const bounded = boundSettledTrace(trace);
+	if (!save || bounded.history?.length === trace.history?.length) return bounded;
+	try {
+		await save(JSON.stringify(trace));
+	} catch (error) {
+		logger.warn("A shell trace's whole history could not be saved; its result keeps the newest history only", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	return bounded;
+}
+
+/**
  * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
- * forwards each changed snapshot; `stop()` takes the final one.
+ * forwards each changed snapshot; `stop()` takes the final one, whole and
+ * unbound from the run ({@link settleRunTrace} bounds what a result keeps).
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
  * where a throw would escape as an uncaught exception and end the session,
@@ -233,9 +263,8 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 			clearInterval(timer);
 			poll();
 			// Settled: the snapshot outlives the run in its tool result, the run's native journal does not.
-			if (!latest) return undefined;
-			detachShellTrace(latest);
-			return boundSettledTrace(latest);
+			if (latest) detachShellTrace(latest);
+			return latest;
 		},
 	};
 }
@@ -949,13 +978,18 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	let unsettled: { run: Promise<ShellRunResult>; cleanup: Promise<void> } | undefined;
 	const runTrace = options?.onTrace ? new RunTrace(finalCommand) : undefined;
 	const tracePoll = runTrace && options?.onTrace ? pollRunTrace(runTrace, options.onTrace) : undefined;
-	// The last snapshot once the run settled (any outcome); `stop()` is idempotent past the first call.
+	// The last snapshot once the run settled (any outcome), whole; `stop()` is idempotent past the first call.
 	let finalTrace: ShellTrace | undefined;
-	const settleTrace = (): { trace: ShellTrace } | Record<string, never> => {
-		if (tracePoll) {
-			finalTrace ??= tracePoll.stop();
-		}
-		return finalTrace ? { trace: finalTrace } : {};
+	const stopTrace = (): ShellTrace | undefined => {
+		if (tracePoll) finalTrace ??= tracePoll.stop();
+		return finalTrace;
+	};
+	// What the result keeps of it, bounded, its whole snapshot saved once (`settleRunTrace`).
+	let settled: Promise<ShellTrace | undefined> | undefined;
+	const settleTrace = async (): Promise<{ trace: ShellTrace } | Record<string, never>> => {
+		settled ??= settleRunTrace(stopTrace(), options?.saveTrace);
+		const trace = await settled;
+		return trace ? { trace } : {};
 	};
 
 	try {
@@ -1012,7 +1046,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				exitCode: undefined,
 				cancelled: true,
 				...(winner.kind === "timeout" ? { timedOut: true } : {}),
-				...settleTrace(),
+				...(await settleTrace()),
 				...(await dump(notice)),
 			};
 		}
@@ -1030,7 +1064,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				exitCode: undefined,
 				cancelled: true,
 				timedOut: true,
-				...settleTrace(),
+				...(await settleTrace()),
 				...(await dump(annotation)),
 			};
 		}
@@ -1040,7 +1074,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			return {
 				exitCode: undefined,
 				cancelled: true,
-				...settleTrace(),
+				...(await settleTrace()),
 				...(await dump("Command cancelled")),
 			};
 		}
@@ -1084,14 +1118,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			cancelled: false,
 			workingDir: winner.result.workingDir,
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
-			...settleTrace(),
+			...(await settleTrace()),
 			...(await dump(winner.result.outputDropped ? OUTPUT_DROPPED_NOTICE : undefined)),
 		};
 	} catch (err) {
 		resetSession = true;
 		throw err;
 	} finally {
-		settleTrace();
+		// A run that threw still stops its poll and lets its journal go; its trace is not kept.
+		stopTrace();
 		await sink.dispose();
 		if (timeoutTimer) {
 			clearTimeout(timeoutTimer);

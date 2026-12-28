@@ -3,6 +3,7 @@ import { isReplyWrite } from "@oh-my-pi/pi-tui/chat/reply-write";
 import { ToolExecutionComponent, type ToolExecutionHandle } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { createReplyWriteComponent } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
 import { settings } from "../../config/settings";
+import { readArtifactText } from "../../spotlight/sink";
 import type { InteractiveModeContext } from "../types";
 import { cfgTerminalShowImages } from "../settings";
 
@@ -29,10 +30,17 @@ export function createToolCallBlock(ctx: InteractiveModeContext, call: ToolCallB
 		reply.updateArgs(call.args);
 		return reply;
 	}
+	// The session the call ran in: a bash card's replay loads its trace's whole history from its artifacts. A collab
+	// guest's calls ran on the host, whose artifacts are not here.
+	const sessionManager = ctx.viewSession.sessionManager;
 	const component = new ToolExecutionComponent(
 		call.name,
 		call.args,
-		{ useBuiltInRenderer: builtIn, showImages: cfgTerminalShowImages.get(settings) },
+		{
+			useBuiltInRenderer: builtIn,
+			showImages: cfgTerminalShowImages.get(settings),
+			readArtifact: ctx.collabGuest ? undefined : url => readArtifactText(sessionManager, url),
+		},
 		call.tool,
 		ctx.ui,
 		call.cwd,

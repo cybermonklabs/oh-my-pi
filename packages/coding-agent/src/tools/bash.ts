@@ -414,6 +414,17 @@ async function saveBashOriginalArtifact(session: ToolSession, originalText: stri
 	}
 }
 
+/**
+ * Saves a settled run's whole shell trace (its JSON) as a session artifact: its result keeps only the newest history
+ * (`settleRunTrace`), and a replay loads the rest from here (`details.traceArtifact`).
+ */
+async function saveBashTraceArtifact(session: ToolSession, json: string): Promise<string | undefined> {
+	const alloc = await session.allocateOutputArtifact?.("bash-trace");
+	if (!alloc?.path || !alloc.id) return undefined;
+	await Bun.write(alloc.path, json);
+	return alloc.id;
+}
+
 const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
 
 const bashSchemaBase = type({
@@ -828,6 +839,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			replies?: readonly string[];
 			/** The call the result answers; shapes the output under the session's Spotlight experiment. */
 			toolCallId?: string;
+			/** Where the run's whole trace snapshot was saved (`saveBashTraceArtifact`), when its trace was cut. */
+			traceArtifactId?: string;
 		},
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const exitCode = result.exitCode;
@@ -878,9 +891,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
-		// The executor bounds the settled trace (`boundSettledTrace`): the result keeps it for the conversation's life.
+		// The executor bounds the settled trace (`settleRunTrace`): the result keeps it for the conversation's life,
+		// and the whole snapshot, when bounding cut it, in the artifact a replay loads.
 		const trace = "trace" in result ? result.trace : undefined;
 		if (trace) details.trace = trace;
+		if (trace && options.traceArtifactId) details.traceArtifact = `artifact://${options.traceArtifactId}`;
 
 		// Final-defense inline cap config, shared by the timeout and normal
 		// completion paths. The sink already bounds inline bodies to the spill
@@ -1106,6 +1121,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					await reported;
 				};
 				const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("bash")) ?? {};
+				let traceArtifactId: string | undefined;
 				const wallTimeStart = performance.now();
 				try {
 					const result = await executeBash(options.command, {
@@ -1141,6 +1157,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								}
 							: undefined,
 						onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
+						saveTrace: async json => {
+							traceArtifactId = await saveBashTraceArtifact(this.session, json);
+						},
 						streams,
 						onStart: probe => {
 							pids = probe;
@@ -1161,6 +1180,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						wallTimeMs,
 						replies: backgrounded ? undefined : replies,
 						toolCallId: options.toolCallId,
+						traceArtifactId,
 					});
 					const finalText = this.#extractTextResult(finalResult);
 					latestText = finalText;
@@ -1893,6 +1913,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const replies: string[] = [];
 		let preview = "";
 		let trace: ShellTrace | undefined;
+		let traceArtifactId: string | undefined;
 		const emitFrame = onUpdate
 			? () =>
 					onUpdate({
@@ -1949,6 +1970,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								}
 							: undefined,
 					onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
+					saveTrace: async json => {
+						traceArtifactId = await saveBashTraceArtifact(this.session, json);
+					},
 					onSessionShellBusy: () => pendingNotices.push(SESSION_SHELL_BUSY_NOTICE),
 				});
 		const wallTimeMs = performance.now() - wallTimeStart;
@@ -1984,6 +2008,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			wallTimeMs,
 			replies,
 			toolCallId,
+			traceArtifactId,
 		});
 	}
 }

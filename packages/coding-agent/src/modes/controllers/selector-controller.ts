@@ -84,6 +84,7 @@ import {
 	collectUnreportedAccounts,
 	selectReportableAccounts,
 } from "../../slash-commands/helpers/usage-accounts";
+import { readArtifactText } from "../../spotlight/sink";
 import { loadDailyActivity } from "../../stats/activity-client";
 import {
 	AUTO_THINKING,
@@ -2724,6 +2725,8 @@ export class SelectorController {
 			hideThinkingBlock: () => this.ctx.effectiveHideThinkingBlock,
 			proseOnlyThinking: () => this.ctx.proseOnlyThinking,
 			expandThinkingBlocks: () => this.ctx.expandThinkingBlocks,
+			// A collab guest's agents keep their artifacts on the host: its replays keep the stored preview.
+			readArtifact: this.ctx.collabGuest ? undefined : url => readArtifactText(this.ctx.sessionManager, url),
 			focusAgent: id => this.ctx.focusAgentSession(id),
 			sessionFile: this.ctx.sessionManager.getSessionFile() ?? null,
 		});

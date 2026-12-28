@@ -89,6 +89,11 @@ export interface BashToolDetails {
 	 */
 	trace?: ShellTrace;
 	/**
+	 * `artifact://<id>` holding {@link trace}'s whole snapshot when the settled result keeps only its newest
+	 * history (`historyTruncated`); a replay loads it on demand. Absent when the trace is whole.
+	 */
+	traceArtifact?: string;
+	/**
 	 * Working directory the command ran in when the call set one, explicitly or by the
 	 * executor hoisting a leading `cd <dir>`; absent when it ran in the session cwd.
 	 * Pairs with {@link trace}: the traced script is the command after hoisting.

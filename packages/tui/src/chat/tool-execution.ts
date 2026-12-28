@@ -241,6 +241,12 @@ export interface ToolExecutionOptions {
 	useBuiltInRenderer?: boolean;
 	/** Ask the extension transcript presenters; false for a replayed transcript (overlays). Default: true. */
 	transcriptPresenters?: boolean;
+	/**
+	 * Text of a session artifact (`artifact://<id>`), or null when it is gone or unreadable. A bash card's replay
+	 * loads the whole history its stored trace previews from it (`details.traceArtifact`); without it the replay
+	 * keeps the preview and says the rest is not there.
+	 */
+	readArtifact?: (url: string) => Promise<string | null>;
 }
 
 /** A tool result or progress frame as a card shows it. */
@@ -445,7 +451,16 @@ export class ToolExecutionComponent extends Container {
 	#shellPresentation: ShellVizPresentation | undefined;
 	#shellPresentationKey: string | undefined;
 	#shellTrace: ShellTrace | undefined;
+	/** The trace the result's details carry; {@link #shellTrace} is the whole snapshot instead once loaded. */
+	#shellStoredTrace: unknown;
 	#shellTraceDetails: unknown;
+	/** `details.traceArtifact`: the artifact holding the whole snapshot the stored trace keeps the newest history of. */
+	#shellTraceArtifact: string | undefined;
+	/** Loading {@link #shellTraceArtifact} for a replay: in flight, loaded into {@link #shellTrace}, or not readable. */
+	#shellHistoryLoad: "loading" | "loaded" | "missing" | undefined;
+	readonly #readArtifact: ((url: string) => Promise<string | null>) | undefined;
+	/** Bumped when a load's answer no longer applies: a new stored trace, or the replay went live. */
+	#shellHistoryEpoch = 0;
 	#shellReplayTimer: NodeJS.Timeout | undefined;
 	#shellReplayAt = 0;
 	#shellReplayNs = 0;
@@ -628,6 +643,7 @@ export class ToolExecutionComponent extends Container {
 		this.#showImages = options.showImages ?? true;
 		this.#presented = options.transcriptPresenters ?? true;
 		this.#tool = tool;
+		this.#readArtifact = options.readArtifact;
 		this.#ui = ui;
 		this.#args = args;
 		this.#editMode = resolveEditModeForTool(toolName, tool);
@@ -661,8 +677,17 @@ export class ToolExecutionComponent extends Container {
 		if (this.#toolName !== "bash" || details === this.#shellTraceDetails) return;
 		this.#shellTraceDetails = details;
 		const candidate = isRecord(details) ? details.trace : undefined;
-		if (candidate === undefined || candidate === this.#shellTrace) return;
-		const next = isShellTrace(candidate) ? candidate : undefined;
+		if (candidate === undefined || candidate === this.#shellStoredTrace) return;
+		this.#shellStoredTrace = candidate;
+		this.#shellTraceArtifact =
+			isRecord(details) && typeof details.traceArtifact === "string" ? details.traceArtifact : undefined;
+		this.#shellHistoryLoad = undefined;
+		this.#shellHistoryEpoch++;
+		this.#setShellTrace(isShellTrace(candidate) ? candidate : undefined);
+	}
+
+	/** Show `next`, keeping the replay cursor on the record it had applied. */
+	#setShellTrace(next: ShellTrace | undefined): void {
 		const old = this.#shellTrace;
 		if (old === next) return;
 		if (this.#shellPreferences.cursor !== undefined) {
@@ -681,6 +706,72 @@ export class ToolExecutionComponent extends Container {
 			this.#shellReplayNs = Math.max(this.#shellReplayNs, next.history?.[0]?.t_ns ?? 0);
 		}
 		this.#shellPresentationKey = undefined;
+	}
+
+	/**
+	 * Load, once per stored trace, the whole snapshot it keeps the newest history of (`details.traceArtifact`), so a
+	 * replay runs over all of it. Read only when a replay starts or the inspector opens: the result keeps the preview
+	 * for the conversation's life, the whole snapshot only this card holds, until the replay goes live again.
+	 */
+	#loadShellHistory(): void {
+		const url = this.#shellTraceArtifact;
+		if (!url || this.#shellHistoryLoad !== undefined) return;
+		this.#shellPresentationKey = undefined;
+		const read = this.#readArtifact;
+		if (!read) {
+			this.#shellHistoryLoad = "missing";
+			return;
+		}
+		this.#shellHistoryLoad = "loading";
+		const epoch = this.#shellHistoryEpoch;
+		void read(url).then(
+			text => this.#shellHistoryLoaded(epoch, text),
+			() => this.#shellHistoryLoaded(epoch, null),
+		);
+	}
+
+	#shellHistoryLoaded(epoch: number, text: string | null): void {
+		// A later result replaced the trace the read was for, or the replay went live.
+		if (epoch !== this.#shellHistoryEpoch) return;
+		let whole: unknown;
+		try {
+			whole = text === null ? undefined : JSON.parse(text);
+		} catch {
+			whole = undefined;
+		}
+		// Only the snapshot the stored trace was cut from: same script, same last record.
+		const stored = this.#shellStoredTrace;
+		if (isShellTrace(whole) && isShellTrace(stored) && whole.script === stored.script && whole.seq === stored.seq) {
+			this.#shellHistoryLoad = "loaded";
+			this.#setShellTrace(whole);
+			if (this.#shellReplayPositioned) {
+				// Replay time follows the cursor into the whole history, as a seek places it.
+				const history = whole.history ?? [];
+				const cursor = this.#shellPreferences.cursor ?? 0;
+				this.#shellReplayNs = history[cursor - 1]?.t_ns ?? (whole.historyTruncated ? (history[0]?.t_ns ?? 0) : 0);
+				this.#shellReplayAt = performance.now();
+			}
+		} else this.#shellHistoryLoad = "missing";
+		this.#shellChanged();
+	}
+
+	/** Drop a loaded or loading whole snapshot: the card goes back to the preview its result keeps. */
+	#releaseShellHistory(): void {
+		if (this.#shellHistoryLoad !== "loaded" && this.#shellHistoryLoad !== "loading") return;
+		this.#shellHistoryLoad = undefined;
+		this.#shellHistoryEpoch++;
+		const stored = this.#shellStoredTrace;
+		this.#setShellTrace(isShellTrace(stored) ? stored : undefined);
+	}
+
+	/** What the replay cannot show of the history: the whole snapshot is loading, or its artifact is not readable. */
+	#shellHistoryNotice(): string | undefined {
+		const url = this.#shellTraceArtifact;
+		if (!url) return undefined;
+		if (this.#shellHistoryLoad === "loading") return `Loading the rest of the replay history from ${url}`;
+		if (this.#shellHistoryLoad !== "missing") return undefined;
+		const kept = this.#shellTrace?.history?.length ?? 0;
+		return `Replay shows the newest ${kept} events; the rest of the history (${url}) is missing`;
 	}
 
 	#getShellPresentation(): ShellVizPresentation | undefined {
@@ -704,12 +795,16 @@ export class ToolExecutionComponent extends Container {
 			this.#shellPresentation = undefined;
 			return undefined;
 		}
-		this.#shellPresentation = readShellPresentation(
+		const presentation = readShellPresentation(
 			source,
 			this.#shellPreferences,
 			this.#shellTrace,
 			this.#result ? resultText(this.#result) : undefined,
 		);
+		const notice = this.#shellHistoryNotice();
+		this.#shellPresentation = notice
+			? { ...presentation, message: presentation.message ? `${presentation.message} · ${notice}` : notice }
+			: presentation;
 		this.#shellPresentationKey = key;
 		return this.#shellPresentation;
 	}
@@ -735,6 +830,9 @@ export class ToolExecutionComponent extends Container {
 			this.openShellVisualizer();
 			return;
 		}
+		// A replay runs over the whole history: load what the stored trace keeps only the newest of.
+		if (action === "play" || action === "step" || action === "reset" || /^seek:[0-9]+$/.test(action))
+			this.#loadShellHistory();
 		const before = this.#shellPreferences;
 		const wasPlaying = before.playing;
 		const history = this.#shellTrace?.history ?? [];
@@ -771,6 +869,7 @@ export class ToolExecutionComponent extends Container {
 				this.#shellReplayTimer.unref();
 			}
 		} else this.#stopShellReplay();
+		if (action === "live") this.#releaseShellHistory();
 		this.#shellChanged();
 	}
 
@@ -779,6 +878,7 @@ export class ToolExecutionComponent extends Container {
 		if (this.#toolName !== "bash" || !chatTranscriptDisplayPreferences.shellVisualization || !this.#ui.showOverlay)
 			return;
 		if (this.#shellInspector) return;
+		this.#loadShellHistory();
 		const inspector = new ShellVisualizer({
 			presentation: () => this.#getShellPresentation(),
 			replayEpoch: () => this.#shellReplayEpoch,
