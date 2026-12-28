@@ -8,23 +8,33 @@ function endTask(): Promise<void> {
 }
 
 /**
- * Collects across a few event-loop turns, once the VM let go of what its compiles hold (see `collectGarbage` in
- * heap-snapshot.ts), and returns how many of `refs`' targets are still reachable.
+ * Collects across at most 20 event-loop turns, once the VM let go of what its compiles hold (see `collectGarbage` in
+ * heap-snapshot.ts), until `done` holds. Finalizers run as tasks after a collection, so a `done` that waits for one
+ * holds a turn later.
  * Bun's conservative stack scan can pin the most recently dropped object in a stale native stack slot
- * (deterministically so on Windows): a later turn can overwrite the slot, and callers settle several
- * targets and tolerate one survivor.
+ * (deterministically so on Windows): a later turn can overwrite the slot.
+ */
+export async function collectUntil(done: () => boolean): Promise<void> {
+	Bun.shrink();
+	for (let turn = 0; turn < 20; turn++) {
+		await endTask();
+		Bun.gc(true);
+		if (done()) return;
+	}
+}
+
+/**
+ * Collects ({@link collectUntil}) and returns how many of `refs`' targets are still reachable. Callers settle several
+ * targets and tolerate one survivor, which a stale stack slot can pin.
  * A caller must keep whatever should hold the targets (an owner signal, a transcript) live until this
  * returns, by reading it afterwards: a dead local lets the runtime collect what it alone reached.
  */
 export async function liveAfterGc(refs: WeakRef<object>[]): Promise<number> {
-	Bun.shrink();
 	let live = refs.length;
-	for (let turn = 0; turn < 20; turn++) {
-		await endTask();
-		Bun.gc(true);
+	await collectUntil(() => {
 		live = refs.filter(ref => ref.deref() !== undefined).length;
-		if (live === 0) break;
-	}
+		return live === 0;
+	});
 	return live;
 }
 

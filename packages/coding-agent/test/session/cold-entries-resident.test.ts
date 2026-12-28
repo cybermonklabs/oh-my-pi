@@ -26,6 +26,7 @@ import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-age
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { collectUntil } from "../helpers/gc";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 /** A value whose JSON text is longer than this is a body. */
@@ -346,23 +347,6 @@ function readBodiesAgain(entries: readonly SessionEntry[]): number {
 	return read;
 }
 
-/**
- * Full collections, each in a later task than the last read, until `done`
- * holds or `rounds` pass: a `WeakRef` keeps its target alive until the task
- * that made or read it ends, and `Bun.sleep(0)` ends the task without waiting
- * for a clock. The engine scans the stack conservatively, so a collection can
- * still find a stale copy of a pointer that the reads left there and keep a
- * released body; four rounds with no check between them failed under load. A
- * body something still holds survives every round.
- */
-async function collectGarbage(done: () => boolean, rounds = 20): Promise<void> {
-	for (let round = 0; round < rounds && !done(); round++) {
-		await Bun.sleep(0);
-		Bun.gc(true);
-	}
-	await Bun.sleep(0);
-}
-
 function alive(refs: readonly BodyRef[]): string[] {
 	return refs.filter(({ ref }) => ref.deref() !== undefined).map(({ label }) => label);
 }
@@ -376,7 +360,7 @@ async function expectOnlyResidentBodiesSurvive(manager: SessionManager): Promise
 	const entries = manager.getEntries();
 	const refs = refsToBodies(entries, residentIds(manager));
 	expect(readBodiesAgain(entries)).toBeGreaterThan(0);
-	await collectGarbage(() => alive(refs.released).length === 0);
+	await collectUntil(() => alive(refs.released).length === 0);
 	expect(refs.notStable).toEqual([]);
 	expect({
 		releasedAlive: alive(refs.released),
@@ -494,7 +478,7 @@ describe.each(storages)("a resumed session on $name", ({ store }) => {
 				"u9",
 				"a9",
 			]);
-			await collectGarbage(() => alive(whole).length === 0);
+			await collectUntil(() => alive(whole).length === 0);
 			expect(alive(whole)).toEqual([]);
 		} finally {
 			await manager.close();
