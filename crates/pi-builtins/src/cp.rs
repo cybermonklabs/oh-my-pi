@@ -7573,9 +7573,13 @@ mod tests {
 		let (code, capture) = run_util::<Cp>(&["-r", "src", "dst"], "", fixture.path());
 		super::BEFORE_ENTRY.set(None);
 		let victim = removed.borrow().clone().expect("the hook ran");
+		// The walk names an entry by joining it to its directory with the
+		// platform's separator, as cp's other walk messages do: `src\b` on
+		// Windows.
+		let shown = std::path::Path::new("src").join(&victim);
 		assert_eq!(
 			(code, capture.err()),
-			(1, format!("cp: cannot stat 'src/{victim}': No such file or directory\n"))
+			(1, format!("cp: cannot stat '{}': No such file or directory\n", shown.display()))
 		);
 		for name in ["a", "b", "c"].into_iter().filter(|name| *name != victim) {
 			assert_eq!(fs::read(fixture.path().join("dst").join(name)).unwrap(), name.as_bytes());
