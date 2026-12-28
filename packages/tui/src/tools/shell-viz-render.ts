@@ -133,7 +133,14 @@ function joinPanes(left: string[], right: string[], width: number, separator: st
 	});
 }
 
-/** Render the canonical presentation; transcript cards and focused inspector share this path. */
+/** The warning under a presentation whose replay history or output the journal trimmed. */
+const TRIMMED_WARNING = "Replay history/output trimmed to retained limits";
+
+/**
+ * Render the canonical presentation; transcript cards and focused inspector share this path. The message wraps to
+ * `width`, never cut, so each notice it joins stays whole. A replay of trimmed history whose message does not name
+ * the cut (`Replay starts ...`) heads it with the trimmed warning.
+ */
 export function renderShellVisualization(
 	presentation: ShellVizPresentation,
 	theme: Theme,
@@ -142,7 +149,14 @@ export function renderShellVisualization(
 ): string[] {
 	width = Math.max(1, Math.floor(width));
 	const lines: string[] = [];
-	if (presentation.message) lines.push(theme.fg("dim", shellVizText(presentation.message)));
+	if (
+		presentation.timeline.trimmed &&
+		presentation.preferences.cursor !== undefined &&
+		!presentation.message?.startsWith("Replay starts")
+	)
+		lines.push(...wrapTextWithAnsi(TRIMMED_WARNING, width).map(line => theme.fg("warning", line)));
+	if (presentation.message)
+		lines.push(...wrapTextWithAnsi(shellVizText(presentation.message), width).map(line => theme.fg("dim", line)));
 	if (presentation.preferences.split && presentation.preferences.view !== "raw") {
 		if (width >= 90) {
 			const pane = Math.floor((width - 3) / 2);
@@ -181,7 +195,6 @@ export function renderShellVisualization(
 				.flatMap(line => wrapTextWithAnsi(shellVizText(line), width)),
 		);
 	}
-	if (presentation.timeline.trimmed)
-		lines.push(theme.fg("warning", "Replay history/output trimmed to retained limits"));
+	if (presentation.timeline.trimmed) lines.push(theme.fg("warning", TRIMMED_WARNING));
 	return lines.map(line => truncateToWidth(line, width));
 }

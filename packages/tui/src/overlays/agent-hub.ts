@@ -350,8 +350,8 @@ export interface AgentHubDeps<TRecord extends AgentRecordLike = AgentRecordLike>
 	hideThinkingBlock?: () => boolean;
 	proseOnlyThinking?: () => boolean;
 	expandThinkingBlocks?: () => boolean;
-	/** Text of an artifact of the session tree, for bash replays of whole trace histories in agent transcripts. */
-	readArtifact?: (url: string) => Promise<string | null>;
+	/** The file of an artifact of the session tree, for bash replays of whole trace histories in agent transcripts. */
+	artifactPath?: (url: string) => Promise<string | null>;
 	/** Keys toggling tool output expansion (app.tools.expand). */
 	expandKeys?: KeyId[];
 	/** Focus the main view on this agent's live session (ctx.focusAgentSession). When absent (collab guest, tests), Enter opens the in-hub chat view instead. */
@@ -506,7 +506,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 	#hideThinkingBlock: (() => boolean) | undefined;
 	#proseOnlyThinking: (() => boolean) | undefined;
 	#expandThinkingBlocks: (() => boolean) | undefined;
-	#readArtifact: ((url: string) => Promise<string | null>) | undefined;
+	#artifactPath: ((url: string) => Promise<string | null>) | undefined;
 	#expandKeys: KeyId[];
 	#focusAgent: ((id: string) => Promise<void>) | undefined;
 
@@ -558,7 +558,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		this.#hideThinkingBlock = deps.hideThinkingBlock;
 		this.#proseOnlyThinking = deps.proseOnlyThinking;
 		this.#expandThinkingBlocks = deps.expandThinkingBlocks;
-		this.#readArtifact = deps.readArtifact;
+		this.#artifactPath = deps.artifactPath;
 		this.#expandKeys = deps.expandKeys ?? ["ctrl+o"];
 		this.#focusAgent = deps.focusAgent;
 
@@ -712,7 +712,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			hideThinkingBlock: this.#hideThinkingBlock,
 			proseOnlyThinking: this.#proseOnlyThinking,
 			expandThinkingBlocks: this.#expandThinkingBlocks,
-			readArtifact: this.#readArtifact,
+			artifactPath: this.#artifactPath,
 			expandKeys: this.#expandKeys,
 			hubKeys: this.#hubKeys,
 			requestRender: this.#requestRender,

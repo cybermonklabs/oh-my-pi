@@ -89,8 +89,8 @@ export interface ChatTranscriptBuilderDeps {
 	tableCharts?: boolean;
 	/** Extension assistant text renderers the replayed replies draw with, as the live transcript does. */
 	textRenderers?: readonly AssistantTextRenderer[];
-	/** Text of an artifact of the transcript's session, for bash replays of whole trace histories (`ToolExecutionOptions`). */
-	readArtifact?: (url: string) => Promise<string | null>;
+	/** The file of an artifact of the transcript's session, for bash replays of whole trace histories (`ToolExecutionOptions`). */
+	artifactPath?: (url: string) => Promise<string | null>;
 	requestRender: () => void;
 }
 
@@ -541,7 +541,7 @@ export class ChatTranscriptBuilder {
 						// while the transcript viewport scrolls and reflows.
 						showImages: displayPreferences.showImages,
 						transcriptPresenters: false,
-						readArtifact: this.#deps.readArtifact,
+						artifactPath: this.#deps.artifactPath,
 					},
 					tool,
 					this.#deps.ui,

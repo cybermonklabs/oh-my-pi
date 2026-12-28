@@ -1,12 +1,13 @@
 /**
  * A bash run whose trace history is more than its result keeps (`SETTLED_TRACE_HISTORY_BYTES`) keeps the newest
- * history in `details.trace` and its whole snapshot in a session artifact (`details.traceArtifact`). A replay loads
- * the whole history from there on demand: after a restart (a second client of the store opening the session), on
- * file storage and on `session.storage: sql` (SQLite always, PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a
- * throwaway database), and for a session `omp gc --archive` moved to the cold archive. When the artifact is gone the
- * replay keeps the preview and says the rest is missing. A replay started while the whole history loads holds where it
- * started and plays on from there once the history arrives, however long the read takes. Closing the inspector with
- * no replay position drops the whole history again; with one, the card keeps it.
+ * history in `details.trace` and its whole history in a sealed session artifact (`details.traceArtifact`) with a seek
+ * index (`details.traceIndex`). A replay opens the whole history from there on demand: after a restart (a second
+ * client of the store opening the session), on file storage and on `session.storage: sql` (SQLite always, PostgreSQL
+ * when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database), and for a session `omp gc --archive` moved to the cold
+ * archive. When the artifact is gone the replay keeps the preview and says the rest is missing. A replay started while
+ * the artifact's paths resolve holds where it started and plays on from there once the history opens, however long the
+ * lookup takes. Closing the inspector with no replay position closes the whole history again; with one, the card keeps
+ * it.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -82,7 +83,7 @@ function toolSession(cwd: string, manager: SessionManager): ToolSession {
 interface Written {
 	file: string;
 	/** The result's details as the tool returned them. */
-	details: { trace?: ShellTrace; traceArtifact?: string };
+	details: { trace?: ShellTrace; traceArtifact?: string; traceIndex?: string };
 }
 
 const USAGE = {
@@ -167,27 +168,42 @@ function presentation(card: ToolExecutionComponent): ShellVizPresentation {
 }
 
 /**
+ * Wait until a card has taken the answers of every path lookup in `pending`: its reactions run a few promise jobs after
+ * the last answer.
+ */
+async function settle(pending: readonly Promise<unknown>[]): Promise<void> {
+	await Promise.allSettled(pending);
+	for (let i = 0; i < 10; i++) await Promise.resolve();
+}
+
+/** The files of `manager`'s session artifacts, by their `artifact://` URLs, as the interactive mode looks them up. */
+function artifactPaths(manager: SessionManager): (url: string) => Promise<string | null> {
+	return url => manager.getArtifactPath(url.replace(/^artifact:\/\//, ""));
+}
+
+/**
  * The transcript card of the stored result, as the TUI draws it, with its replay started (`reset`) and the artifact
- * read it asks for awaited, then moved to each cursor `cursors` picks from the replay's length. Returns what the replay
- * shows at each.
+ * path lookups it asks for awaited, then moved to each cursor `cursors` picks from the replay's length. Returns what the
+ * replay shows at each.
  */
 async function replay(
 	details: Written["details"],
-	readArtifact: (url: string) => Promise<string | null>,
+	artifactPath: (url: string) => Promise<string | null>,
 	cursors: (length: number) => number[],
 ): Promise<{ length: number; shown: ShellVizPresentation[]; reads: string[] }> {
 	const reads: string[] = [];
-	let pending: Promise<string | null> | undefined;
+	const pending: Promise<string | null>[] = [];
 	const card = new ToolExecutionComponent(
 		"bash",
 		{ command: COMMAND },
 		{
 			useBuiltInRenderer: true,
 			showImages: false,
-			readArtifact: url => {
+			artifactPath: url => {
 				reads.push(url);
-				pending = readArtifact(url);
-				return pending;
+				const lookup = artifactPath(url);
+				pending.push(lookup);
+				return lookup;
 			},
 		},
 		undefined,
@@ -196,8 +212,7 @@ async function replay(
 	try {
 		card.updateResult({ content: [{ type: "text", text: "lines" }], details }, false);
 		card.shellVizAction("reset");
-		// The card's own handler was registered first, so it has run once this settles.
-		await pending;
+		await settle(pending);
 		const length = presentation(card).timeline.length;
 		const shown = cursors(length).map(cursor => {
 			card.shellVizAction(`seek:${cursor}`);
@@ -272,19 +287,21 @@ describe.each([...BACKENDS])("a long bash run's replay on $name storage", backen
 	it.skipIf(!url)(
 		"keeps the newest history in the result and the whole snapshot in an artifact",
 		() => {
-			const { trace, traceArtifact } = written.details;
+			const { trace, traceArtifact, traceIndex } = written.details;
 			if (!trace?.history) throw new Error("Expected the result's trace");
 			expect(trace.historyTruncated).toBe(true);
 			expect(traceArtifact).toMatch(/^artifact:\/\/\d+$/);
+			expect(traceIndex).toMatch(/^artifact:\/\/\d+$/);
 			const stored = storedDetails(reopened);
 			expect(stored.traceArtifact).toBe(traceArtifact);
+			expect(stored.traceIndex).toBe(traceIndex);
 			expect(stored.trace?.history).toEqual(trace.history);
 		},
 		TIMEOUT_MS,
 	);
 
 	it.skipIf(!url)(
-		"replays the whole history after a restart, loading it from the artifact",
+		"replays the whole history after a restart, opening it from the artifact",
 		async () => {
 			const stored = storedDetails(reopened);
 			const previewLength = stored.trace?.history?.length ?? 0;
@@ -294,12 +311,8 @@ describe.each([...BACKENDS])("a long bash run's replay on $name storage", backen
 			expect(whole.history?.slice(-previewLength)).toEqual(stored.trace?.history ?? []);
 
 			const early = firstOutputCursor(whole);
-			const { length, shown, reads } = await replay(
-				stored,
-				ref => readArtifactText(reopened, ref),
-				end => [early, end],
-			);
-			expect(reads).toEqual([stored.traceArtifact ?? ""]);
+			const { length, shown, reads } = await replay(stored, artifactPaths(reopened), end => [early, end]);
+			expect(reads).toEqual([stored.traceArtifact ?? "", stored.traceIndex ?? ""]);
 			expect(length).toBe(wholeLength);
 			expect(shown[0]?.output).toContain(`${FIRST}${FILLER}\n`);
 			expect(shown[1]?.output).toContain(LAST);
@@ -318,11 +331,7 @@ describe.each([...BACKENDS])("a long bash run's replay on $name storage", backen
 			const saved = await fs.readFile(artifactPath);
 			await fs.rm(artifactPath);
 			try {
-				const { length, shown } = await replay(
-					stored,
-					ref => readArtifactText(reopened, ref),
-					end => [1, end],
-				);
+				const { length, shown } = await replay(stored, artifactPaths(reopened), end => [1, end]);
 				expect(length).toBe(previewLength);
 				expect(shown[0]?.output ?? "").not.toContain(FIRST);
 				expect(shown[1]?.output).toContain(LAST);
@@ -386,11 +395,7 @@ describe("a long bash run's replay in a session omp gc --archive moved to the co
 			expect(stored.traceArtifact).toBe(written.details.traceArtifact);
 			const whole = await wholeTrace(reopened, stored);
 			const early = firstOutputCursor(whole);
-			const { length, shown } = await replay(
-				stored,
-				ref => readArtifactText(reopened, ref),
-				end => [early, end],
-			);
+			const { length, shown } = await replay(stored, artifactPaths(reopened), end => [early, end]);
 			expect(length).toBe(whole.history?.length ?? 0);
 			expect(length).toBeGreaterThan(stored.trace?.history?.length ?? 0);
 			expect(shown[0]?.output).toContain(`${FIRST}${FILLER}\n`);
@@ -416,16 +421,16 @@ function replayClock(): { set(ms: number): void; tick(ms: number): void } {
 	};
 }
 
-/** The transcript card of a bash result, its artifact reads answered by `readArtifact`. */
+/** The transcript card of a bash result, its artifact path lookups answered by `artifactPath`. */
 function card(
 	details: Written["details"],
-	readArtifact: (url: string) => Promise<string | null>,
+	artifactPath: (url: string) => Promise<string | null>,
 	ui: ToolExecutionUi = { requestRender() {}, requestComponentRender() {}, resetDisplay() {} },
 ): ToolExecutionComponent {
 	const component = new ToolExecutionComponent(
 		"bash",
 		{ command: COMMAND },
-		{ useBuiltInRenderer: true, showImages: false, readArtifact },
+		{ useBuiltInRenderer: true, showImages: false, artifactPath },
 		undefined,
 		ui,
 	);
@@ -445,8 +450,14 @@ describe("a long bash run's card loading its whole history", () => {
 	let details: Written["details"];
 	let preview: NonNullable<ShellTrace["history"]>;
 	let whole: ShellTrace;
-	let wholeText: string;
+	/** The files of the result's trace artifact and seek index, by their `artifact://` URLs. */
+	const files = new Map<string, string>();
 	const cleanup = new AsyncDisposableStack();
+
+	/** Path lookups that answer once `gate` settles: the artifact's files when it resolves true, null when false. */
+	function gated(gate: Promise<boolean>): (url: string) => Promise<string | null> {
+		return url => gate.then(found => (found ? (files.get(url) ?? null) : null));
+	}
 
 	beforeAll(async () => {
 		const previousStorage = defaultSessionStorage();
@@ -470,7 +481,11 @@ describe("a long bash run's card loading its whole history", () => {
 		if (!details.trace?.history || !details.trace.historyTruncated) throw new Error("Expected a cut preview");
 		preview = details.trace.history;
 		whole = await wholeTrace(manager, details);
-		wholeText = (await readArtifactText(manager, details.traceArtifact ?? "")) ?? "";
+		for (const url of [details.traceArtifact ?? "", details.traceIndex ?? ""]) {
+			const file = await artifactPaths(manager)(url);
+			if (!file) throw new Error(`Expected ${url} on disk`);
+			files.set(url, file);
+		}
 	}, TIMEOUT_MS);
 
 	afterEach(() => {
@@ -494,21 +509,22 @@ describe("a long bash run's card loading its whole history", () => {
 		"plays the whole history from where Play started it when the artifact answers after the preview's span",
 		async () => {
 			const clock = replayClock();
-			const gate = Promise.withResolvers<string | null>();
+			const gate = Promise.withResolvers<boolean>();
 			const reads: string[] = [];
+			const lookup = gated(gate.promise);
 			const replay = card(details, url => {
 				reads.push(url);
-				return gate.promise;
+				return lookup(url);
 			});
 			try {
 				replay.shellVizAction("play");
-				expect(reads).toEqual([details.traceArtifact ?? ""]);
+				expect(reads).toEqual([details.traceArtifact ?? "", details.traceIndex ?? ""]);
 				expect(presentation(replay).message).toContain("Loading the rest of the replay history");
 				expect(presentation(replay).timeline.length).toBe(preview.length);
-				// Far more time than the preview spans passes before the read answers.
+				// Far more time than the preview spans passes before the lookups answer.
 				clock.tick(300_000);
-				gate.resolve(wholeText);
-				await gate.promise;
+				gate.resolve(true);
+				await settle([gate.promise]);
 				const loaded = presentation(replay);
 				expect(loaded.timeline.length).toBe(whole.history?.length ?? 0);
 				expect(loaded.preferences.playing).toBe(true);
@@ -531,12 +547,12 @@ describe("a long bash run's card loading its whole history", () => {
 		"plays the whole history from its start when the artifact answers before the replay's first tick",
 		async () => {
 			const clock = replayClock();
-			const gate = Promise.withResolvers<string | null>();
-			const replay = card(details, () => gate.promise);
+			const gate = Promise.withResolvers<boolean>();
+			const replay = card(details, gated(gate.promise));
 			try {
 				replay.shellVizAction("play");
-				gate.resolve(wholeText);
-				await gate.promise;
+				gate.resolve(true);
+				await settle([gate.promise]);
 				const loaded = presentation(replay);
 				expect(loaded.timeline.length).toBe(whole.history?.length ?? 0);
 				expect(loaded.preferences.playing).toBe(true);
@@ -565,16 +581,16 @@ describe("a long bash run's card loading its whole history", () => {
 	}
 
 	it(
-		"plays the preview from where Play started it, with the missing notice, when the read answers null late",
+		"plays the preview from where Play started it, with the missing notice, when the lookups answer null late",
 		async () => {
 			const clock = replayClock();
-			const gate = Promise.withResolvers<string | null>();
-			const replay = card(details, () => gate.promise);
+			const gate = Promise.withResolvers<boolean>();
+			const replay = card(details, gated(gate.promise));
 			try {
 				replay.shellVizAction("play");
 				clock.tick(300_000);
-				gate.resolve(null);
-				await gate.promise;
+				gate.resolve(false);
+				await settle([gate.promise]);
 				const answered = presentation(replay);
 				expect(answered.message).toContain(`the rest of the history (${details.traceArtifact}) is missing`);
 				expect(answered.timeline.length).toBe(preview.length);
@@ -602,14 +618,14 @@ describe("a long bash run's card loading its whole history", () => {
 		"keeps the replay's position through a Pause while the history loads",
 		async () => {
 			const clock = replayClock();
-			const gate = Promise.withResolvers<string | null>();
-			const replay = card(details, () => gate.promise);
+			const gate = Promise.withResolvers<boolean>();
+			const replay = card(details, gated(gate.promise));
 			try {
 				replay.shellVizAction("play");
 				clock.set(300_000);
 				replay.shellVizAction("pause");
-				gate.resolve(null);
-				await gate.promise;
+				gate.resolve(false);
+				await settle([gate.promise]);
 				clock.set(400_000);
 				replay.shellVizAction("play");
 				const middle = previewMidpoint();
@@ -624,15 +640,16 @@ describe("a long bash run's card loading its whole history", () => {
 		TIMEOUT_MS,
 	);
 
-	/** A card that can open its inspector, the artifact read through the session; `read` awaits the latest read. */
+	/** A card that can open its inspector, the artifact paths looked up in the session; `read` awaits the lookups. */
 	function inspectable(): { card: ToolExecutionComponent; inspector(): Component; read(): Promise<unknown> } {
 		let inspector: Component | undefined;
-		let pending: Promise<string | null> | undefined;
+		const pending: Promise<string | null>[] = [];
 		const shown = card(
 			details,
 			url => {
-				pending = readArtifactText(manager, url);
-				return pending;
+				const lookup = artifactPaths(manager)(url);
+				pending.push(lookup);
+				return lookup;
 			},
 			{
 				requestRender() {},
@@ -651,12 +668,12 @@ describe("a long bash run's card loading its whole history", () => {
 				if (!inspector) throw new Error("Expected the inspector to be open");
 				return inspector;
 			},
-			read: async () => await pending,
+			read: () => settle(pending),
 		};
 	}
 
 	it(
-		"drops the whole history when the inspector closes with no replay position",
+		"closes the whole history when the inspector closes with no replay position",
 		async () => {
 			const { card: shown, inspector, read } = inspectable();
 			try {
@@ -669,7 +686,7 @@ describe("a long bash run's card loading its whole history", () => {
 				const closed = presentation(shown);
 				expect(closed.timeline.length).toBe(preview.length);
 				expect(closed.timeline.cursor).toBe(preview.length);
-				// Opened again, it loads the whole history again.
+				// Opened again, it opens the whole history again.
 				shown.openShellVisualizer();
 				await read();
 				expect(presentation(shown).timeline.length).toBe(whole.history?.length ?? 0);
@@ -696,7 +713,7 @@ describe("a long bash run's card loading its whole history", () => {
 				expect(closed.timeline.length).toBe(whole.history?.length ?? 0);
 				expect(closed.timeline.cursor).toBe(early);
 				expect(closed.output).toContain(`${FIRST}${FILLER}\n`);
-				// Going live afterwards drops it.
+				// Going live afterwards closes it.
 				shown.shellVizAction("live");
 				expect(presentation(shown).timeline.length).toBe(preview.length);
 			} finally {

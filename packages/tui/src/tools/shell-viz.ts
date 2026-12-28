@@ -1,12 +1,14 @@
-import { RunTrace, ShellVisualization, type ShellVizOptions } from "@oh-my-pi/pi-natives";
+import { RunTrace, ShellHistoryReplay, ShellVisualization, type ShellVizOptions } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
-import type {
-	ShellTrace,
-	ShellVizPreferences,
-	ShellVizPresentation,
-	ShellVizRow,
-	ShellVizSegment,
-	ShellVizWatch,
+import {
+	isShellTrace,
+	type ShellTrace,
+	type ShellVizPreferences,
+	type ShellVizPresentation,
+	type ShellVizRow,
+	type ShellVizSegment,
+	type ShellVizWatch,
+	shellTraceReplayNotice,
 } from "@oh-my-pi/pi-wire";
 
 /** Native live-run or restored-trace owner; the UI never holds shell syntax. */
@@ -73,6 +75,60 @@ export function readShellPresentation(
 		cursorSeq: preferences.cursor === undefined ? undefined : snapshot?.history?.[preferences.cursor - 1]?.seq,
 	};
 	const presentation = decodeShellPresentation(source.present(options));
+	if (preferences.cursor === undefined && output !== undefined) presentation.output = output;
+	return presentation;
+}
+
+/**
+ * A settled run's whole history, replayed from its sealed trace artifact through the artifact's seek index: the native
+ * source reads events and output from disk a page at a time, so no JS heap holds the history.
+ */
+export interface ShellHistory {
+	readonly source: ShellHistoryReplay;
+	/**
+	 * What the replay of the artifact leaves out ({@link shellTraceReplayNotice} of its header, `fromStart`: the history
+	 * starts at the run's first event, so the events the artifact dropped at its size limit read as a skip).
+	 */
+	readonly notice: string | undefined;
+	/** The artifact's history starts mid-run (`historyTruncated`): the replay clock starts at its first event. */
+	readonly truncated: boolean;
+}
+
+/**
+ * Open the sealed trace artifact at `historyPath` through its seek index at `indexPath`, when it holds the run `stored`
+ * previews (same script, same last revision). `undefined` when either file is unreadable or malformed, or holds
+ * another run: the replay then keeps the preview.
+ */
+export function openShellHistory(historyPath: string, indexPath: string, stored: ShellTrace): ShellHistory | undefined {
+	let source: ShellHistoryReplay | undefined;
+	try {
+		source = new ShellHistoryReplay(historyPath, indexPath);
+		const header: unknown = JSON.parse(source.header());
+		if (isShellTrace(header) && header.script === stored.script && header.seq === stored.seq) {
+			const notice = shellTraceReplayNotice(header, { fromStart: true });
+			return { source, notice, truncated: header.historyTruncated === true };
+		}
+		logger.warn("Trace artifact holds another run; the replay keeps the preview", { historyPath });
+	} catch (error) {
+		logger.debug("Trace artifact cannot be opened; the replay keeps the preview", {
+			historyPath,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	source?.close();
+	return undefined;
+}
+
+/**
+ * Render a whole history's replay; the cursor counts the artifact's events. With no cursor `output` replaces the
+ * native output, as {@link readShellPresentation} does.
+ */
+export function readShellHistoryPresentation(
+	source: ShellHistoryReplay,
+	preferences: ShellVizPreferences,
+	output?: string,
+): ShellVizPresentation {
+	const presentation = decodeShellPresentation(source.present({ ...preferences }));
 	if (preferences.cursor === undefined && output !== undefined) presentation.output = output;
 	return presentation;
 }
