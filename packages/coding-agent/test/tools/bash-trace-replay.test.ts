@@ -4,9 +4,10 @@
  * the whole history from there on demand: after a restart (a second client of the store opening the session), on
  * file storage and on `session.storage: sql` (SQLite always, PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a
  * throwaway database), and for a session `omp gc --archive` moved to the cold archive. When the artifact is gone the
- * replay keeps the preview and says the rest is missing.
+ * replay keeps the preview and says the rest is missing. A replay started while the whole history loads holds where it
+ * started and plays on from there once the history arrives, however long the read takes.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
@@ -392,6 +393,230 @@ describe("a long bash run's replay in a session omp gc --archive moved to the co
 			expect(length).toBeGreaterThan(stored.trace?.history?.length ?? 0);
 			expect(shown[0]?.output).toContain(`${FIRST}${FILLER}\n`);
 			expect(shown[1]?.message ?? "").not.toContain("missing");
+		},
+		TIMEOUT_MS,
+	);
+});
+
+/** Fake replay timers on a clock the row moves: `performance.now()` reads what `set` put, `tick` runs one tick. */
+function replayClock(): { set(ms: number): void; tick(ms: number): void } {
+	vi.useFakeTimers({ now: 0 });
+	let now = 0;
+	vi.spyOn(performance, "now").mockImplementation(() => now);
+	return {
+		set: ms => {
+			now = ms;
+		},
+		tick: ms => {
+			now = ms;
+			vi.advanceTimersByTime(80);
+		},
+	};
+}
+
+/** The transcript card of a bash result, its artifact reads answered by `readArtifact`. */
+function card(
+	details: Written["details"],
+	readArtifact: (url: string) => Promise<string | null>,
+): ToolExecutionComponent {
+	const component = new ToolExecutionComponent(
+		"bash",
+		{ command: COMMAND },
+		{ useBuiltInRenderer: true, showImages: false, readArtifact },
+		undefined,
+		{ requestRender() {}, requestComponentRender() {}, resetDisplay() {} },
+	);
+	component.updateResult({ content: [{ type: "text", text: "lines" }], details }, false);
+	return component;
+}
+
+/** How many of `history`'s records a replay has applied when its clock reads `ns`. */
+function appliedAt(history: readonly { t_ns: number }[], ns: number): number {
+	const index = history.findIndex(record => record.t_ns > ns);
+	return index < 0 ? history.length : index;
+}
+
+describe("a long bash run's card loading its whole history", () => {
+	let dir: TempDir;
+	let manager: SessionManager;
+	let details: Written["details"];
+	let preview: NonNullable<ShellTrace["history"]>;
+	let whole: ShellTrace;
+	let wholeText: string;
+	const cleanup = new AsyncDisposableStack();
+
+	beforeAll(async () => {
+		const previousStorage = defaultSessionStorage();
+		cleanup.defer(() => setDefaultSessionStorage(previousStorage));
+		dir = TempDir.createSync("@omp-trace-replay-load-");
+		cleanup.defer(() => dir.removeSync());
+		useAgentDir(cleanup, dir.join("agent"));
+		const cwd = dir.join("work");
+		await fs.mkdir(cwd, { recursive: true });
+		const storage = new FileSessionStorage();
+		setDefaultSessionStorage(storage);
+		manager = SessionManager.create(cwd, dir.join("sessions"), storage);
+		cleanup.defer(() => manager.close());
+		const result = await new BashTool(toolSession(cwd, manager)).execute(
+			"call-trace",
+			{ command: COMMAND },
+			undefined,
+			() => {},
+		);
+		details = (result.details ?? {}) as Written["details"];
+		if (!details.trace?.history || !details.trace.historyTruncated) throw new Error("Expected a cut preview");
+		preview = details.trace.history;
+		whole = await wholeTrace(manager, details);
+		wholeText = (await readArtifactText(manager, details.traceArtifact ?? "")) ?? "";
+	}, TIMEOUT_MS);
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	afterAll(async () => {
+		await cleanup.disposeAsync();
+	});
+
+	/**
+	 * The replay clock's reading (ns from the replay's start) at the whole history's first output, half a nanosecond
+	 * past it so the clock's float arithmetic cannot leave that record unapplied.
+	 */
+	function firstOutputNs(): number {
+		return (whole.history?.[firstOutputCursor(whole) - 1]?.t_ns ?? 0) + 0.5;
+	}
+
+	it(
+		"plays the whole history from where Play started it when the artifact answers after the preview's span",
+		async () => {
+			const clock = replayClock();
+			const gate = Promise.withResolvers<string | null>();
+			const reads: string[] = [];
+			const replay = card(details, url => {
+				reads.push(url);
+				return gate.promise;
+			});
+			try {
+				replay.shellVizAction("play");
+				expect(reads).toEqual([details.traceArtifact ?? ""]);
+				expect(presentation(replay).message).toContain("Loading the rest of the replay history");
+				expect(presentation(replay).timeline.length).toBe(preview.length);
+				// Far more time than the preview spans passes before the read answers.
+				clock.tick(300_000);
+				gate.resolve(wholeText);
+				await gate.promise;
+				const loaded = presentation(replay);
+				expect(loaded.timeline.length).toBe(whole.history?.length ?? 0);
+				expect(loaded.preferences.playing).toBe(true);
+				expect(loaded.timeline.cursor).toBe(0);
+				// It plays on through the whole history's first output, and has not reached the end.
+				clock.tick(300_000 + firstOutputNs() / 1_000_000);
+				const playing = presentation(replay);
+				expect(playing.output).toContain(`${FIRST}${FILLER}\n`);
+				expect(playing.preferences.playing).toBe(true);
+				expect(playing.timeline.cursor).toBe(appliedAt(whole.history ?? [], firstOutputNs()));
+				expect(playing.timeline.cursor).toBeLessThan(playing.timeline.length);
+			} finally {
+				replay.dispose();
+			}
+		},
+		TIMEOUT_MS,
+	);
+
+	it(
+		"plays the whole history from its start when the artifact answers before the replay's first tick",
+		async () => {
+			const clock = replayClock();
+			const gate = Promise.withResolvers<string | null>();
+			const replay = card(details, () => gate.promise);
+			try {
+				replay.shellVizAction("play");
+				gate.resolve(wholeText);
+				await gate.promise;
+				const loaded = presentation(replay);
+				expect(loaded.timeline.length).toBe(whole.history?.length ?? 0);
+				expect(loaded.preferences.playing).toBe(true);
+				expect(loaded.timeline.cursor).toBe(0);
+				clock.tick(firstOutputNs() / 1_000_000);
+				const playing = presentation(replay);
+				expect(playing.output).toContain(`${FIRST}${FILLER}\n`);
+				expect(playing.preferences.playing).toBe(true);
+				expect(playing.timeline.cursor).toBe(appliedAt(whole.history ?? [], firstOutputNs()));
+			} finally {
+				replay.dispose();
+			}
+		},
+		TIMEOUT_MS,
+	);
+
+	/** The preview's middle record: the replay clock's reading there (ns past the first record) and the cursor. */
+	function previewMidpoint(): { ns: number; cursor: number } {
+		const first = preview[0]?.t_ns ?? 0;
+		const ns = (preview[Math.floor(preview.length / 2)]?.t_ns ?? first) + 0.5;
+		const cursor = appliedAt(preview, ns);
+		// A midpoint the replay could not stop short of, or that ends it, could not tell a held replay from a run one.
+		if (cursor <= 0 || cursor >= preview.length)
+			throw new Error(`Expected a cursor inside the preview, got ${cursor}`);
+		return { ns: ns - first, cursor };
+	}
+
+	it(
+		"plays the preview from where Play started it, with the missing notice, when the read answers null late",
+		async () => {
+			const clock = replayClock();
+			const gate = Promise.withResolvers<string | null>();
+			const replay = card(details, () => gate.promise);
+			try {
+				replay.shellVizAction("play");
+				clock.tick(300_000);
+				gate.resolve(null);
+				await gate.promise;
+				const answered = presentation(replay);
+				expect(answered.message).toContain(`the rest of the history (${details.traceArtifact}) is missing`);
+				expect(answered.timeline.length).toBe(preview.length);
+				expect(answered.preferences.playing).toBe(true);
+				expect(answered.timeline.cursor).toBe(0);
+				const middle = previewMidpoint();
+				clock.tick(300_000 + middle.ns / 1_000_000);
+				const playing = presentation(replay);
+				expect(playing.preferences.playing).toBe(true);
+				expect(playing.timeline.cursor).toBe(middle.cursor);
+				clock.tick(600_000);
+				const ended = presentation(replay);
+				expect(ended.preferences.playing).toBe(false);
+				expect(ended.timeline.cursor).toBe(preview.length);
+				expect(ended.output).toContain(LAST);
+				expect(ended.output).not.toContain(FIRST);
+			} finally {
+				replay.dispose();
+			}
+		},
+		TIMEOUT_MS,
+	);
+
+	it(
+		"keeps the replay's position through a Pause while the history loads",
+		async () => {
+			const clock = replayClock();
+			const gate = Promise.withResolvers<string | null>();
+			const replay = card(details, () => gate.promise);
+			try {
+				replay.shellVizAction("play");
+				clock.set(300_000);
+				replay.shellVizAction("pause");
+				gate.resolve(null);
+				await gate.promise;
+				clock.set(400_000);
+				replay.shellVizAction("play");
+				const middle = previewMidpoint();
+				clock.tick(400_000 + middle.ns / 1_000_000);
+				const playing = presentation(replay);
+				expect(playing.preferences.playing).toBe(true);
+				expect(playing.timeline.cursor).toBe(middle.cursor);
+			} finally {
+				replay.dispose();
+			}
 		},
 		TIMEOUT_MS,
 	);

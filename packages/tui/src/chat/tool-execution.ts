@@ -749,9 +749,10 @@ export class ToolExecutionComponent extends Container {
 				const history = whole.history ?? [];
 				const cursor = this.#shellPreferences.cursor ?? 0;
 				this.#shellReplayNs = history[cursor - 1]?.t_ns ?? (whole.historyTruncated ? (history[0]?.t_ns ?? 0) : 0);
-				this.#shellReplayAt = performance.now();
 			}
 		} else this.#shellHistoryLoad = "missing";
+		// A replay held while the history loaded plays on from its position, its clock restarting now.
+		this.#shellReplayAt = performance.now();
 		this.#shellChanged();
 	}
 
@@ -837,7 +838,9 @@ export class ToolExecutionComponent extends Container {
 		const wasPlaying = before.playing;
 		const history = this.#shellTrace?.history ?? [];
 		const now = performance.now();
-		if (wasPlaying) this.#shellReplayNs += (now - this.#shellReplayAt) * 1_000_000 * before.speed;
+		// Replay time stands still while the whole history loads (see the replay timer below).
+		if (wasPlaying && this.#shellHistoryLoad !== "loading")
+			this.#shellReplayNs += (now - this.#shellReplayAt) * 1_000_000 * before.speed;
 		this.#shellPreferences = changeShellVizPreferences(before, action, history.length);
 		const seeking = action === "reset" || action === "step" || /^seek:[0-9]+$/.test(action);
 		const restarting = action === "play" && (before.cursor === undefined || before.cursor >= history.length);
@@ -854,6 +857,10 @@ export class ToolExecutionComponent extends Container {
 			this.#shellReplayAt = now;
 			if (!this.#shellReplayTimer) {
 				this.#shellReplayTimer = setInterval(() => {
+					// While the whole history loads, a started replay holds where it is instead of running through
+					// the preview: it plays on over the whole history once that arrives, or over the preview when
+					// the artifact cannot be read.
+					if (this.#shellHistoryLoad === "loading") return;
 					const history = this.#shellTrace?.history ?? [];
 					const now = performance.now();
 					this.#shellReplayNs += (now - this.#shellReplayAt) * 1_000_000 * this.#shellPreferences.speed;
