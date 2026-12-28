@@ -13,7 +13,7 @@ import { SQL } from "bun";
 const repoRoot = path.resolve(import.meta.dir, "../../..");
 const cliEntry = path.join(repoRoot, "packages/coding-agent/src/cli.ts");
 const TTY_ERROR = "interactive mode requires a terminal";
-const NO_API_KEY = "No API key found for anthropic.";
+const NO_API_KEY = "No API key found for anthropic, and no other route of this run's chain can serve";
 const MODEL_ARGS = ["--provider", "anthropic", "--model", "claude-sonnet-4-5"];
 
 interface LaunchRun {
