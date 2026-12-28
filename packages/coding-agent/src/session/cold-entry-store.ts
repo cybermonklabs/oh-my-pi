@@ -300,7 +300,7 @@ export class ColdEntryStore {
 
 	/**
 	 * The record parsed fresh and unfrozen, its blob references resolved when
-	 * `resolveBlobs`. Its bytes count toward the next full collection
+	 * `resolveBlobs`. Its bytes count toward the next paced collection
 	 * ({@link COLLECT_AFTER_RECORD_BYTES}). With `onRestored`, a blob the
 	 * store's tier restores later is not resolved into the parsed record:
 	 * `onRestored` runs instead ({@link resolveBlobRefsInEntriesSync}).

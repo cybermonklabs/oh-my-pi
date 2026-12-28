@@ -5147,9 +5147,10 @@ mod testing {
 		assert_eq!((at_start, lowered), (vec![before; 3], vec![super::TOOL_NICE; 3]));
 	}
 
-	/// Failure mode: a program that starts short processes without a pause
-	/// holds up the thread that started it, which goes on for as long as it
-	/// finds a new one; also where the kernel refuses the value.
+	/// A program that starts short processes without a pause gets the value,
+	/// or keeps its own where the kernel refuses it, and the call ends. This
+	/// does not test [`super::LOWERED_MAX`]: without it the call ends too, once
+	/// it finds nothing new by chance.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn lowering_a_program_that_goes_on_starting_others_ends() {
