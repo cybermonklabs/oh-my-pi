@@ -68,6 +68,16 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
 }
 
 /**
+ * `key`, the {@link sessionMessagePersistenceKey} of `message`, marked when `message` is a reply from outside the agent's
+ * runs ({@link isReplyOutsideRuns}). Such a reply and a run's reply can have one key, and they are two replies: a check by
+ * the key alone finds the run's reply written when only the outside reply is, and the run's reply is never written. A
+ * check by this value finds an entry only when its stamp is the message's too.
+ */
+export function stampedPersistenceKey(key: string, message: AgentMessage): string {
+	return isReplyOutsideRuns(message) ? `${key}\0outside` : key;
+}
+
+/**
  * Whether two assistant messages are the same reply: the same object, or the same {@link sessionMessagePersistenceKey},
  * read from fields stamped on the reply when it was made and stored with it, which every copy of it keeps. The session
  * hands a stored reply back as a copy often: every model-context rebuild (a tree navigation's, a reload's, a dropped
@@ -171,6 +181,16 @@ function persistenceContent(message: AgentMessage): string | undefined {
 	return `${key}\0${JSON.stringify(raw)}\0${message.role === "assistant" ? (message.errorMessage ?? "") : ""}`;
 }
 
+/** A query of {@link turnPersistenceReducer} by key: is an entry with `key` on the branch, with the stamp asked about? */
+export interface PersistenceKeyQuery {
+	readonly key: string;
+	/**
+	 * The stamp of the message asked about ({@link isReplyOutsideRuns}): an entry with the key counts only when its stamp
+	 * is the same. Absent reads as not stamped, as a reply stored without the stamp does.
+	 */
+	readonly outsideRuns?: boolean;
+}
+
 /**
  * The persistence reader's loaded branch and filters of earlier keys. Bodies are read only by bound (at compaction)
  * or by the same rare content comparison as the original reader, never by a forward step over cold messages.
@@ -178,7 +198,7 @@ function persistenceContent(message: AgentMessage): string | undefined {
 export const turnPersistenceReducer: SessionReducer<
 	PersistenceState,
 	{ present: boolean; beforeCut: number | null },
-	{ readonly key: string } | { readonly message: AgentMessage } | { readonly cutEntryId: string | null }
+	PersistenceKeyQuery | { readonly message: AgentMessage } | { readonly cutEntryId: string | null }
 > = {
 	id: "core.turn-persistence",
 	version: 2,
@@ -236,13 +256,15 @@ export const turnPersistenceReducer: SessionReducer<
 			// A reply from outside the agent's runs and a run's reply are two replies even when the key, the content and
 			// the error text agree: the stamp stored with each says whose it is ({@link isReplyOutsideRuns}). Read as one,
 			// the run's reply is never written, and every context read back from the journal holds only the stamped one.
+			// A query by key alone asks for the stamp it names.
 			if (
-				"key" in query ||
-				(sameMessageContent(entry.message, query.message) &&
-					(entry.message.role !== "assistant" ||
-						query.message.role !== "assistant" ||
-						(entry.message.errorMessage === query.message.errorMessage &&
-							isReplyOutsideRuns(entry.message) === isReplyOutsideRuns(query.message))))
+				"key" in query
+					? isReplyOutsideRuns(entry.message) === (query.outsideRuns === true)
+					: sameMessageContent(entry.message, query.message) &&
+						(entry.message.role !== "assistant" ||
+							query.message.role !== "assistant" ||
+							(entry.message.errorMessage === query.message.errorMessage &&
+								isReplyOutsideRuns(entry.message) === isReplyOutsideRuns(query.message)))
 			)
 				return { present: true, beforeCut: null };
 		}

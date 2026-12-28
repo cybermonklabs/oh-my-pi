@@ -682,6 +682,7 @@ import {
 	planTurnPersistence,
 	sameMessageContent,
 	sessionMessagePersistenceKey,
+	stampedPersistenceKey,
 	turnPersistenceReducer,
 } from "./turn-persistence";
 import {
@@ -1658,6 +1659,7 @@ interface TitleInput {
 interface PersistedMessageKeys {
 	/** The (session file, leaf id) the index describes; any other means it is stale. */
 	anchor: string;
+	/** Each entry's persistence key, with the stamp of a reply from outside the runs ({@link stampedPersistenceKey}). */
 	keys: Set<string>;
 	/**
 	 * The newest timestamp of a message entry before the cut. A key holds its
@@ -7701,10 +7703,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * so the index alone answers for it, and an older one walks them
 	 * ({@link #persistedKeyOnBranch}).
 	 *
-	 * The mid-run ordering check uses key identity alone: same-key content
+	 * The mid-run ordering check uses key identity, not content: same-key content
 	 * variants are one logical message at this boundary, because otherwise a
 	 * display-side rewrite can make the assistant look missing after its tool
-	 * results have already persisted.
+	 * results have already persisted. The index keeps each key with its outside
+	 * stamp ({@link stampedPersistenceKey}): a reply from outside the agent's runs
+	 * is not the run's reply with its key, and read as one, the run's reply is
+	 * never written.
 	 *
 	 * Coherency is anchor-based, not invalidation-based: every branch mutation
 	 * (rewind, branch switch, new session, custom-entry append, compaction)
@@ -7743,22 +7748,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const entry of fromCut) {
 			if (entry.type !== "message") continue;
 			const key = sessionMessagePersistenceKey(entry.message);
-			if (key !== undefined) keys.add(key);
+			if (key !== undefined) keys.add(stampedPersistenceKey(key, entry.message));
 		}
 		return { anchor, keys, newestBeforeCut };
 	}
 
 	/**
 	 * Whether a message entry on the current branch has `key`, the persistence
-	 * key of `message`. The index answers, unless `message` is stamped no later
-	 * than the newest entry before the cut, whose keys it leaves out: those
-	 * entries are walked then. A timestamp that is not a number compares as
-	 * not later, so its message walks them too.
+	 * key of `message`, and the outside stamp `message` has. The index answers,
+	 * unless `message` is stamped no later than the newest entry before the cut,
+	 * whose keys it leaves out: those entries are walked then. A timestamp that is
+	 * not a number compares as not later, so its message walks them too.
 	 */
 	#persistedKeyOnBranch(index: PersistedMessageKeys, key: string, message: AgentMessage): boolean {
-		if (index.keys.has(key)) return true;
+		if (index.keys.has(stampedPersistenceKey(key, message))) return true;
 		if (message.timestamp > index.newestBeforeCut) return false;
-		return this.sessionManager.readReducer(turnPersistenceReducer, { key }).present;
+		const query = { key, outsideRuns: isReplyOutsideRuns(message) };
+		return this.sessionManager.readReducer(turnPersistenceReducer, query).present;
 	}
 
 	/**
@@ -7785,7 +7791,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const key = sessionMessagePersistenceKey(message);
 		if (key === undefined) return false;
 		const index = this.#ensurePersistedMessageKeys();
-		if (!index.keys.has(key) && message.timestamp > index.newestBeforeCut) return false;
+		if (!index.keys.has(stampedPersistenceKey(key, message)) && message.timestamp > index.newestBeforeCut)
+			return false;
 		return this.sessionManager.readReducer(turnPersistenceReducer, { message }).present;
 	}
 
@@ -7818,7 +7825,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const key = sessionMessagePersistenceKey(message);
 		if (wasFresh && cache && key) {
-			cache.keys.add(key);
+			cache.keys.add(stampedPersistenceKey(key, message));
 			cache.anchor = this.#persistedMessageKeysAnchor();
 		}
 		return entryId;
