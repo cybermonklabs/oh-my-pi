@@ -390,8 +390,13 @@ pub fn list_processes_with_env_prefix(name: String, prefix: String) -> Result<Ve
 	scan::with_env_prefix(&name, &prefix).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
-/// The record of each of `pids` that is alive (zombies and unknown pids
-/// skipped), from one process-table scan. Empty on Windows.
+/// The record of each of `pids` that is alive. Each is read by itself, so
+/// the cost does not grow with the number of processes on the machine.
+///
+/// A pid has no record when it is unknown, a zombie's, below 1, or when the
+/// system refuses the read (another user's process under Linux `hidepid`).
+/// Throws when a read fails for any other reason, such as no free file
+/// descriptor. Empty on Windows.
 #[napi]
 pub fn process_info(pids: Vec<i32>) -> Result<Vec<TaggedProcess>> {
 	scan::info(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
@@ -451,29 +456,52 @@ mod scan {
 	}
 
 	pub fn info(pids: &[i32]) -> io::Result<Vec<TaggedProcess>> {
-		live(|p| pids.contains(&p.pid).then_some(None))
+		let record = records()?;
+		let mut found = Vec::with_capacity(pids.len());
+		// 0 and below name process groups to `kill`, and 0 the kernel on macOS.
+		for &pid in pids.iter().filter(|&&pid| pid > 0) {
+			match proc::read(pid) {
+				Ok(Some(p)) if p.state != ProcState::Zombie => found.push(record(p, None)),
+				Ok(_) => {},
+				// A refusal lasts as long as the process does: as an error it would
+				// fail every call that asks for this pid.
+				Err(error)
+					if matches!(
+						error.raw_os_error(),
+						Some(libc::ENOENT | libc::EACCES | libc::EPERM)
+					) => {},
+				Err(error) => return Err(error),
+			}
+		}
+		Ok(found)
 	}
 
 	/// The records of the live (not zombie) processes `select` picks, from
 	/// one process-table scan; `select` also gives the record's `env_value`.
 	fn live(select: impl Fn(&ProcInfo) -> Option<Option<String>>) -> io::Result<Vec<TaggedProcess>> {
-		let epoch_ms = super::start_to_epoch_ms()
-			.ok_or_else(|| io::Error::other("the kernel boot time is unavailable"))?;
+		let record = records()?;
 		Ok(proc::list()?
 			.into_iter()
 			.filter(|p| p.state != ProcState::Zombie)
-			.filter_map(|p| select(&p).map(|env_value| (p, env_value)))
-			.map(|(p, env_value)| TaggedProcess {
-				pid: p.pid,
-				ppid: p.ppid,
-				sid: p.sid,
-				started_at: epoch_ms(p.start),
-				command: command_line(&p),
-				ignores_hangup: proc_sys::ignores_hangup(p.pid).unwrap_or(false),
-				stopped: p.state == ProcState::Stopped,
-				env_value,
-			})
+			.filter_map(|p| select(&p).map(|env_value| record(p, env_value)))
 			.collect())
+	}
+
+	/// Makes the record of a process and its `env_value`, with every start
+	/// time on one reading of the boot time.
+	fn records() -> io::Result<impl Fn(ProcInfo, Option<String>) -> TaggedProcess> {
+		let epoch_ms = super::start_to_epoch_ms()
+			.ok_or_else(|| io::Error::other("the kernel boot time is unavailable"))?;
+		Ok(move |p: ProcInfo, env_value| TaggedProcess {
+			pid: p.pid,
+			ppid: p.ppid,
+			sid: p.sid,
+			started_at: epoch_ms(p.start),
+			command: command_line(&p),
+			ignores_hangup: proc_sys::ignores_hangup(p.pid).unwrap_or(false),
+			stopped: p.state == ProcState::Stopped,
+			env_value,
+		})
 	}
 
 	/// argv joined by spaces; the command name when argv is unreadable.
@@ -803,7 +831,7 @@ mod tests {
 			assert!(Instant::now() < deadline, "the child never exited");
 			std::thread::sleep(Duration::from_millis(20));
 		}
-		let found = process_info(vec![live, zombie, i32::MAX]).unwrap();
+		let found = process_info(vec![live, zombie, i32::MAX, 0, -1]).unwrap();
 		assert_eq!(found.len(), 1, "only the live pid");
 		let p = &found[0];
 		assert_eq!((p.pid, p.ppid), (live, std::process::id() as i32));
@@ -812,6 +840,56 @@ mod tests {
 		let now = now_ms();
 		assert!((now - 60_000.0..=now + 60_000.0).contains(&p.started_at));
 		assert!(process_info(Vec::new()).unwrap().is_empty());
+	}
+
+	/// If this regresses, each level of parents above a leftover costs a read
+	/// of the whole table: seconds on a host with tens of thousands of
+	/// processes.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_info_reads_only_the_pids_it_is_asked_for() {
+		let mut tagged = Tagged::new();
+		let shell = tagged.shell(r#""$BIN" "$TEST" leaf --exact --ignored & wait"#);
+		let leaf = by_role(&tagged.wait_for(&["leaf"]), "leaf").unwrap().pid;
+		let mut chain = Vec::new();
+		let ((), read) = proc::pids_read(|| {
+			let mut next = Some(leaf);
+			while let Some(pid) = next.filter(|&pid| pid > 0) {
+				chain.push(pid);
+				next = process_info(vec![pid]).unwrap().first().map(|p| p.ppid);
+			}
+		});
+		assert_eq!(chain[..3], [leaf, shell, std::process::id() as i32]);
+		assert_eq!(read, chain);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_info_leaves_out_a_live_pid_it_is_refused() {
+		let mut tagged = Tagged::new();
+		let refused = tagged.sleeper("refused", libc::SIG_DFL, Stdio::null());
+		let me = std::process::id() as i32;
+		for errno in [libc::ENOENT, libc::EACCES, libc::EPERM] {
+			let _failure = proc::fail_reads(vec![(Some(refused), errno)]);
+			let found = process_info(vec![refused, me]).unwrap();
+			assert_eq!(found.iter().map(|p| p.pid).collect::<Vec<_>>(), [me], "errno {errno}");
+		}
+	}
+
+	/// If this regresses, a parent that was never read looks gone, and what it
+	/// links to a service is killed as a leftover.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_info_fails_when_a_read_fails_without_a_refusal() {
+		let mut tagged = Tagged::new();
+		let unread = tagged.sleeper("unread", libc::SIG_DFL, Stdio::null());
+		let me = std::process::id() as i32;
+		for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EIO] {
+			let _failure = proc::fail_reads(vec![(Some(unread), errno)]);
+			let error = process_info(vec![me, unread]).err().expect("an error");
+			let expected = std::io::Error::from_raw_os_error(errno).to_string();
+			assert!(error.to_string().contains(&expected), "errno {errno}: {error}");
+		}
 	}
 
 	#[cfg(target_os = "linux")]

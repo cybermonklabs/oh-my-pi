@@ -4085,8 +4085,13 @@ export interface PredictedWord {
 }
 
 /**
- * The record of each of `pids` that is alive (zombies and unknown pids
- * skipped), from one process-table scan. Empty on Windows.
+ * The record of each of `pids` that is alive. Each is read by itself, so
+ * the cost does not grow with the number of processes on the machine.
+ *
+ * A pid has no record when it is unknown, a zombie's, below 1, or when the
+ * system refuses the read (another user's process under Linux `hidepid`).
+ * Throws when a read fails for any other reason, such as no free file
+ * descriptor. Empty on Windows.
  */
 export declare function processInfo(pids: Array<number>): Array<TaggedProcess>
 
