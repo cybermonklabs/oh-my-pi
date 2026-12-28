@@ -1960,7 +1960,15 @@ const PG_NO_RESERVE =
 /** The warning of each PostgreSQL connection the store closes because no transaction can repair it (see `#postgres`). */
 const PG_REPAIR_WARNING = "SqlSessionStorage closed a PostgreSQL connection it cannot repair";
 /** What a SQLite transaction whose ROLLBACK failed too reports, before the fate of its connection (see `#sqliteRollbackFailure`). */
-const SQLITE_ROLLBACK_FAILED = "SqlSessionStorage: a SQLite transaction failed and its ROLLBACK failed too";
+const SQLITE_ROLLBACK_FAILED = "a SQLite transaction failed and its ROLLBACK failed too";
+/**
+ * The cause of a SQLite rollback failure: the store's own error, with the failure's message. The failure itself is
+ * an AggregateError, so a caller reads both failures from it; storeErrorFields keeps the message of a StoreError
+ * only, and finds this one on the cause chain.
+ */
+function sqliteRollbackCause(message: string): StoreError {
+	return new StoreError(`SqlSessionStorage: ${message}`);
+}
 /** The operation a PostgreSQL transaction of the store runs for, as {@link PG_REPAIR_WARNING} names it. */
 type PgOperation =
 	| "open"
@@ -7093,23 +7101,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async #sqliteRollbackFailure(err: unknown, rollbackErr: unknown): Promise<AggregateError> {
 		if (this.#sqlitePrivate && (await this.#sqliteRollbackAgain())) {
-			return new AggregateError(
-				[err, rollbackErr],
-				`${SQLITE_ROLLBACK_FAILED}; a second ROLLBACK ended the transaction on its private database, so its connection is kept`,
-			);
+			const kept = `${SQLITE_ROLLBACK_FAILED}; a second ROLLBACK ended the transaction on its private database, so its connection is kept`;
+			return new AggregateError([err, rollbackErr], kept, { cause: sqliteRollbackCause(kept) });
 		}
 		const closeErr = await this.#closeSqlite();
 		if (closeErr === undefined) {
-			return new AggregateError([err, rollbackErr], `${SQLITE_ROLLBACK_FAILED}, so its connection is closed`);
+			const closed = `${SQLITE_ROLLBACK_FAILED}, so its connection is closed`;
+			return new AggregateError([err, rollbackErr], closed, { cause: sqliteRollbackCause(closed) });
 		}
 		logger.warn("SqlSessionStorage could not close its SQLite connection after a failed ROLLBACK", {
 			rollback: toError(rollbackErr).message,
 			message: toError(closeErr).message,
 		});
-		return new AggregateError(
-			[err, rollbackErr, closeErr],
-			`${SQLITE_ROLLBACK_FAILED}; its connection could not be closed and still holds the transaction`,
-		);
+		const open = `${SQLITE_ROLLBACK_FAILED}; its connection could not be closed and still holds the transaction`;
+		return new AggregateError([err, rollbackErr, closeErr], open, { cause: sqliteRollbackCause(open) });
 	}
 
 	/**
@@ -7121,7 +7126,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		try {
 			await this.#client.unsafe("ROLLBACK");
 		} catch (err) {
-			logger.warn("SqlSessionStorage: the second ROLLBACK of a private SQLite database failed too", {
+			logger.warn("SqlSessionStorage sent a private SQLite database a second ROLLBACK, and it failed too", {
 				message: toError(err).message,
 			});
 			return false;
@@ -7432,7 +7437,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#scopeReads = pathIndexed ? "range" : "scan";
 		if (!pathIndexed) {
 			logger.warn(
-				'SqlSessionStorage: the session table has no index on path COLLATE "C", so a directory load reads every row',
+				'SqlSessionStorage found no index on path COLLATE "C" in the session table, so a directory load reads every row',
 				{
 					table: this.#relation(this.#table),
 					index: `CREATE INDEX ${this.#table}_cpath ON ${this.#relation(this.#table)} (path COLLATE "C")`,

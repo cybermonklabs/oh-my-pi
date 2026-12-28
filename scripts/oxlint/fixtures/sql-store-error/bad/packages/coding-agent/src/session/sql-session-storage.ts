@@ -91,3 +91,80 @@ export function chosen(): Error[] {
 		new Error("SqlSession" + `Storage: the prefix split over a concatenation, then ${detail}`),
 	];
 }
+
+// Round 5, below the rows above so they keep their lines: what the rule cannot prove is a finding. A constructor it
+// cannot resolve, a message it cannot read, and a place a store message reaches that it does not follow.
+declare const logger: { warn(message: string): void };
+declare function warn(message: string): void;
+declare function make(message: string): Error;
+declare function read(): string;
+declare function tag(strings: TemplateStringsArray, ...values: unknown[]): string;
+declare const PREFIX: string;
+declare const args: [string];
+const B = Error.bind(undefined);
+const errors = { E: Error };
+const globals = globalThis;
+const Failure = globals.Error;
+const O = globalThis?.Error;
+let DA: ErrorConstructor;
+({ Error: DA } = globalThis);
+let NA: ErrorConstructor | undefined;
+NA ??= Error;
+let held = "SqlSessionStorage: a message held by a name that is not followed into make";
+export const EXPORTED = "SqlSessionStorage: a message the module exports";
+
+function relay(message: string): Error {
+	return make(message);
+}
+
+function text(): string {
+	return "SqlSessionStorage: a message a function returns";
+}
+
+export function unproven(message: string): unknown[] {
+	return [
+		B("SqlSessionStorage: a bound Error held in a const, without new"),
+		errors.E("SqlSessionStorage: an Error held by an object, without new"),
+		Failure("SqlSessionStorage: Error read off an alias of globalThis, without new"),
+		O("SqlSessionStorage: Error read off globalThis with ?., held in a const, without new"),
+		(globalThis?.Error)("SqlSessionStorage: Error read off globalThis with ?., without new"),
+		DA("SqlSessionStorage: Error given by a destructuring assignment, without new"),
+		NA!("SqlSessionStorage: Error given by ??=, without new"),
+		logger.warn("SqlSessionStorage: a declared logger is not proven to build no error"),
+		warn("SqlSessionStorage: a declared function is not proven to build no error"),
+		logger.warn.call(logger, "SqlSessionStorage: a declared logger through .call"),
+		make(held),
+		new Error("SqlSessionStorage: ".concat(message)),
+		new Error(`${PREFIX} a message that starts with an interpolation the rule cannot read`),
+		new Error("SqlSession" + message + "Storage: a prefix split around a part the rule cannot read"),
+		new Error(message),
+		new Error(read()),
+		new Error(tag`SqlSessionStorage: a message under a tag that is not String.raw`),
+		new Error(tag`a message under a tag that is not String.raw, ${message}`),
+		Error.apply(undefined, args),
+		Error`SqlSessionStorage: Error as a tag`,
+		{ message: "SqlSessionStorage: a message held by an object" },
+	];
+}
+
+export function thrown(): never {
+	throw "SqlSessionStorage: a string thrown, which is no StoreError";
+}
+
+export function relayed(): Error {
+	return relay("SqlSessionStorage: a message a function of this file hands to make");
+}
+
+// A name bound to the StoreError, then written other than by a plain `=`: what such a write gives is not followed,
+// so the name is unresolved, though its declaration is the StoreError.
+let Rebound: typeof StoreError | ErrorConstructor = StoreError;
+({ Error: Rebound } = globalThis);
+let Narrowed: typeof StoreError | ErrorConstructor = StoreError;
+Narrowed &&= Error;
+
+export function rewritten(): Error[] {
+	return [
+		new Rebound("SqlSessionStorage: StoreError rebound by a destructuring assignment"),
+		new Narrowed("SqlSessionStorage: StoreError rebound by &&="),
+	];
+}
