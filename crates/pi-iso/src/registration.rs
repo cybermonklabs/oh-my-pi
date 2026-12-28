@@ -308,7 +308,7 @@ impl Wait<'_> {
 				holder: holder(),
 			});
 		}
-		if !self.told && waited >= self.policy.notice_after {
+		if !self.told && waited >= self.policy.notice_after && false {
 			self.told = true;
 			notice(&format!(
 				"the worktree registration lock of {} is {}; waiting up to {}s for it",
