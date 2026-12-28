@@ -432,13 +432,16 @@ export interface IsolationWorkspace {
 	cleanup(): Promise<void>;
 }
 
-/** Opens the workspace of one isolated run in `repoRoot` for agent `agentId`. */
-export type OpenWorkspace = (repoRoot: string, agentId: string) => Promise<IsolationWorkspace>;
+/**
+ * Opens the workspace of one isolated run in `repoRoot` for agent `agentId`; an abort of `signal` (the run's)
+ * ends a wait the open is in.
+ */
+export type OpenWorkspace = (repoRoot: string, agentId: string, signal?: AbortSignal) => Promise<IsolationWorkspace>;
 
 /** Workspaces materialised by the natives PAL, `backend` a hint (`undefined` ⇒ the resolver picks). */
 export function nativeWorkspace(backend: IsoBackendKind | undefined): OpenWorkspace {
-	return async (repoRoot, agentId) => {
-		const handle = await ensureIsolation(repoRoot, agentId, backend);
+	return async (repoRoot, agentId, signal) => {
+		const handle = await ensureIsolation(repoRoot, agentId, backend, signal);
 		return {
 			dir: handle.mergedDir,
 			retain: () => retainIsolationWorkspace(handle.mergedDir, handle.backend),
@@ -636,7 +639,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		reservation = registry.reserveLaunch(opts.agentId);
 		if (reservation === undefined) return refusal();
 		if (!(await freeAgentIdForSpawn(registry, opts.agentId))) return refusal();
-		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
+		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId, opts.baseOptions.signal);
 		const isolationDir = workspace.dir;
 		const runChanges = await trackChanges(workspace, opts.context.repoRoot);
 		changes = runChanges;

@@ -138,24 +138,26 @@ impl EnvSink for tokio::process::Command {
 /// UTF-8 character locale. `LC_ALL` must go: it outranks `LC_MESSAGES`, so
 /// leaving it inherited would hand back localized diagnostics.
 ///
+/// The repository-local variables (`pi_iso::git_process::LOCAL_GIT_ENV`, what
+/// `git rev-parse --local-env-vars` prints) each point git at another
+/// repository, index, object store or config than the one this crate names.
+///
 /// The `*_PATHSPECS` variables are global pathspec modes, so an inherited
 /// `GIT_LITERAL_PATHSPECS=1` would make the `:(literal)` magic this crate
 /// builds match a filename containing that prefix (i.e. nothing), and
 /// `GIT_ICASE_PATHSPECS=1` would match case variants the caller did not ask
 /// for. Explicit magic is only explicit once they are gone.
 fn apply_env(cmd: &mut impl EnvSink) {
-	for stripped in [
-		"GIT_DIR",
-		"GIT_COMMON_DIR",
-		"GIT_WORK_TREE",
-		"GIT_INDEX_FILE",
-		"GIT_OBJECT_DIRECTORY",
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	let pathspecs = [
 		"GIT_LITERAL_PATHSPECS",
 		"GIT_GLOB_PATHSPECS",
 		"GIT_NOGLOB_PATHSPECS",
 		"GIT_ICASE_PATHSPECS",
-	] {
+	];
+	for stripped in pi_iso::git_process::LOCAL_GIT_ENV
+		.into_iter()
+		.chain(pathspecs)
+	{
 		cmd.unset(stripped);
 	}
 	if let Some(lc_all) = std::env::var_os("LC_ALL") {

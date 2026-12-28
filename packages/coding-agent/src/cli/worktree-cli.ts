@@ -189,7 +189,7 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 	for (const note of result.notes) {
 		console.error(chalk.dim(`note: ${note}`));
 	}
-	const hook = await vcs.runPostCheckoutHook(worktreePath, commit.sha);
+	const hook = await vcs.runPostCheckoutHook(repository.info().repoRoot, worktreePath, commit.sha);
 	process.stderr.write(hook.stdout);
 	process.stderr.write(hook.stderr);
 	if (hook.exitCode !== 0) process.exitCode = hook.exitCode;

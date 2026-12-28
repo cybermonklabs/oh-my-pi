@@ -7,18 +7,48 @@
  * The `git` first on the probe process's PATH stands in for that race: a `worktree add` that starts while another is
  * still running (in any process) fails as git does, and an add stays running until another add has failed (or for a
  * hold), so two adds that may overlap do overlap.
+ *
+ * The later rows hold an isolated start to what stock `git worktree add` does (with Git's repository variables set,
+ * and with each kind of post-checkout hook), and to what the registration lock promises: a wait that is told who holds
+ * the lock and can be cancelled, a fallback within the process that says so, a git child that dies with omp and the
+ * half-written registration it leaves removed by the next start, and a failed start that leaves no registration.
+ * Each start runs in a probe process because the natives read the process's own environment and PATH, and the
+ * processes signal each other through files in the state dir.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 
 const PROBE = path.join(import.meta.dir, "../fixtures/worktree-registration-probe.ts");
 
+/**
+ * Sets `sub` and `sub2` to git's subcommand and the word after it, past git's global options, so the stand-in `git`s
+ * see a `worktree add` however their caller names the repository (`-C`, `--git-dir`, `--work-tree`, `-c`).
+ */
+const GIT_SUBCOMMAND = `sub= sub2= skip=
+for arg in "$@"; do
+	if [ -n "$skip" ]; then
+		skip=
+	elif [ -z "$sub" ]; then
+		case $arg in
+		-C | -c | --git-dir | --work-tree | --namespace) skip=1 ;;
+		-*) ;;
+		*) sub=$arg ;;
+		esac
+	else
+		sub2=$arg
+		break
+	fi
+done
+`;
+
 const FAKE_GIT = `#!/bin/sh
-if [ "$1" = "-C" ] && [ "$3" = "worktree" ] && [ "$4" = "add" ]; then
+${GIT_SUBCOMMAND}if [ "$sub" = "worktree" ] && [ "$sub2" = "add" ]; then
+	echo "add-start $PPID" >> "$PROBE_STATE/git.log"
 	if ! mkdir "$PROBE_STATE/inflight" 2>/dev/null; then
 		: > "$PROBE_STATE/overlap"
 		echo "fatal: failed to read .git/worktrees/m/commondir: Success" >&2
@@ -38,73 +68,347 @@ fi
 exec "$PROBE_REAL_GIT" "$@"
 `;
 
+/**
+ * The stand-in `git` of the later rows. It logs each `worktree add` to `git.log` in the state dir as
+ * `add-start <pid of the omp process that ran it>` and `add-end <that pid> <exit code>`. With PROBE_HOLD_ADD the add
+ * waits that many seconds before it runs. With PROBE_PARTIAL it stops half-way, as a `git worktree add` killed while
+ * it registers stops: it writes its own pid to `git-pid`, writes the registration git would (named for the base name
+ * of the add's path, with the first free number appended, and its `gitdir` `<path>/.git`) with an empty `commondir`
+ * (and `locked` still `initializing`), writes that name to `partial-name` and then `entered`, and waits for `release`
+ * before it finishes that registration and exits 92.
+ */
+const PAUSE_GIT = `#!/bin/sh
+${GIT_SUBCOMMAND}if [ "$sub" = "worktree" ] && [ "$sub2" = "add" ]; then
+	echo "add-start $PPID" >> "$PROBE_STATE/git.log"
+	if [ -n "\${PROBE_PARTIAL:-}" ]; then
+		trap 'exit 90' TERM INT
+		echo "$$" > "$PROBE_STATE/git-pid"
+		# \`worktree add ... <path> <commit>\`: the path is the argument before the last.
+		checkout= last=
+		for arg in "$@"; do
+			checkout=$last
+			last=$arg
+		done
+		base=$(basename "$checkout")
+		name=$base n=0
+		while [ -e "$PROBE_REPO/.git/worktrees/$name" ]; do
+			n=$((n + 1))
+			name=$base$n
+		done
+		reg="$PROBE_REPO/.git/worktrees/$name"
+		mkdir -p "$reg" "$checkout"
+		echo initializing > "$reg/locked"
+		echo "$checkout/.git" > "$reg/gitdir"
+		echo "gitdir: $reg" > "$checkout/.git"
+		echo "$PROBE_HEAD" > "$reg/HEAD"
+		: > "$reg/commondir"
+		echo "$name" > "$PROBE_STATE/partial-name"
+		: > "$PROBE_STATE/entered"
+		n=0
+		while [ ! -e "$PROBE_STATE/release" ] && [ "$n" -lt 600 ]; do
+			sleep 0.05
+			n=$((n + 1))
+		done
+		echo ../.. > "$reg/commondir"
+		: > "$PROBE_STATE/partial-finished"
+		exit 92
+	fi
+	if [ -n "\${PROBE_HOLD_ADD:-}" ]; then
+		sleep "$PROBE_HOLD_ADD"
+	fi
+	"$PROBE_REAL_GIT" "$@"
+	code=$?
+	echo "add-end $PPID $code" >> "$PROBE_STATE/git.log"
+	exit "$code"
+fi
+exec "$PROBE_REAL_GIT" "$@"
+`;
+
+/**
+ * A post-checkout hook that appends one record of what it saw to PROBE_HOOK_LOG: its cwd, its three arguments,
+ * GIT_DIR and GIT_WORK_TREE (`unset` when unset), the work tree git finds from its cwd, and `tracked.txt` there. With
+ * PROBE_HOOK_BLOCK it then writes `hook-entered`, waits for `release` and writes `hook-left`. It exits PROBE_HOOK_EXIT
+ * (0 when unset).
+ */
+const HOOK = `#!/bin/sh
+printf '%s\\n' "$PWD|$1|$2|$3|\${GIT_DIR-unset}|\${GIT_WORK_TREE-unset}|$(git rev-parse --show-toplevel 2>&1)|$(cat tracked.txt 2>&1)" >> "\${PROBE_HOOK_LOG:-hook-log-unset}"
+if [ -n "\${PROBE_HOOK_BLOCK:-}" ]; then
+	: > "$PROBE_STATE/hook-entered"
+	n=0
+	while [ ! -e "$PROBE_STATE/release" ] && [ "$n" -lt 400 ]; do
+		sleep 0.05
+		n=$((n + 1))
+	done
+	: > "$PROBE_STATE/hook-left"
+fi
+exit "\${PROBE_HOOK_EXIT:-0}"
+`;
+
+/** A post-checkout hook that appends how many registrations the source holds while it runs, then exits 23. */
+const COUNTING_HOOK = `#!/bin/sh
+ls "$PROBE_REPO/.git/worktrees" | wc -l | tr -d ' ' >> "$PROBE_HOOK_LOG"
+exit 23
+`;
+
+type Env = Record<string, string | undefined>;
+
 /** A repository with one commit, the stand-in `git`, and the environment that puts it first on the PATH. */
 interface ProbeRepo {
 	repo: string;
 	state: string;
-	env: Record<string, string | undefined>;
+	realGit: string;
+	/** This process's environment without Git's repository variables, with the stand-in `git` first on its PATH. */
+	env: Env;
+}
+
+/** A probe process: its pid, the process, and what it printed once it ends. */
+interface ProbeChild {
+	pid: number;
+	process: Pick<Bun.Subprocess, "kill" | "exited" | "exitCode" | "signalCode">;
+	done: Promise<ProbeRun>;
+}
+
+/** How a probe process ended, and the JSON line it printed last (null when it printed none). */
+interface ProbeRun {
+	exitCode: number;
+	stderr: string;
+	out: Record<string, unknown> | null;
+}
+
+/** A notice a start's onNotice got, `ms` after the start began. */
+interface Notice {
+	ms: number;
+	notice: string;
+}
+
+/** What a post-checkout hook recorded through stock git (`exitCode`) or an omp start (`result`). */
+interface HookRun {
+	exitCode?: number;
+	result?: unknown;
+	records: string[];
 }
 
 let root: string;
+/** The probe processes of the running row; the ones still running when it ends are killed. */
+const running: ProbeChild["process"][] = [];
 
 beforeEach(async () => {
-	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-worktree-registration-"));
+	// Its real path: git and the hooks report real paths, and the rows compare them with paths under it.
+	root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-worktree-registration-")));
 });
 
 afterEach(async () => {
+	for (const child of running.splice(0)) {
+		child.kill("SIGKILL");
+		await child.exited;
+	}
 	await fs.rm(root, { recursive: true, force: true });
 });
 
-async function makeRepo(): Promise<ProbeRepo> {
+/** Runs the real git in `cwd` with the row's environment and `env`, and returns its exit code and output. */
+function gitIn(
+	probe: ProbeRepo,
+	args: string[],
+	env: Env = {},
+	cwd = probe.repo,
+): { exitCode: number; stdout: string; stderr: string } {
+	const run = Bun.spawnSync([probe.realGit, "-C", cwd, ...args], {
+		env: { ...probe.env, ...env },
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
+}
+
+/** Runs the real git in the repository and returns its trimmed output; it must succeed. */
+function git(probe: ProbeRepo, ...args: string[]): string {
+	const run = gitIn(probe, args);
+	expect(run.exitCode, `git ${args.join(" ")}: ${run.stderr}`).toBe(0);
+	return run.stdout.trim();
+}
+
+async function makeRepo(fakeGit = FAKE_GIT): Promise<ProbeRepo> {
 	const realGit = Bun.which("git");
 	if (!realGit) throw new Error("git is not on PATH");
 	const repo = path.join(root, "repo");
 	const bin = path.join(root, "bin");
 	const state = path.join(root, "state");
 	await Promise.all([fs.mkdir(repo), fs.mkdir(bin), fs.mkdir(state)]);
-	for (const args of [
-		["init", "-q", "-b", "main"],
-		["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "base"],
-	]) {
-		const git = Bun.spawnSync([realGit, "-C", repo, ...args], { stderr: "pipe" });
-		expect(git.exitCode, git.stderr.toString()).toBe(0);
+	// Every row starts without Git's repository variables; a row that needs one sets it for its own processes.
+	const local = Bun.spawnSync([realGit, "rev-parse", "--local-env-vars"], {
+		cwd: root,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const localNames = local.stdout.toString().split("\n").filter(Boolean);
+	if (!localNames.includes("GIT_DIR")) {
+		throw new Error(
+			`UNKNOWN: git rev-parse --local-env-vars named no GIT_DIR (exit ${local.exitCode}): ${local.stderr}`,
+		);
 	}
-	await fs.writeFile(path.join(repo, "tracked.txt"), "tracked\n");
-	const add = Bun.spawnSync([realGit, "-C", repo, "add", "tracked.txt"], { stderr: "pipe" });
-	expect(add.exitCode, add.stderr.toString()).toBe(0);
-	const commit = Bun.spawnSync(
-		[realGit, "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "file"],
-		{ stderr: "pipe" },
-	);
-	expect(commit.exitCode, commit.stderr.toString()).toBe(0);
-	await fs.writeFile(path.join(bin, "git"), FAKE_GIT, { mode: 0o755 });
-	const env = {
+	const env: Env = {
 		...process.env,
 		PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
 		PROBE_REAL_GIT: realGit,
 		PROBE_STATE: state,
 	};
-	return { repo, state, env };
+	for (const name of localNames) delete env[name];
+	const probe = { repo, state, realGit, env };
+	git(probe, "init", "-q", "-b", "main");
+	git(probe, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "base");
+	await fs.writeFile(path.join(repo, "tracked.txt"), "tracked\n");
+	git(probe, "add", "tracked.txt");
+	git(probe, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "file");
+	await fs.writeFile(path.join(bin, "git"), fakeGit, { mode: 0o755 });
+	return probe;
 }
 
-/** Runs the probe's `scenario` (with `extra` arguments) in a child process and returns the JSON line it printed. */
-async function runProbe(probe: ProbeRepo, scenario: string, ...extra: string[]): Promise<Record<string, unknown>> {
+/** Starts the probe's `scenario` (for `name`) in a child process, with `env` over the row's environment. */
+function spawnProbe(probe: ProbeRepo, scenario: string, name?: string, env: Env = {}): ProbeChild {
 	const child = Bun.spawn(
-		[process.execPath, PROBE, scenario, probe.repo, path.join(root, "iso"), probe.state, ...extra],
+		[process.execPath, PROBE, scenario, probe.repo, path.join(root, "iso"), probe.state, ...(name ? [name] : [])],
 		{
 			cwd: path.join(import.meta.dir, "../../../.."),
-			env: probe.env,
+			env: { ...probe.env, ...env },
 			stdout: "pipe",
 			stderr: "pipe",
 		},
 	);
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	expect(exitCode, stderr).toBe(0);
-	return JSON.parse(stdout) as Record<string, unknown>;
+	running.push(child);
+	const done = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]).then(
+		([stdout, stderr, exitCode]): ProbeRun => {
+			const last = stdout.trim().split("\n").at(-1);
+			try {
+				return { exitCode, stderr, out: last ? (JSON.parse(last) as Record<string, unknown>) : null };
+			} catch {
+				return { exitCode, stderr, out: { unparsed: stdout } };
+			}
+		},
+	);
+	return { pid: child.pid, process: child, done };
+}
+
+/** Runs the probe's `scenario` (for `name`) in a child process and returns the JSON line it printed. */
+async function runProbe(probe: ProbeRepo, scenario: string, name?: string): Promise<Record<string, unknown>> {
+	const run = await spawnProbe(probe, scenario, name).done;
+	expect(run.exitCode, run.stderr).toBe(0);
+	return run.out ?? {};
+}
+
+/** The result of the start a probe ran, or how the probe failed. */
+function resultOf(run: ProbeRun): unknown {
+	return run.out?.result ?? `probe exited ${run.exitCode}: ${run.stderr.trim()}`;
+}
+
+function noticesOf(run: ProbeRun): Notice[] {
+	return (run.out?.notices as Notice[] | undefined) ?? [];
+}
+
+/**
+ * Waits up to 30 s until `ready()`. The probes are other processes and tell how far they got through files, so this
+ * polls on the platform clock: there is no event in this process to await. Fails early when a probe ended.
+ */
+async function waitUntil(what: string, ready: () => boolean, ...children: ProbeChild[]): Promise<void> {
+	const deadline = Date.now() + 30_000;
+	while (!ready()) {
+		const ended = children.find(child => child.process.exitCode !== null || child.process.signalCode !== null);
+		if (ended) throw new Error(`a probe ended before ${what}: ${(await ended.done).stderr}`);
+		if (Date.now() > deadline) throw new Error(`no ${what} within 30 s`);
+		await Bun.sleep(10);
+	}
+}
+
+/** The file's text, or null when it does not exist. */
+async function readIfExists(file: string): Promise<string | null> {
+	try {
+		return await fs.readFile(file, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+}
+
+/** The lines of `git.log`, which PAUSE_GIT and FAKE_GIT write. */
+function gitLog(probe: ProbeRepo): string[] {
+	const file = path.join(probe.state, "git.log");
+	return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+}
+
+/** Where the probe's start of `name` checks out. */
+function checkout(name: string): string {
+	return path.join(root, "iso", name, "m");
+}
+
+/** The checkout each registration in the source's `.git/worktrees` names: its `gitdir` without `/.git`. */
+async function registeredCheckouts(repo: string): Promise<string[]> {
+	const dir = path.join(repo, ".git", "worktrees");
+	let names: string[];
+	try {
+		names = await fs.readdir(dir);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+	const checkouts = await Promise.all(
+		names.map(async name => {
+			const gitdir = (await readIfExists(path.join(dir, name, "gitdir")))?.trim();
+			return gitdir ? path.dirname(gitdir) : `${name} (no gitdir)`;
+		}),
+	);
+	return checkouts.sort();
+}
+
+/** Whether `pid` is a live process. A zombie has exited, even before anyone reaps it. */
+function processAlive(pid: number): boolean {
+	let stat: string;
+	try {
+		stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+	// The state follows the command name, which is in parentheses and may hold spaces or parentheses itself.
+	const state = stat.charAt(stat.lastIndexOf(")") + 2);
+	return state !== "Z" && state !== "X";
+}
+
+/** Installs HOOK as the repository's post-checkout hook in `local-hooks`, named by an absolute or relative path. */
+async function installHook(probe: ProbeRepo, relative = false): Promise<void> {
+	const hooks = path.join(probe.repo, "local-hooks");
+	await fs.mkdir(hooks);
+	await fs.writeFile(path.join(hooks, "post-checkout"), HOOK, { mode: 0o755 });
+	git(probe, "config", "core.hooksPath", relative ? "local-hooks" : hooks);
+}
+
+/** The records HOOK appended to `log`, with `checkout` written `<checkout>`. */
+async function hookRecords(log: string, checkout: string): Promise<string[]> {
+	const text = (await readIfExists(log)) ?? "";
+	return text
+		.split("\n")
+		.filter(Boolean)
+		.map(line => line.replaceAll(checkout, "<checkout>"));
+}
+
+/** The record HOOK makes when stock `git worktree add` runs it for a new checkout of HEAD. */
+function stockRecord(probe: ProbeRepo): string {
+	const head = git(probe, "rev-parse", "HEAD");
+	return `<checkout>|${"0".repeat(head.length)}|${head}|1|unset|unset|<checkout>|tracked`;
+}
+
+/** Runs the repository's post-checkout hook through stock `git worktree add` of HEAD into `oracle`, with `env`. */
+async function stockHook(probe: ProbeRepo, env: Env = {}): Promise<HookRun> {
+	const oracle = path.join(root, "oracle");
+	const log = path.join(probe.state, "hook-stock");
+	const add = gitIn(probe, ["worktree", "add", "--detach", oracle, "HEAD"], { ...env, PROBE_HOOK_LOG: log });
+	return { exitCode: add.exitCode, records: await hookRecords(log, oracle) };
+}
+
+/** Runs the repository's post-checkout hook through stock git, then through an omp start in a probe, with `env`. */
+async function hookUnderBoth(probe: ProbeRepo, env: Env = {}): Promise<{ stock: HookRun; omp: HookRun }> {
+	const stock = await stockHook(probe, env);
+	const log = path.join(probe.state, "hook-omp");
+	const run = await spawnProbe(probe, "start", "a", { ...env, PROBE_HOOK_LOG: log }).done;
+	return { stock, omp: { result: resultOf(run), records: await hookRecords(log, checkout("a")) } };
 }
 
 describe.skipIf(process.platform === "win32")("worktree registrations of isolated runs in one repository", () => {
@@ -157,5 +461,340 @@ describe.skipIf(process.platform === "win32")("an isolated checkout of a git rep
 		expect(await fs.readFile(path.join(merged, "post-checkout-args"), "utf8")).toBe(
 			`${"0".repeat(head.length)} ${head} 1\n`,
 		);
+	}, 60_000);
+});
+
+describe.skipIf(process.platform === "win32")("an isolated start from an omp process with GIT_DIR set", () => {
+	it("keeps the source's unstaged edit when GIT_DIR and GIT_WORK_TREE name the source, as git worktree add does", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		const tracked = path.join(probe.repo, "tracked.txt");
+		const edit = "unstaged edit of the source\n";
+		await fs.writeFile(tracked, edit);
+		const env = { GIT_DIR: path.join(probe.repo, ".git"), GIT_WORK_TREE: probe.repo };
+		const oracle = path.join(root, "oracle");
+		const stock = gitIn(probe, ["worktree", "add", "--detach", oracle, "HEAD"], env);
+		// Control: stock git under the same environment checks out the commit and leaves the edit in the source.
+		const control = {
+			exitCode: stock.exitCode,
+			source: await readIfExists(tracked),
+			oracle: await readIfExists(path.join(oracle, "tracked.txt")),
+		};
+		const run = await spawnProbe(probe, "start", "a", env).done;
+		expect({ control, source: await readIfExists(tracked) }, `omp start: ${resultOf(run)}`).toEqual({
+			control: { exitCode: 0, source: edit, oracle: "tracked\n" },
+			source: edit,
+		});
+	}, 60_000);
+
+	it("keeps the source's staged version that differs from its working copy when GIT_DIR names the source", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		const tracked = path.join(probe.repo, "tracked.txt");
+		await fs.writeFile(tracked, "staged version\n");
+		git(probe, "add", "tracked.txt");
+		await fs.writeFile(tracked, "working copy\n");
+		const source = async () => ({ staged: git(probe, "show", ":tracked.txt"), working: await readIfExists(tracked) });
+		const env = { GIT_DIR: path.join(probe.repo, ".git") };
+		const oracle = path.join(root, "oracle");
+		const stock = gitIn(probe, ["worktree", "add", "--detach", oracle, "HEAD"], env);
+		// Control: stock git under the same environment keeps both versions.
+		const control = {
+			exitCode: stock.exitCode,
+			...(await source()),
+			oracle: await readIfExists(path.join(oracle, "tracked.txt")),
+		};
+		const run = await spawnProbe(probe, "start", "a", env).done;
+		expect({ control, source: await source() }, `omp start: ${resultOf(run)}`).toEqual({
+			control: { exitCode: 0, staged: "staged version", working: "working copy\n", oracle: "tracked\n" },
+			source: { staged: "staged version", working: "working copy\n" },
+		});
+	}, 60_000);
+
+	it("checks out the source's live tree as it does without them when GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE name the source", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		const tracked = path.join(probe.repo, "tracked.txt");
+		await fs.writeFile(tracked, "staged version\n");
+		git(probe, "add", "tracked.txt");
+		await fs.writeFile(tracked, "working copy\n");
+		await fs.writeFile(path.join(probe.repo, "untracked.txt"), "untracked\n");
+		const checkedOut = async (run: ProbeRun, dir: string) => {
+			const staged = gitIn(probe, ["show", ":tracked.txt"], {}, dir);
+			return {
+				result: resultOf(run),
+				working: await readIfExists(path.join(dir, "tracked.txt")),
+				staged:
+					staged.exitCode === 0 ? staged.stdout.trim() : `git show exited ${staged.exitCode}: ${staged.stderr}`,
+				untracked: await readIfExists(path.join(dir, "untracked.txt")),
+			};
+		};
+		// Control: the same start from a process without Git's repository variables.
+		const plain = await checkedOut(await spawnProbe(probe, "start", "plain").done, checkout("plain"));
+		// GIT_INDEX_FILE as well: a git that names its repository with --git-dir and --work-tree still reads it.
+		const env = {
+			GIT_DIR: path.join(probe.repo, ".git"),
+			GIT_WORK_TREE: probe.repo,
+			GIT_INDEX_FILE: path.join(probe.repo, ".git", "index"),
+		};
+		const withGitDir = await checkedOut(await spawnProbe(probe, "start", "a", env).done, checkout("a"));
+		const mirror = { result: "ok", working: "working copy\n", staged: "staged version", untracked: "untracked\n" };
+		expect({
+			plain,
+			withGitDir,
+			source: { working: await readIfExists(tracked), staged: git(probe, "show", ":tracked.txt") },
+		}).toEqual({
+			plain: mirror,
+			withGitDir: mirror,
+			source: { working: "working copy\n", staged: "staged version" },
+		});
+	}, 60_000);
+});
+
+describe.skipIf(process.platform === "win32")("the post-checkout hook of an isolated checkout", () => {
+	for (const [hooksPath, label] of [
+		["absolute", "an absolute core.hooksPath"],
+		["tracked", "a relative core.hooksPath that the repository tracks"],
+		["source-only", "a relative core.hooksPath present only in the source checkout"],
+	] as const) {
+		it(`runs once, as git worktree add runs it, from ${label}`, async () => {
+			const probe = await makeRepo(PAUSE_GIT);
+			await installHook(probe, hooksPath !== "absolute");
+			if (hooksPath === "tracked") {
+				git(probe, "add", "local-hooks/post-checkout");
+				git(probe, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "hooks");
+			}
+			const { stock, omp } = await hookUnderBoth(probe);
+			// Control: stock git ran the hook once, in the new checkout, with GIT_DIR and GIT_WORK_TREE unset.
+			expect(stock).toEqual({ exitCode: 0, records: [stockRecord(probe)] });
+			expect(omp).toEqual({ result: "ok", records: stock.records });
+		}, 60_000);
+	}
+
+	it("runs with GIT_DIR and GIT_WORK_TREE unset when the omp process has them set to the source", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		await installHook(probe);
+		const { stock, omp } = await hookUnderBoth(probe, {
+			GIT_DIR: path.join(probe.repo, ".git"),
+			GIT_WORK_TREE: probe.repo,
+		});
+		// Control: stock git under the same environment unsets both for the hook, which finds the new checkout.
+		expect(stock).toEqual({ exitCode: 0, records: [stockRecord(probe)] });
+		expect(omp).toEqual({ result: "ok", records: stock.records });
+	}, 60_000);
+
+	it("fails the start naming exit 23 when the hook exits 23, after running it once as git worktree add does", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		await installHook(probe);
+		const { stock, omp } = await hookUnderBoth(probe, { PROBE_HOOK_EXIT: "23" });
+		// Control: stock git ran the hook once and exits with its code.
+		expect(stock).toEqual({ exitCode: 23, records: [stockRecord(probe)] });
+		expect({ ...omp, namesExit23: /\bexit\D{0,12}23\b/i.test(String(omp.result)) }).toEqual({
+			result: expect.stringMatching(/^failed: /),
+			records: stock.records,
+			namesExit23: true,
+		});
+	}, 60_000);
+
+	it("runs outside the registration lock, so a hook that blocks holds up no other start of the repository", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		await installHook(probe);
+		const stock = await stockHook(probe);
+		expect(stock).toEqual({ exitCode: 0, records: [stockRecord(probe)] });
+		const logs = { a: path.join(probe.state, "hook-a"), b: path.join(probe.state, "hook-b") };
+		const a = spawnProbe(probe, "start", "a", { PROBE_HOOK_BLOCK: "1", PROBE_HOOK_LOG: logs.a });
+		const b = spawnProbe(probe, "start", "b", { PROBE_WAIT_GO: "1", PROBE_HOOK_LOG: logs.b });
+		try {
+			await waitUntil("hook of a that blocks", () => existsSync(path.join(probe.state, "hook-entered")), a);
+			await waitUntil("ready-b", () => existsSync(path.join(probe.state, "ready-b")), b);
+			await fs.writeFile(path.join(probe.state, "go-b"), "");
+			const rb = await b.done;
+			const hookOfAStillBlocked = !existsSync(path.join(probe.state, "hook-left"));
+			await fs.writeFile(path.join(probe.state, "release"), "");
+			const ra = await a.done;
+			expect({
+				b: { result: resultOf(rb), records: await hookRecords(logs.b, checkout("b")) },
+				hookOfAStillBlocked,
+				a: { result: resultOf(ra), records: await hookRecords(logs.a, checkout("a")) },
+			}).toEqual({
+				b: { result: "ok", records: stock.records },
+				hookOfAStillBlocked: true,
+				a: { result: "ok", records: stock.records },
+			});
+		} finally {
+			await fs.writeFile(path.join(probe.state, "release"), "");
+		}
+	}, 60_000);
+});
+
+describe.skipIf(process.platform === "win32")("a start behind another omp process's registration lock", () => {
+	/**
+	 * Starts `a` and `b` of the repository in two probe processes. `a`'s `git worktree add` is held 8 s, while `a`
+	 * holds the registration lock; `b` begins once that add has begun. Returns both runs, both pids, the git log when
+	 * `b` ended, and the git log at the end. Real time throughout: the rows measure how long another process waits on
+	 * an OS lock, which no fake timer reaches.
+	 */
+	async function behindHeldLock(probe: ProbeRepo, envOfB: Env = {}) {
+		const a = spawnProbe(probe, "start", "a", { PROBE_WAIT_GO: "1", PROBE_HOLD_ADD: "8" });
+		const b = spawnProbe(probe, "start", "b", { ...envOfB, PROBE_WAIT_GO: "1" });
+		const ready = (name: string): boolean => existsSync(path.join(probe.state, `ready-${name}`));
+		await waitUntil("ready-a and ready-b", () => ready("a") && ready("b"), a, b);
+		await fs.writeFile(path.join(probe.state, "go-a"), "");
+		await waitUntil("git worktree add of a", () => gitLog(probe).includes(`add-start ${a.pid}`), a);
+		await fs.writeFile(path.join(probe.state, "go-b"), "");
+		const runOfB = await b.done;
+		const logWhenBEnded = gitLog(probe);
+		const runOfA = await a.done;
+		return { a: runOfA, b: runOfB, pidOfA: a.pid, pidOfB: b.pid, logWhenBEnded, log: gitLog(probe) };
+	}
+
+	it("is told once, 5 s into its wait, which process holds the lock, and then starts", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		const run = await behindHeldLock(probe);
+		const notices = noticesOf(run.b);
+		const settledMs = Number(run.b.out?.settledMs);
+		const first = notices[0];
+		expect(
+			{
+				a: resultOf(run.a),
+				b: resultOf(run.b),
+				// Control: `b` waited for `a`: its add began after `a`'s add ended.
+				addOfBAfterAddOfA:
+					run.log.indexOf(`add-end ${run.pidOfA} 0`) >= 0 &&
+					run.log.indexOf(`add-end ${run.pidOfA} 0`) < run.log.indexOf(`add-start ${run.pidOfB}`),
+				notices: notices.map(notice => notice.notice),
+				firstNoticeAtLeast5sIn: first !== undefined && first.ms >= 5_000,
+				firstNoticeBeforeStarted: first !== undefined && first.ms < settledMs,
+			},
+			JSON.stringify({ notices, settledMs }),
+		).toEqual({
+			a: "ok",
+			b: "ok",
+			addOfBAfterAddOfA: true,
+			notices: [expect.stringContaining(`held by pid ${run.pidOfA}`)],
+			firstNoticeAtLeast5sIn: true,
+			firstNoticeBeforeStarted: true,
+		});
+	}, 60_000);
+
+	it("is cancelled by its AbortSignal within about 1 s, before its git worktree add runs, leaving no registration", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		const run = await behindHeldLock(probe, { PROBE_ABORT_MS: "1000" });
+		const abortMs = run.b.out?.abortMs;
+		const settledMs = Number(run.b.out?.settledMs);
+		expect(
+			{
+				a: resultOf(run.a),
+				b: resultOf(run.b),
+				// Control: `a` still held the lock when `b` ended (its add had not ended), so `b` ended in the wait.
+				addOfAStillRunningWhenBEnded: !run.logWhenBEnded.includes(`add-end ${run.pidOfA} 0`),
+				rejectedWithin1500msOfAbort: typeof abortMs === "number" && settledMs - abortMs <= 1_500,
+				addOfBRan: run.log.includes(`add-start ${run.pidOfB}`),
+				registered: await registeredCheckouts(probe.repo),
+			},
+			JSON.stringify({ abortMs, settledMs }),
+		).toEqual({
+			a: "ok",
+			b: expect.stringMatching(/^failed: .*WorktreeRegistrationLockCancelled/),
+			addOfAStillRunningWhenBEnded: true,
+			rejectedWithin1500msOfAbort: true,
+			addOfBRan: false,
+			registered: [checkout("a")],
+		});
+	}, 60_000);
+});
+
+describe.skipIf(process.platform === "win32")("a repository whose registration lock file cannot be made", () => {
+	it("still registers one start at a time within the process, and says once that the lock holds only there", async () => {
+		const probe = await makeRepo();
+		const gitDir = path.join(probe.repo, ".git");
+		// git registers in `.git/worktrees`, made beforehand and writable; `.git` itself takes no new file.
+		await fs.mkdir(path.join(gitDir, "worktrees"));
+		await fs.chmod(gitDir, 0o555);
+		try {
+			// Control: as root a file can still be made in a mode-0555 directory, and this row would see no fallback.
+			const canaryMade = await fs.writeFile(path.join(gitDir, "omp-row-canary"), "").then(
+				() => true,
+				() => false,
+			);
+			if (canaryMade) {
+				throw new Error(
+					`UNKNOWN: a file could still be made in the mode-0555 ${gitDir} (uid ${process.getuid?.()}), so this row cannot keep the lock file from being made`,
+				);
+			}
+			const run = await spawnProbe(probe, "pair").done;
+			const report: Record<string, unknown> = {
+				...(run.out ?? { exitCode: run.exitCode, stderr: run.stderr }),
+				// Control: the stand-in git saw both adds, so it could have seen them overlap.
+				adds: gitLog(probe).filter(line => line.startsWith("add-start ")).length,
+			};
+			expect(report).toEqual({
+				results: ["ok", "ok"],
+				notices: [expect.stringContaining("within this process only")],
+				adds: 2,
+			});
+		} finally {
+			await fs.chmod(gitDir, 0o755);
+		}
+	}, 60_000);
+});
+
+describe.skipIf(process.platform !== "linux")("an omp process killed while its git worktree add registers", () => {
+	it("takes its git child with it, and the next start removes the registration that git left half-written", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		const a = spawnProbe(probe, "start", "a", {
+			PROBE_PARTIAL: "1",
+			PROBE_REPO: probe.repo,
+			PROBE_HEAD: git(probe, "rev-parse", "HEAD"),
+		});
+		let pidOfGit = 0;
+		try {
+			await waitUntil("half-written registration", () => existsSync(path.join(probe.state, "entered")), a);
+			pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
+			// Control: the paused git reads as alive before the kill.
+			const aliveBeforeKill = processAlive(pidOfGit);
+			a.process.kill("SIGKILL");
+			await a.process.exited;
+			// Real time: the row measures how soon the git child dies after omp, which no fake timer reaches.
+			const killedAt = Date.now();
+			while (processAlive(pidOfGit) && Date.now() - killedAt < 2_000) await Bun.sleep(20);
+			const goneWithin2s = !processAlive(pidOfGit);
+			const next = await spawnProbe(probe, "start", "b").done;
+			expect({
+				aliveBeforeKill,
+				goneWithin2s,
+				next: resultOf(next),
+				notices: noticesOf(next).map(notice => notice.notice),
+				partialLeft: existsSync(path.join(probe.repo, ".git", "worktrees", "partial")),
+			}).toEqual({
+				aliveBeforeKill: true,
+				goneWithin2s: true,
+				next: "ok",
+				notices: [expect.stringContaining("removed the incomplete worktree registration")],
+				partialLeft: false,
+			});
+		} finally {
+			await fs.writeFile(path.join(probe.state, "release"), "");
+			// A git child that outlived omp finishes once released; the cleanup waits for it.
+			const deadline = Date.now() + 5_000;
+			while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
+		}
+	}, 60_000);
+});
+
+describe.skipIf(process.platform === "win32")("an isolated start that fails after it registered", () => {
+	it("leaves no registration in the source when ensureIsolation rejects, each time it fails", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		await fs.writeFile(path.join(probe.repo, ".git", "hooks", "post-checkout"), COUNTING_HOOK, { mode: 0o755 });
+		const log = path.join(probe.state, "registrations-while-hook-ran");
+		const env = { OMP_WORKTREE_DIR: path.join(root, "wt"), PROBE_REPO: probe.repo, PROBE_HOOK_LOG: log };
+		const attempts: { result: unknown; registrationsAfter: number }[] = [];
+		for (const id of ["failing-1", "failing-2"]) {
+			const run = await spawnProbe(probe, "ensure", id, env).done;
+			attempts.push({ result: resultOf(run), registrationsAfter: (await registeredCheckouts(probe.repo)).length });
+		}
+		const failed = { result: expect.stringMatching(/^failed: /), registrationsAfter: 0 };
+		expect({
+			attempts,
+			// Control: each start had registered when its hook ran, and the hook counted that registration.
+			registrationsWhileHookRan: ((await readIfExists(log)) ?? "").split("\n").filter(Boolean),
+		}).toEqual({ attempts: [failed, failed], registrationsWhileHookRan: ["1", "1"] });
 	}, 60_000);
 });
