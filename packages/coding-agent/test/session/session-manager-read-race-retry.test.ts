@@ -206,6 +206,13 @@ function deleteMidReadWithEnoent(storage: RacedStorage): void {
  */
 const BODY_PROBES = 2;
 
+/**
+ * The streams a load on this storage makes after its read, before the session is adopted: a store that names no
+ * revision (this one) re-reads what it read before it adopts it, to tell whether it still holds that read
+ * (`SessionManager.#snapshotHeld`), and the check of a whole read is one more stream from the start.
+ */
+const ADOPTION_CHECK_PASSES = 1;
+
 describe("a session manager's load that a full rewrite races", () => {
 	/** Each entry `manager` holds, as its type and the length of its data. */
 	function held(manager: SessionManager): unknown[] {
@@ -228,7 +235,14 @@ describe("a session manager's load that a full rewrite races", () => {
 			passes: storage.passes,
 			probes: storage.probes,
 			wholeReads: wholeReads(),
-		}).toEqual({ held: [["custom", 9 * MiB]], sessionId: "raced", passes: 2, probes: BODY_PROBES, wholeReads: 0 });
+		}).toEqual({
+			held: [["custom", 9 * MiB]],
+			sessionId: "raced",
+			// The raced pass and its one retry, then the check before the adoption.
+			passes: 2 + ADOPTION_CHECK_PASSES,
+			probes: BODY_PROBES,
+			wholeReads: 0,
+		});
 	}, 30_000);
 
 	it("opens the session after a race on a header probe that reads past its first chunk", async () => {
@@ -274,7 +288,7 @@ describe("a session manager's load that a full rewrite races", () => {
 		}).toEqual({
 			held: [["custom", 9 * MiB]],
 			sessionId: "raced",
-			passes: RACED_READ_RETRIES + 1,
+			passes: RACED_READ_RETRIES + 1 + ADOPTION_CHECK_PASSES,
 			probes: BODY_PROBES,
 			wholeReads: 0,
 		});
@@ -327,7 +341,8 @@ describe("a session manager's load that a full rewrite races", () => {
 		}).toEqual({
 			closed: 1,
 			stats: stats(whole.coldStoreStats()),
-			passes: 2,
+			// The race costs one retry: the unraced open's passes (its read and its check) and one more.
+			passes: unraced.storage.passes + 1,
 			probes: BODY_PROBES,
 		});
 	}, 30_000);
@@ -349,7 +364,12 @@ describe("a session manager's load that a full rewrite races", () => {
 			ids: manager.getEntries().map(entry => entry.id),
 			passes: storage.passes,
 			probes: storage.probes,
-		}).toEqual({ sessionId: "rewritten", ids: ["rewritten-entry"], passes: 1, probes: BODY_PROBES });
+		}).toEqual({
+			sessionId: "rewritten",
+			ids: ["rewritten-entry"],
+			passes: 1 + ADOPTION_CHECK_PASSES,
+			probes: BODY_PROBES,
+		});
 	}, 30_000);
 
 	it("reads again from the first window when a full write races the resume's suffix probe, and loads the new body", async () => {
@@ -376,7 +396,7 @@ describe("a session manager's load that a full rewrite races", () => {
 		}).toEqual({
 			sessionId: "rewritten",
 			ids: ["rewritten-entry"],
-			passes: 1,
+			passes: 1 + ADOPTION_CHECK_PASSES,
 			// The raced pair of windows, then the pair over the new body (8 MiB, which also takes 512 KiB and 2 MiB).
 			probes: 2 * BODY_PROBES,
 			wholeReads: 0,

@@ -193,7 +193,8 @@ import {
 	type SessionFileVisit,
 	type SessionLoadResult,
 	SessionSnapshotHasher,
-	sessionSnapshotFingerprint,
+	type SessionSnapshotProof,
+	sessionSnapshotHolds,
 	SNAPSHOT_DIGEST_ALGORITHM,
 	snapshotFingerprint,
 	storedTranscriptChunks,
@@ -278,6 +279,7 @@ import {
 	isSqlStoreError,
 	isWriterFault,
 	MemorySessionStorage,
+	RACED_READ_RETRIES,
 	retryRacedRead,
 	SESSION_DRAFT_NAME,
 	SESSION_HEADER_PREFIX_BYTES,
@@ -1804,11 +1806,18 @@ interface LoadedTranscript extends SessionFileVisit {
 	/** Set by a read from a compaction's cut on ({@link SessionManager.#loadTranscriptTail}): what lies before the cut. */
 	history?: SessionHistory;
 	/**
-	 * Set by a read from a compaction's cut on a storage that names its revisions (file storage): the revision of the
-	 * session that read was of ({@link SessionStorageStat.revision}), which the path must still hold when the session
-	 * is adopted.
+	 * Set by a read on a storage that names its revisions (file storage): the revision of the session that read was
+	 * of ({@link SessionStorageStat.revision}), which the path must still hold when the session is adopted. A read from
+	 * a compaction's cut names it with its bytes; a whole read is bound to the revision its path's stat names right
+	 * before and right after it, and to none where those two differ.
 	 */
 	revision?: string;
+	/**
+	 * What tells whether a storage that names no revision (SQL, Redis and memory storage) still holds the snapshot
+	 * read, where the read took it ({@link sessionSnapshotHolds}): which the session is read again against when it is
+	 * adopted.
+	 */
+	proof?: SessionSnapshotProof;
 }
 
 /** Plain strings describe integrity failures found while validating stored ranges. */
@@ -1875,6 +1884,8 @@ interface TranscriptTail {
 	size: number;
 	/** The revision the read was of, where the storage names revisions. */
 	revision: string | undefined;
+	/** What tells whether the storage still holds what the read read ({@link LoadedTranscript.proof}). */
+	proof: SessionSnapshotProof;
 	history: SessionHistory;
 }
 
@@ -1895,6 +1906,11 @@ interface TranscriptLoadOptions {
 	preloaded?: SessionLoadResult;
 	/** Read the transcript afresh by its key, bringing the store's view of the path up to date from that read. */
 	refresh?: boolean;
+	/**
+	 * Bind the load to what tells whether the store still holds the snapshot read: the revision a storage that names
+	 * them names right before and right after the read, and the read's fingerprint ({@link LoadedTranscript.proof}).
+	 */
+	prove?: boolean;
 }
 
 interface DiskQueueOptions {
@@ -2700,21 +2716,15 @@ function* wholeText(readText: () => string): Generator<Uint8Array> {
 }
 
 /**
- * Whether `loaded` still describes the current session object without parsing
- * it again. Size, mtime, and inode are not authoritative (an in-place rewrite
- * can keep all three, and an indexed backend's stat reads only its local
- * index), and neither are display bytes (a title slot laid over a stored
- * header hides a change to it), so this compares the fingerprint of the
- * current stored bytes and title with the one taken while parsing
- * ({@link sessionSnapshotFingerprint}). A session that is gone throws ENOENT.
+ * The revision the path's stat names now ({@link SessionStorageStat.revision}), where the storage names revisions;
+ * undefined where it names none, or the path cannot be stated.
  */
-async function sessionSnapshotIsCurrent(
-	storage: SessionStorage,
-	filePath: string,
-	loaded: SessionLoadResult,
-): Promise<boolean> {
-	if (loaded.sourceFingerprint === undefined) return false;
-	return (await sessionSnapshotFingerprint(filePath, storage)) === loaded.sourceFingerprint;
+function statRevision(storage: SessionStorage, filePath: string): string | undefined {
+	try {
+		return storage.statSync(filePath).revision;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -8380,27 +8390,20 @@ export class SessionManager {
 					throwIfMissing: options?.throwIfMissing,
 					preloaded,
 					refresh: refreshWithRead,
+					prove: true,
 				}));
-			// The checks below judge the transcript the switch adopts, and they judge every read of it: a cut whose
-			// record the last of them refuses is read whole again, a cut the path no longer holds is read again, and
-			// the switch goes back to the first check with that read. Its header is checked, its workspace is chosen
-			// from it, the writes made while it was read land, and an exclusive stop met meanwhile refuses the switch,
-			// as for the first read: another writer can replace the transcript, and the session left can stop, during
-			// a later read as during the first. A cut the path no longer holds is read from the cut once more, then
-			// whole; a whole read holds every entry, which no record can refuse, and is bound to no revision, so the
-			// checks run three times at most.
+			// The checks below judge the transcript the switch adopts, and they judge every read of it: a read the path
+			// no longer holds is read again, a cut whose record the last of them refuses is read whole again, and the
+			// switch goes back to the first check with that read. Its workspace is chosen from it, the writes made while
+			// it was read land, and an exclusive stop met meanwhile refuses the switch, as for the first read: another
+			// writer can replace the transcript, and the session left can stop, during a later read as during the first.
+			// A cut the path no longer holds is read from the cut once more, then whole; a whole read the path no longer
+			// holds is read whole again, at most RACED_READ_RETRIES times, and then the switch fails as raced
+			// (SessionReadConflictError), having adopted nothing. A whole read holds every entry, which no record can
+			// refuse.
 			let rereadCut = false;
+			let wholeReads = loaded.history ? 0 : 1;
 			for (;;) {
-				if (loaded.invalidHeader) {
-					throw new Error(
-						`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
-					);
-				}
-				if (options?.expectedSessionId !== undefined && loaded.header?.id !== options.expectedSessionId) {
-					throw new Error(
-						`Session ${options.expectedSessionId} no longer holds journal "${resolvedSessionFile}".`,
-					);
-				}
 				// Every await of the load runs before the new file is set, so the file, the id and the entries change in
 				// one step: a write in between would claim the session left's id at the new file's path. The load itself
 				// migrates the entries, applies their prune and patch records, and gives the blobs they name their
@@ -8438,28 +8441,46 @@ export class SessionManager {
 					}
 					drainedTail = this.#diskTail;
 				}
+				// A storage that names no revision is read again here, after the drains, the last await before the
+				// adoption: the head and the bytes of a cut, or the whole session, must be the ones the read read
+				// (#snapshotHeld). One that names revisions is checked below, with no await before the adoption.
+				const held = await this.#snapshotHeld(resolvedSessionFile, loaded);
 				// A write in the session left that the gap drains were the first to see refused can stop the session too.
 				if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+				// A read is bound to the revision of the session it read (#loadTranscriptTail, #streamTranscript): a path
+				// that holds another one now (another writer published a file over it, appended to it or wrote into it
+				// since) holds bytes the read did not, and an append after the entries read would name a parent the file
+				// does not hold. Such a read is made again, never adopted. A file storage revision names the change time
+				// the kernel keeps: one before Linux 6.13 can give two writes in one clock tick the same change time, so a
+				// title written in place in the tick of the write before it can keep the revision, and the title slot it
+				// wrote then shows only to the next load. No await separates this check from the adoption below.
+				const current: boolean =
+					held &&
+					(loaded.revision === undefined || statRevision(this.#storage, resolvedSessionFile) === loaded.revision);
+				// Only a read of what the path holds now is judged as the session: a header or an id the path held during
+				// the read and holds no more refuses nothing, and the read made again is judged instead.
+				if (current && loaded.invalidHeader) {
+					throw new Error(
+						`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
+					);
+				}
+				if (
+					current &&
+					options?.expectedSessionId !== undefined &&
+					loaded.header?.id !== options.expectedSessionId
+				) {
+					throw new Error(
+						`Session ${options.expectedSessionId} no longer holds journal "${resolvedSessionFile}".`,
+					);
+				}
 				// The workspace probe and the drains above await, and a declaration bound or a reducer's setting changed
 				// while they ran leaves a record this build refuses. Read the session whole here, where this manager
 				// still holds the session it had and every reader of it reads that one: a refused cut adopted first is
 				// what each scheduled reader (a status line's render) meets until a load after the adoption finishes,
 				// and a read of it throws where no caller can catch it. No await separates this check from the adoption
 				// below once it passes.
-				const refusal = options?.admit === true && loaded.history ? admissionRefusal(loaded) : undefined;
-				// A cut read is bound to the revision of the session it read (#loadTranscriptTail): a path that holds
-				// another one now (another writer published a file over it, or appended, since) holds bytes the read
-				// did not, and an append after the entries read would name a parent the file does not hold. Such a cut
-				// is read again, never adopted. No await separates this check from the adoption below either.
-				let unbound = false;
-				if (!refusal && loaded.revision !== undefined) {
-					try {
-						unbound = this.#storage.statSync(resolvedSessionFile).revision !== loaded.revision;
-					} catch {
-						unbound = true;
-					}
-				}
-				if (!refusal && !unbound) break;
+				const refusal = current && options?.admit === true && loaded.history ? admissionRefusal(loaded) : undefined;
+				if (current && !refusal) break;
 				if (refusal) {
 					SessionManager.historyFallbacks[refusal] = (SessionManager.historyFallbacks[refusal] ?? 0) + 1;
 				}
@@ -8467,13 +8488,18 @@ export class SessionManager {
 				loaded = undefined;
 				replaced.coldStore?.close();
 				const again: LoadedTranscript | undefined =
-					unbound && !rereadCut ? await this.#loadTranscriptTail(resolvedSessionFile) : undefined;
-				rereadCut ||= unbound;
+					!current && replaced.history && !rereadCut
+						? await this.#loadTranscriptTail(resolvedSessionFile)
+						: undefined;
+				rereadCut ||= !current && replaced.history !== undefined;
+				if (!again && ++wholeReads > RACED_READ_RETRIES + 1)
+					throw new SessionReadConflictError(resolvedSessionFile);
 				loaded =
 					again ??
 					(await this.#loadTranscript(resolvedSessionFile, {
 						throwIfMissing: options?.throwIfMissing,
 						refresh: refreshWithRead,
+						prove: true,
 					}));
 			}
 			// A writer a write opened since then is the session left's too: its appends go there.
@@ -8682,15 +8708,28 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether the storage still holds the snapshot `loaded` read, at `filePath`, where the storage names no revision:
+	 * one more read against the read's proof ({@link sessionSnapshotHolds}): the head and the bytes from the cut on of
+	 * a cut read, the whole session of a whole read. True for a read bound to a revision, which the caller compares
+	 * with no await before the adoption, and for a read that found no session, of which nothing is adopted (the
+	 * session starts afresh at the path); false for a read with nothing to check it against.
+	 */
+	async #snapshotHeld(filePath: string, loaded: LoadedTranscript): Promise<boolean> {
+		if (loaded.revision !== undefined || loaded.sourceSize === null) return true;
+		return loaded.proof !== undefined && (await sessionSnapshotHolds(filePath, this.#storage, loaded.proof));
+	}
+
+	/**
 	 * Read the session at `filePath` from the cut of its newest compaction on, as a resume reads it, in place of
 	 * {@link #loadTranscript}: windows read back from its end ({@link #readTranscriptTail}), each one read of one
 	 * revision of the session with its head ({@link readSessionCut}), and the header that head gives with the entries
 	 * from the cut's first entry on loaded as {@link #streamTranscript} loads a transcript. The header and the entries
-	 * are that revision's bytes whatever replaces the session during the read, and on a storage that names its
-	 * revisions (file storage) the load is bound to the revision read (`revision`), which the caller checks the path
-	 * still holds when it adopts the session (see {@link #loadSessionFile}). The entries before the cut are fenced off
-	 * until {@link loadHistory} reads them ({@link SessionHistory}). Undefined, having kept nothing, where the session
-	 * is read whole as before: a storage that cannot read one revision's head with its bytes (memory storage), an
+	 * are that revision's bytes whatever replaces the session during the read, and the load is bound to the revision
+	 * read (`revision`) on a storage that names its revisions (file storage), and else to the head and the bytes it
+	 * read (`proof`), which the caller checks the path still holds when it adopts the session (see
+	 * {@link #loadSessionFile}). The entries before the cut are fenced off until {@link loadHistory} reads them
+	 * ({@link SessionHistory}). Undefined, having kept nothing, where the session is read whole as before: a storage
+	 * that cannot read one revision's head with its bytes (memory storage), an
 	 * archived copy, a session under twice the first window, a header of another version, no usable compaction (see
 	 * {@link #readTranscriptTail}), or an entry a load would migrate or sanitize, which a full rewrite then writes.
 	 */
@@ -8756,6 +8795,7 @@ export class SessionManager {
 					entries: records.slice(cut.cutIndex),
 					size: read.size,
 					revision: read.revision,
+					proof: read.proof,
 					history: sessionHistoryOf(filePath, header.id, records, offsets[cut.cutIndex]!, cut, marks, {
 						from: read.from,
 						end: read.size,
@@ -9098,6 +9138,7 @@ export class SessionManager {
 		return visitSessionFile(filePath, this.#storage, visit, {
 			throwIfMissing: options.throwIfMissing,
 			refresh: options.refresh,
+			digest: options.prove,
 		});
 	}
 
@@ -9243,12 +9284,27 @@ export class SessionManager {
 				}
 			};
 			let visited: SessionFileVisit;
+			let revision: string | undefined;
+			let proof: SessionSnapshotProof | undefined;
 			if (tail) {
 				visit(tail.header);
 				for (const entry of tail.entries) visit(entry);
 				visited = { titleSlot: tail.titleSlot, malformedRecords: 0, sourceSize: tail.size, invalidHeader: false };
+				revision = tail.revision;
+				proof = tail.proof;
 			} else {
+				// A whole read is of the revision the path's stat names right before and right after it, where the two
+				// are the same: nothing was published over the path, appended to it or written into it meanwhile.
+				const before = options.prove && !options.preloaded ? statRevision(this.#storage, filePath) : undefined;
 				visited = await this.#visitTranscript(filePath, options, visit);
+				revision = options.preloaded
+					? options.preloaded.revision
+					: before !== undefined && statRevision(this.#storage, filePath) === before
+						? before
+						: undefined;
+				if (options.prove && visited.sourceFingerprint !== undefined) {
+					proof = { kind: visited.sourceFingerprintRead ?? "chunks", fingerprint: visited.sourceFingerprint };
+				}
 			}
 			if (needsIndexCheck) {
 				intake.store?.close();
@@ -9305,7 +9361,8 @@ export class SessionManager {
 				repairedUsage,
 				oversizedLines,
 				history: tail?.history,
-				revision: tail?.revision,
+				revision,
+				proof,
 			};
 		} catch (error) {
 			intake.store?.close();
@@ -14338,18 +14395,24 @@ export class SessionManager {
 		// Redis reads the header, transcript and point metadata together at #setSessionFile's fresh-read stage.
 		// The constructor below only records the provisional workspace and makes its flat directory; loading uses
 		// the global blob store, not cwd. `opened` then selects the final workspace from the header actually loaded.
-		// Other stores retain the earlier probe and snapshot check: a streamed transcript, and one the load may read
-		// from its newest compaction on, yields only its header here (its first 4 KiB); its entries are read below.
-		// Such a transcript under 8 MiB whose header those bytes do not give is read whole here instead, once
-		// (probeSessionFile).
+		// Other stores retain the earlier probe: a streamed transcript, and one the load may read from its newest
+		// compaction on, yields only its header here (its first 4 KiB); its entries are read below. Such a transcript
+		// under 8 MiB whose header those bytes do not give is read whole here instead, once (probeSessionFile), and
+		// the load keeps that read with its fingerprint, and the revision the path's stat names right before and right
+		// after it where the storage names revisions: the load adopts it only while the path still holds it, as it
+		// adopts each read (#loadSessionFile), and reads the session again otherwise.
+		const revisionBefore = statRevision(storage, key);
 		const probed =
 			readsRefreshing(storage) && !isArchivedSessionPath(key)
 				? { header: undefined, loaded: undefined }
 				: await probeSessionFile(key, storage, {
 						throwIfMissing: options?.throwIfMissing,
-						digest: options?.throwIfMissing,
+						digest: true,
 						tail: true,
 					});
+		if (probed.loaded && revisionBefore !== undefined && statRevision(storage, key) === revisionBefore) {
+			probed.loaded.revision = revisionBefore;
+		}
 		const probedCwd = probed.header?.cwd;
 		const workspace = SessionManager.#openWorkspace(
 			probedCwd,
@@ -14361,19 +14424,7 @@ export class SessionManager {
 		);
 		const manager = new SessionManager(workspace.cwd, workspace.sessionDir, true, storage, options?.coldStore);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
-		// Fail-closed callers yield while probing the recorded cwd. Before
-		// adoption, fingerprint the current stored bytes and title, and parse
-		// again only if they differ from the snapshot parsed above. A deleted,
-		// truncated, or replaced transcript, or one whose stored header changed
-		// under a title slot that shows the same display bytes, then still fails
-		// closed, and a stable session is read once more but parsed only once. A
-		// streamed transcript was not parsed above: it streams in after the probe.
-		// A transcript read from its newest compaction on takes its header from the read of its entries: one
-		// revision's head and bytes (#loadTranscriptTail).
-		const preloaded =
-			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, key, probed.loaded))
-				? undefined
-				: probed.loaded;
+		const preloaded = probed.loaded;
 		try {
 			await manager.#setSessionFile(key, {
 				throwIfMissing: options?.throwIfMissing,

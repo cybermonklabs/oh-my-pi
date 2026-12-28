@@ -223,6 +223,19 @@ export interface SessionLoadResult {
 	 * a fail-closed open compares to tell whether this parse still describes the stored session.
 	 */
 	sourceFingerprint?: string;
+	/**
+	 * How the read that took {@link sourceFingerprint} read the session: `"text"`, one whole-text read whose
+	 * fingerprint is of the text it decoded ({@link readStoredText}); `"chunks"`, one stored chunked read, whose
+	 * fingerprint is of the stored bytes ({@link sessionSnapshotFingerprint}). Only a read of the same kind tells
+	 * whether the session still holds that snapshot ({@link sessionSnapshotHolds}).
+	 */
+	sourceFingerprintRead?: "text" | "chunks";
+	/**
+	 * The revision of the session this read was of, where the storage names revisions
+	 * ({@link SessionStorageStat.revision}): set by a caller that stated the path right before and right after the read
+	 * and found the same revision both times.
+	 */
+	revision?: string;
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
 }
@@ -606,6 +619,10 @@ export interface SessionCutVisit extends SessionSuffixVisit {
 	head: SessionHead | undefined;
 	/** The revision read, where the storage names revisions ({@link SessionStorageStat.revision}). */
 	revision: string | undefined;
+	/**
+	 * What tells whether a store that names no revision still holds what this read read ({@link sessionSnapshotHolds}).
+	 */
+	proof: SessionSnapshotProof & { kind: "cut" };
 }
 
 /**
@@ -646,6 +663,13 @@ export async function readSessionCut(
 		// counted, so the head is judged by the parse the load of a session of that size runs.
 		head: adoptedHead(storage, filePath, suffix.size, record.head, record.title),
 		revision: record.revision,
+		proof: {
+			kind: "cut",
+			from: suffix.from,
+			size: suffix.size,
+			sha256: suffix.sha256,
+			head: cutHeadDigest(record.head, record.title),
+		},
 	};
 }
 
@@ -1305,6 +1329,7 @@ export async function loadEntriesFromFileStream(
 		sourceSize: bytesConsumed,
 		sourceDigest,
 		sourceFingerprint,
+		sourceFingerprintRead: sourceFingerprint === undefined ? undefined : "chunks",
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
@@ -1470,6 +1495,80 @@ async function fingerprintTranscriptPass(filePath: string, storage: SessionStora
 }
 
 /**
+ * The {@link snapshotFingerprint} of one whole-text read of a session (`text`, decoded from its stored bytes, with
+ * `title`, the title the storage keeps beside them): of the text, and of the text with that title laid over its head.
+ */
+function textFingerprint(text: string, title: SessionStorageReadTitle): { fingerprint: string; display: string } {
+	const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text).digest("hex");
+	const display = title
+		? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(overlayTitleSlotContent(text, title)).digest("hex")
+		: stored;
+	return { fingerprint: snapshotFingerprint(stored, display), display };
+}
+
+/**
+ * What tells whether a store that names no revision ({@link SessionStorageStat.revision}) still holds the snapshot
+ * of a session one read read ({@link sessionSnapshotHolds}). `"cut"`: a read from a compaction's cut
+ * ({@link readSessionCut}), by the digest of the head and title its start record gave ({@link cutHeadDigest}) and by
+ * the size and SHA-256 of its bytes from `from` on. `"text"` and `"chunks"`: a whole read, by the
+ * {@link SessionLoadResult.sourceFingerprint} of the read of that kind.
+ */
+export type SessionSnapshotProof =
+	| { kind: "cut"; from: number; size: number; sha256: string; head: string }
+	| { kind: "text"; fingerprint: string }
+	| { kind: "chunks"; fingerprint: string };
+
+/**
+ * The digest of a cut read's start record: the session's first bytes it gave and the title the storage keeps beside
+ * them, which is where a title lives on a store that lays it over the head, and what a title write changes there.
+ */
+function cutHeadDigest(head: Uint8Array, title: SessionStorageReadTitle): string {
+	return new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM)
+		.update(JSON.stringify([title?.title ?? null, title?.source ?? null, title?.updatedAt ?? null]))
+		.update(head)
+		.digest("hex");
+}
+
+/**
+ * Whether the session at `filePath` still holds the snapshot `proof` names, by one more read of the kind that took
+ * it: for a cut, one more {@link SessionStorage.readChunksWithHead} from the same byte, whose head and title, size and
+ * bytes must be the ones the cut read gave; for a whole read, one more whole read of its kind, whose fingerprint must
+ * be the one the load took. False for a session gone, cut short or rewritten during this read
+ * (`SessionReadConflictError`); another error rejects.
+ */
+export async function sessionSnapshotHolds(
+	filePath: string,
+	storage: SessionStorage,
+	proof: SessionSnapshotProof,
+): Promise<boolean> {
+	try {
+		if (proof.kind === "text") {
+			const { text, title } = await readStoredText(storage, filePath);
+			return textFingerprint(text, title).fingerprint === proof.fingerprint;
+		}
+		if (proof.kind === "chunks") return (await sessionSnapshotFingerprint(filePath, storage)) === proof.fingerprint;
+		if (!storage.readChunksWithHead) return false;
+		const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+		let size = proof.from;
+		let head: string | undefined;
+		for await (const item of storage.readChunksWithHead(filePath, proof.from, SESSION_HEADER_PROBE_BYTES)) {
+			if (!(item instanceof Uint8Array)) {
+				head = item.head ? cutHeadDigest(item.head, item.title) : undefined;
+				continue;
+			}
+			size += item.byteLength;
+			// A session grown past the size read holds bytes the read did not.
+			if (size > proof.size) return false;
+			hasher.update(item);
+		}
+		return head === proof.head && size === proof.size && hasher.digest("hex") === proof.sha256;
+	} catch (err) {
+		if (err instanceof SessionReadConflictError || isEnoent(err)) return false;
+		throw err;
+	}
+}
+
+/**
  * Parse a whole-text load once, retaining the digest and invalid-header policy of `loadSessionFile`: `text`, the
  * stored bytes, with `title`, the title the storage keeps beside them ({@link readStoredText}).
  */
@@ -1483,12 +1582,10 @@ function loadSessionText(
 	// 256-byte slot); the fingerprint covers the stored bytes too, as `sessionSnapshotFingerprint` reads them.
 	const loaded = parseSessionContent(text, title);
 	if (options?.digest) {
-		const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text).digest("hex");
-		const display = title
-			? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(overlayTitleSlotContent(text, title)).digest("hex")
-			: stored;
+		const { fingerprint, display } = textFingerprint(text, title);
 		loaded.sourceDigest = display;
-		loaded.sourceFingerprint = snapshotFingerprint(stored, display);
+		loaded.sourceFingerprint = fingerprint;
+		loaded.sourceFingerprintRead = "text";
 	}
 	return {
 		loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded,
@@ -1605,6 +1702,10 @@ export interface SessionFileVisit {
 	sourceSize: number | null;
 	/** Non-empty session data without a valid leading session header: nothing was visited. */
 	invalidHeader: boolean;
+	/** With {@link LoadSessionOptions.digest}: the read's {@link SessionLoadResult.sourceFingerprint}. */
+	sourceFingerprint?: string;
+	/** With {@link LoadSessionOptions.digest}: the read's {@link SessionLoadResult.sourceFingerprintRead}. */
+	sourceFingerprintRead?: "text" | "chunks";
 }
 
 /**
@@ -1637,6 +1738,8 @@ export function visitLoadedSession(
 		malformedRecords: loaded.malformedRecords,
 		sourceSize: loaded.sourceSize ?? null,
 		invalidHeader: loaded.invalidHeader,
+		sourceFingerprint: loaded.sourceFingerprint,
+		sourceFingerprintRead: loaded.sourceFingerprintRead,
 	};
 }
 
@@ -1647,7 +1750,8 @@ export function visitLoadedSession(
  * whole, as {@link loadSessionFile} reads it. Missing files and headers follow
  * {@link loadSessionFile}: a missing path visits nothing (or throws with
  * `throwIfMissing`), and a file whose first record is not a valid header
- * visits nothing. `visit` returning `false` stops the visit.
+ * visits nothing. `visit` returning `false` stops the visit. With `options.digest` the visit reads every stored
+ * byte, a file without a valid header too, for its fingerprint (see {@link SessionLoadResult.sourceFingerprint}).
  */
 export async function visitSessionFile(
 	filePath: string,
@@ -1693,15 +1797,23 @@ export async function visitSessionFile(
 	let sawEntry = false;
 	let invalidHeader = false;
 	let visitorError: { error: unknown } | undefined;
+	// As loadEntriesFromFileStream digests a streamed read: the stored bytes, and the display bytes once a start
+	// record lays a title over their head.
+	const digests: { stored: Bun.CryptoHasher; display?: Bun.CryptoHasher } | undefined = options.digest
+		? { stored: new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) }
+		: undefined;
+	let storedSeen = false;
 	try {
 		const titleSlot = await visitEntriesFromFileStream(
 			filePath,
 			entry => {
+				if (invalidHeader) return true;
 				if (!sawEntry) {
 					sawEntry = true;
 					if (!isValidSessionHeader(entry)) {
 						invalidHeader = true;
-						return false;
+						// A digest is of the whole snapshot: read on, visiting nothing.
+						return digests !== undefined;
 					}
 				}
 				try {
@@ -1718,16 +1830,31 @@ export async function visitSessionFile(
 					malformedRecords++;
 				},
 				onStoredChunk: chunk => {
+					storedSeen = true;
 					sourceSize += chunk.byteLength;
+					digests?.stored.update(chunk);
 				},
+				onChunk: digests
+					? chunk => {
+							if (!storedSeen) digests.display ??= new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+							digests.display?.update(chunk);
+						}
+					: undefined,
 				chunks: options.refresh ? storage.readChunksRefreshing?.(filePath, "stored") : undefined,
 			},
 		);
+		let sourceFingerprint: string | undefined;
+		if (digests) {
+			const stored = digests.stored.digest("hex");
+			sourceFingerprint = snapshotFingerprint(stored, digests.display?.digest("hex") ?? stored);
+		}
 		return {
 			titleSlot,
 			malformedRecords,
 			sourceSize,
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
+			sourceFingerprint,
+			sourceFingerprintRead: sourceFingerprint === undefined ? undefined : "chunks",
 		};
 	} catch (caught) {
 		if (visitorError) throw visitorError.error;
@@ -1833,7 +1960,8 @@ export async function probeSessionFile(
 					probe.header = entry as SessionHeader;
 					return false;
 				},
-				options,
+				// Only the header is read, and returned: no digest of a snapshot this visit does not read whole.
+				{ ...options, digest: false },
 			);
 			return { header: probe.header, titleSlot: visited.titleSlot, loaded: undefined };
 		});

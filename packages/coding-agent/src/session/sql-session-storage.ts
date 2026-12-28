@@ -507,9 +507,12 @@ interface DialectQueries {
 	 * the size: its start (`tail_part`) and the SHA-256 in hex of its start in
 	 * decimal, ":" and its bytes (`tail_digest`), both null when there is none.
 	 * With `@lead` above 0, the session's first `@lead` bytes, from the same
-	 * state: those of the row's own content (`lead_row`), and the rest from the
-	 * part that starts where that content ends (`lead_part`, null when the row's
-	 * content holds them all).
+	 * statement, so from one state: those of the row's own content
+	 * (`lead_row`), and, after that row, one row per part that starts before
+	 * `@lead` (from where the row's content ends), whose `lead_at` is 1 plus
+	 * its start and whose `lead_row` is its bytes before `@lead`: a prefix that
+	 * appends wrote holds as many parts as appends. The session's row comes
+	 * first, with `lead_at` 0; the parts follow in `start_offset` order.
 	 */
 	readChunksStart: Statement;
 	/**
@@ -1257,10 +1260,13 @@ interface ChunksStartRow extends TitleColumns {
 	tail_part?: number | bigint | string | null;
 	/** MySQL: the SHA-256 in hex of that part's start in decimal, ":" and its bytes. */
 	tail_digest?: string | null;
-	/** The session's first `@lead` bytes that the row's own content holds (empty when none are asked for). */
+	/**
+	 * The session's first `@lead` bytes that the row's own content holds (empty when none are asked for); on a part's
+	 * row, that part's bytes before `@lead`.
+	 */
 	lead_row: Uint8Array | null;
-	/** The rest of them, from the part that starts where the row's own content ends; null when none are asked for. */
-	lead_part: Uint8Array | null;
+	/** 0 on the session's row; on a part's row, 1 plus the part's start (see `DialectQueries.readChunksStart`). */
+	lead_at: number | bigint | string;
 }
 
 /**
@@ -3236,21 +3242,25 @@ function buildQueries(
 		// when `@offset` is inside the row's own content, the one starting where
 		// that content ends.
 		readChunksStart: sql(
-			`SELECT byte_len, ${contentByteLength} AS content_len, title, title_source, title_updated_at, ` +
+			`SELECT 0 AS lead_at, byte_len, ${contentByteLength} AS content_len, title, title_source, title_updated_at, ` +
 				`CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ` +
 				`ELSE ${emptyBytes} END AS head, ` +
 				`CASE WHEN @lead > 0 THEN substr(${contentBytes}, 1, ${position("@lead")}) ELSE ${emptyBytes} END AS lead_row, ` +
-				`CASE WHEN @lead > ${byteLengthOf("r.content")} THEN (SELECT substr(${bytesOf("l.content")}, 1, ` +
-				`${position(`@lead - ${byteLengthOf("r.content")}`)}) FROM ${parts} AS l WHERE l.path = @path ` +
-				`AND l.start_offset = ${byteLengthOf("r.content")}) END AS lead_part, ` +
 				`(SELECT coalesce(max(p.start_offset), -1) ${startPart}) AS first_part, ` +
 				`${partId ? `(SELECT ${partId} ${startPart} ORDER BY p.start_offset DESC LIMIT 1)` : "NULL"} AS first_id` +
 				(mysql
 					? `, (SELECT t.start_offset ${tailPart}) AS tail_part, ` +
 						`(SELECT ${partDigestOf("t.start_offset", "cast(t.content AS binary)")} ${tailPart}) AS tail_digest`
 					: "") +
-				` FROM ${table} AS r WHERE r.path = @path`,
+				` FROM ${table} AS r WHERE r.path = @path` +
+				// The parts of the session's first `@lead` bytes, each up to `@lead`: in this statement, so from the
+				// state the row above comes from.
+				` UNION ALL SELECT 1 + l.start_offset, NULL, NULL, NULL, NULL, NULL, NULL, ` +
+				`substr(${bytesOf("l.content")}, 1, ${position(`${bigint("@lead")} - l.start_offset`)}), NULL, NULL` +
+				(mysql ? ", NULL, NULL" : "") +
+				` FROM ${parts} AS l WHERE l.path = @path AND l.start_offset < ${bigint("@lead")} AND l.start_offset >= ` +
+				`(SELECT ${byteLengthOf("s.content")} FROM ${table} AS s WHERE s.path = @path) ORDER BY 1`,
 		),
 		readParts: sql(`SELECT start_offset, content ${pageOfParts}`),
 		readPartsTo: sql(
@@ -8130,7 +8140,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * The first query of a pass of {@link readChunks} over `path` from
 	 * `fromByte`, of at most `maxBytes` bytes when given ({@link readFromBounds}):
 	 * its row, with the session's size, the title it read and, when the pass
-	 * asks for them, the session's first bytes, recorded in `pass`.
+	 * asks for them, the session's first bytes, from the same statement: the
+	 * row's own content and every part they reach, recorded in `pass`.
 	 */
 	async #startPass(
 		path: string,
@@ -8139,17 +8150,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		maxBytes?: number,
 	): Promise<{ row: ChunksStartRow; size: number }> {
 		const { row_from, take } = readFromBounds(fromByte, maxBytes);
-		const [row] = (await this.#exclusive(async () => {
+		const [row, ...leadParts] = (await this.#exclusive(async () => {
 			// The read's own pass on SQLite: its start mark, with no write of this client between it and the query.
 			if (pass.hash) pass.mark = await this.#sqliteMark(path);
 			const lead = pass.leadBytes ?? 0;
 			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from, take, lead });
 		})) as ChunksStartRow[];
-		if (!row) throw enoent(path);
+		if (!row || rowNumber(row.lead_at) !== 0) throw enoent(path);
 		const size = this.#measured(path, row.byte_len);
 		pass.title = rowTitle(row);
 		if (pass.leadBytes !== undefined) {
-			pass.lead = Buffer.concat([row.lead_row ?? new Uint8Array(0), row.lead_part ?? new Uint8Array(0)]);
+			// The row's own bytes, then each part from where the bytes before it end: parts that do not follow on are
+			// no state's prefix.
+			const lead: Uint8Array[] = [row.lead_row ?? new Uint8Array(0)];
+			let end = lead[0]!.byteLength;
+			for (const part of leadParts) {
+				if (rowNumber(part.lead_at) - 1 !== end) throw new SessionReadConflictError(path);
+				const bytes = part.lead_row ?? new Uint8Array(0);
+				lead.push(bytes);
+				end += bytes.byteLength;
+			}
+			pass.lead = Buffer.concat(lead).subarray(0, Math.min(pass.leadBytes, size));
 		}
 		return { row, size };
 	}
