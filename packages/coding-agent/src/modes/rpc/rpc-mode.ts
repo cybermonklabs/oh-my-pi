@@ -1055,6 +1055,20 @@ export function fitAbortAndRestoreQueueResponse(
 
 export type RpcSubagentResetRegistry = Pick<RpcSubagentRegistry, "clear">;
 
+function clearRpcSubagentsAfterCommit(
+	registry: RpcSubagentResetRegistry | undefined,
+	failures: FailuresAfterCommit,
+): void {
+	if (!registry) return;
+	const report = { moved: () => "Changed the active session", transition: "subagent roster reset" };
+	const record = (error: unknown) => recordRpcStepFailure(failures, report, error);
+	try {
+		registry.clear(record);
+	} catch (error) {
+		record(error);
+	}
+}
+
 /**
  * Handle RPC `cancel_subagent`: hard-kill one of this session's running
  * subagents through the same path as the Agent Hub / collab `kill` command.
@@ -1258,41 +1272,35 @@ export async function handleRpcSessionChange(
 	/** Where the transition records its failures after the commit; the command case passes its own, to add its steps'. */
 	failuresAfterCommit = new FailuresAfterCommit(),
 ): Promise<RpcSessionChangeResult> {
+	const finish = <T extends RpcSessionChangeData>(data: T) => {
+		if (!data.cancelled) clearRpcSubagentsAfterCommit(subagentRegistry, failuresAfterCommit);
+		return withFailuresAfterCommit(data, failuresAfterCommit);
+	};
 	switch (command.type) {
 		case "new_session": {
 			const options = command.parentSession
 				? { parentSession: command.parentSession, failuresAfterCommit }
 				: { failuresAfterCommit };
 			const cancelled = !(await session.newSession(options));
-			if (!cancelled) subagentRegistry?.clear();
-			return { type: "new_session", data: withFailuresAfterCommit({ cancelled }, failuresAfterCommit) };
+			return { type: "new_session", data: finish({ cancelled }) };
 		}
 
 		case "switch_session": {
 			const options = requestedModel ? { model: requestedModel, failuresAfterCommit } : { failuresAfterCommit };
 			const cancelled = !(await session.switchSession(command.sessionPath, options));
-			if (!cancelled) subagentRegistry?.clear();
-			return { type: "switch_session", data: withFailuresAfterCommit({ cancelled }, failuresAfterCommit) };
+			return { type: "switch_session", data: finish({ cancelled }) };
 		}
 
 		case "branch": {
 			const result = await session.branch(command.entryId, { failuresAfterCommit });
-			if (!result.cancelled) subagentRegistry?.clear();
-			return {
-				type: "branch",
-				data: withFailuresAfterCommit(
-					{ text: result.selectedText, cancelled: result.cancelled },
-					failuresAfterCommit,
-				),
-			};
+			return { type: "branch", data: finish({ text: result.selectedText, cancelled: result.cancelled }) };
 		}
 
 		case "fork": {
 			// RPC forks are snapshots: refuse while work could still write into the transcript.
 			// fork() rechecks after its awaits; interactive /fork keeps carrying running bash across.
 			const cancelled = !(await session.fork(command.entryId, { requireIdle: true, failuresAfterCommit }));
-			if (!cancelled) subagentRegistry?.clear();
-			return { type: "fork", data: withFailuresAfterCommit({ cancelled }, failuresAfterCommit) };
+			return { type: "fork", data: finish({ cancelled }) };
 		}
 	}
 	throw new Error("Unsupported RPC session change command");
@@ -1344,7 +1352,7 @@ export async function openRpcSession(
 		cancelled = latest
 			? !(await session.switchSession(latest, model ? { model, failuresAfterCommit } : { failuresAfterCommit }))
 			: !(await session.newSession({ sessionDir: dir, failuresAfterCommit }));
-		if (!cancelled) subagentRegistry?.clear();
+		if (!cancelled) clearRpcSubagentsAfterCommit(subagentRegistry, failuresAfterCommit);
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
 	// fresh one selects it as `set_model` would, unless the session already asks for that route.

@@ -11,10 +11,26 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseSessionEntries, type SessionHeader } from "@oh-my-pi/pi-coding-agent";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import {
+	handleRpcSessionChange,
+	openRpcSession,
+	type RpcSessionChangeCommand,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { failureAfterCommitMessage } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { type SubagentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { A_LATER, A_WHOLE, B_TEXT, writeJournal } from "./helpers/transition-journals";
 
 const COMMITTED_STEP_FAILURE = "COMMITTED-STEP-FAILURE";
@@ -335,5 +351,99 @@ describe("RPC open_session with a model: the selection is a step after the open'
 			expect(failureNotices).toEqual([]);
 		},
 		30_000,
+	);
+});
+
+describe("RPC transitions with a throwing subagent roster listener", () => {
+	const cause = "roster observer failed";
+
+	it.each(["open fresh", "open existing", "new_session", "switch_session", "branch", "fork"] as const)(
+		"%s keeps the session change and reports the listener failure once",
+		async operation => {
+			await using root = await TempDir.create("@omp-rpc-roster-failure-");
+			const cwd = root.path();
+			const before = await writeJournal(root.join("before"), cwd, A_WHOLE);
+			const manager = await SessionManager.open(before, cwd, new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			const auth = createInMemoryAuthStorage();
+			auth.keys.setRuntime("anthropic", "test-key");
+			const session = new AgentSession({
+				agent: new Agent({
+					initialState: {
+						model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+						messages: manager.buildSessionContext().messages,
+					},
+				}),
+				sessionManager: manager,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: new ModelRegistry(auth, root.join("models.yml")),
+			});
+			const bus = new EventBus();
+			const registry = new RpcSubagentRegistry(bus, () => {});
+			bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+				id: "Worker",
+				index: 0,
+				agent: "task",
+				agentSource: "bundled",
+				status: "started",
+			} satisfies SubagentLifecyclePayload);
+			const failureNotices: string[] = [];
+			const offNotices = session.subscribe(event => {
+				if (event.type === "notice" && event.message.includes(cause)) failureNotices.push(event.message);
+			});
+			const offThrowing = registry.onChange(() => {
+				throw new Error(cause);
+			});
+			const rosterUpdates: string[][] = [];
+			const offObserving = registry.onChange(() => {
+				rosterUpdates.push(registry.getSubagents().map(subagent => subagent.id));
+			});
+			try {
+				expect(registry.getSubagents().map(subagent => subagent.id)).toEqual(["Worker"]);
+				const target = await writeJournal(root.join("target"), cwd, [B_TEXT]);
+				const fresh = root.join("fresh");
+				await fs.mkdir(fresh);
+				const change = async () => {
+					if (operation === "open fresh") return openRpcSession(session, fresh, registry);
+					if (operation === "open existing") return openRpcSession(session, path.dirname(target), registry);
+					let command: RpcSessionChangeCommand;
+					switch (operation) {
+						case "switch_session":
+							command = { type: operation, sessionPath: target };
+							break;
+						case "branch": {
+							const entryId = manager.getLeafId();
+							if (!entryId) throw new Error("Expected a user turn to branch from");
+							command = { type: operation, entryId };
+							break;
+						}
+						default:
+							command = { type: operation };
+					}
+					return (await handleRpcSessionChange(session, command, registry)).data;
+				};
+				const [outcome] = await Promise.allSettled([change()]);
+
+				expect(session.sessionFile).not.toBe(before);
+				if (operation === "open fresh") expect(path.dirname(session.sessionFile ?? "")).toBe(fresh);
+				if (operation === "open existing" || operation === "switch_session")
+					expect(session.sessionFile).toBe(target);
+				if (outcome.status === "rejected") throw outcome.reason;
+				expect(outcome.value.cancelled).toBe(false);
+				expect(outcome.value.failuresAfterCommit).toEqual([expect.stringContaining(cause)]);
+				expect(failureNotices).toEqual([]);
+				expect(rosterUpdates).toEqual([[]]);
+			} finally {
+				offObserving();
+				offThrowing();
+				offNotices();
+				registry.dispose();
+				await session.dispose();
+				await manager.close();
+				auth.close();
+			}
+		},
 	);
 });
