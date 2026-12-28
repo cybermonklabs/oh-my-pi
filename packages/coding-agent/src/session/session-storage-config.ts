@@ -169,6 +169,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	listUnderSync: true,
 	listAllSync: true,
 	findPathsById: true,
+	findPathsNamedFor: true,
 	findPathsByIdPrefix: true,
 	refreshAndFindPathsById: true,
 	readTextSync: true,

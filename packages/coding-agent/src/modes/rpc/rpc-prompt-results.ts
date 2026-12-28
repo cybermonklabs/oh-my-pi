@@ -13,7 +13,7 @@
  * queue reports at the first yield after its own message left the queue, and
  * `aborted` once a host queue edit takes that message back.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { toError } from "@oh-my-pi/pi-utils";
@@ -271,16 +271,7 @@ export class RpcPromptResults {
 		// cooling route is a retryable outcome with its route and deadline, not a completed run.
 		const stop = event.type === "agent_end" ? event.stop : undefined;
 		const outcome = stop
-			? {
-					status: "error" as const,
-					error: {
-						message: stop.reason,
-						retryable: stop.retryable,
-						code: stop.code,
-						route: stop.route,
-						...(stop.retryAtMs !== undefined ? { retryAtMs: stop.retryAtMs } : {}),
-					},
-				}
+			? { status: "error" as const, error: routeStopError(stop) }
 			: (this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages));
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
@@ -334,7 +325,23 @@ export class RpcPromptResults {
 }
 
 function costCapOutcome(refusal: CostCapRefusal): RunOutcome {
-	return { status: "error", error: { message: refusal.message, retryable: false, code: "cost_cap" } };
+	return { status: "error", error: costCapError(refusal) };
+}
+
+/** The error of a prompt whose next model request the cost gate refused. ACP mode answers with it too. */
+export function costCapError(refusal: CostCapRefusal): RpcPromptError {
+	return { message: refusal.message, retryable: false, code: "cost_cap" };
+}
+
+/** The error of a prompt whose run its route hook ended before any request. ACP mode answers with it too. */
+export function routeStopError(stop: AgentRouteStop): RpcPromptError {
+	return {
+		message: stop.reason,
+		retryable: stop.retryable,
+		code: stop.code,
+		route: stop.route,
+		...(stop.retryAtMs !== undefined ? { retryAtMs: stop.retryAtMs } : {}),
+	};
 }
 
 /** Outcome of a run, read from its final assistant message. */
@@ -349,7 +356,8 @@ function runOutcome(messages: readonly AgentMessage[]): RunOutcome {
 	return { status: "completed" };
 }
 
-function promptError(message: AssistantMessage): RpcPromptError {
+/** The error of a prompt whose final assistant message is a failed model call. ACP mode answers with it too. */
+export function promptError(message: AssistantMessage): RpcPromptError {
 	const errorId = AIError.classifyMessage({
 		api: message.api,
 		provider: message.provider,

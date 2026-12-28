@@ -4091,6 +4091,39 @@ async function resolveWholeSessionId(
 }
 
 /**
+ * The session a listing of `localDir`, or else of every project directory, shows under the id `sessionId`, found by the
+ * store's id table ({@link resolveWholeSessionId}), so that no other session is read; of its copies, the newest
+ * ({@link newestSessionCopy}). An older build wrote no row for its files, and an append adds none, so the files named
+ * for the id are weighed too, and those of `localDir` whose names hold no id. The table also names files no listing
+ * shows (a subagent's transcript, a leftover backup), and takes an id in any letter case. Such a match gives
+ * `undefined`, as a store without the table and an id it does not name do: only a listing can tell then.
+ */
+export async function findSessionByIdTable(
+	sessionId: string,
+	localDir: string,
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<SessionInfo | undefined> {
+	if (storage.findPathsById === undefined || sessionIdRowKey(sessionId) === undefined) return undefined;
+	const tableRead: SessionIdRead = {};
+	const session = (await resolveWholeSessionId(sessionId, localDir, true, storage, {}, tableRead))?.session;
+	const listed = (file: string): boolean =>
+		file.endsWith(".jsonl") &&
+		(path.dirname(path.resolve(file)) === path.resolve(localDir) ||
+			inProjectDirs([file], getSessionsDir()).length > 0);
+	if (session?.id !== sessionId || isForeignSession(session) || !listed(session.path)) return undefined;
+	let files = tableRead.files;
+	if (files) {
+		const named = (await storage.findPathsNamedFor?.(sessionId)) ?? [];
+		files = [
+			...files,
+			...named.map(entry => entry.path).filter(listed),
+			...sameDirectoryCopies(sessionId, localDir, storage),
+		];
+	}
+	return (await newestSessionCopy(session, storage, { tableRead: { id: sessionId, files } })).session;
+}
+
+/**
  * The session the first of `files` in a listing's order holds whose header,
  * read now, names an id starting with `prefix` (lower case); a file whose
  * name records the id but whose header names another is no match.

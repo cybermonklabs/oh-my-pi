@@ -6,12 +6,21 @@ import type { ToolSession } from ".";
 import { resolvePlanPath, targetsLocalSandbox } from "./plan-mode-guard";
 import { ToolError, throwIfAborted } from "./tool-errors";
 
-/** Whether a bridge write fits this path: not an internal URL, sandbox artifact, or the active plan file. */
+/**
+ * Whether a bridge write fits this path: not an internal URL, sandbox artifact, or the active plan file. With
+ * `content`, also whether the client can be sent that much.
+ */
 export async function shouldRouteWriteThroughBridge(
 	session: ToolSession,
 	requestedPath: string,
 	absolutePath: string,
+	content?: string,
 ): Promise<boolean> {
+	if (
+		content !== undefined &&
+		session.getClientBridge?.()?.canWriteTextFile?.({ path: absolutePath, content }) === false
+	)
+		return false;
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(requestedPath)) return false;
 	// Tag-based path recovery can rebind `plan.md#tag` onto the sandbox, leaving only the absolute path.
@@ -43,7 +52,7 @@ export async function routeWriteThroughBridge(
 ): Promise<BridgeWriteResult | undefined> {
 	const bridge = session.getClientBridge?.();
 	if (!bridge?.capabilities.writeTextFile || !bridge.writeTextFile) return undefined;
-	if (!(await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))) return undefined;
+	if (!(await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath, content))) return undefined;
 
 	// The pre-image tells a client that never persisted the write apart from a client-side reformat.
 	const file = Bun.file(absolutePath);

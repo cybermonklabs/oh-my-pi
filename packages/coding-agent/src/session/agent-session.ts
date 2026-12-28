@@ -771,7 +771,13 @@ import {
 	sessionMessagePersistenceKey,
 	turnPersistenceReducer,
 } from "./turn-persistence";
-import { type RetryFallbackStateSnapshot, type RouteHolds, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import {
+	type AbandonedAnswer,
+	type RetryFallbackStateSnapshot,
+	type RouteHolds,
+	TurnRecovery,
+	type TurnRecoveryHost,
+} from "./turn-recovery";
 import { type IdleDelivery, YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -1016,7 +1022,7 @@ class AgentStartPolicyChangedError extends Error {
 }
 
 /** A missing model or credential rejects a prompt before it reaches the agent. */
-class PromptPreflightError extends Error {}
+export class PromptPreflightError extends Error {}
 
 /**
  * A user prompt was dropped before reaching the agent or session file.
@@ -5883,6 +5889,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The latest model request the cost gate refused; print and RPC modes report it as the run's stop reason. */
 	get costCapRefusal(): CostCapRefusal | undefined {
 		return this.#costCapRefusal;
+	}
+
+	/** The latest answer without content that omp stopped asking again for; ACP mode reports it as the turn's failure. */
+	get abandonedAnswer(): AbandonedAnswer | undefined {
+		return this.#recovery.abandonedAnswer;
 	}
 
 	/** Records and announces a refused request of this session's own agent loop. */

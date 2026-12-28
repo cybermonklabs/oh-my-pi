@@ -53,7 +53,7 @@ export interface ParsedSlashCommand {
  */
 export type SlashCommandResult =
 	| undefined
-	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
+	| { consumed: true; agentInvoked?: boolean; failed?: boolean; error?: unknown }
 	| { prompt: string };
 
 /** Runtime for text/ACP-mode handlers; implementations MUST NOT depend on TUI-only state. */
@@ -219,5 +219,5 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =
 	| false
-	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
+	| { consumed: true; agentInvoked?: boolean; failed?: boolean; error?: unknown }
 	| { prompt: string };

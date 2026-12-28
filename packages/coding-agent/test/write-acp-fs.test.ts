@@ -71,6 +71,25 @@ describe("write tool ACP fs routing", () => {
 		}
 	});
 
+	it("writes a file too long for the client itself, with the file's own line endings", async () => {
+		const filePath = path.join(tmpDir, "long.txt");
+		await Bun.write(filePath, "old\r\nlines\r\n");
+		const bridge: ClientBridge = {
+			capabilities: { writeTextFile: true },
+			canWriteTextFile: ({ path: target, content }) => target !== filePath || content.length < 10,
+			writeTextFile: async () => undefined,
+		};
+		const bridgeSpy = spyOn(bridge, "writeTextFile");
+
+		await new WriteTool(createSession(tmpDir, { bridge })).execute("call-long", {
+			path: filePath,
+			content: "new\nlonger\nlines\n",
+		});
+
+		expect(bridgeSpy).not.toHaveBeenCalled();
+		expect(await Bun.file(filePath).text()).toBe("new\r\nlonger\r\nlines\r\n");
+	});
+
 	it("keys the returned snapshot header on bridge-transformed disk content", async () => {
 		const filePath = path.join(tmpDir, "formatted.ts");
 		const requested = "function f() {\n    return 1;\n}\n";

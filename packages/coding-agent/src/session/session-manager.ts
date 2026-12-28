@@ -7673,6 +7673,7 @@ export class SessionManager {
 			titleUpdatedAt: snapshot.titleUpdatedAt,
 			hasTitleSlot: snapshot.hasTitleSlot,
 			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
+			fallbackSessionDir: snapshot.fallbackSessionDir,
 			taskSiblingCandidate: snapshot.taskSiblingCandidate,
 		});
 		// Persist the captured header so disk and memory agree after a fresh open.

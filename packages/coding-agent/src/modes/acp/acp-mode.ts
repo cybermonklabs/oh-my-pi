@@ -6,6 +6,7 @@ import type { ExtensionUIContext } from "../../extensibility/extensions/types";
 import type { AgentSession } from "../../session/agent-session";
 import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../../session/storage-user-warnings";
 import { AcpAgent, type AcpAgentOptions } from "./acp-agent";
+import { ACP_LINE_BYTE_LIMIT, shortenAcpMessage } from "./acp-line-limit";
 
 /** Session and deferred tool UI hook created for an ACP client workspace. */
 export interface AcpSessionHandle {
@@ -37,6 +38,11 @@ export function createAcpConnection(
 		onAgent?.(agent);
 		return agent;
 	}, transport);
+}
+
+/** The transport of `omp acp`: JSON-RPC on lines of at most {@link ACP_LINE_BYTE_LIMIT} to the client. */
+export function createAcpTransport(output: WritableStream<Uint8Array>, input: ReadableStream<Uint8Array>): Stream {
+	return ndJsonStream(output, input, { maxBytes: ACP_LINE_BYTE_LIMIT, shorten: shortenAcpMessage });
 }
 
 /**
@@ -96,7 +102,7 @@ export async function runAcpMode(
 	attachStorageUserWarnings(writeStorageWarningToStderr);
 	const input = stream.Writable.toWeb(isolateProtocolStdout());
 	const output = stream.Readable.toWeb(process.stdin);
-	const transport = ndJsonStream(input, output);
+	const transport = createAcpTransport(input, output);
 	const connection = createAcpConnection(
 		transport,
 		createSession,

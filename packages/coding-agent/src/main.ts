@@ -244,8 +244,8 @@ import { ensureTheme, getTerminalAppearance, initTheme, stopThemeWatcher } from 
 type RunAcpMode = (
 	createSession: AcpSessionFactory,
 	initialSession?: AgentSession,
-	/** `persistSessions: false` under --no-session (AcpAgentOptions in modes/acp/acp-agent.ts). */
-	options?: { persistSessions?: boolean },
+	/** `persistSessions: false` under --no-session; `sessionDir` of --session-dir (AcpAgentOptions in modes/acp/acp-agent.ts). */
+	options?: { persistSessions?: boolean; sessionDir?: string },
 ) => Promise<never>;
 
 type SessionPicker = (
@@ -2828,7 +2828,10 @@ export async function runRootCommand(
 			stopStartupWatchdog();
 			// Stop recording spans, or every later session appends to the timing tree for the server's life.
 			logger.endTiming();
-			await runAcpMode(createAcpSession, undefined, { persistSessions: !parsedArgs.noSession });
+			await runAcpMode(createAcpSession, undefined, {
+				persistSessions: !parsedArgs.noSession,
+				sessionDir: parsedArgs.sessionDir,
+			});
 			return;
 		}
 

@@ -821,7 +821,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const editorOwnsFile =
 				bridge?.capabilities.writeTextFile === true &&
 				bridge.writeTextFile !== undefined &&
-				(await shouldRouteWriteThroughBridge(this.session, path, absolutePath));
+				(await shouldRouteWriteThroughBridge(this.session, path, absolutePath, cleanContent));
 			const convention =
 				existing?.isFile() && !editorOwnsFile
 					? await readTextFileConvention(absolutePath, existing.size, signal).catch(() => undefined)
