@@ -118,6 +118,7 @@ import {
 import { settleRequestCapture } from "./provider-request-capture";
 import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
+import type { EntryPatch } from "./entry-patches";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
@@ -128,7 +129,7 @@ import {
 	sameMessageContent,
 	sessionMessagePersistenceKey,
 } from "./turn-persistence";
-import { journalJudgmentUsage } from "../judgment";
+import { type JudgeDeps, journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 import {
 	type RetryActor,
@@ -533,6 +534,7 @@ export type RequestBodyReadTimeoutRecovery =
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
+	/** Read through a {@link RecoverySessionView}: only the {@link RecoveryJournal} appends to it. */
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
@@ -616,6 +618,7 @@ export interface TurnRecoveryHost {
 		onRunClaimed?: (runOrdinal: number) => void;
 	}): void;
 	waitForSessionMessagePersistence(message: AgentMessage): Promise<void>;
+	/** Only the {@link RecoveryJournal} calls it. */
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
@@ -748,7 +751,7 @@ function branchAssistantEntry(
  * put its cut past every message (the cut may be any entry, and `SessionManager.appendCompaction` is public), and a
  * read of the history here would race the turn going on, since the continue reminder is recorded unawaited.
  */
-function storedLastMessage(sessionManager: SessionManager): LastMessage | undefined {
+function storedLastMessage(sessionManager: RecoverySessionView): LastMessage | undefined {
 	if (sessionManager.isHistoryLoaded?.() === false) return sessionManager.readReducer(lastMessageReducer);
 	const branch = sessionManager.getBranchView();
 	for (let index = branch.length - 1; index >= 0; index--) {
@@ -777,7 +780,7 @@ function endsOnTurn(last: LastMessage | undefined, entryId: string | undefined, 
  * to the one the recovery looks for) must not be in what it searches.
  */
 async function storedBranchFor(
-	sessionManager: SessionManager,
+	sessionManager: RecoverySessionView,
 	holds: (newest: readonly SessionEntry[]) => boolean,
 ): Promise<readonly SessionEntry[]> {
 	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView().slice();
@@ -788,16 +791,240 @@ async function storedBranchFor(
 	return leafId === null ? [] : sessionManager.getBranch(leafId);
 }
 
+/**
+ * The session as recovery code reads it ({@link TurnRecovery}): the session manager without the methods that add a row
+ * to the journal (each `append*`, a branch summary, a durable discard, a patch or rewrite). Every row recovery adds
+ * goes through {@link RecoveryJournal}, which alone holds them, so an append anywhere else on a recovery or retry path
+ * does not type-check.
+ */
+export type RecoverySessionView = Omit<
+	SessionManager,
+	`append${string}` | "branchWithSummary" | "discardEntryDurably" | "patchEntries" | "rewriteEntries"
+>;
+
+/** The host as recovery code holds it: its session read-only, no `appendSessionMessage` ({@link RecoveryJournal}). */
+type RecoveryHostView = Omit<TurnRecoveryHost, "sessionManager" | "appendSessionMessage"> & {
+	readonly sessionManager: RecoverySessionView;
+};
+
+/**
+ * Where a decision's rows belong in the journal: the stored branch's end (the entry id of its last message; undefined:
+ * no message yet) once the deciding end's run had stored its own messages, read on the session's persistence tail as
+ * the end began (`AgentSession`'s failure route), then past each row the decision's writers appended. One place serves
+ * the end, every retry policy it calls and every close of an attempt those policies begin. It is never the tail read
+ * later: a newer turn's input stored during the end's waits would pass for the end's own, and an old failure appended
+ * after it reads as that newer turn's outcome. Made by {@link journalPlace} or {@link RecoveryJournal.here}.
+ */
+export interface JournalPlace {
+	/** Where the decision's next row goes: the end as first read (pending until read), then past each row it wrote. */
+	end: string | undefined | Promise<string | undefined>;
+	/**
+	 * The end as first read, before any row of the decision's own. The branch is back there only when the decision took
+	 * its own rows out again (the recovery compaction of a failed turn the end wrote), never after a newer turn's input,
+	 * so a row is admitted there too.
+	 */
+	start: string | undefined | Promise<string | undefined>;
+}
+
+/** A place whose end is read once `end` settles; a row is checked only against a read end ({@link RecoveryJournal}). */
+export function journalPlace(end: string | undefined | Promise<string | undefined>): JournalPlace {
+	const place: JournalPlace = { end, start: end };
+	if (end instanceof Promise) {
+		const pending = end;
+		pending.then(
+			read => readPlace(place, pending, read),
+			() => {},
+		);
+	}
+	return place;
+}
+
+/** Puts the end `pending` read as `read` into each field of `place` that still holds the pending read. */
+function readPlace(place: JournalPlace, pending: Promise<string | undefined>, read: string | undefined): void {
+	if (place.end === pending) place.end = read;
+	if (place.start === pending) place.start = read;
+}
+
+/** Who may write a decision's rows, and where they belong ({@link RecoveryJournal}). */
+export interface JournalGuard {
+	/** Whether the writer still owns the decision its rows record. */
+	readonly owns: () => boolean;
+	readonly place: JournalPlace;
+}
+
+/**
+ * The owner of rows whose ownership nothing takes back once held: a retry close took its saga before its first await
+ * (`TurnRecovery.#takeRetrySaga`); a reminder follows the turn it continues; an edit is made in the step that read the
+ * branch it edits. Its place is its whole guard.
+ */
+const HELD = (): boolean => true;
+
+/** A turn {@link RecoveryJournal.discardTurn} takes out: its entry, and the rows after it the branch keeps. */
+interface TakenOutTurn {
+	entryId: string;
+	kept: SessionEntry[];
+}
+
+/**
+ * The one writer of the session journal on the recovery and retry paths. {@link TurnRecovery} keeps its host's session
+ * as a {@link RecoverySessionView} and its host without `appendSessionMessage`; only this writer holds them. A row that
+ * records an outcome at a place (a failed turn, an abort record, a reminder, a restored turn) is checked at the moment
+ * it is appended, with nothing awaited between the check and the append: its writer still owns the decision (`owns`),
+ * and the stored branch still ends at the decision's place. The place then moves past the row, so a write of several
+ * rows across awaits (a failed attempt, then the abort record after it) checks again before each one and finds its own
+ * rows where it left them. A row its guard refuses is not written.
+ */
+export class RecoveryJournal {
+	readonly #host: Pick<TurnRecoveryHost, "sessionManager" | "appendSessionMessage">;
+
+	constructor(host: Pick<TurnRecoveryHost, "sessionManager" | "appendSessionMessage">) {
+		this.#host = host;
+	}
+
+	/** Where the stored branch ends now: the entry id of its last message ({@link storedLastMessage}). */
+	branchEnd(): string | undefined {
+		return storedLastMessage(this.#host.sessionManager)?.entryId;
+	}
+
+	/**
+	 * The place the branch ends at now, read into `into` when given: for rows written in the same synchronous step as
+	 * the reads they rest on.
+	 */
+	here(into?: JournalPlace): JournalPlace {
+		const end = this.branchEnd();
+		if (!into) return { end, start: end };
+		into.end = end;
+		into.start = end;
+		return into;
+	}
+
+	/** The wait until `place`'s end is read, or undefined when it is: a caller awaits only an end still being read. */
+	settle(place: JournalPlace): Promise<void> | undefined {
+		const pending = place.end;
+		if (!(pending instanceof Promise)) return undefined;
+		return pending.then(read => readPlace(place, pending, read));
+	}
+
+	/**
+	 * Whether a row under `guard` may be appended now: its owner owns the decision, and the branch ends at its place
+	 * (or where the place began, the decision's own rows taken out again).
+	 */
+	admits(guard: JournalGuard): boolean {
+		const { end, start } = guard.place;
+		if (end instanceof Promise || start instanceof Promise || !guard.owns()) return false;
+		const now = this.branchEnd();
+		return now === end || now === start;
+	}
+
+	#row(guard: JournalGuard, append: () => void): boolean {
+		if (!this.admits(guard)) return false;
+		append();
+		guard.place.end = this.branchEnd();
+		return true;
+	}
+
+	/** A failed turn or an abort record, through the host's message write, which marks the turn as stored. */
+	appendTurn(guard: JournalGuard, message: AssistantMessage): boolean {
+		return this.#row(guard, () => this.#host.appendSessionMessage(message));
+	}
+
+	/** A hidden reminder, or a failed turn restored after a recovery compaction that committed nothing. */
+	appendMessage(guard: JournalGuard, message: Message): boolean {
+		return this.#row(guard, () => {
+			this.#host.sessionManager.appendMessage(message);
+		});
+	}
+
+	/** A restored turn's entry, copied. */
+	appendEntryCopies(guard: JournalGuard, entries: readonly SessionEntry[]): boolean {
+		return this.#row(guard, () => this.#host.sessionManager.appendEntryCopies(entries));
+	}
+
+	/** A retry's hidden redirect. */
+	appendCustomMessage(guard: JournalGuard, message: CustomMessage): boolean {
+		return this.#row(guard, () => {
+			this.#host.sessionManager.appendCustomMessage(message);
+		});
+	}
+
+	/** A continue reminder, recorded with the fields its live message has. */
+	appendCustomMessageEntry(guard: JournalGuard, message: CustomMessage): boolean {
+		return this.#row(guard, () => {
+			this.#host.sessionManager.appendCustomMessageEntry(
+				message.customType,
+				message.content,
+				message.display,
+				undefined,
+				message.attribution,
+				message.timestamp,
+			);
+		});
+	}
+
+	/**
+	 * A mark naming its entry by id (a retry-replaced or dropped turn) or recording a leaf move made in the same step
+	 * (an accepted terminal empty stop): where it lands does not change what it records, so only ownership is checked.
+	 */
+	appendMark(owns: () => boolean, customType: string, data?: unknown): boolean {
+		if (!owns()) return false;
+		this.#host.sessionManager.appendCustomEntry(customType, data);
+		return true;
+	}
+
+	/**
+	 * Takes a turn out of the stored branch: `takeOut` moves the leaf past it, in the step this runs in, and the rows
+	 * written then keep every other row in its place (the durable discard's marker and copies, else the copies alone).
+	 * An edit that records no outcome, so only ownership is checked; the place moves past the rows only when the branch
+	 * ended at it, so a newer turn's input never becomes the decision's place. `flushed` settles once a durable discard
+	 * is on disk.
+	 */
+	discardTurn(
+		guard: JournalGuard,
+		takeOut: () => TakenOutTurn | undefined,
+		durably: false | { recordErrorMessage?: boolean },
+	): { entryId: string; flushed: Promise<void> | undefined } | undefined {
+		if (!guard.owns()) return undefined;
+		const atPlace = this.admits(guard);
+		const turn = takeOut();
+		if (!turn) return undefined;
+		let flushed: Promise<void> | undefined;
+		if (durably) flushed = this.#host.sessionManager.discardEntryDurably(turn.entryId, turn.kept, durably);
+		else if (turn.kept.length > 0) this.#host.sessionManager.appendEntryCopies(turn.kept);
+		if (atPlace) guard.place.end = this.branchEnd();
+		return { entryId: turn.entryId, flushed };
+	}
+
+	/**
+	 * Stamps on stored entries (`SessionManager.patchEntries`): one `entry_patch` record naming each entry by id, which
+	 * records no turn and moves no leaf.
+	 */
+	patch(patches: readonly EntryPatch[]): Promise<void> {
+		return this.#host.sessionManager.patchEntries(patches);
+	}
+
+	/**
+	 * Where a judge's usage is recorded: an accounting row on the branch it began on, which moves no leaf and records
+	 * no turn (`SessionManager.appendModelUsage`), so no decision's guard applies to it.
+	 */
+	judgmentUsage(): JudgeDeps["onUsage"] {
+		return journalJudgmentUsage(this.#host.sessionManager);
+	}
+}
+
 /** How a retry saga's pending error entries are annotated when it closes. */
 type RetryErrorCompletion = { status: "recovered"; supersedingMessage: AssistantMessage } | { status: "superseded" };
 
 /** The `auto_retry_end` a closing retry saga publishes; its `retryErrors` come from the close itself. */
 type RetrySagaEnd = Omit<Extract<AgentSessionEvent, { type: "auto_retry_end" }>, "type" | "retryErrors">;
 
-/** What a closed attempt leaves its end: the budget count to report, and the failed reply it retried (or parked). */
+/**
+ * What a closed attempt leaves its end: the budget count to report, the failed reply it retried (or parked), and where
+ * that decision's rows belong ({@link JournalPlace}): the close writes its records there.
+ */
 interface SettleContext {
 	readonly attempt: number;
 	readonly failure: AssistantMessage | undefined;
+	readonly place: JournalPlace | undefined;
 }
 
 /** How the end of a closed attempt is written ({@link TurnRecovery}'s step). */
@@ -852,6 +1079,12 @@ type RetryPolicyOptions = {
 	end?: number;
 	/** How the decision may park, and where the policy reports how the decision went. */
 	park?: RetryPark;
+	/**
+	 * Where the deciding end's rows belong ({@link JournalPlace}): the policy's own rows and the closes of the attempt
+	 * it begins are checked against it. None (a direct caller): the branch as it stands once the failed turn's own
+	 * write has settled.
+	 */
+	journalPlace?: JournalPlace;
 };
 
 /** A retry's provider error that no newer reply has answered ({@link TurnRecovery.unresolvedRetryFailure}). */
@@ -909,7 +1142,9 @@ type RouteAfterFailure = "switch" | "await" | "same" | "end" | "cancelled" | "lo
 
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
-	readonly #host: TurnRecoveryHost;
+	/** The host, its session read-only: the journal's rows go through {@link #journal} alone. */
+	readonly #host: RecoveryHostView;
+	readonly #journal: RecoveryJournal;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	readonly #exclusiveRetryFallbackRole: string | undefined;
 	/** The session's own list candidates ({@link modelCandidates}); a session switch replaces them. */
@@ -940,15 +1175,17 @@ export class TurnRecovery {
 	 * abort does not, so a held write never makes an abort wait.
 	 */
 	readonly #sagaEndWrites = new Set<Promise<void>>();
-	/** Each parked failure's resume routine and failed reply, by park ({@link #startResumes}). */
+	/** Each parked failure's resume routine, failed reply and its decision's place, by park ({@link #startResumes}). */
 	readonly #parkedRoutines = new Map<
 		number,
-		{ resume: (token: number) => Promise<void>; failure: AssistantMessage }
+		{ resume: (token: number) => Promise<void>; failure: AssistantMessage; place: JournalPlace }
 	>();
 	/** The resumes of parked failures, chained in failure order: the oldest decides first. */
 	#resumeChain: Promise<void> = Promise.resolve();
 	/** The failed reply the open attempt retries: a cancellation's stop record follows it. */
 	#attemptFailure: AssistantMessage | undefined;
+	/** Where the rows of the open attempt's decision belong: its policy's place, which the attempt's close takes. */
+	#attemptPlace: JournalPlace | undefined;
 	/**
 	 * The newest runs that had evidence a request of theirs left, bounded: a reply of a run in it is not that run's
 	 * pre-send end ({@link #keepRetryRunEnd}), whatever its request number says.
@@ -1180,6 +1417,7 @@ export class TurnRecovery {
 
 	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions = {}) {
 		this.#host = host;
+		this.#journal = new RecoveryJournal(host);
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
 		this.#exclusiveRetryFallbackRole = options.exclusiveRetryFallbackRole;
 		this.#modelCandidates = options.modelCandidates;
@@ -1405,12 +1643,11 @@ export class TurnRecovery {
 
 	/**
 	 * Where the stored branch ends now: the entry id of its last message ({@link storedLastMessage}). A run's end reads
-	 * it once the run's own messages are stored, before any write queued after the end began, as a saga close reads it
-	 * when it is taken ({@link #endTakenSaga}): the end then writes its failure only while the branch still ends there,
-	 * not after a newer turn's input.
+	 * it once the run's own messages are stored, before any write queued after the end began: its {@link JournalPlace},
+	 * which the end's own writes, its policies and the closes of their attempts check every row against.
 	 */
 	storedBranchEnd(): string | undefined {
-		return storedLastMessage(this.#host.sessionManager)?.entryId;
+		return this.#journal.branchEnd();
 	}
 
 	/**
@@ -1503,11 +1740,11 @@ export class TurnRecovery {
 	/** Takes the saga of the attempt `settled` closed, now, and starts writing its end; an answered one waits for its reply. */
 	#closeSettled(settled: RetrySettlement, close: SagaCloser | undefined): Promise<void> | undefined {
 		const owner = settled.owner;
+		const parked = owner.kind === "parked" ? this.#parkedRoutines.get(owner.park) : undefined;
 		const context: SettleContext = {
 			attempt: this.#retryAttempt,
-			failure:
-				(owner.kind === "parked" ? this.#parkedRoutines.get(owner.park)?.failure : undefined) ??
-				this.#attemptFailure,
+			failure: parked?.failure ?? this.#attemptFailure,
+			place: parked?.place ?? this.#attemptPlace,
 		};
 		const plan = close?.(settled, context) ?? this.#defaultClose(settled, context);
 		if (plan.answered) {
@@ -1526,7 +1763,7 @@ export class TurnRecovery {
 		if (plan.reason && unresolved && unresolved.error === context.failure && unresolved.reason === undefined) {
 			unresolved.reason = plan.reason;
 		}
-		const end = this.#endTakenSaga(this.#takeRetrySaga(), plan);
+		const end = this.#endTakenSaga(this.#takeRetrySaga(), plan, context.place);
 		end.done.catch(error =>
 			logger.error("Writing the end of a retry saga threw", {
 				why: settled.why,
@@ -1620,9 +1857,9 @@ export class TurnRecovery {
 	/**
 	 * Asks whether the failure `failed` (at `options.order`) is decided now by its decider (`options.end`, else the
 	 * session): `eligible` to begin an attempt. Otherwise the deciding routine learns how it went (`park.outcome`), and a
-	 * parked decision registers what its resume runs.
+	 * parked decision registers what its resume runs, with `place`, where its decision's rows belong.
 	 */
-	#decide(failed: AssistantMessage, options: RetryPolicyOptions | undefined): OwnershipDecision {
+	#decide(failed: AssistantMessage, options: RetryPolicyOptions | undefined, place: JournalPlace): OwnershipDecision {
 		const park = options?.park;
 		const { answer } = this.#step({
 			type: "decide",
@@ -1632,7 +1869,7 @@ export class TurnRecovery {
 		});
 		if (answer.kind !== "decision") return "not-owner";
 		if (answer.decision === "deferred" && answer.park !== undefined && park) {
-			this.#parkedRoutines.set(answer.park, { resume: park.resume, failure: failed });
+			this.#parkedRoutines.set(answer.park, { resume: park.resume, failure: failed, place });
 		}
 		if (answer.decision !== "eligible" && park) park.outcome = answer.decision;
 		return answer.decision;
@@ -1641,8 +1878,13 @@ export class TurnRecovery {
 	/**
 	 * Begins an attempt for `failed` as its decider, in the synchronous block of its eligible decision: the attempt's id
 	 * (its owner the policy until the policy schedules or settles), or undefined when the decider may not begin one.
+	 * `place` is where the decision's rows belong: the attempt's close takes it.
 	 */
-	#beginAttempt(failed: AssistantMessage, options: RetryPolicyOptions | undefined): number | undefined {
+	#beginAttempt(
+		failed: AssistantMessage,
+		options: RetryPolicyOptions | undefined,
+		place: JournalPlace,
+	): number | undefined {
 		const order = this.#orderOf(options?.order);
 		const result = this.#ownership.step({
 			type: "begin",
@@ -1652,9 +1894,20 @@ export class TurnRecovery {
 		if (result.answer.kind !== "began") return undefined;
 		this.#beginRetryAttempt(failed, order);
 		this.#attemptFailure = failed;
+		this.#attemptPlace = place;
 		this.#checkAttemptMirror("begin");
 		this.#startResumes(result.resumes);
 		return result.answer.attempt;
+	}
+
+	/**
+	 * Where a policy's decision writes ({@link RetryPolicyOptions.journalPlace}); for a direct caller, the branch as it
+	 * stands once `failed`'s own write settles, read from the policy's call on, before anything the policy awaits.
+	 */
+	#decisionPlace(failed: AssistantMessage, options: RetryPolicyOptions | undefined): JournalPlace {
+		if (options?.journalPlace) return options.journalPlace;
+		const read = (): string | undefined => this.#journal.branchEnd();
+		return journalPlace(this.#host.waitForSessionMessagePersistence(failed).then(read, read));
 	}
 
 	/**
@@ -1750,6 +2003,7 @@ export class TurnRecovery {
 					end: answered.announced ? { success: true, attempt: answered.attempt } : undefined,
 					record: { retryErrors: { status: "recovered", supersedingMessage: answered.message } },
 				},
+				undefined,
 				answered.keptTurns,
 			);
 			answered.published = end.published;
@@ -1889,11 +2143,11 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Persists an otherwise skipped terminal empty error turn. `mayWrite`, read once just before the write, is the
-	 * caller's branch-tail guard: when it says no, nothing is written.
+	 * Persists an otherwise skipped terminal empty error turn, through the journal's one writer: only while `guard`'s
+	 * owner still owns the decision and the branch ends at its place, both read just before the write.
 	 */
-	persistTerminalEmptyErrorTurn(message: AssistantMessage, mayWrite?: () => boolean): Promise<void> {
-		return this.#persistTerminalEmptyErrorTurn(message, mayWrite);
+	persistTerminalEmptyErrorTurn(message: AssistantMessage, guard: JournalGuard): Promise<void> {
+		return this.#persistTerminalEmptyErrorTurn(message, guard);
 	}
 
 	/**
@@ -2116,17 +2370,11 @@ export class TurnRecovery {
 		if (previous && previous !== turn) await this.#host.waitForSessionMessagePersistence(previous);
 		const persistenceKey = sessionMessagePersistenceKey(turn);
 		if (persistenceKey === undefined) return;
-		const sessionManager = this.#host.sessionManager;
 		const entryId = this.#host.persistedAssistantEntryId(turn);
-		if (!endsOnTurn(storedLastMessage(sessionManager), entryId, persistenceKey)) return;
-		sessionManager.appendCustomMessageEntry(
-			reminder.customType,
-			reminder.content,
-			reminder.display,
-			undefined,
-			reminder.attribution,
-			reminder.timestamp,
-		);
+		const last = storedLastMessage(this.#host.sessionManager);
+		if (!endsOnTurn(last, entryId, persistenceKey)) return;
+		// The reminder's place is the turn it continues, the branch's end now: the writer checks it as it appends.
+		this.#journal.appendCustomMessageEntry({ owns: HELD, place: journalPlace(last?.entryId) }, reminder);
 	}
 
 	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
@@ -2135,21 +2383,24 @@ export class TurnRecovery {
 		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
 		// read first.
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
-		this.discardAssistantTurn(message);
+		this.#discardAssistantTurn(message, this.#journal.here());
 	}
 
 	/**
 	 * {@link dropPersistedAssistantTurn}, with the move past the turn persisted at once: a branch marker
 	 * (`discardEntryDurably`) moves the leaf on disk, so the turn cannot resurface on reload or after a process kill
-	 * when this path appends no successor, and the rows kept after the turn follow the marker.
+	 * when this path appends no successor, and the rows kept after the turn follow the marker. `place`, when given, is
+	 * read where the drop leaves the branch, before its flush is awaited: a row the caller writes after the drop (the
+	 * empty-stop reminder) then finds a newer turn's input stored during the flush.
 	 */
-	async dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void> {
+	async dropPersistedAssistantTurnDurably(message: AssistantMessage, place?: JournalPlace): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
 		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
 		// read first.
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
-		const dropped = this.#takeOutAssistantTurn(message);
-		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
+		// The drop is made in the step that read the branch: the place moves past its rows.
+		const guard: JournalGuard = { owns: HELD, place: this.#journal.here(place) };
+		await this.#journal.discardTurn(guard, () => this.#takeOutAssistantTurn(message), {})?.flushed;
 	}
 
 	/**
@@ -2382,20 +2633,24 @@ export class TurnRecovery {
 	 * error propagates. Left pending, `retryPromise` keeps the in-flight prompt
 	 * waiting for a retry that never runs: the session reports streaming for
 	 * good and queues every later message as a steer that never drains.
+	 *
+	 * The records go where the decision the close ends put its rows (`place`, from the end that decided it: never the
+	 * tail read when the close is taken, which a newer turn's input stored during that end's waits would be). Each is
+	 * checked as it is appended ({@link RecoveryJournal}): a close delayed past a newer turn's input writes nothing
+	 * there, since appended then, the old failure reads as that turn's outcome. It still reaches its reader through
+	 * `auto_retry_end`, the kept failure and the task result. A close with no decision's place writes no record.
 	 */
 	#endTakenSaga(
 		saga: { pendingRetryErrors: PendingRetryError[]; release: () => void },
 		close: SagaClose,
+		place: JournalPlace | undefined,
 		keptTurns?: AssistantMessage[],
 	): { published: Promise<void>; done: Promise<void> } {
 		const published = Promise.withResolvers<void>();
 		// A caller that awaits only `done` still gets a failed publication through it.
 		published.promise.catch(() => {});
-		// Where the stored branch ended when this close was taken, read before its first await. A close delayed past
-		// a newer turn's input writes its failure nowhere: appended then, it sits after that input and reads as the
-		// newer turn's outcome. The failure still reaches its reader through `auto_retry_end`, the kept failure and
-		// the task result (OpenAI-family review of 9bf9797e, P2).
-		const branchEnd = storedLastMessage(this.#host.sessionManager)?.entryId;
+		// The close took its saga: it owns the decision's last rows.
+		const guard: JournalGuard | undefined = place && { owns: HELD, place };
 		const done = (async () => {
 			try {
 				let retryErrors: RetryErrorUpdate[] | undefined;
@@ -2403,20 +2658,9 @@ export class TurnRecovery {
 				// A record write that throws still lets the end go out: its error is thrown after the publication.
 				let recordFailure: { error: unknown } | undefined;
 				try {
-					// A cancellation's records (the failed attempt and the abort that ends it) obey the same rule as
-					// the terminal turn: a close delayed past a newer turn's input writes neither, or the old
-					// cancellation becomes that turn's last outcome (Anthropic-family review of 53c06bfe's P2 fix).
-					if (close.stopRecord) {
-						await this.#recordStoppedTurn(
-							close.stopRecord,
-							() => storedLastMessage(this.#host.sessionManager)?.entryId === branchEnd,
-						);
-					}
-					if (close.record?.terminalTurn) {
-						await this.#persistTerminalEmptyErrorTurn(
-							close.record.terminalTurn,
-							() => storedLastMessage(this.#host.sessionManager)?.entryId === branchEnd,
-						);
+					if (close.stopRecord && guard) await this.#recordStoppedTurn(close.stopRecord, guard);
+					if (close.record?.terminalTurn && guard) {
+						await this.#persistTerminalEmptyErrorTurn(close.record.terminalTurn, guard);
 					}
 					if (close.record?.retryErrors) {
 						const updates = await this.#pendingRetryErrorUpdates(
@@ -2478,6 +2722,7 @@ export class TurnRecovery {
 		this.#retryAttempt = 0;
 		this.#retriedTurn = undefined;
 		this.#attemptFailure = undefined;
+		this.#attemptPlace = undefined;
 		const pendingRetryErrors = this.#pendingRetryErrors;
 		this.#clearPendingRetryErrors();
 		const promise = this.#retryPromise;
@@ -2519,9 +2764,12 @@ export class TurnRecovery {
 	 * the already-persisted guard; the turn is dropped from active context by the
 	 * caller (or `isProviderRefusalMessage`/`isEmptyErrorTurn` filters) so it is
 	 * never replayed on the wire. Used by the retry-lifecycle dead-ends and the
-	 * non-retry terminal error tail.
+	 * non-retry terminal error tail. Written through the journal under `guard`,
+	 * checked after every wait here: a writer that lost its decision, or a branch
+	 * that no longer ends at the decision's place, gets nothing appended.
 	 */
-	async #persistTerminalEmptyErrorTurn(message: AssistantMessage, mayWrite?: () => boolean): Promise<void> {
+	async #persistTerminalEmptyErrorTurn(message: AssistantMessage, guard: JournalGuard): Promise<void> {
+		await this.#journal.settle(guard.place);
 		await this.#host.waitForSessionMessagePersistence(message);
 		if (!isEmptyErrorTurn(message)) return;
 		if (this.#walkDroppedTurns.has(message) && this.#walkDroppedTurns.get(message) === message.errorMessage) {
@@ -2530,9 +2778,7 @@ export class TurnRecovery {
 		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
 		await settleRequestCapture(message);
 		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
-		// A policy's write: one that lost its attempt during the waits appends nothing onto newer history.
-		if (mayWrite && !mayWrite()) return;
-		this.#host.appendSessionMessage(message);
+		this.#journal.appendTurn(guard, message);
 	}
 
 	#retryRecoveryKind(
@@ -2569,9 +2815,9 @@ export class TurnRecovery {
 		message: AssistantMessage,
 		id: number,
 		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number },
-		attempt: number,
+		guard: JournalGuard,
 	): Promise<void> {
-		await this.#persistTerminalEmptyErrorTurn(message, () => this.#ownership.owns({ kind: "policy", attempt }));
+		await this.#persistTerminalEmptyErrorTurn(message, guard);
 		const persistenceKey = sessionMessagePersistenceKey(message);
 		if (!persistenceKey) return;
 		const isFailedTurnEntry = (entry: SessionEntry): boolean =>
@@ -2583,7 +2829,7 @@ export class TurnRecovery {
 		// cut past it.
 		const branch = await storedBranchFor(this.#host.sessionManager, newest => newest.some(isFailedTurnEntry));
 		// The policy awaited the branch: one that lost its attempt meanwhile records nothing on it.
-		if (!this.#ownership.owns({ kind: "policy", attempt })) return;
+		if (!guard.owns()) return;
 		const branchEntry = branch.findLast(isFailedTurnEntry);
 		if (!branchEntry) return;
 		if (this.#pendingRetryErrors.some(error => error.entryId === branchEntry.id)) return;
@@ -2719,7 +2965,7 @@ export class TurnRecovery {
 	 */
 	async #writeRecoveryStamps(stamps: readonly RecoveryStamp[]): Promise<void> {
 		if (stamps.length === 0) return;
-		await this.#host.sessionManager.patchEntries(
+		await this.#journal.patch(
 			stamps.map(({ entryId, retryRecovery, continued }) => ({ entryId, message: { retryRecovery, continued } })),
 		);
 	}
@@ -2810,7 +3056,9 @@ export class TurnRecovery {
 		// the loader rebuilds the active branch from the last physical entry, so an
 		// in-memory-only reparent lets the empty stop resurface on reload or after
 		// a mid-retry process kill.
-		await this.dropPersistedAssistantTurnDurably(assistantMessage);
+		// The drop reads the reminder's place where it leaves the branch.
+		const place = this.#journal.here();
+		await this.dropPersistedAssistantTurnDurably(assistantMessage, place);
 		// The drop awaited: a cancelled end appends no reminder and schedules no retry.
 		if (end !== undefined && this.#ownership.isCancelled(end)) return "cancelled";
 		// The reminder goes to the session too, as the hidden message it is, as the length-stop retry's does
@@ -2822,7 +3070,12 @@ export class TurnRecovery {
 			timestamp: Date.now(),
 		};
 		this.#host.agent.appendMessage(reminder);
-		this.#host.sessionManager.appendMessage(reminder);
+		// It follows the drop, at the place the drop left: a newer turn's input stored during the drop's flush, or a
+		// cancellation of this end, gets no reminder appended.
+		this.#journal.appendMessage(
+			{ owns: () => end === undefined || !this.#ownership.isCancelled(end), place },
+			reminder,
+		);
 		this.#host.scheduleAgentContinue({
 			source: "empty-stop-retry",
 			generation: this.#host.promptGeneration(),
@@ -2885,7 +3138,7 @@ export class TurnRecovery {
 					sessionId: this.#host.sessionId(),
 					model: this.#host.model() ?? undefined,
 					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
-					onUsage: journalJudgmentUsage(this.#host.sessionManager),
+					onUsage: this.#journal.judgmentUsage(),
 					telemetry: this.#host.agent.telemetry,
 					signal: controller.signal,
 				});
@@ -2994,7 +3247,10 @@ export class TurnRecovery {
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		await this.#host.waitForSessionMessagePersistence(assistantMessage);
-		const droppedEntryId = this.#discardAssistantTurn(assistantMessage);
+		// The failed turn's place: where the branch ends once the turn is out. The turn goes back only while the branch
+		// still ends there, after the compaction's waits.
+		const place = this.#journal.here();
+		const droppedEntryId = this.#discardAssistantTurn(assistantMessage, place);
 		const assistantEntry =
 			droppedEntryId === undefined ? undefined : this.#host.sessionManager.getEntry(droppedEntryId);
 		const result = await this.#host.runAutoCompaction(reason, true, {
@@ -3005,17 +3261,22 @@ export class TurnRecovery {
 		});
 		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
-			this.#restoreFailedAssistantTurn(assistantMessage, assistantEntry);
+			this.#restoreFailedAssistantTurn(assistantMessage, assistantEntry, place);
 		}
 		return result;
 	}
 
-	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage, assistantEntry: SessionEntry | undefined): void {
+	#restoreFailedAssistantTurn(
+		assistantMessage: AssistantMessage,
+		assistantEntry: SessionEntry | undefined,
+		place: JournalPlace,
+	): void {
 		if (!isEmptyErrorTurn(assistantMessage)) {
+			const guard: JournalGuard = { owns: HELD, place };
 			if (assistantEntry?.type === "message") {
-				this.#host.sessionManager.appendEntryCopies([{ ...assistantEntry, message: assistantMessage }]);
+				this.#journal.appendEntryCopies(guard, [{ ...assistantEntry, message: assistantMessage }]);
 			} else {
-				this.#host.sessionManager.appendMessage(assistantMessage);
+				this.#journal.appendMessage(guard, assistantMessage);
 			}
 		}
 		const lastMessage = this.#host.agent.state.messages.at(-1);
@@ -3060,7 +3321,7 @@ export class TurnRecovery {
 				this.#host.sessionManager.branch(targetParentId);
 			}
 		});
-		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
+		this.#journal.appendMark(HELD, "accepted-terminal-empty-stop");
 	}
 
 	/**
@@ -3073,13 +3334,13 @@ export class TurnRecovery {
 	 * place: the branch takes a copy of each ({@link #takeOutAssistantTurn}).
 	 */
 	discardAssistantTurn(assistantMessage: AssistantMessage): void {
-		this.#discardAssistantTurn(assistantMessage);
+		this.#discardAssistantTurn(assistantMessage, this.#journal.here());
 	}
 
-	#discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
-		const dropped = this.#takeOutAssistantTurn(assistantMessage);
-		if (dropped && dropped.kept.length > 0) this.#host.sessionManager.appendEntryCopies(dropped.kept);
-		return dropped?.entryId;
+	/** {@link discardAssistantTurn}, in the step that read the branch at `place`: the place moves past its rows. */
+	#discardAssistantTurn(assistantMessage: AssistantMessage, place: JournalPlace): string | undefined {
+		const guard: JournalGuard = { owns: HELD, place };
+		return this.#journal.discardTurn(guard, () => this.#takeOutAssistantTurn(assistantMessage), false)?.entryId;
 	}
 
 	/**
@@ -3943,6 +4204,8 @@ export class TurnRecovery {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled) return false;
 		if (this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) return false;
+		// Where this decision's rows go, taken before the route choice awaits.
+		const place = this.#decisionPlace(message, options);
 		const open = await this.#host
 			.modelRouter()
 			.choose({ ...this.routeRequest(this.#host.requestedModel() ?? serving), admits: undefined, key: false });
@@ -3956,8 +4219,8 @@ export class TurnRecovery {
 		const generation = this.#host.promptGeneration();
 		// The route choice awaited: the failure is decided here only while it is this decider's, with no newer run's
 		// evidence after it and no newer live run that has not sent yet (the decision then parks on that run).
-		if (this.#decide(message, options) !== "eligible") return false;
-		const attemptId = this.#beginAttempt(message, options);
+		if (this.#decide(message, options, place) !== "eligible") return false;
+		const attemptId = this.#beginAttempt(message, options, place);
 		if (attemptId === undefined) return false;
 		try {
 			const retryAbortController = new AbortController();
@@ -3990,12 +4253,14 @@ export class TurnRecovery {
 				return this.#endCancelledRetry(message, this.#retryCancelStopsTurn, attemptId, options);
 			}
 			this.#lastFailureReason = `Request failed: ${message.errorMessage ?? "provider returned an error without details"}`;
+			const guard: JournalGuard = {
+				owns: () => this.#ownership.owns({ kind: "policy", attempt: attemptId }),
+				place,
+			};
 			try {
-				await this.#persistTerminalEmptyErrorTurn(message, () =>
-					this.#ownership.owns({ kind: "policy", attempt: attemptId }),
-				);
+				await this.#persistTerminalEmptyErrorTurn(message, guard);
 				if (this.#policyLost(attemptId, options)) return false;
-				await this.#dropRefusedTurn(message, attemptId);
+				await this.#dropRefusedTurn(message, guard);
 				if (this.#policyLost(attemptId, options)) return false;
 				this.#walkDroppedTurns.set(message, message.errorMessage);
 			} catch (error) {
@@ -4128,10 +4393,10 @@ export class TurnRecovery {
 	 * Takes the refused reply, and the synthetic result of each tool call in it, out of the agent's
 	 * messages and the stored branch, so the next run sends none of it and a resume brings none of it
 	 * back. Every other message after it stays in both, in its place: the branch moves to the reply's
-	 * parent and takes a copy of each such entry. Policy `attempt` that lost its attempt during the waits
-	 * replaces and discards nothing.
+	 * parent and takes a copy of each such entry. A policy that lost its attempt during the waits
+	 * (`guard`) replaces and discards nothing.
 	 */
-	async #dropRefusedTurn(message: AssistantMessage, attempt: number): Promise<void> {
+	async #dropRefusedTurn(message: AssistantMessage, guard: JournalGuard): Promise<void> {
 		const isReply = (candidate: AgentMessage): boolean =>
 			candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message);
 		const callIds = new Set(message.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
@@ -4145,7 +4410,8 @@ export class TurnRecovery {
 		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
 		// read first.
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
-		if (!this.#ownership.owns({ kind: "policy", attempt })) return;
+		await this.#journal.settle(guard.place);
+		if (!guard.owns()) return;
 		// Read after the waits, so a message appended meanwhile stays.
 		const messages = this.#host.agent.state.messages;
 		const index = messages.findLastIndex(isReply);
@@ -4154,16 +4420,23 @@ export class TurnRecovery {
 				messages.filter((candidate, at) => at < index || (at > index && !isRefusedCallResult(candidate))),
 			);
 		}
-		const branch = [...this.#host.sessionManager.getBranchView()];
-		const droppedEntryId = this.#branchPastAssistantTurn(message);
-		if (droppedEntryId === undefined) return;
-		const kept = branch
-			.slice(branch.findIndex(entry => entry.id === droppedEntryId) + 1)
-			.filter(entry => entry.type !== "message" || !isRefusedCallResult(entry.message));
 		// The marker moves the branch past the reply on disk, so a reload neither ends on the reply nor loses the rows
 		// after it, which follow the marker as copies. It leaves out the reply's error text, which the stored entry
 		// keeps: no part of the reply stays on the branch.
-		await this.#host.sessionManager.discardEntryDurably(droppedEntryId, kept, { recordErrorMessage: false });
+		const dropped = this.#journal.discardTurn(
+			guard,
+			() => {
+				const branch = [...this.#host.sessionManager.getBranchView()];
+				const entryId = this.#branchPastAssistantTurn(message);
+				if (entryId === undefined) return undefined;
+				const kept = branch
+					.slice(branch.findIndex(entry => entry.id === entryId) + 1)
+					.filter(entry => entry.type !== "message" || !isRefusedCallResult(entry.message));
+				return { entryId, kept };
+			},
+			{ recordErrorMessage: false },
+		);
+		await dropped?.flushed;
 	}
 
 	/**
@@ -4924,6 +5197,8 @@ export class TurnRecovery {
 	): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (this.#host.stopEnded(this.#host.activeRunGeneration()) || this.#host.isDisposed()) return false;
+		// Where this decision's rows go, taken before anything here awaits: its own and those of its attempt's close.
+		const place = this.#decisionPlace(message, options);
 		// A reply answered the open retry: its end is published before this failure counts an attempt of its own.
 		if (this.#answeredRetry) {
 			await this.#publishAnsweredRetryBeforeAttempt();
@@ -4936,7 +5211,7 @@ export class TurnRecovery {
 		// The failure's end awaited before it came here: the failure is decided here only while it is this decider's,
 		// with no newer run's evidence after it and no newer live run that has not sent yet (the decision then parks on
 		// that run). Nothing below awaits before the attempt begins.
-		if (this.#decide(message, options) !== "eligible") return false;
+		if (this.#decide(message, options, place) !== "eligible") return false;
 		this.#walkExcludedProvider = undefined;
 		const classifierRefusal = this.isClassifierRefusal(message);
 		// OpenAI's `cyber_policy` refusal ends the request it answers; the rest of this saga's walk skips the OpenAI
@@ -4946,10 +5221,11 @@ export class TurnRecovery {
 
 		const generation = this.#host.promptGeneration();
 		if (this.#retryAttempt === 0) this.#retryWalkKeyless.clear();
-		const attemptId = this.#beginAttempt(message, options);
+		const attemptId = this.#beginAttempt(message, options, place);
 		if (attemptId === undefined) return false;
 		policy.id = attemptId;
 		const policyActor: RetryActor = { kind: "policy", attempt: attemptId };
+		const policyGuard: JournalGuard = { owns: () => this.#ownership.owns(policyActor), place };
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
 				? this.#genericAbortStreak + 1
@@ -5568,7 +5844,7 @@ export class TurnRecovery {
 			return false;
 		}
 
-		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs }, attemptId);
+		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs }, policyGuard);
 		if (this.#policyLost(attemptId, options)) return false;
 		if (preserveFailedTurn) this.#keepTurn(message);
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
@@ -5622,7 +5898,7 @@ export class TurnRecovery {
 		// A thinking/response loop retried into identical context loops again. Inject a
 		// hidden redirect so the retried turn sees a directive to break the repeated
 		// pattern instead of re-sampling the same stalled reasoning.
-		this.#maybeInjectThinkingLoopRedirect(id);
+		this.#maybeInjectThinkingLoopRedirect(id, policyGuard);
 		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
@@ -5793,14 +6069,13 @@ export class TurnRecovery {
 	 * it for `omp --restore` to send again. The attempt is persisted first, so the record
 	 * follows it in the session file.
 	 */
-	async #recordStoppedTurn(failed: AssistantMessage, mayWrite?: () => boolean): Promise<void> {
-		// `mayWrite` is the caller's branch-tail guard, read once before either write: a close delayed past a newer
-		// turn's input writes neither the failed attempt nor the abort record, so the old stop cannot become the
-		// newer turn's last outcome. The two belong together — the attempt's own write moves the tail the guard
-		// reads, so re-reading it between them would drop the abort record of every legitimate stop.
-		if (mayWrite && !mayWrite()) return;
-		await this.persistTerminalEmptyErrorTurn(failed);
-		this.#host.appendSessionMessage(createTurnAbortRecord(failed, RETRY_CANCELLED, Date.now()));
+	async #recordStoppedTurn(failed: AssistantMessage, guard: JournalGuard): Promise<void> {
+		// Each record is checked as it is appended, after every wait before it: a close delayed past a newer turn's
+		// input writes neither the failed attempt nor the abort record, so the old stop cannot become the newer turn's
+		// last outcome. The attempt's own write moves the place past it, so the abort record finds the branch where the
+		// attempt left it, and an input stored while the attempt's write waited stops the abort record.
+		await this.#persistTerminalEmptyErrorTurn(failed, guard);
+		this.#journal.appendTurn(guard, createTurnAbortRecord(failed, RETRY_CANCELLED, Date.now()));
 	}
 
 	/**
@@ -5856,7 +6131,7 @@ export class TurnRecovery {
 	 * enabled. The notice is generic on purpose — the detector's detail can quote raw model
 	 * text, which must not be interpolated into a higher-priority developer message.
 	 */
-	#maybeInjectThinkingLoopRedirect(id: number): void {
+	#maybeInjectThinkingLoopRedirect(id: number, guard: JournalGuard): void {
 		if (!AIError.is(id, AIError.Flag.ThinkingLoop)) return;
 		if (cfgModelLoopGuardEnabled.get(this.#host.settings) !== true) return;
 		const redirect: CustomMessage = {
@@ -5868,7 +6143,7 @@ export class TurnRecovery {
 			timestamp: Date.now(),
 		};
 		this.#host.agent.appendMessage(redirect);
-		this.#host.sessionManager.appendCustomMessage(redirect);
+		this.#journal.appendCustomMessage(guard, redirect);
 	}
 	#maybeInjectMalformedFunctionCallRedirect(
 		id: number,
@@ -6227,7 +6502,8 @@ export class TurnRecovery {
 		if (!entry) return;
 		// One mark per drop: a turn an earlier entry already marks gets no second `dropped` entry.
 		if (options?.dropped && this.#hasRetryReplacedEntry(branch, entry.id, true)) return;
-		this.#host.sessionManager.appendCustomEntry(
+		this.#journal.appendMark(
+			HELD,
 			RETRY_REPLACED_TURN_ENTRY_TYPE,
 			options?.dropped ? { entryId: entry.id, dropped: true } : { entryId: entry.id },
 		);

@@ -667,6 +667,8 @@ import {
 	turnPersistenceReducer,
 } from "./turn-persistence";
 import {
+	type JournalPlace,
+	journalPlace,
 	MODEL_FALLBACK_NOTICE_TYPE,
 	type RequestBodyReadTimeoutRecovery,
 	type RetryFallbackStateSnapshot,
@@ -1106,10 +1108,11 @@ type FailureRoute = {
 	readonly deferredEnd: DeferredAgentEnd;
 	/**
 	 * Where the stored branch ends once the messages its run emitted are stored, before any write queued after the end
-	 * began, also for its resumes: the failed turn is written only while the branch still ends there
-	 * ({@link AgentSession} `#appendEndFailure`).
+	 * began, also for its resumes ({@link JournalPlace}): the end's own failure record, every retry policy it calls and
+	 * every close of an attempt those policies begin write only while the branch still ends there, or past the rows
+	 * they wrote themselves ({@link AgentSession} `#appendEndFailure`, `RetryPolicyOptions.journalPlace`).
 	 */
-	readonly branchEnd: Promise<string | undefined> | undefined;
+	readonly branchEnd: JournalPlace | undefined;
 	readonly ttsrAbortPendingAtAgentEnd: boolean;
 	readonly emptyOutputRecovery: "continue" | "terminal" | undefined;
 	readonly activeGoal: boolean;
@@ -7512,7 +7515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// later.
 		const branchEnd =
 			event.type === "agent_end"
-				? this.#messageEndPersistenceTail.then(() => this.#recovery.storedBranchEnd())
+				? journalPlace(this.#messageEndPersistenceTail.then(() => this.#recovery.storedBranchEnd()))
 				: undefined;
 		if (event.type === "agent_end") {
 			if (endReply) this.#lastAssistantReply = undefined;
@@ -8288,7 +8291,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * would replay an empty assistant turn on reload); a payload refusal a blocked compaction ends is written by its
 	 * step ({@link #appendEndFailure}).
 	 */
-	async #writeFailureRecord(msg: AssistantMessage, branchEnd: Promise<string | undefined> | undefined): Promise<void> {
+	async #writeFailureRecord(msg: AssistantMessage, branchEnd: JournalPlace | undefined): Promise<void> {
 		if (this.#recovery.isClassifierRefusal(msg) || AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
 			return;
 		}
@@ -8298,17 +8301,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Appends the failed turn a run's end leaves, the one way every write of that end goes. Idempotent, and a no-op for
 	 * a turn with content. Nothing is written for a failed turn whose stop record a retry close took (that close writes
-	 * it with its abort record), or once the stored branch no longer ends where it ended once the run's own messages
-	 * were stored (`branchEnd`): appended after a newer turn's input, the old failure would read as that turn's outcome,
-	 * as a saga close's would. Both are read just before the append, after every wait (a compaction check, the request
-	 * capture).
+	 * it with its abort record), or once the stored branch no longer ends at the end's place (`branchEnd`, read once the
+	 * run's own messages were stored, then past the rows its policies wrote): appended after a newer turn's input, the
+	 * old failure would read as that turn's outcome. Both are read by the journal just before the append, after every
+	 * wait (a compaction check, the request capture).
 	 */
-	async #appendEndFailure(msg: AssistantMessage, branchEnd: Promise<string | undefined> | undefined): Promise<void> {
-		const end = await branchEnd;
-		await this.#recovery.persistTerminalEmptyErrorTurn(
-			msg,
-			() => !this.#recovery.stopRecordTaken(msg) && this.#recovery.storedBranchEnd() === end,
-		);
+	async #appendEndFailure(msg: AssistantMessage, branchEnd: JournalPlace | undefined): Promise<void> {
+		if (!branchEnd) return;
+		await this.#recovery.persistTerminalEmptyErrorTurn(msg, {
+			owns: () => !this.#recovery.stopRecordTaken(msg),
+			place: branchEnd,
+		});
 	}
 
 	/** Whether the routine's end (or resume) was cancelled: it then decides nothing more. */
@@ -8324,7 +8327,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #routePolicy(
 		route: FailureRoute,
 		cursor: RouteCursor,
-		call: (options: { order: AgentEventOrder; end: number | undefined; park: RetryPark }) => Promise<boolean>,
+		call: (options: {
+			order: AgentEventOrder;
+			end: number | undefined;
+			park: RetryPark;
+			journalPlace: JournalPlace | undefined;
+		}) => Promise<boolean>,
 	): Promise<RoutePolicyResult> {
 		const park: RetryPark = {
 			mayDefer: route.end !== undefined && route.parks < MAX_FAILURE_PARKS,
@@ -8335,7 +8343,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					token,
 				),
 		};
-		if (await call({ order: route.order, end: route.end, park })) return "retried";
+		if (await call({ order: route.order, end: route.end, park, journalPlace: route.branchEnd })) return "retried";
 		switch (park.outcome) {
 			case "deferred":
 				route.parks++;
