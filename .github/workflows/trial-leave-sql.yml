@@ -25,8 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: line-and-edits, commit: c38c439e5f1d522895e0a2d18bd05dea89cb52d2, natives: "52450017624" }
-          - { name: all-three, commit: 646a17f2d0f49a01572213f035de3439b745b770, natives: "52451775499" }
+          - { name: line, commit: d583b3ca0ec28d8e3f1026c7860ffec008acbb01, natives: "52450017624" }
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
