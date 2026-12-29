@@ -64,14 +64,20 @@ interface Sample {
 }
 interface LogRow {
 	t: number;
+	n?: number;
 	kind: string;
 	pid?: string;
 	sub?: boolean;
 	afterTool?: boolean;
 	form?: string;
+	tools?: string[];
 }
 interface CallResult {
 	call: number;
+	/** When the prompt of this call was sent. */
+	sentAt?: number;
+	/** The request of the main session that answered the subagent's result (number and pid as the model saw them). */
+	deliveryRequest?: { n?: number; pid?: string; t: number };
 	endedAt?: number;
 	heap?: number;
 	extra?: number;
@@ -91,6 +97,8 @@ interface RunResult {
 	initsNamingSchema: number;
 	error?: string;
 	stderrTail?: string;
+	/** Every `agent_end` the program printed on stdout, as driver clock times. */
+	agentEnds: number[];
 }
 
 const MB = (n: number | undefined) => (n === undefined ? "?" : (n / 1048576).toFixed(1));
@@ -144,14 +152,14 @@ async function one(lifetime: "kept" | "parked", run: number): Promise<RunResult>
 		`providers:\n  stub:\n    baseUrl: http://127.0.0.1:${port}\n    auth: none\n    api: anthropic-messages\n    models:\n      - id: a\n        name: a\n        contextWindow: 200000000\n        maxTokens: 1000\n        reasoning: false\n`,
 		`task:\n  workerThreads: 0\n  structured: true\n${lifetime === "parked" ? "  agentIdleTtlMs: 1000\n" : ""}${compaction === "off" ? "compaction:\n  enabled: false\n" : ""}`,
 	);
-	const res: RunResult = { lifetime, run, srcSha, calls: [], sessionInits: 0, initsNamingSchema: 0 };
+	const res: RunResult = { lifetime, run, srcSha, calls: [], sessionInits: 0, initsNamingSchema: 0, agentEnds: [] };
 	const proc = Bun.spawn(
 		[...argv, "--mode", "rpc", "--no-skills", "--no-rules", "--no-lsp", "--model", "stub/a", "-e", path.join(import.meta.dir, "heap-ext.ts")],
 		{ cwd: h.ws, env: ompEnv(h, { HEAP_LOG: heapLog }), stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 	);
 	const stderrText = new Response(proc.stderr).text();
-	// When each turn of the main session ended (`agent_end` on stdout).
-	const endTimes: number[] = [];
+	// When each turn of the main session ended (`agent_end` on stdout); kept in the results.
+	const endTimes = res.agentEnds;
 	const stdoutDone = (async () => {
 		const dec = new TextDecoder();
 		let buf = "";
@@ -181,6 +189,7 @@ async function one(lifetime: "kept" | "parked", run: number): Promise<RunResult>
 			const pid = `${variant.slice(0, 1)}${schemaArg}${lifetime}r${run}c${k}`;
 			proc.stdin.write(`${JSON.stringify({ id: `p${k}`, type: "prompt", message: `PID:${pid} TASKCALL start the probe` })}\n`);
 			void proc.stdin.flush();
+			c.sentAt = Date.now();
 			// The task tool starts the subagent and returns at once; the subagent answers with `yield` and ends, and its
 			// result is delivered to the main session, which answers it in a turn of its own. The call is finished when
 			// that delivery turn has ended.
@@ -192,15 +201,20 @@ async function one(lifetime: "kept" | "parked", run: number): Promise<RunResult>
 				c.error = `call ${k}: no subagent yield in 300 s; requests: ${JSON.stringify(rowsFor().map(r => r.kind))}`;
 				break;
 			}
-			const delivery = () => rowsFor().find(r => r.kind === "answer" && !r.sub && r.t > yielded.t);
+			// The delivery is the main session's first request with tools after the yield, whatever its pid: a compaction
+			// can take the "PID:" text out of what the model sees.
+			const delivery = () => readLines<LogRow>(modelLog).find(r => r.kind === "answer" && !r.sub && (r.tools?.length ?? 0) > 0 && r.t > yielded.t);
 			const deliveryEnded = () => {
 				const d = delivery();
 				return d !== undefined && endTimes.some(t => t > d.t);
 			};
 			const deliveryDeadline = Date.now() + 120_000;
 			while (!deliveryEnded() && Date.now() < deliveryDeadline && proc.exitCode === null) await sleep(200);
+			const d = delivery();
+			if (d) c.deliveryRequest = { n: d.n, pid: d.pid, t: d.t };
 			if (!deliveryEnded()) {
-				c.error = `call ${k}: the subagent's result was not answered by the main session in 120 s; requests: ${JSON.stringify(rowsFor().map(r => r.kind))}`;
+				const after = readLines<LogRow>(modelLog).filter(r => r.t > yielded.t);
+				c.error = `call ${k}: the subagent's result was not answered by the main session in 120 s (delivery request ${d ? `n=${d.n}` : "none"}, agent_end after it: no); requests after the yield: ${JSON.stringify(after.map(r => `${r.kind}:${r.pid || "-"}:${r.tools?.length ?? 0}`))}`;
 				break;
 			}
 			c.endedAt = Date.now();
@@ -271,6 +285,12 @@ async function one(lifetime: "kept" | "parked", run: number): Promise<RunResult>
 			`; start records ${res.sessionInits} (naming the schema ${res.initsNamingSchema})${res.error ? `; ERROR ${res.error}` : ""}`,
 	);
 	if (res.error || res.calls.some(c => c.error)) console.log(`    stderr: ${(res.stderrTail ?? "").replace(/\s+/g, " ")}`);
+	// Times in seconds from the first prompt: each call's prompt, its delivery request (number, pid), and every agent_end.
+	const t0 = res.calls[0]?.sentAt ?? 0;
+	const sec = (t: number | undefined) => (t === undefined ? "?" : ((t - t0) / 1000).toFixed(1));
+	console.log(
+		`    times (s): ${res.calls.map(c => `call ${c.call} sent ${sec(c.sentAt)}, delivery n=${c.deliveryRequest?.n ?? "-"} pid=${c.deliveryRequest?.pid || "-"} at ${sec(c.deliveryRequest?.t)}, ended ${sec(c.endedAt)}`).join("; ")}; agent_end at ${res.agentEnds.map(sec).join(", ")}`,
+	);
 	return res;
 }
 
