@@ -162,6 +162,23 @@ describe.skipIf(process.platform === "win32")("daemon unit lifecycle", () => {
 		expect((await conn.request({ op: "list" })).units.some(unit => unit.key === "never-created")).toBe(false);
 	}, 30_000);
 
+	it("a lease from before an explicit restart still holds the unit: a stop for the old generation leaves it running, and that lease's release stops it", async () => {
+		const { conn, root } = await startDaemon();
+		const opened = await conn.openProc("restarted", shProc("exec sleep 60", root), { policy: { idleMs: 0 } });
+		const { unit } = await conn.request({ op: "restart", unit: opened.unit.id });
+		expect(unit).toMatchObject({ id: opened.unit.id, state: "running", leases: 1 });
+		expect(unit.generation).not.toBe(opened.unit.generation);
+
+		await conn.request({ op: "stop", unit: unit.id, generation: opened.unit.generation, timeoutMs: 100 });
+		expect(await waitExit(conn, unit.id, 150)).toMatchObject({
+			matched: false,
+			unit: { pids: unit.pids, leases: 1 },
+		});
+
+		await conn.request({ op: "release", lease: opened.lease! });
+		expect(await waitExit(conn, unit.id)).toMatchObject({ matched: true, unit: { exitReason: "idle" } });
+	}, 30_000);
+
 	it("releasing the last lease of an idleMs 0 unit stops it right away instead of leaking the process", async () => {
 		const { conn, root } = await startDaemon();
 		const opened = await conn.openProc("leased", shProc("exec sleep 30", root), { policy: { idleMs: 0 } });
