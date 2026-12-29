@@ -16,6 +16,7 @@ import { pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgre
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
+	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -23,8 +24,6 @@ import { SQL } from "bun";
 import { readStoredParts, readStoredSession, readStoredSessions } from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
-/** How far under SQLite's busy timeout a test's bound sits, so a busy wait that ends a little short still fails it. */
-const BUSY_WAIT_MARGIN_MS = 500;
 
 /** The SQLite schema docs/session.md gives `createTable: false` consumers. */
 const SQLITE_SCHEMA = [
@@ -78,6 +77,305 @@ function recordQueries(
 		},
 	};
 	return { client: wrapped, queries };
+}
+
+/** Whether `error`, or an error it was caused by, is SQLite's `SQLITE_BUSY` ("database is locked"). */
+function isSqliteBusy(error: unknown): boolean {
+	let cause: unknown = error;
+	for (let depth = 0; typeof cause === "object" && cause !== null && depth < 8; depth++) {
+		if ("code" in cause && cause.code === "SQLITE_BUSY") return true;
+		if ("message" in cause && /database is locked/i.test(String(cause.message))) return true;
+		cause = "cause" in cause ? cause.cause : undefined;
+	}
+	return false;
+}
+
+/**
+ * The first statement of a SQLite call as SQLite reads it, skipping the whitespace and comments SQLite allows before
+ * and between its tokens: its tokens (a keyword or bare name with its ASCII letters upper-cased, as SQLite ignores
+ * their case and no other's; a quoted name or string as written), its text from its first token, and how many
+ * statements the call holds. A bare name is read as SQLite reads one: a letter, `_` or any character outside ASCII,
+ * then those, digits and `$`, so `café` is one name (a number is read the same way); and SQLite's whitespace is ASCII
+ * alone, with a byte-order mark where a token can start (`SQLITE_BOM`).
+ */
+function sqliteStatement(query: string): { tokens: string[]; text: string; statements: number } {
+	const tokens: string[] = [];
+	let statements = 0;
+	let inStatement = false;
+	let start = -1;
+	let end = query.length;
+	let at = 0;
+	while (at < query.length) {
+		const char = query[at] ?? "";
+		if (SQLITE_SPACE.test(char) || char === SQLITE_BOM) {
+			at++;
+			continue;
+		}
+		if (query.startsWith("--", at)) {
+			const newline = query.indexOf("\n", at);
+			at = newline < 0 ? query.length : newline + 1;
+			continue;
+		}
+		if (query.startsWith("/*", at)) {
+			const close = query.indexOf("*/", at + 2);
+			at = close < 0 ? query.length : close + 2;
+			continue;
+		}
+		if (char === ";") {
+			if (inStatement && statements === 0) end = at;
+			if (inStatement) statements++;
+			inStatement = false;
+			at++;
+			continue;
+		}
+		if (!inStatement && statements === 0) start = at;
+		inStatement = true;
+		let next = at + 1;
+		const quote = QUOTE_ENDS[char];
+		if (quote) {
+			// A quote inside is doubled ('' in a string), except in a [bracketed] name.
+			for (;;) {
+				const close = query.indexOf(quote, next);
+				next = close < 0 ? query.length : close + 1;
+				if (close < 0 || quote === "]" || query[next] !== quote) break;
+				next++;
+			}
+		} else if (SQLITE_WORD_START.test(char)) {
+			while (next < query.length && SQLITE_WORD_PART.test(query[next] ?? "")) next++;
+		}
+		if (statements === 0) {
+			const token = query.slice(at, next);
+			tokens.push(quote ? token : asciiUpper(token));
+		}
+		at = next;
+	}
+	if (inStatement) statements++;
+	return { tokens, text: start < 0 ? "" : query.slice(start, end).trim().replace(/\s+/g, " "), statements };
+}
+
+/**
+ * The mode a SQLite `BEGIN` opens its transaction in, read from its tokens however it is spelled: SQLite's default,
+ * `DEFERRED`, when it names none. SQLite reads `BEGIN [DEFERRED | IMMEDIATE | EXCLUSIVE] [TRANSACTION [name]]`.
+ */
+function beginMode(tokens: string[]): string {
+	const named = ["DEFERRED", "IMMEDIATE", "EXCLUSIVE"].includes(tokens[1] ?? "") ? tokens[1] : undefined;
+	const rest = tokens.slice(named ? 2 : 1);
+	if (rest.length === 0 || (rest[0] === "TRANSACTION" && rest.length <= 2)) return named ?? "DEFERRED";
+	return `not read: ${tokens.join(" ").slice(0, 60)}`;
+}
+
+/** The character that ends a quoted SQLite token, by the one that opens it. */
+const QUOTE_ENDS: Record<string, string> = { "'": "'", '"': '"', "`": "`", "[": "]" };
+
+/** What SQLite reads as whitespace between tokens, the start of a bare name or a number, and the rest of one. */
+const SQLITE_SPACE = /[ \t\n\f\r]/;
+const SQLITE_WORD_START = /[\w\u0080-\uffff]/;
+const SQLITE_WORD_PART = /[\w$\u0080-\uffff]/;
+
+/**
+ * The UTF-8 byte-order mark. SQLite's tokenizer reads one as whitespace wherever a token can start, and a store may
+ * send a statement that begins with one; inside a bare name it is one of the characters above, so a name that holds
+ * one is one token, and `BEGIN<mark>IMMEDIATE` is a name SQLite cannot parse, not two keywords.
+ */
+const SQLITE_BOM = "\ufeff";
+
+/** `text` with its ASCII letters upper-cased and every other character as it is, as SQLite compares names. */
+function asciiUpper(text: string): string {
+	return text.replace(/[a-z]+/g, letters => letters.toUpperCase());
+}
+
+/**
+ * A name as SQLite matches a `RELEASE` to its `SAVEPOINT`: without its quotes (a doubled quote inside stands for
+ * one), and with its ASCII letters upper-cased, as SQLite ignores their case and no other's. So `"Work"`, `work` and
+ * `[wOrK]` name one savepoint, and `café` and `CAFÉ` two.
+ */
+function sqliteName(token: string): string {
+	const close = QUOTE_ENDS[token[0] ?? ""];
+	return asciiUpper(close ? token.slice(1, -1).replaceAll(close + close, close) : token);
+}
+
+/**
+ * What a client may send with no transaction open, by its first keyword, that takes the write lock on its own and so
+ * waits for another connection's: each write, and `WITH`, which may end in one.
+ */
+const WRITES_ALONE: Record<string, true> = {
+	INSERT: true,
+	UPDATE: true,
+	DELETE: true,
+	REPLACE: true,
+	CREATE: true,
+	ALTER: true,
+	DROP: true,
+	WITH: true,
+	VACUUM: true,
+	REINDEX: true,
+	ANALYZE: true,
+};
+
+/** The pragmas a store sends that take no lock: the busy timeout is the connection's own, and `data_version` a read. */
+const PRAGMAS_WITHOUT_LOCK: Record<string, true> = { BUSY_TIMEOUT: true, DATA_VERSION: true };
+
+/**
+ * Wrap clients of one SQLite file, each under its name, to see whether they take turns. A client's transaction is
+ * open from its `BEGIN` (or `transaction()`, or a `SAVEPOINT` sent with none open) until its `COMMIT` or `ROLLBACK`
+ * (or the `RELEASE` of that savepoint, matched to it by name as SQLite matches them; see `sqliteName`) has answered.
+ * A `ROLLBACK TO` leaves the transaction open and cancels the savepoints opened after the one it names, as SQLite
+ * does, so a cancelled savepoint no longer shadows an outer one of the same name.
+ * Each call is recorded when it is made, before the wrapper awaits anything. Each statement is read as SQLite reads it,
+ * past any comments and whitespace (see `sqliteStatement`).
+ * `overlaps` holds each statement a client sent while another client's transaction was open: a collision, whether or
+ * not it then waited. `busy` holds each statement that failed with `SQLITE_BUSY`. `transactions` counts each client's
+ * transactions, so a row can see that the wrappers saw them, and `modes` holds the mode each of them opened in
+ * (`IMMEDIATE`, `DEFERRED`, `EXCLUSIVE`, `DEFERRED (SAVEPOINT)`, or `transaction()`), read from its `BEGIN` however it
+ * is spelled.
+ * `busyTimeouts` holds the busy timeout a client had just before each statement it sent that waits for a lock, read on
+ * its own connection: how long that statement waits for another connection's lock. Those statements are one that
+ * opens a transaction, a `COMMIT` or `END` (or the `RELEASE` that ends one), a call of `transaction()`, and a write
+ * sent with no transaction open (`WRITES_ALONE`), such as the `CREATE`, `ALTER` and `UPDATE` statements of a store's
+ * start-up, which takes the write lock on its own. A write waits at `BEGIN IMMEDIATE`, or on its own, for another
+ * connection's write lock, and at `COMMIT`, when the file keeps a rollback journal, for other connections' readers.
+ * Nothing is read before a statement that takes no lock: a `SELECT`, or a `PRAGMA` of `PRAGMAS_WITHOUT_LOCK` (a store
+ * sets the busy timeout with one at start-up, and a read before that is 0).
+ * `unclassified` holds each statement sent with no transaction open that is none of these, and each call that holds
+ * more than one statement: the wrapper cannot tell whether it waits for a lock, so it may be a write the wrapper read
+ * nothing before.
+ */
+function journalTurns(named: Record<string, InstanceType<typeof SQL>>): {
+	clients: Record<string, SqlSessionStorageClient>;
+	overlaps: string[];
+	busy: string[];
+	transactions: Map<string, number>;
+	modes: Map<string, Set<string>>;
+	busyTimeouts: Array<{ who: string; before: string; timeout: unknown }>;
+	unclassified: string[];
+} {
+	const open = new Set<string>();
+	// The savepoints each client holds, in order, by name as SQLite matches them (`sqliteName`), and the clients whose
+	// transaction a SAVEPOINT opened, which the RELEASE of that first savepoint commits.
+	const savepoints = new Map<string, string[]>();
+	const openedBySavepoint = new Set<string>();
+	const overlaps: string[] = [];
+	const busy: string[] = [];
+	const transactions = new Map<string, number>();
+	const modes = new Map<string, Set<string>>();
+	const busyTimeouts: Array<{ who: string; before: string; timeout: unknown }> = [];
+	const unclassified: string[] = [];
+	// Bun's SQLite adapter gives a client one connection, so this reads the setting the client's next statement has.
+	// Inside `transaction()` it runs on the transaction, which holds that connection.
+	const readBusyTimeout = async (who: string, on: SqlSessionStorageTransaction, before: string): Promise<void> => {
+		const [row] = (await on.unsafe("PRAGMA busy_timeout")) as Array<{ timeout: number }>;
+		busyTimeouts.push({ who, before: before.trim().replace(/\s+/g, " ").slice(0, 60), timeout: row?.timeout });
+	};
+	const opens = (who: string, query: string): void => {
+		const others = [...open].filter(name => name !== who);
+		if (others.length > 0) overlaps.push(`${who} sent "${query.slice(0, 60)}" while ${others.join(", ")}'s was open`);
+	};
+	const begin = (who: string, mode: string): void => {
+		open.add(who);
+		transactions.set(who, (transactions.get(who) ?? 0) + 1);
+		const seen = modes.get(who) ?? new Set<string>();
+		seen.add(mode);
+		modes.set(who, seen);
+	};
+	const close = (who: string): void => {
+		open.delete(who);
+		savepoints.delete(who);
+		openedBySavepoint.delete(who);
+	};
+	const send = async (
+		who: string,
+		on: SqlSessionStorageTransaction,
+		query: string,
+		values?: unknown[],
+	): Promise<SqlSessionStorageResult> => {
+		// Recorded before the read below, so that the read cannot move the call after the other client's statements.
+		opens(who, query);
+		const { tokens, text, statements } = sqliteStatement(query);
+		const [kind = ""] = tokens;
+		const inside = open.has(who);
+		const held = savepoints.get(who) ?? [];
+		// What the statement does to the client's transaction, and whether it waits for a lock.
+		let opensAs: string | undefined;
+		let ends = false;
+		let releasedTo = -1;
+		let rolledBackTo = -1;
+		if (statements > 1) {
+			const call = query.trim().replace(/\s+/g, " ").slice(0, 60);
+			unclassified.push(`${who} sent ${statements} statements in one call: "${call}"`);
+		}
+		// A RELEASE and a ROLLBACK TO each name `[SAVEPOINT] name` after their keyword.
+		if (kind === "BEGIN") opensAs = beginMode(tokens);
+		else if (kind === "SAVEPOINT" && !inside) opensAs = "DEFERRED (SAVEPOINT)";
+		else if (kind === "COMMIT" || kind === "END") ends = true;
+		else if (kind === "ROLLBACK") {
+			// `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name` keeps the transaction open, and SQLite cancels every
+			// savepoint opened after the one it names, so a later savepoint of that name no longer shadows it.
+			const to = tokens.indexOf("TO");
+			ends = to < 0;
+			if (to >= 0) {
+				rolledBackTo = held.lastIndexOf(
+					sqliteName((tokens[to + 1] === "SAVEPOINT" ? tokens[to + 2] : tokens[to + 1]) ?? ""),
+				);
+			}
+		} else if (kind === "RELEASE") {
+			releasedTo = held.lastIndexOf(sqliteName((tokens[1] === "SAVEPOINT" ? tokens[2] : tokens[1]) ?? ""));
+			// The RELEASE of the savepoint that opened the transaction commits it.
+			ends = releasedTo === 0 && openedBySavepoint.has(who);
+		}
+		const writesAlone = !inside && Object.hasOwn(WRITES_ALONE, kind);
+		const readsAlone =
+			kind === "SELECT" || (kind === "PRAGMA" && Object.hasOwn(PRAGMAS_WITHOUT_LOCK, tokens[1] ?? ""));
+		const controls = ["BEGIN", "SAVEPOINT", "COMMIT", "END", "ROLLBACK", "RELEASE"].includes(kind);
+		if (!inside && !writesAlone && !readsAlone && !controls) {
+			unclassified.push(
+				`${who} sent "${text.slice(0, 60)}" with no transaction open; journalTurns cannot classify it`,
+			);
+		}
+		if (opensAs !== undefined) {
+			begin(who, opensAs);
+			savepoints.set(who, kind === "SAVEPOINT" ? [sqliteName(tokens[1] ?? "")] : []);
+			if (kind === "SAVEPOINT") openedBySavepoint.add(who);
+			else openedBySavepoint.delete(who);
+		}
+		const waits = opensAs !== undefined || writesAlone || (ends && kind !== "ROLLBACK");
+		try {
+			if (waits) await readBusyTimeout(who, on, text);
+			const result = await on.unsafe(query, values);
+			if (ends) close(who);
+			else if (kind === "SAVEPOINT" && inside) savepoints.set(who, [...held, sqliteName(tokens[1] ?? "")]);
+			else if (releasedTo >= 0) savepoints.set(who, held.slice(0, releasedTo));
+			// A ROLLBACK TO keeps the savepoint it names and cancels those after it.
+			else if (rolledBackTo >= 0) savepoints.set(who, held.slice(0, rolledBackTo + 1));
+			return result;
+		} catch (error) {
+			if (isSqliteBusy(error)) busy.push(`${who}: "${query.slice(0, 60)}" failed with SQLITE_BUSY`);
+			if (opensAs !== undefined) close(who);
+			throw error;
+		}
+	};
+	const clients: Record<string, SqlSessionStorageClient> = {};
+	for (const [who, client] of Object.entries(named)) {
+		clients[who] = {
+			options: client.options,
+			unsafe: (query, values) => send(who, client, query, values),
+			async transaction(callback) {
+				opens(who, "BEGIN (transaction())");
+				begin(who, "transaction()");
+				try {
+					await readBusyTimeout(who, client, "transaction()");
+					await client.transaction(transaction =>
+						callback({ unsafe: (query, values) => send(who, transaction, query, values) }),
+					);
+				} catch (error) {
+					if (isSqliteBusy(error)) busy.push(`${who}: transaction() failed with SQLITE_BUSY`);
+					throw error;
+				} finally {
+					close(who);
+				}
+			},
+		};
+	}
+	return { clients, overlaps, busy, transactions, modes, busyTimeouts, unclassified };
 }
 
 describe("SqlSessionStorage (SQLite backend)", () => {
@@ -919,31 +1217,377 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		await client.end();
 	});
 
+	// The next six rows check journalTurns, the take-turns row's instrument: it reports a collision, and only one; it
+	// reads the busy timeout before every statement that waits for a lock, however it is spelled; it reads the mode a
+	// BEGIN opens its transaction in as SQLite does; it ends a transaction a SAVEPOINT opened where SQLite does.
+	it("journalTurns reports a BEGIN sent before the other client's COMMIT has answered", async () => {
+		using dir = TempDir.createSync("@omp-sql-session-sqlite-journal-");
+		const file = dir.join("turns.sqlite");
+		const left = new SQL(`sqlite:${file}`);
+		const right = new SQL(`sqlite:${file}`);
+		await left.unsafe("CREATE TABLE witness (n INTEGER)");
+		// So that the right client's BEGIN fails at once if SQLite runs it while the left client holds the lock.
+		await right.unsafe("PRAGMA busy_timeout = 0");
+		const turns = journalTurns({ left, right });
+		await turns.clients.left.unsafe("BEGIN IMMEDIATE");
+		await turns.clients.left.unsafe("INSERT INTO witness VALUES (1)");
+		// Sent before the left client's COMMIT, and not awaited: a collision, whichever statement SQLite runs first.
+		const rightBegin = turns.clients.right.unsafe("BEGIN IMMEDIATE").then(
+			() => "began",
+			(error: unknown) => {
+				if (!isSqliteBusy(error)) throw error;
+				return "busy";
+			},
+		);
+		// Recorded before the wrapper awaits anything (such as its read of the busy timeout): else the left client's
+		// transaction can end first, and the collision goes unseen.
+		expect(turns.overlaps).toEqual([`right sent "BEGIN IMMEDIATE" while left's was open`]);
+		await turns.clients.left.unsafe("COMMIT");
+		if ((await rightBegin) === "began") await turns.clients.right.unsafe("ROLLBACK");
+		expect({ transactions: [...turns.transactions], overlaps: turns.overlaps }).toEqual({
+			transactions: [
+				["left", 1],
+				["right", 1],
+			],
+			overlaps: [`right sent "BEGIN IMMEDIATE" while left's was open`, `left sent "COMMIT" while right's was open`],
+		});
+		await left.end();
+		await right.end();
+	});
+
+	it("journalTurns reports no overlap when a client waits for the other's COMMIT", async () => {
+		using dir = TempDir.createSync("@omp-sql-session-sqlite-journal-");
+		const file = dir.join("turns.sqlite");
+		const left = new SQL(`sqlite:${file}`);
+		const right = new SQL(`sqlite:${file}`);
+		await left.unsafe("CREATE TABLE witness (n INTEGER)");
+		await right.unsafe("PRAGMA busy_timeout = 0");
+		const turns = journalTurns({ left, right });
+		await turns.clients.left.unsafe("BEGIN IMMEDIATE");
+		await turns.clients.left.unsafe("INSERT INTO witness VALUES (1)");
+		await turns.clients.left.unsafe("COMMIT");
+		await turns.clients.right.unsafe("BEGIN IMMEDIATE");
+		await turns.clients.right.unsafe("ROLLBACK");
+		expect({ transactions: [...turns.transactions], overlaps: turns.overlaps, busy: turns.busy }).toEqual({
+			transactions: [
+				["left", 1],
+				["right", 1],
+			],
+			overlaps: [],
+			busy: [],
+		});
+		await left.end();
+		await right.end();
+	});
+
+	it("journalTurns keeps a transaction open until its COMMIT has answered", async () => {
+		using dir = TempDir.createSync("@omp-sql-session-sqlite-journal-");
+		const file = dir.join("turns.sqlite");
+		const left = new SQL(`sqlite:${file}`);
+		const right = new SQL(`sqlite:${file}`);
+		await left.unsafe("CREATE TABLE witness (n INTEGER)");
+		await right.unsafe("PRAGMA busy_timeout = 0");
+		const turns = journalTurns({ left, right });
+		await turns.clients.left.unsafe("BEGIN IMMEDIATE");
+		await turns.clients.left.unsafe("INSERT INTO witness VALUES (1)");
+		// The left client's COMMIT is sent and not awaited, and the right client's BEGIN follows it before it has
+		// answered: a COMMIT can wait for a lock, so until it answers the transaction may still hold the file.
+		const leftCommit = turns.clients.left.unsafe("COMMIT");
+		const rightBegin = turns.clients.right.unsafe("BEGIN IMMEDIATE").then(
+			() => "began",
+			(error: unknown) => {
+				if (!isSqliteBusy(error)) throw error;
+				return "busy";
+			},
+		);
+		// Read before the COMMIT can answer; checked once both calls have settled, so that none is left running.
+		const overlapsBeforeCommitAnswered = [...turns.overlaps];
+		await leftCommit;
+		if ((await rightBegin) === "began") await turns.clients.right.unsafe("ROLLBACK");
+		expect(overlapsBeforeCommitAnswered).toEqual([`right sent "BEGIN IMMEDIATE" while left's was open`]);
+		await left.end();
+		await right.end();
+	});
+
+	it("journalTurns reads the busy timeout before each write sent with no transaction open, however it is spelled, and names a statement it cannot classify", async () => {
+		using dir = TempDir.createSync("@omp-sql-session-sqlite-journal-");
+		const client = new SQL(`sqlite:${dir.join("census.sqlite")}`);
+		await client.unsafe("PRAGMA busy_timeout = 4321");
+		const turns = journalTurns({ store: client });
+		for (const statement of [
+			// SQLite runs each of these on its own and takes the write lock for it, so it waits on the busy timeout;
+			// comments before or inside a statement change nothing.
+			"/* a comment first */ CREATE TABLE witness (n INTEGER)",
+			"-- a line comment first\nINSERT INTO witness VALUES (1)",
+			"WITH one AS (SELECT 1) INSERT INTO witness SELECT * FROM one",
+			"REPLACE INTO witness VALUES (2)",
+			"UPDATE witness SET n = n + 1",
+			"DELETE FROM witness WHERE n > 2",
+			"CREATE INDEX witness_n ON witness (n)",
+			"REINDEX witness_n",
+			"ANALYZE",
+			"VACUUM",
+			"ALTER TABLE witness ADD COLUMN m INTEGER",
+			"DROP INDEX witness_n",
+			// Reads take no write lock.
+			"SELECT count(*) AS n FROM witness",
+			"PRAGMA busy_timeout",
+			"PRAGMA data_version",
+			// A SAVEPOINT sent with no transaction open opens one, deferred, and the RELEASE of that savepoint commits
+			// it; the statements between them run inside it.
+			"SAVEPOINT outer_work",
+			"INSERT INTO witness (n) VALUES (3)",
+			"SAVEPOINT inner_work",
+			"RELEASE inner_work",
+			"RELEASE SAVEPOINT outer_work",
+			"BEGIN /* the mode: */ IMMEDIATE",
+			"INSERT INTO witness (n) VALUES (4)",
+			"COMMIT",
+			"INSERT INTO witness (n) VALUES (5)",
+		]) {
+			await turns.clients.store.unsafe(statement);
+		}
+		// Whether these wait for a lock is not known to journalTurns: a PRAGMA that writes the file, and a call of two
+		// statements, where a read before the call would read nothing before the second.
+		for (const statement of ["PRAGMA user_version = 7", "SELECT 1; UPDATE witness SET n = 0"]) {
+			await turns.clients.store.unsafe(statement).catch(() => undefined);
+		}
+		expect({
+			readBefore: turns.busyTimeouts.map(read => read.before),
+			timeouts: [...new Set(turns.busyTimeouts.map(read => read.timeout))],
+			modes: [...(turns.modes.get("store") ?? [])],
+			unclassified: turns.unclassified,
+		}).toEqual({
+			readBefore: [
+				"CREATE TABLE witness (n INTEGER)",
+				"INSERT INTO witness VALUES (1)",
+				"WITH one AS (SELECT 1) INSERT INTO witness SELECT * FROM one",
+				"REPLACE INTO witness VALUES (2)",
+				"UPDATE witness SET n = n + 1",
+				"DELETE FROM witness WHERE n > 2",
+				"CREATE INDEX witness_n ON witness (n)",
+				"REINDEX witness_n",
+				"ANALYZE",
+				"VACUUM",
+				"ALTER TABLE witness ADD COLUMN m INTEGER",
+				"DROP INDEX witness_n",
+				"SAVEPOINT outer_work",
+				"RELEASE SAVEPOINT outer_work",
+				"BEGIN /* the mode: */ IMMEDIATE",
+				"COMMIT",
+				"INSERT INTO witness (n) VALUES (5)",
+			],
+			timeouts: [4321],
+			modes: ["DEFERRED (SAVEPOINT)", "IMMEDIATE"],
+			unclassified: [
+				`store sent "PRAGMA user_version = 7" with no transaction open; journalTurns cannot classify it`,
+				`store sent 2 statements in one call: "SELECT 1; UPDATE witness SET n = 0"`,
+			],
+		});
+		await client.end();
+	});
+
+	it("journalTurns reads the mode a BEGIN opens its transaction in, however it is spelled, as SQLite takes the lock", async () => {
+		using dir = TempDir.createSync("@omp-sql-session-sqlite-journal-");
+		const file = dir.join("spelling.sqlite");
+		const left = new SQL(`sqlite:${file}`);
+		const right = new SQL(`sqlite:${file}`);
+		await left.unsafe("CREATE TABLE witness (n INTEGER)");
+		// So that the right client's BEGIN IMMEDIATE fails at once while the left client holds the write lock.
+		await right.unsafe("PRAGMA busy_timeout = 0");
+		const seen: Array<{ spelling: string; mode: string[]; locked: boolean }> = [];
+		// SQLite reads a byte-order mark where a token can start as whitespace, so a BEGIN IMMEDIATE behind one takes
+		// the write lock as a BEGIN IMMEDIATE behind a space does.
+		for (const spelling of [
+			"BEGIN IMMEDIATE",
+			" \tBEGIN IMMEDIATE",
+			`${SQLITE_BOM}BEGIN IMMEDIATE`,
+			`${SQLITE_BOM}/* a write */ BEGIN IMMEDIATE`,
+			"begin immediate transaction",
+			"BEGIN IMMEDIATE TRANSACTION /* session write */",
+			"/* a write */ BEGIN -- its mode:\n\tIMMEDIATE TRANSACTION;",
+			"BEGIN IMMEDIATE TRANSACTION session_write",
+			"BEGIN IMMEDIATE TRANSACTION café",
+			'BEGIN IMMEDIATE TRANSACTION "café"',
+			"BEGIN EXCLUSIVE",
+			"BEGIN",
+			"BEGIN DEFERRED TRANSACTION",
+			"BEGIN DEFERRED TRANSACTION café",
+			`${SQLITE_BOM}BEGIN DEFERRED TRANSACTION`,
+			"BEGIN /* IMMEDIATE */ TRANSACTION",
+		]) {
+			const turns = journalTurns({ left });
+			await turns.clients.left.unsafe(spelling);
+			// Whether the left client's transaction holds the write lock: the right client's BEGIN IMMEDIATE fails
+			// while it does.
+			let locked = false;
+			try {
+				await right.unsafe("BEGIN IMMEDIATE");
+				await right.unsafe("ROLLBACK");
+			} catch (error) {
+				if (!isSqliteBusy(error)) throw error;
+				locked = true;
+			}
+			await turns.clients.left.unsafe("ROLLBACK");
+			seen.push({ spelling, mode: [...(turns.modes.get("left") ?? [])], locked });
+		}
+		expect(seen).toEqual([
+			{ spelling: "BEGIN IMMEDIATE", mode: ["IMMEDIATE"], locked: true },
+			{ spelling: " \tBEGIN IMMEDIATE", mode: ["IMMEDIATE"], locked: true },
+			{ spelling: `${SQLITE_BOM}BEGIN IMMEDIATE`, mode: ["IMMEDIATE"], locked: true },
+			{ spelling: `${SQLITE_BOM}/* a write */ BEGIN IMMEDIATE`, mode: ["IMMEDIATE"], locked: true },
+			{ spelling: "begin immediate transaction", mode: ["IMMEDIATE"], locked: true },
+			{ spelling: "BEGIN IMMEDIATE TRANSACTION /* session write */", mode: ["IMMEDIATE"], locked: true },
+			{ spelling: "/* a write */ BEGIN -- its mode:\n\tIMMEDIATE TRANSACTION;", mode: ["IMMEDIATE"], locked: true },
+			{ spelling: "BEGIN IMMEDIATE TRANSACTION session_write", mode: ["IMMEDIATE"], locked: true },
+			{ spelling: "BEGIN IMMEDIATE TRANSACTION café", mode: ["IMMEDIATE"], locked: true },
+			{ spelling: 'BEGIN IMMEDIATE TRANSACTION "café"', mode: ["IMMEDIATE"], locked: true },
+			{ spelling: "BEGIN EXCLUSIVE", mode: ["EXCLUSIVE"], locked: true },
+			{ spelling: "BEGIN", mode: ["DEFERRED"], locked: false },
+			{ spelling: "BEGIN DEFERRED TRANSACTION", mode: ["DEFERRED"], locked: false },
+			{ spelling: "BEGIN DEFERRED TRANSACTION café", mode: ["DEFERRED"], locked: false },
+			{ spelling: `${SQLITE_BOM}BEGIN DEFERRED TRANSACTION`, mode: ["DEFERRED"], locked: false },
+			{ spelling: "BEGIN /* IMMEDIATE */ TRANSACTION", mode: ["DEFERRED"], locked: false },
+		]);
+		await left.end();
+		await right.end();
+	});
+
+	it("journalTurns ends a transaction a SAVEPOINT opened at the RELEASE that SQLite ends it at, however the name is quoted or cased", async () => {
+		using dir = TempDir.createSync("@omp-sql-session-sqlite-journal-");
+		const file = dir.join("savepoint.sqlite");
+		const left = new SQL(`sqlite:${file}`);
+		const right = new SQL(`sqlite:${file}`);
+		await left.unsafe("CREATE TABLE witness (n INTEGER)");
+		// So that the right client's BEGIN IMMEDIATE fails at once while the left client's transaction holds the file.
+		await right.unsafe("PRAGMA busy_timeout = 0");
+		// SQLite matches a RELEASE to its SAVEPOINT by the name without its quotes, ignoring the case of ASCII letters.
+		const spellings = [
+			["SAVEPOINT work", "RELEASE work"],
+			['SAVEPOINT "Work"', "RELEASE work"],
+			['SAVEPOINT "Work"', "RELEASE SAVEPOINT [wOrK]"],
+			["SAVEPOINT café", 'RELEASE "café"'],
+		] as const;
+		const seen: Array<{ save: string; release: string; ended: boolean; readBefore: string[] }> = [];
+		for (const [save, release] of spellings) {
+			const turns = journalTurns({ left });
+			await turns.clients.left.unsafe(save);
+			await turns.clients.left.unsafe("INSERT INTO witness VALUES (1)");
+			await turns.clients.left.unsafe(release);
+			// Whether SQLite ended the transaction: the right client's BEGIN IMMEDIATE fails while it is open.
+			let ended = true;
+			try {
+				await right.unsafe("BEGIN IMMEDIATE");
+				await right.unsafe("ROLLBACK");
+			} catch (error) {
+				if (!isSqliteBusy(error)) throw error;
+				ended = false;
+			}
+			// A write sent once the transaction has ended takes the write lock on its own, so the wrapper reads the busy
+			// timeout before it, as before the SAVEPOINT that opened the transaction and the RELEASE that ended it.
+			await turns.clients.left.unsafe("/* after it */ DELETE FROM witness");
+			if (!ended) await left.unsafe("ROLLBACK");
+			seen.push({ save, release, ended, readBefore: turns.busyTimeouts.map(read => read.before) });
+		}
+		expect(seen).toEqual(
+			spellings.map(([save, release]) => ({
+				save,
+				release,
+				ended: true,
+				readBefore: [save, release, "DELETE FROM witness"],
+			})),
+		);
+		await left.end();
+		await right.end();
+	});
+
+	it("journalTurns drops the savepoints a ROLLBACK TO cancelled, as SQLite drops them", async () => {
+		using dir = TempDir.createSync("@omp-sql-session-sqlite-journal-");
+		const file = dir.join("rollback.sqlite");
+		const left = new SQL(`sqlite:${file}`);
+		const right = new SQL(`sqlite:${file}`);
+		await left.unsafe("CREATE TABLE witness (n INTEGER)");
+		// So that the right client's BEGIN IMMEDIATE fails at once while the left client's transaction holds the file.
+		await right.unsafe("PRAGMA busy_timeout = 0");
+		// A later savepoint of the same name shadows the one that opened the transaction, so the RELEASE below ends
+		// that inner savepoint and leaves the transaction open. SQLite cancels it at a ROLLBACK TO an earlier
+		// savepoint, and then matches the same RELEASE to the savepoint that opened the transaction, which commits.
+		const release = "RELEASE SAVEPOINT [wOrK]";
+		const seen: Array<{ rolledBack: boolean; ended: boolean; readBefore: string[] }> = [];
+		for (const rolledBack of [false, true]) {
+			const turns = journalTurns({ left });
+			await turns.clients.left.unsafe('SAVEPOINT "Work"');
+			await turns.clients.left.unsafe("INSERT INTO witness VALUES (1)");
+			await turns.clients.left.unsafe("SAVEPOINT keeper");
+			await turns.clients.left.unsafe("SAVEPOINT `work`");
+			if (rolledBack) await turns.clients.left.unsafe('ROLLBACK TRANSACTION TO SAVEPOINT "KEEPER"');
+			await turns.clients.left.unsafe(release);
+			// Whether SQLite ended the transaction: the right client's BEGIN IMMEDIATE fails while it is open.
+			let ended = true;
+			try {
+				await right.unsafe("BEGIN IMMEDIATE");
+				await right.unsafe("ROLLBACK");
+			} catch (error) {
+				if (!isSqliteBusy(error)) throw error;
+				ended = false;
+			}
+			// A write sent once the transaction has ended takes the write lock on its own, so the wrapper reads the
+			// busy timeout before it; one sent inside a transaction that holds the lock waits for nothing of its own.
+			await turns.clients.left.unsafe("DELETE FROM witness");
+			if (!ended) await turns.clients.left.unsafe("ROLLBACK");
+			seen.push({ rolledBack, ended, readBefore: turns.busyTimeouts.map(read => read.before) });
+		}
+		expect(seen).toEqual([
+			{ rolledBack: false, ended: false, readBefore: ['SAVEPOINT "Work"'] },
+			{ rolledBack: true, ended: true, readBefore: ['SAVEPOINT "Work"', release, "DELETE FROM witness"] },
+		]);
+		await left.end();
+		await right.end();
+	});
+
 	it("lets clients of one file in one process take turns without waiting out the busy timeout", async () => {
 		using dir = TempDir.createSync("@omp-sql-session-sqlite-clients-");
 		const file = dir.join("sessions.sqlite");
 		const replacerClient = new SQL(`sqlite:${file}`);
 		const appenderClient = new SQL(`sqlite:${file}`);
-		const replacer = await createLoaded({ client: replacerClient });
-		// A wrapper around the second client still shares the file's turn.
-		const appender = await createLoaded({ client: recordQueries(appenderClient).client });
-		// The store set its busy timeout. A collision here blocks the thread for all of it: the client that holds the lock
-		// runs on this thread too, so it cannot let go while the other waits.
-		const [busy] = (await replacerClient.unsafe("PRAGMA busy_timeout")) as Array<{ timeout: number }>;
-		expect(busy?.timeout).toBe(5000);
-		// So a trial that collided took at least the busy timeout. Trials that take turns have taken up to 3.2 s on a
-		// loaded CI machine, so the bound is the busy timeout less a fixed margin, not a guess at a fast machine's time.
-		// Each trial is checked as it ends, so the first one that waited fails the row before 20 such waits pass the
-		// test's own timeout.
-		const boundMs = Number(busy?.timeout) - BUSY_WAIT_MARGIN_MS;
+		// The row checks the order of the clients' turns, not what reaches the disk, so the clients skip their syncs to
+		// disk: with them a trial's time follows the disk's, and beside three processes that fsync in a loop 5 trials
+		// took up to 17.6 s (0.1 s without). Neither store reads or sets PRAGMA synchronous.
+		await replacerClient.unsafe("PRAGMA synchronous = OFF");
+		await appenderClient.unsafe("PRAGMA synchronous = OFF");
+		// Both stores' clients are wrapped, and a wrapper still shares the file's turn.
+		const turns = journalTurns({ replacer: replacerClient, appender: appenderClient });
+		const replacer = await createLoaded({ client: turns.clients.replacer });
+		const appender = await createLoaded({ client: turns.clients.appender });
+		// A store gives a client that has no busy timeout 5 s (docs/session.md), so that a write waits out another
+		// process's lock. Each client's setting is read now, by the wrappers just before each statement it sends that
+		// waits for a lock (a writer's at BEGIN IMMEDIATE and at each start-up write sent with no transaction open,
+		// readers' at COMMIT), and after the trials. All of them are checked after the trials, so that a store that
+		// collides and also shortens the wait fails on the collision.
+		const readBusyTimeouts = async (): Promise<Record<string, unknown>> => {
+			const timeouts: Record<string, unknown> = {};
+			for (const [who, client] of Object.entries({ replacer: replacerClient, appender: appenderClient })) {
+				const [row] = (await client.unsafe("PRAGMA busy_timeout")) as Array<{ timeout: number }>;
+				timeouts[who] = row?.timeout;
+			}
+			return timeouts;
+		};
+		const busyTimeoutsAtStart = await readBusyTimeouts();
 		await replacer.writeText("/sessions/p/replaced.jsonl", "r0\n");
 		const lines: string[] = [];
+		const opened = (who: string): number => turns.transactions.get(who) ?? 0;
 
-		for (let trial = 1; trial <= 20; trial++) {
+		// Each trial is checked by its order, not its time. Both clients run on this thread, so one that met the other's
+		// lock would block the thread for its whole busy timeout and then fail with SQLITE_BUSY, or, with a retry, pass
+		// late. Trials that took turns have taken up to 4.5 s on a CI node busy with disk writes, so no time bound tells
+		// the two apart. A client that sends a statement while the other's transaction is open has collided, however
+		// long it then waited. 20 trials took 62 s on a CI node beside three busy processes, past CI's 30 s per test; 5,
+		// with no syncs to disk, keep well within it, and every store whose clients collided here did so in the first.
+		for (let trial = 1; trial <= 5; trial++) {
 			const body = `r${trial} ${"😀".repeat(trial)}\n`;
 			const line = `a${trial}\n`;
 			const writer = appender.openWriter("/sessions/p/appended.jsonl");
-			const started = performance.now();
+			const before = { replacer: opened("replacer"), appender: opened("appender") };
 			await Promise.all([
 				replacer.writeTextAtomic("/sessions/p/replaced.jsonl", body, {
 					expectedSize: replacer.statSync("/sessions/p/replaced.jsonl").size,
@@ -951,11 +1595,39 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 				writer.append(line),
 			]);
 			await writer.close();
-			expect(performance.now() - started).toBeLessThan(boundMs);
+			expect({
+				trial,
+				// Else the wrappers saw no transaction of this trial, and an empty journal proves nothing.
+				replacerOpened: opened("replacer") > before.replacer,
+				appenderOpened: opened("appender") > before.appender,
+				overlaps: turns.overlaps,
+				busy: turns.busy,
+			}).toEqual({ trial, replacerOpened: true, appenderOpened: true, overlaps: [], busy: [] });
 			lines.push(line);
 			expect(await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/replaced.jsonl")).toBe(body);
 		}
 
+		// The store opens every write with BEGIN IMMEDIATE (docs/session.md), which takes the write lock at once. A
+		// deferred BEGIN takes it at the transaction's first write, with whatever timeout the client has then.
+		const modes = Object.fromEntries([...turns.modes].map(([who, seen]) => [who, [...seen]]));
+		expect(modes).toEqual({ replacer: ["IMMEDIATE"], appender: ["IMMEDIATE"] });
+		const beforeEachLock: Record<string, unknown[]> = { replacer: [], appender: [] };
+		for (const { who, timeout } of turns.busyTimeouts) {
+			if (!beforeEachLock[who]?.includes(timeout)) beforeEachLock[who]?.push(timeout);
+		}
+		// A statement sent with no transaction open that journalTurns cannot classify may be a write it read nothing
+		// before.
+		expect({
+			atStart: busyTimeoutsAtStart,
+			beforeEachLock,
+			afterTrials: await readBusyTimeouts(),
+			unclassified: turns.unclassified,
+		}).toEqual({
+			atStart: { replacer: 5000, appender: 5000 },
+			beforeEachLock: { replacer: [5000], appender: [5000] },
+			afterTrials: { replacer: 5000, appender: 5000 },
+			unclassified: [],
+		});
 		expect(await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/appended.jsonl")).toBe(
 			lines.join(""),
 		);
@@ -1004,6 +1676,290 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		await storage.refresh();
 		expect(await storage.readText("/sessions/p/mine.jsonl")).toBe("mine\n");
 		expect(await storage.readText("/sessions/p/other.jsonl")).toBe("other\n");
+		await client.end();
+	});
+
+	it("waits at COMMIT for another process's reader on the same SQLite file instead of failing", async () => {
+		using dir = TempDir.createSync("@omp-sql-session-sqlite-reader-");
+		const url = `sqlite:${dir.join("sessions.sqlite")}`;
+		const client = new SQL(url);
+		// The row checks a wait for a lock, not what reaches the disk, so the client skips its syncs to disk: with them
+		// the store's start-up took up to 12.3 s beside processes that fsync in a loop. A COMMIT still needs the file to
+		// itself without them. Neither store reads or sets PRAGMA synchronous.
+		await client.unsafe("PRAGMA synchronous = OFF");
+		// SQLite reads END as COMMIT.
+		const commits = (query: string): boolean => ["COMMIT", "END"].includes(sqliteStatement(query).tokens[0] ?? "");
+		// When the store sent each statement to SQLite and when it answered, on the wall clock, which the reader's and
+		// the witness's processes read too. Once the reader holds the file, the store's first COMMIT tells it just
+		// before the COMMIT is sent. A statement reaches SQLite no sooner than this clock reads it and may reach it
+		// later, so the row takes it for the end of the hold it bounds alone (below); the witness says when the COMMIT
+		// reached SQLite.
+		const statements: Array<{ query: string; sent?: number; answered?: number }> = [];
+		let tellReader: (() => Promise<void>) | undefined;
+		const timed: SqlSessionStorageClient = {
+			options: client.options,
+			async unsafe(query, values) {
+				const statement: { query: string; sent?: number; answered?: number } = { query };
+				statements.push(statement);
+				const tell = tellReader;
+				if (tell && commits(query)) {
+					tellReader = undefined;
+					await tell();
+				}
+				// Read once the reader has been told, as the statement is sent: the COMMIT reaches SQLite no sooner.
+				statement.sent = Date.now();
+				try {
+					return await client.unsafe(query, values);
+				} finally {
+					statement.answered = Date.now();
+				}
+			},
+			transaction: callback =>
+				client.transaction(transaction =>
+					callback({ unsafe: (query, values) => transaction.unsafe(query, values) }),
+				),
+		};
+		const storage = await createLoaded({ client: timed });
+		await storage.writeText("/sessions/p/seed.jsonl", "seed\n");
+		// With a rollback journal, a COMMIT needs the file to itself, so it waits on the busy timeout for each reader in
+		// another process. A real delay, as in the row above: the busy timeout waits on the wall clock. The reader holds
+		// the file for 3 s from when it hears that the COMMIT is about to reach SQLite, however late that is: within the
+		// store's 5 s and past a shorter wait, such as 1.5 s. It stops waiting for the COMMIT when the test ends its
+		// stdin, and after 10 s, so that a store that never sends one cannot hang the row.
+		const [journal] = (await client.unsafe("PRAGMA journal_mode")) as Array<{ journal_mode: string }>;
+		expect(journal?.journal_mode).toBe("delete");
+		const holdMs = 3000;
+		// The row proves that the store's COMMIT waits as long as the reader's hold had left when the COMMIT reached
+		// SQLite. It requires more than provesWaitMs left then, the hold less a margin for the store to reach SQLite
+		// once the reader is told, which a shorter wait, such as 1.5 s, cannot outwait; and less than the 5000 ms the
+		// store waits, less the same margin, so that no fixture leaves a correct store too little to outwait.
+		const marginMs = 100;
+		const provesWaitMs = holdMs - marginMs;
+		const storeBusyTimeoutMs = 5000;
+		const script = dir.join("reader.ts");
+		await Bun.write(
+			script,
+			[
+				'import { SQL } from "bun";',
+				"const client = new SQL(process.argv[2]);",
+				"const holdMs = Number(process.argv[3]);",
+				'await client.unsafe("BEGIN");',
+				'const rows = await client.unsafe("SELECT count(*) AS n FROM omp_session_files");',
+				'process.stdout.write("reading " + rows[0].n + "\\n");',
+				"const told = Bun.stdin.stream().getReader();",
+				"const heard = await Promise.race([",
+				'\ttold.read().then(chunk => (chunk.done ? "end" : "commit")),',
+				'\tBun.sleep(10_000).then(() => "nothing"),',
+				"]);",
+				"const heldFrom = Date.now();",
+				'if (heard === "commit") {',
+				"\twhile (Date.now() < heldFrom + holdMs) await Bun.sleep(heldFrom + holdMs - Date.now());",
+				"}",
+				"const releasing = Date.now();",
+				'await client.unsafe("COMMIT");',
+				// When the reader's lock was gone for certain: its COMMIT answered. Its lock went with that COMMIT,
+				// so the hold ended between the two reads, whatever ran in between.
+				"const unlocked = Date.now();",
+				"await client.end();",
+				'await Bun.write(Bun.stdout, "released " + releasing + " after " + heard + " unlocked " + unlocked + "\\n");',
+				"process.exit(0);",
+			].join("\n"),
+		);
+		const child = Bun.spawn([process.execPath, script, url, String(holdMs)], {
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const output = child.stdout.getReader();
+		const decoder = new TextDecoder();
+		const { value } = await output.read();
+		expect(decoder.decode(value)).toBe("reading 1\n");
+		tellReader = async () => {
+			try {
+				child.stdin.write("commit\n");
+				await child.stdin.flush();
+			} catch {
+				// The reader has gone; its report below says what it heard.
+			}
+		};
+		// A third process, which neither the store nor the reader can hold up, says when the COMMIT reached SQLite: a
+		// write that waits for a reader holds SQLite's pending lock while it waits, under which no other process may
+		// start to read the file. So the witness reads the file over and over, and a read that SQLite refuses once
+		// the store has sent its COMMIT is a moment at which the COMMIT was at SQLite, waiting; a read refused before
+		// then met some other write (below). The witness must be a process of its own: a second connection in the
+		// reader's process is answered from the lock its first connection already holds, without asking the file,
+		// and would see nothing. Its own reads are shorter than a millisecond and it stops at the first refusal, so
+		// the COMMIT waits for the reader's hold, not for the witness.
+		const watcher = dir.join("witness.ts");
+		await Bun.write(
+			watcher,
+			[
+				'import { SQL } from "bun";',
+				"const client = new SQL(process.argv[2]);",
+				'const read = "SELECT count(*) AS n FROM omp_session_files";',
+				'await client.unsafe("PRAGMA busy_timeout = 0");',
+				"await client.unsafe(read);",
+				'process.stdout.write("watching\\n");',
+				"let stop = false;",
+				"const told = Bun.stdin.stream().getReader();",
+				"const stopNow = () => {",
+				"\tstop = true;",
+				"};",
+				"void told.read().then(stopNow, stopNow);",
+				"let refused = 0;",
+				"let reads = 0;",
+				"const until = Date.now() + 12_000;",
+				"while (!stop && Date.now() < until) {",
+				"\treads++;",
+				"\ttry {",
+				"\t\tawait client.unsafe(read);",
+				"\t} catch (error) {",
+				'\t\tif (!String(error).includes("database is locked")) throw error;',
+				"\t\trefused = Date.now();",
+				"\t\tbreak;",
+				"\t}",
+				"\tawait Bun.sleep(1);",
+				"}",
+				"await client.end();",
+				'await Bun.write(Bun.stdout, "refused " + refused + " of " + reads + " reads\\n");',
+				"process.exit(0);",
+			].join("\n"),
+		);
+		const watch = Bun.spawn([process.execPath, watcher, url], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		const watched = watch.stdout.getReader();
+		expect(decoder.decode((await watched.read()).value)).toBe("watching\n");
+
+		const sentFrom = statements.length;
+		let error: unknown;
+		try {
+			const writer = storage.openWriter("/sessions/p/mine.jsonl");
+			await writer.append("mine\n");
+			await writer.close();
+		} catch (err) {
+			error = err;
+		} finally {
+			child.stdin.end();
+			watch.stdin.end();
+		}
+		let rest = "";
+		for (let chunk = await output.read(); !chunk.done; chunk = await output.read()) {
+			rest += decoder.decode(chunk.value);
+		}
+		let seenByWitness = "";
+		for (let chunk = await watched.read(); !chunk.done; chunk = await watched.read()) {
+			seenByWitness += decoder.decode(chunk.value);
+		}
+		expect({
+			reader: { exitCode: await child.exited, stderr: await new Response(child.stderr).text() },
+			witness: { exitCode: await watch.exited, stderr: await new Response(watch.stderr).text() },
+		}).toEqual({ reader: { exitCode: 0, stderr: "" }, witness: { exitCode: 0, stderr: "" } });
+		const released = /^released (\d+) after (\w+) unlocked (\d+)$/m.exec(rest);
+		const releasing = Number(released?.[1]);
+		const unlocked = Number(released?.[3]);
+		const refused = /^refused (\d+) of (\d+) reads$/m.exec(seenByWitness);
+		const refusedAt = Number(refused?.[1]);
+		const append = statements.slice(sentFrom);
+		const begin = append.find(statement => sqliteStatement(statement.query).tokens[0] === "BEGIN");
+		const commit = append.find(statement => commits(statement.query));
+		// Once the reader heard of the COMMIT, the row first checks that its hold made the wait the row proves. How
+		// much of the hold the COMMIT met at SQLite is known between two bounds, and the row requires both inside the
+		// band: at least from the witness's refused read, which the COMMIT was already waiting at SQLite for, until
+		// the reader's own read before its COMMIT; at most from when the store sent the COMMIT, which it cannot have
+		// reached SQLite before, until the reader's read after its COMMIT answered, by when its lock was gone.
+		// Whichever write holds SQLite's pending lock refuses a read, so a read refused before the store sent its
+		// COMMIT met some other write, and dates nothing here: the row reports UNKNOWN rather than read it as this
+		// COMMIT's arrival. It reports UNKNOWN again when the two bounds cross, since a least above a most is no
+		// range at all and the two cannot be bounding the same hold.
+		// Neither bound moves in a store's favour: a store whose COMMIT reaches SQLite late only lowers the first,
+		// and a reader that starts its hold or lets go late only raises the second. Outside the band the fixture did
+		// not make the wait the row proves — a short wait could outlast what the COMMIT met, or the store's own 5 s
+		// could not — so the row reports UNKNOWN, never a pass, and blames no store.
+		const leftAtLeast = releasing - refusedAt;
+		const leftAtMost = unlocked - Number(commit?.sent);
+		const fixtureUnknown = (): string | undefined => {
+			if (released?.[2] !== "commit") return undefined;
+			if (!(refusedAt > 0)) {
+				return `UNKNOWN: no read of the file was refused while the reader held it (${refused?.[2]} reads), so
+					nothing saw the COMMIT reach SQLite`.replace(/\s+/g, " ");
+			}
+			if (!(refusedAt >= Number(commit?.sent))) {
+				return `UNKNOWN: the file refused a read ${Number(commit?.sent) - refusedAt} ms before the store sent
+					its COMMIT, so another write, not this COMMIT, was what the witness saw`.replace(/\s+/g, " ");
+			}
+			if (!(leftAtLeast <= leftAtMost)) {
+				return `UNKNOWN: the hold the COMMIT met reads as at least ${leftAtLeast} ms and at most ${leftAtMost}
+					ms, which is no range at all`.replace(/\s+/g, " ");
+			}
+			if (!(leftAtLeast > provesWaitMs)) {
+				return `UNKNOWN: ${leftAtLeast} ms of the reader's hold were left when the COMMIT reached SQLite, not
+					more than ${provesWaitMs} ms`.replace(/\s+/g, " ");
+			}
+			if (!(leftAtMost < storeBusyTimeoutMs - marginMs)) {
+				return `UNKNOWN: the reader held the file for up to ${leftAtMost} ms after the store sent the COMMIT,
+					not less than ${storeBusyTimeoutMs - marginMs} ms`.replace(/\s+/g, " ");
+			}
+			return undefined;
+		};
+		expect(fixtureUnknown()).toBeUndefined();
+		// The append waited at its COMMIT, for the reader: its BEGIN IMMEDIATE answered while the reader still held the
+		// file, the reader heard of the COMMIT, and the COMMIT answered only once the reader let go. Else the append met
+		// no reader at COMMIT (it paused before COMMIT until the reader had gone, or the reader held nothing), and its
+		// success proves nothing.
+		expect({
+			error: error === undefined ? "none" : String(error),
+			readerHeard: released?.[2],
+			beginAnsweredBeforeRelease: Number(begin?.answered) < releasing,
+			commitAnsweredAfterRelease: Number(commit?.answered) >= releasing,
+		}).toEqual({
+			error: "none",
+			readerHeard: "commit",
+			beginAnsweredBeforeRelease: true,
+			commitAnsweredAfterRelease: true,
+		});
+		await storage.refresh();
+		expect(await storage.readText("/sessions/p/mine.jsonl")).toBe("mine\n");
+		await client.end();
+	});
+
+	it("gives each write of a start-up on an older SQLite file the store's busy timeout", async () => {
+		using dir = TempDir.createSync("@omp-sql-session-sqlite-older-");
+		const client = new SQL(`sqlite:${dir.join("sessions.sqlite")}`);
+		// The row reads settings, not what reaches the disk, so the client skips its syncs to disk: with them start-up
+		// took up to 15.0 s beside processes that fsync in a loop. Neither store reads or sets PRAGMA synchronous.
+		await client.unsafe("PRAGMA synchronous = OFF");
+		// A session table as a build older than its title and byte_len columns made it, with a row.
+		await client.unsafe(
+			"CREATE TABLE omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms INTEGER NOT NULL)",
+		);
+		await client.unsafe("INSERT INTO omp_session_files (path, content, mtime_ms) VALUES (?, ?, 1)", [
+			"/sessions/p/older.jsonl",
+			"older\n",
+		]);
+		const turns = journalTurns({ store: client });
+		await createLoaded({ client: turns.clients.store });
+		// Start-up makes the missing tables and indexes, adds the missing columns and measures the rows written before
+		// byte_len, each statement on its own with no transaction open. Each takes the write lock, so each waits for
+		// another process's write lock as long as the client's busy timeout: the 5 s the store gives a client with none.
+		// A statement sent with no transaction open that journalTurns cannot classify may be a write it read nothing
+		// before.
+		const readsBefore = (statement: RegExp): unknown[] =>
+			turns.busyTimeouts.filter(read => statement.test(read.before)).map(read => read.timeout);
+		expect({
+			create: [...new Set(readsBefore(/^CREATE /))],
+			addColumn: readsBefore(/^ALTER TABLE omp_session_files ADD COLUMN /),
+			backfill: readsBefore(/^UPDATE omp_session_files SET byte_len = /),
+			every: [...new Set(readsBefore(/./))],
+			unclassified: turns.unclassified,
+		}).toEqual({
+			create: [5000],
+			addColumn: [5000, 5000, 5000, 5000],
+			backfill: [5000],
+			every: [5000],
+			unclassified: [],
+		});
+		const byteLen = "SELECT byte_len FROM omp_session_files WHERE path = '/sessions/p/older.jsonl'";
+		const [older] = (await client.unsafe(byteLen)) as Array<{ byte_len: number }>;
+		expect(older?.byte_len).toBe(6);
 		await client.end();
 	});
 });
