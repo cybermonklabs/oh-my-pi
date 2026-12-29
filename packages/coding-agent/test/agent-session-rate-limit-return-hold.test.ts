@@ -339,7 +339,7 @@ describe("retry.rateLimitReturnHoldMs", () => {
 		{ label: "a new conversation starts", end: (live: AgentSession) => live.newSession() },
 		{
 			label: "the setting goes back to 0",
-			end: (live: AgentSession) => cfgRetryRateLimitReturnHoldMs.set(live.settings, 0),
+			end: (live: AgentSession) => cfgRetryRateLimitReturnHoldMs.override(live.settings, 0),
 		},
 	])("a hold counts no longer when $label", async ({ end }) => {
 		const { live, requests } = start(HOLD_MS, (id, attempt) => (id === PRIMARY && attempt === 1 ? "refuse" : "done"));
@@ -353,7 +353,7 @@ describe("retry.rateLimitReturnHoldMs", () => {
 		expect(served(requests)).toEqual([FALLBACK, FALLBACK, PRIMARY]);
 	});
 
-	it.each([
+	it.each<{ label: string; reserve: string[] }>([
 		{ label: "the fallback alone is", reserve: [FALLBACK] },
 		{ label: "both are", reserve: [PRIMARY, FALLBACK] },
 	])("a fallback serves before a held primary when $label at the usage reserve", async ({ reserve }) => {
