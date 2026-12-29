@@ -655,10 +655,11 @@ fn check_tool_nice(
 	// A child that installs redirections is not waited for.
 	let waited = redirs.is_none();
 	sp.redirs = redirs;
-	// The hook makes one claim, and reads only what cannot lag: when the spawn
-	// is about to give the program the tool's nice value, the program still
-	// has the host's own. A wait inside the hook would delay the lowering
-	// itself, so a report that came before the exec could no longer show.
+	// The hook reads only what cannot lag: when the spawn is about to give the
+	// program the tool's nice value, the program still has the host's own. It
+	// does not wait for the program's image, because that would delay the
+	// lowering. A report that comes before the exec is over does not fail this
+	// test: the image is read below, after the spawn, and may arrive late.
 	let at_exec = Rc::new(Cell::new(None));
 	super::after_exec({
 		let at_exec = Rc::clone(&at_exec);
