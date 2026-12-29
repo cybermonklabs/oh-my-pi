@@ -52,7 +52,6 @@ import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/comp
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import { notifyTranscriptPresentersChanged } from "../../session/transcript/transcript-presentation";
 import type {
-	AppendEntryConfirmedHandler,
 	AssistantTextRenderer,
 	AssistantThinkingRenderer,
 	Extension,
@@ -68,7 +67,6 @@ import type {
 	PreparedExtensionInput,
 	ProviderConfig,
 	RegisteredCommand,
-	SendMessageConfirmedHandler,
 	SendMessageHandler,
 	SendUserInputOptions,
 	SendUserInputResult,
@@ -146,8 +144,6 @@ export class ExtensionRuntimeNotInitializedError extends Error {
 export class ExtensionRuntime implements IExtensionRuntime {
 	flagValues = new Map<string, boolean | string>();
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
-	sendMessageConfirmed?: SendMessageConfirmedHandler;
-	appendEntryConfirmed?: AppendEntryConfirmedHandler;
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -467,15 +463,6 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		// The host reports a failed send itself, so an extension that does not await this leaves nothing unhandled.
 		sent.catch(() => {});
 		return sent;
-	}
-
-	// Getters, so an extension that asks whether the host confirms anything gets the host's answer.
-	get sendMessageConfirmed(): SendMessageConfirmedHandler | undefined {
-		return this.runtime.sendMessageConfirmed;
-	}
-
-	get appendEntryConfirmed(): AppendEntryConfirmedHandler | undefined {
-		return this.runtime.appendEntryConfirmed;
 	}
 
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {

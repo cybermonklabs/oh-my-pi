@@ -2372,67 +2372,60 @@ async function runLoopBody(
 						turnToolChoice,
 						preparedProviderCall,
 						promptCacheKey,
-						providerSignal => {
-							if (!inputsEmitted) {
-								if (staged || config.isUndeliveredQueuedMessage || settled) signal?.throwIfAborted();
-								if (
-									turnMessages.some(message => config.isInputSuppressed?.(message)) ||
-									staged?.preparations.some(
-										preparation => !ownsInputPreparation(config, preparation, turnMessages, replacements),
-									)
-								) {
-									rejectPreparedInput(config);
-								}
-								if (staged && !staged.accepted && !staged.previews.every(preview => preview.isCurrent())) {
-									throw STALE_INPUT_CONTEXT;
-								}
-								if (!settlement && turnMessages.length > 0) {
-									settlement = config.prepareInputSettlement?.(turnMessages);
-									if (settlement?.replacements) return rebuildProviderInput(settlement.replacements);
-								}
-								const correction = settlement?.publish();
-								if (correction) return rebuildProviderInput(correction);
-
-								// From successful publication through input emission there is no await.
-								if (staged) {
-									try {
-										if (!commitStagedTurnInput(staged)) rejectPreparedInput(config);
-									} catch (error) {
-										rollbackSettlement();
-										throw error;
-									}
-									currentContext.systemPrompt = callContext.systemPrompt;
-									if (stagedHistory) currentContext.messages = [...stagedHistory, ...turnMessages];
-									recordPreparedInputs(turnMessages, staged, stagedMessages, true);
-									unacceptedReminders = undefined;
-								}
-								settlement?.finish("accept");
-								settlement = undefined;
-								if (settled) replacements = mergeInputReplacements(replacements, settled);
-								if (deferredPrompt !== undefined) {
-									if (settled) {
-										stamp = config.capturePreparedModelCall?.(
-											preparedProviderCall.model,
-											preparedProviderCall.context,
-											deferredPrompt,
-											staged?.promptOwner?.baseSystemPrompt,
-											preparedProviderCall.promptToolWireTools,
-											callContext.tools,
-										);
-									}
-									recordPreparedProviderCall(config, preparedProviderCall, deferredPrompt, stamp);
-								}
-								openTurn();
-								emitTurnInputs(true);
-								inputsEmitted = true;
-								rebuiltStaleInputs = undefined;
-								staged?.delivery?.commit();
+						() => {
+							if (staged || config.isUndeliveredQueuedMessage || settled) signal?.throwIfAborted();
+							if (
+								turnMessages.some(message => config.isInputSuppressed?.(message)) ||
+								staged?.preparations.some(
+									preparation => !ownsInputPreparation(config, preparation, turnMessages, replacements),
+								)
+							) {
+								rejectPreparedInput(config);
 							}
-							const durabilityWait = config.waitForDurableInputs?.(
-								providerSignal ?? signal,
-								currentContext.messages,
-							);
-							if (durabilityWait) return durabilityWait;
+							if (staged && !staged.accepted && !staged.previews.every(preview => preview.isCurrent())) {
+								throw STALE_INPUT_CONTEXT;
+							}
+							if (!settlement && turnMessages.length > 0) {
+								settlement = config.prepareInputSettlement?.(turnMessages);
+								if (settlement?.replacements) return rebuildProviderInput(settlement.replacements);
+							}
+							const correction = settlement?.publish();
+							if (correction) return rebuildProviderInput(correction);
+
+							// From successful publication through input emission there is no await.
+							if (staged) {
+								try {
+									if (!commitStagedTurnInput(staged)) rejectPreparedInput(config);
+								} catch (error) {
+									rollbackSettlement();
+									throw error;
+								}
+								currentContext.systemPrompt = callContext.systemPrompt;
+								if (stagedHistory) currentContext.messages = [...stagedHistory, ...turnMessages];
+								recordPreparedInputs(turnMessages, staged, stagedMessages, true);
+								unacceptedReminders = undefined;
+							}
+							settlement?.finish("accept");
+							settlement = undefined;
+							if (settled) replacements = mergeInputReplacements(replacements, settled);
+							if (deferredPrompt !== undefined) {
+								if (settled) {
+									stamp = config.capturePreparedModelCall?.(
+										preparedProviderCall.model,
+										preparedProviderCall.context,
+										deferredPrompt,
+										staged?.promptOwner?.baseSystemPrompt,
+										preparedProviderCall.promptToolWireTools,
+										callContext.tools,
+									);
+								}
+								recordPreparedProviderCall(config, preparedProviderCall, deferredPrompt, stamp);
+							}
+							openTurn();
+							emitTurnInputs(true);
+							inputsEmitted = true;
+							rebuiltStaleInputs = undefined;
+							staged?.delivery?.commit();
 							return commitRequestThinking(preparedProviderCall, modelState);
 						},
 						message => {
@@ -3063,7 +3056,6 @@ function openLiveSteering(
 		},
 		onSent: config.onLiveSteeringSent,
 		toProvider: async (messages, signal) => {
-			if (config.isLiveSteeringExcluded && messages.some(config.isLiveSteeringExcluded)) return undefined;
 			// These companions are still provisional. A live frame cannot take
 			// just the originals while their context waits for the next request.
 			const preparations = config.getInputPreparations?.(messages);
@@ -3232,7 +3224,7 @@ async function streamAssistantResponse(
 	toolChoice?: ToolChoice,
 	prepared?: PreparedProviderCall,
 	promptCacheKey?: string,
-	onProviderStart?: (signal?: AbortSignal) => PreparedInputThinking | Promise<void> | undefined,
+	onProviderStart?: () => PreparedInputThinking | Promise<void> | undefined,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 	/** The turn takes no tool call: a tool call it streams never runs, so none opens an argument stream or starts speculative work. */
 	toolFreeTurn = false,
@@ -3305,12 +3297,12 @@ async function streamAssistantResponse(
 	// Credential, pause, and correction waits precede synchronous input
 	// acceptance. A stale draft must not open a chat span or count a step.
 	if (agentPauseGate.paused) await waitForProcessPause(config, finalRequestSignal);
-	let thinking = onProviderStart?.(finalRequestSignal);
+	let thinking = onProviderStart?.();
 	while (thinking instanceof Promise) {
 		await thinking;
 		finalRequestSignal?.throwIfAborted();
 		if (agentPauseGate.paused) await waitForProcessPause(config, finalRequestSignal);
-		thinking = onProviderStart?.(finalRequestSignal);
+		thinking = onProviderStart?.();
 	}
 	const { context: llmContext, promptToolWireTools } = providerCall;
 	const reasoning = thinking ? thinking.reasoning : effectiveReasoning;

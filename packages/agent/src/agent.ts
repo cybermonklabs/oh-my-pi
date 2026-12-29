@@ -717,8 +717,6 @@ export class Agent {
 	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
 	hasPendingDrainedAside?: AgentLoopConfig["hasPendingDrainedAside"];
 	commitInputThinking?: AgentLoopConfig["commitInputThinking"];
-	waitForDurableInputs?: AgentLoopConfig["waitForDurableInputs"];
-	isLiveSteeringExcluded?: AgentLoopConfig["isLiveSteeringExcluded"];
 	/** Scope the usual directive selection for particular unrecorded inputs. */
 	withInputToolChoice?: (
 		inputs: readonly AgentMessage[],
@@ -3606,8 +3604,6 @@ export class Agent {
 				this.onInputMessagesEmitted?.(emitted, replacements, forProvider);
 				if (omitted && this.#omitQueuedDeliveries(omitted)) this.#emitQueueChanged();
 			},
-			waitForDurableInputs: this.waitForDurableInputs,
-			isLiveSteeringExcluded: this.isLiveSteeringExcluded,
 			hasSteeringMessages: () =>
 				steeringQueueState(
 					this.#steeringQueue,

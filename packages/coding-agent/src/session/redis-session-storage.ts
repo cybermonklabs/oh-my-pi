@@ -1558,8 +1558,6 @@ function writeReply(result: unknown): [status: number, size: number] {
 export class RedisSessionStorage extends IndexedSessionStorage {
 	/** Always set: the Redis backend reads a session window by window. */
 	declare readonly readChunks: NonNullable<IndexedSessionStorage["readChunks"]>;
-	/** A server answers a write before its own persistence has stored it. */
-	readonly volatile = true;
 	/**
 	 * Open the store and return the ready-to-use storage, with no key loaded:
 	 * refresh or load the directory a session manager writes in before passing

@@ -294,7 +294,6 @@ async function createShutdownHost() {
 			shutdownRequested: false,
 			syncComposerShape() {},
 			syncExtensionLinks() {},
-			sessionManager: SessionManager.inMemory(),
 			session: {
 				getAgentId: () => undefined,
 				extensionRunner: runner,

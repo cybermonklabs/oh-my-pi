@@ -153,7 +153,6 @@ type OptionalStorageMethod = {
 
 const OPTIONAL_STORAGE_METHODS = {
 	confirmWrites: true,
-	syncDurable: true,
 	existsConfirmedSync: true,
 	writeLinesSync: true,
 	readStoredSize: true,
@@ -209,7 +208,7 @@ function isSessionStorage(value: unknown): value is SessionStorage {
 		})
 	)
 		return false;
-	for (const property of ["crossesWorkerBoundary", "defersSyncPublish", "volatile"]) {
+	for (const property of ["crossesWorkerBoundary", "defersSyncPublish"]) {
 		const flag = Reflect.get(value, property);
 		if (flag !== undefined && typeof flag !== "boolean") return false;
 	}
