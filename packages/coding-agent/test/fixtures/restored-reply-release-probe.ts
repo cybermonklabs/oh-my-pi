@@ -62,6 +62,7 @@ function newSession(sessionManager: SessionManager): AgentSession {
 			getApiKey: async () => "test-key",
 			find: () => undefined,
 			selectorSuppression: () => undefined,
+			getAvailable: () => [],
 		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],

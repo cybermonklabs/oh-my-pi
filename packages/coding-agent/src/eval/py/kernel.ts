@@ -493,7 +493,7 @@ export class PythonKernel extends BaseKernel {
 		);
 		let proc: Subprocess<"pipe", "pipe", "pipe">;
 		try {
-			// Set the adjustment before Python's startup hooks, not just before the runner's first statement.
+			// Set the OOM adjustment and the nice value before Python's startup hooks, not just before the runner's first statement.
 			proc = await ptree.spawnToolProcess(
 				[runtime.pythonPath, "-u", scriptPath],
 				{
