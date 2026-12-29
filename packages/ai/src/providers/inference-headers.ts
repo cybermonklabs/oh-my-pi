@@ -30,11 +30,11 @@ export interface InferenceHeaderOptions {
 	 */
 	cacheAffinity?: string;
 	/**
-	 * Conversation a side request branches from (`parentSessionId`). OpenCode's
-	 * `x-opencode-session` routes by it so the side request lands on the
-	 * worker holding the parent's prompt cache; every other session header
-	 * keeps {@link sessionId}. {@link cacheAffinity} still wins on Go. The
-	 * generic `x-session-id` fallback routes by it too, for the same reason.
+	 * Conversation a side request branches from (`parentSessionId`). Anthropic's
+	 * `X-Claude-Code-Session-Id`, OpenCode's `x-opencode-session`, and the generic
+	 * `x-session-id` fallback route by it so the request reaches the parent's
+	 * prompt cache. Provider thread state still uses {@link sessionId}.
+	 * {@link cacheAffinity} wins on OpenCode Go.
 	 */
 	parentSessionId?: string;
 	/**
@@ -150,7 +150,7 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 		// gateways and proxies route on; a caller-set value wins.
 		let hostHeader = isOpenCode || declaresSessionHeader(options.compat);
 		if (options.protocol === "anthropic") {
-			setHeader(headers, "X-Claude-Code-Session-Id", sessionId);
+			setHeader(headers, "X-Claude-Code-Session-Id", options.parentSessionId ?? sessionId);
 			// Official Anthropic keeps Claude Code's exact header set.
 			hostHeader ||= backend === "anthropic";
 		} else if (options.protocol === "openai" && backend === "openai") {

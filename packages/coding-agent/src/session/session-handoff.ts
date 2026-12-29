@@ -141,6 +141,7 @@ export class SessionHandoff {
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
 					sessionId: `${cacheSessionId}:side:${Snowflake.next()}`,
+					parentSessionId: cacheSessionId,
 					promptCacheKey: handoffPromptCacheKey,
 					preferWebsockets: false,
 					serviceTier: this.#host.effectiveServiceTier(model),
