@@ -24639,8 +24639,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		summaryAbort: AbortController,
 	): Promise<NavigateTreeResult> {
 		using _transition = this.#beginSessionTransition();
-		// An abort of the summary that has landed by a check below cancels the navigation: each await before the
-		// commit is followed by one, so nothing is committed after an abort.
+		// An abort of the summary that has landed by a check below cancels the navigation. A check comes before each
+		// step that can write (the Bash flush appends queued output and moves the leaf; a hook can do anything; the
+		// commit) and after each await, so after an abort the navigation starts no write and commits nothing.
 		const summarySignal = summaryAbort.signal;
 		const summaryAborted = () => options.summarize === true && summarySignal.aborted;
 		// A preparation step that fails after the abort is the abort's (a history read, a Bash flush, a hook or the
@@ -24649,9 +24650,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (summaryAborted()) return undefined;
 			throw error;
 		};
+		// An abort that landed while this navigation waited behind an earlier session transition.
+		if (summaryAborted()) return { cancelled: true, aborted: true };
 		// The target and the branch it starts can be older than the newest compaction's cut: those entries are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false)
 			await this.sessionManager.loadHistory().catch(unlessAborted);
+		// Before the Bash flush, which writes: an abort during the history read leaves queued Bash output queued.
+		if (summaryAborted()) return { cancelled: true, aborted: true };
 		await this.#bash.flushPending().catch(unlessAborted);
 		const oldLeafId = this.sessionManager.getLeafId();
 		if (summaryAborted()) return { cancelled: true, aborted: true };

@@ -4,11 +4,21 @@
  * leaves the session as it was. The provider is a stand-in or is never reached, so the file needs no API key.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
+import * as path from "node:path";
+import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, createTestSession, type TestSessionContext, userMsg } from "./utilities";
 
 type AbortPoint = { at: "hook"; hookSummary?: string } | { at: "key read" };
@@ -585,5 +595,371 @@ describe("a branch summary abort at each point of a navigation", () => {
 		expect({ entries: row.sessionManager.getEntries().length, leaf: row.sessionManager.getLeafId() }).toEqual(
 			row.before,
 		);
+	});
+});
+
+/**
+ * The checks before the steps that read the session file and write to it. A navigation cancelled by an abort must
+ * start neither: the history read is the file's, and the Bash flush appends the queued output of commands the user
+ * ran and moves the leaf onto it. `/tree` also waits for whatever those steps take before it can reopen its picker.
+ */
+describe("an abort before the navigation's own reads and writes", () => {
+	let ctx: TestSessionContext | undefined;
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await ctx?.cleanup();
+		ctx = undefined;
+	});
+
+	/**
+	 * Holds a first navigation (no summary) in its hook, so the summarizing navigation queues behind it, aborts that
+	 * one when `abort` is set, then lets the first go. Reports what the second navigation did before it answered.
+	 */
+	async function behindAnEarlierTransition(abort: boolean) {
+		const held = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		ctx = await createTestSession({
+			inMemory: true,
+			extensionRunner: {
+				hasHandlers: (type: string) => type === "session_before_tree",
+				emit: async (event: { preparation?: { userWantsSummary: boolean } }) => {
+					if (event.preparation?.userWantsSummary === false) {
+						held.resolve();
+						await release.promise;
+						return { cancel: true };
+					}
+					return { summary: { summary: "hook summary" } };
+				},
+			} as unknown as ExtensionRunner,
+		});
+		const { session, sessionManager } = ctx;
+		const target = sessionManager.appendMessage(userMsg("first"));
+		sessionManager.appendMessage(assistantMsg("first reply"));
+		sessionManager.appendMessage(userMsg("second"));
+		const earlier = session.navigateTree(target, { summarize: false });
+		await held.promise;
+		// Installed here, so the counts are the second navigation's: the first one has done its own reads.
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValueOnce(false);
+		const loads = vi.spyOn(sessionManager, "loadHistory").mockImplementationOnce(async () => {});
+		const flushes = vi.spyOn(BashRunner.prototype, "flushPending");
+		const navigation = session
+			.navigateTree(target, { summarize: true })
+			.catch((error: Error) => ({ threw: error.message }));
+		if (abort) session.abortBranchSummary();
+		release.resolve();
+		expect(await earlier).toEqual({ cancelled: true });
+		return { result: await navigation, loads: loads.mock.calls.length, flushes: flushes.mock.calls.length };
+	}
+
+	it("control: without an abort, a navigation behind an earlier one reads the history and flushes", async () => {
+		expect(await behindAnEarlierTransition(false)).toEqual({
+			result: expect.objectContaining({ cancelled: false }),
+			loads: 1,
+			flushes: 1,
+		});
+	});
+
+	it("reads no history and starts no flush when the abort lands while it waits behind an earlier one", async () => {
+		expect(await behindAnEarlierTransition(true)).toEqual({
+			result: { cancelled: true, aborted: true },
+			loads: 0,
+			flushes: 0,
+		});
+	});
+
+	/**
+	 * Holds the history read, aborts there when `abort` is set and makes the read reject when `fail` is set, then
+	 * reports whether the navigation settled before the next Bash flush started.
+	 */
+	async function historyThenFlush(abort: boolean, fail: boolean) {
+		ctx = await createTestSession({ inMemory: true });
+		const { session, sessionManager } = ctx;
+		const target = sessionManager.appendMessage(userMsg("first"));
+		sessionManager.appendMessage(assistantMsg("first reply"));
+		sessionManager.appendMessage(userMsg("second"));
+		const before = { leaf: sessionManager.getLeafId(), entries: sessionManager.getEntries().length };
+		const reachedHistory = Promise.withResolvers<"history">();
+		const releaseHistory = Promise.withResolvers<void>();
+		const reachedFlush = Promise.withResolvers<"flush">();
+		const releaseFlush = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValueOnce(false);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementationOnce(async () => {
+			reachedHistory.resolve("history");
+			await releaseHistory.promise;
+			if (fail) throw new Error("the history read failed");
+		});
+		const flush = vi.spyOn(BashRunner.prototype, "flushPending").mockImplementationOnce(async () => {
+			reachedFlush.resolve("flush");
+			await releaseFlush.promise;
+		});
+		const navigation = session
+			.navigateTree(target, { summarize: true })
+			.catch((error: Error) => ({ threw: error.message }));
+		let firstAfterHistory: "flush" | "settled" | undefined;
+		try {
+			expect(
+				await Promise.race([reachedHistory.promise, navigation.then(() => "settled")]),
+				"UNKNOWN: the navigation never reached the history read",
+			).toBe("history");
+			if (abort) session.abortBranchSummary();
+			releaseHistory.resolve();
+			firstAfterHistory = await Promise.race([reachedFlush.promise, navigation.then(() => "settled" as const)]);
+			// A control that reaches the flush would go on to the summary request: abort it there instead.
+			if (firstAfterHistory === "flush") session.abortBranchSummary();
+		} finally {
+			releaseHistory.resolve();
+			releaseFlush.resolve();
+		}
+		return {
+			firstAfterHistory,
+			flushes: flush.mock.calls.length,
+			result: await navigation,
+			unchanged: sessionManager.getLeafId() === before.leaf && sessionManager.getEntries().length === before.entries,
+		};
+	}
+
+	it("control: a history read that returns with no abort starts the flush that follows it", async () => {
+		expect(await historyThenFlush(false, false)).toEqual({
+			firstAfterHistory: "flush",
+			flushes: 1,
+			result: { cancelled: true, aborted: true },
+			unchanged: true,
+		});
+	});
+
+	it("control: a history read that fails with no abort reaches the caller and starts no flush", async () => {
+		expect(await historyThenFlush(false, true)).toEqual({
+			firstAfterHistory: "settled",
+			flushes: 0,
+			result: { threw: "the history read failed" },
+			unchanged: true,
+		});
+	});
+
+	it("settles without starting a flush when the abort lands in a history read that then fails", async () => {
+		expect(await historyThenFlush(true, true)).toEqual({
+			firstAfterHistory: "settled",
+			flushes: 0,
+			result: { cancelled: true, aborted: true },
+			unchanged: true,
+		});
+	});
+
+	it("settles without starting a flush when the abort lands in a history read that then returns", async () => {
+		expect(await historyThenFlush(true, false)).toEqual({
+			firstAfterHistory: "settled",
+			flushes: 0,
+			result: { cancelled: true, aborted: true },
+			unchanged: true,
+		});
+	});
+
+	/**
+	 * Queues one real Bash result (recorded while the session streams, so it waits for a flush), holds the history
+	 * read, aborts there when `abort` is set and fails the read when `fail` is set, and reports what the session
+	 * holds afterwards. The hook cancels, so no row reaches a summary request.
+	 */
+	async function withQueuedBashOutput(abort: boolean, fail: boolean) {
+		ctx = await createTestSession({
+			inMemory: true,
+			extensionRunner: {
+				hasHandlers: (type: string) => type === "session_before_tree",
+				emit: async () => ({ cancel: true }),
+			} as unknown as ExtensionRunner,
+		});
+		const { session, sessionManager } = ctx;
+		const target = sessionManager.appendMessage(userMsg("first"));
+		sessionManager.appendMessage(assistantMsg("first reply"));
+		sessionManager.appendMessage(userMsg("second"));
+		const before = { leaf: sessionManager.getLeafId(), entries: sessionManager.getEntries().length };
+		let streaming = true;
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+		session.recordBashResult("echo queued", {
+			output: "queued bash output",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			totalLines: 1,
+			totalBytes: 18,
+			outputLines: 1,
+			outputBytes: 18,
+		});
+		streaming = false;
+		expect(session.hasPendingBashMessages, "UNKNOWN: no Bash result was queued").toBe(true);
+		const reached = Promise.withResolvers<"history">();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValueOnce(false);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementationOnce(async () => {
+			reached.resolve("history");
+			await release.promise;
+			if (fail) throw new Error("the history read failed");
+		});
+		const navigation = session
+			.navigateTree(target, { summarize: true })
+			.catch((error: Error) => ({ threw: error.message }));
+		try {
+			expect(
+				await Promise.race([reached.promise, navigation.then(() => "settled")]),
+				"UNKNOWN: the navigation never reached the history read",
+			).toBe("history");
+			if (abort) session.abortBranchSummary();
+		} finally {
+			release.resolve();
+		}
+		const result = await navigation;
+		const last = sessionManager.getEntry(sessionManager.getLeafId() ?? "");
+		return {
+			result,
+			pending: session.hasPendingBashMessages,
+			sameLeaf: sessionManager.getLeafId() === before.leaf,
+			addedEntries: sessionManager.getEntries().length - before.entries,
+			lastRole: last?.type === "message" ? last.message.role : undefined,
+		};
+	}
+
+	it("control: a history read that returns with no abort drains the queued Bash output", async () => {
+		expect(await withQueuedBashOutput(false, false)).toEqual({
+			result: { cancelled: true },
+			pending: false,
+			sameLeaf: false,
+			addedEntries: 1,
+			lastRole: "bashExecution",
+		});
+	});
+
+	it("control: a history read that fails with no abort leaves the output queued and shows the error", async () => {
+		expect(await withQueuedBashOutput(false, true)).toEqual({
+			result: { threw: "the history read failed" },
+			pending: true,
+			sameLeaf: true,
+			addedEntries: 0,
+			lastRole: "user",
+		});
+	});
+
+	// The cancelled navigation must change nothing: before the fix it drained the queue, appended the
+	// `bashExecution` entry and moved the leaf onto it, then answered `{ cancelled: true, aborted: true }`.
+	it("leaves the queued Bash output queued when the abort lands in a history read that then fails", async () => {
+		expect(await withQueuedBashOutput(true, true)).toEqual({
+			result: { cancelled: true, aborted: true },
+			pending: true,
+			sameLeaf: true,
+			addedEntries: 0,
+			lastRole: "user",
+		});
+	});
+
+	it("leaves the queued Bash output queued when the abort lands in a history read that then returns", async () => {
+		expect(await withQueuedBashOutput(true, false)).toEqual({
+			result: { cancelled: true, aborted: true },
+			pending: true,
+			sameLeaf: true,
+			addedEntries: 0,
+			lastRole: "user",
+		});
+	});
+});
+
+/**
+ * The hook rows above use a stand-in runner. These load a real extension into the real `ExtensionRunner`, which
+ * catches a handler's throw but reads the handler's result: a result whose `cancel` getter throws rejects `emit`,
+ * and a summary whose `details` getter runs is read after the check that follows the hook.
+ */
+describe("an abort in a real extension runner's hook", () => {
+	async function runHook(kind: "cancel getter" | "details getter", abort: boolean) {
+		using dir = TempDir.createSync("@omp-tree-abort-real-hook-");
+		const cwd = dir.path();
+		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+		const sessionManager = SessionManager.inMemory(cwd);
+		const runtime = new ExtensionRuntime();
+		let session: AgentSession | undefined;
+		let reads = 0;
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("session_before_tree", () => {
+					if (kind === "cancel getter") {
+						return {
+							get cancel(): boolean {
+								reads++;
+								if (abort) session?.abortBranchSummary();
+								throw new Error("the extension's result getter failed");
+							},
+						};
+					}
+					return {
+						summary: {
+							summary: "extension summary",
+							get details() {
+								reads++;
+								if (abort) session?.abortBranchSummary();
+								return { from: "extension" };
+							},
+						},
+					};
+				});
+			},
+			cwd,
+			new EventBus(),
+			runtime,
+			"tree-abort-hook",
+		);
+		const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const agent = new Agent({
+			getApiKey: () => "fixture-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+		});
+		try {
+			session = new AgentSession({
+				agent,
+				sessionManager,
+				settings: Settings.isolated(),
+				modelRegistry,
+				extensionRunner,
+			});
+			const target = sessionManager.appendMessage(userMsg("first"));
+			sessionManager.appendMessage(assistantMsg("first reply"));
+			sessionManager.appendMessage(userMsg("second"));
+			const before = { leaf: sessionManager.getLeafId(), entries: sessionManager.getEntries().length };
+			const result = await session
+				.navigateTree(target, { summarize: true })
+				.catch((error: Error) => ({ threw: error.message }));
+			expect(reads, "UNKNOWN: the getter was never read").toBe(1);
+			return {
+				result,
+				unchanged:
+					sessionManager.getLeafId() === before.leaf && sessionManager.getEntries().length === before.entries,
+			};
+		} finally {
+			await session?.dispose();
+			authStorage.close();
+		}
+	}
+
+	it("control: without an abort, a result getter that throws reaches the caller", async () => {
+		expect(await runHook("cancel getter", false)).toEqual({
+			result: { threw: "the extension's result getter failed" },
+			unchanged: true,
+		});
+	});
+
+	it("cancels without an error when the runner rejects after the abort", async () => {
+		expect(await runHook("cancel getter", true)).toEqual({
+			result: { cancelled: true, aborted: true },
+			unchanged: true,
+		});
+	});
+
+	it("control: without an abort, the extension's summary commits", async () => {
+		expect(await runHook("details getter", false)).toMatchObject({ result: { cancelled: false }, unchanged: false });
+	});
+
+	it("cancels when the abort lands while the extension's summary is read, after the last await", async () => {
+		expect(await runHook("details getter", true)).toEqual({
+			result: { cancelled: true, aborted: true },
+			unchanged: true,
+		});
 	});
 });
