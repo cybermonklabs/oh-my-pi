@@ -681,35 +681,62 @@ def skip_verdict(res):
 EVENT_START = re.compile(r'\{\s*"type"\s*:')
 # A line of a report that starts a JSON object, whether or not it reaches the `type` key.
 OBJECT_START = re.compile(r'\s*\{\s*"')
+# A line that ends inside an unfinished `type` key, wherever the object starts on it: `{"ty`,
+# `{ "type` and `{"type"` (libtest writes `{ "type": ...`, and a child's write can come first).
+KEY_CUT = re.compile(r'\{\s*"(?:t(?:y(?:p(?:e"?)?)?)?)?$')
 
 
 def cut_short(line):
-    """A line of a report that a write stopped mid-line: it starts a JSON object (or holds the
-    start of a libtest event after a program's text) and does not parse as JSON from there. A line
-    whose JSON is whole is the program's own record, however little a libtest event it is: the ts
-    runners write such lines by the thousand, and naming them would read every ts unit UNKNOWN."""
-    m = EVENT_START.search(line) or OBJECT_START.match(line)
-    if not m:
+    """A line of a report that a write stopped mid-line. Two shapes: a line that starts a JSON
+    object, or holds the start of a libtest event after a program's text, and does not parse as
+    JSON from there; and a line that ends inside an unfinished `type` key, which parses as nothing
+    at all and so has no start to decode from. A byte-order mark before either is read past.
+    A line whose JSON is whole is the program's own record, however little a libtest event it is:
+    the ts runners write such lines by the thousand, and naming them would read every unit of
+    theirs UNKNOWN. A line cut before the first `"` of its object (`{` or `{ ` alone) is NOT named:
+    a lone brace is ordinary text in a stream that carries a program's own writes, and the cut
+    event's own unit reads its binary ending early, so no readable skip line is lost by it."""
+    line = line.lstrip("\ufeff")
+    read = False
+    for m in EVENT_START.finditer(line):
+        try:
+            json.JSONDecoder().raw_decode(line, m.start())
+        except ValueError:
+            return True
+        read = True
+    if read:
         return False
-    try:
-        json.JSONDecoder().raw_decode(line, m.start())
-    except ValueError:
-        return True
-    return False
+    m = OBJECT_START.match(line)
+    if m:
+        try:
+            json.JSONDecoder().raw_decode(line, m.start())
+        except ValueError:
+            return True
+        return False
+    return bool(KEY_CUT.search(line.rstrip("\r\n")))
 
 
-def libtest_event(line):
-    """The libtest JSON event on a line, or None. A child process that writes to the binary's stdout
-    can leave a line unfinished, so an event can start after its text (`test x ... { "type": ...`,
-    run 45287678343) or have text after it."""
-    m = EVENT_START.search(line)
-    if not m:
-        return None
-    try:
-        ev, _ = json.JSONDecoder().raw_decode(line, m.start())
-    except ValueError:
-        return None
-    return ev if isinstance(ev, dict) else None
+def libtest_events(line):
+    """Every libtest JSON event on a line, in the order they were written. A child process that
+    writes to the binary's stdout can leave a line unfinished, so an event can start after its text
+    (`test x ... { "type": ...`, run 45287678343) or have text after it; the child's own writes can
+    be JSON of its own, with a `type` key of its own, in front of the event. Each start is tried
+    and the ones that decode to a libtest `test` or `suite` event are the line's events: an object
+    that is no such event is the program's own output and is read by nobody, and hides nothing.
+    A line whose events are all read holds no cut event (cut_short)."""
+    for m in EVENT_START.finditer(line):
+        try:
+            ev, _ = json.JSONDecoder().raw_decode(line, m.start())
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("type") in ("test", "suite"):
+            yield ev
+
+
+def line_events(lines):
+    """Every libtest event of every line of a log, in the order they were written."""
+    for line in lines:
+        yield from libtest_events(line)
 
 
 def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
@@ -724,10 +751,7 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
         lines = open(log, encoding="utf-8", errors="replace").read().splitlines()
     except OSError:
         return result(row, unit, who, "UNKNOWN", exit_code, secs, note="no log")
-    for line in lines:
-        ev = libtest_event(line)
-        if ev is None:
-            continue
+    for ev in line_events(lines):
         if ev.get("type") == "suite" and ev.get("event") in ("ok", "failed"):
             suite_end = ev
         elif ev.get("type") == "test":
@@ -1730,8 +1754,8 @@ def passing_outputs(results_dir, unreadable):
     """(report, test, output) of each test that passed in a results directory: the passing cases of
     each JUnit report (nextest, bun) and the `ok` events of each libtest log (the pi-shell set).
     Nothing read here is a list the tested commit is judged by, so nothing here stops sc.py: a
-    report that does not parse, one that cannot be read, a report line that does not parse
-    (wherever the write stopped), and an event whose `stdout` is present and is not a JSON string
+    report that does not parse, one that cannot be read, a line of a libtest log that a write
+    stopped mid-line (cut_short), and an event whose `stdout` is present and is not a JSON string
     (`null` included), are each named in `unreadable` (the file, and the line where one line is
     what could not be read) and left out,
     so the unit reads UNKNOWN by name rather than passing on what was read, or raising and taking
@@ -1754,29 +1778,32 @@ def passing_outputs(results_dir, unreadable):
                     if kind == "ok":
                         yield p, name, out
             elif f.endswith(".log"):
+                if os.path.exists(os.path.join(dp, f[:-len(".log")] + ".junit.xml")):
+                    # A runner that wrote a JUnit report beside its log (bun's shards, nextest) is
+                    # read by that report; the log is the program's own output, where a line of
+                    # JSON is a test's `console.log`, not a record of this run.
+                    continue
                 try:
                     with open(p, encoding="utf-8", errors="replace") as fh:
                         for n, line in enumerate(fh, 1):
-                            ev = libtest_event(line)
-                            if ev is None:
-                                # A line that starts a JSON object and does not parse as JSON at
-                                # all (a write that stopped mid-line, wherever it stopped) is this
-                                # run's report cut short: name it, rather than read the unit
-                                # without it. A line that starts no object, and a well-formed JSON
-                                # line that is no libtest event (a ts test's own records), are the
-                                # program's own output and are read by nobody.
-                                if cut_short(line):
-                                    unreadable.append(f"{rel}:{n} (a report line that does not parse)")
-                                continue
-                            if ev.get("type") == "test" and ev.get("event") == "ok":
-                                out = ev["stdout"] if "stdout" in ev else ""
-                                if not isinstance(out, str):
-                                    # `false`, `0`, `[]`, `{}` and `null` are output this scan
-                                    # cannot read, not output it read as empty; only `stdout`
-                                    # absent is a test that printed nothing.
-                                    unreadable.append(f"{rel}:{n} (`stdout` is {type(out).__name__}, not text)")
-                                    continue
-                                yield p, ev.get("name", "?"), out
+                            # A line that starts a JSON object, or an event behind a program's own
+                            # text, and does not parse as JSON from there is this run's report cut
+                            # short: name it, rather than read the unit without it. A line that
+                            # starts no object, and a well-formed JSON line that is no libtest
+                            # event (a ts test's own records), are the program's own output and
+                            # are read by nobody. A line holds a cut event and whole ones at once.
+                            if cut_short(line):
+                                unreadable.append(f"{rel}:{n} (a report line that does not parse)")
+                            for ev in libtest_events(line):
+                                if ev.get("type") == "test" and ev.get("event") == "ok":
+                                    out = ev["stdout"] if "stdout" in ev else ""
+                                    if not isinstance(out, str):
+                                        # `false`, `0`, `[]`, `{}` and `null` are output this scan
+                                        # cannot read, not output it read as empty; only `stdout`
+                                        # absent is a test that printed nothing.
+                                        unreadable.append(f"{rel}:{n} (`stdout` is {type(out).__name__}, not text)")
+                                        continue
+                                    yield p, ev.get("name", "?"), out
                 except OSError as e:
                     unreadable.append(f"{rel} ({e.strerror})")
 
@@ -1850,9 +1877,8 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
             lines = open(report, encoding="utf-8", errors="replace").read().splitlines()
         except OSError:
             lines = []
-        for line in lines:
-            ev = libtest_event(line)
-            if ev and ev.get("type") == "test" and ev.get("event") in ("ok", "failed"):
+        for ev in line_events(lines):
+            if ev.get("type") == "test" and ev.get("event") in ("ok", "failed"):
                 ran.add(ev.get("name"))
                 if ev.get("name") == test:
                     outcome = "fail" if ev["event"] == "failed" else passed_attempt(ev.get("stdout"))
@@ -4842,12 +4868,40 @@ def selftest():
                  + json.dumps({"level": "info", "msg": "a record of the runner's own"}) + "\n")
     silent_out = json.dumps(probe_ok) + "\n" + text_out
     fault_out = json.dumps(dict(probe_ok, stdout=nm_said + "\n")) + "\n" + cut_line + "\n"
+    # A write that stopped inside the `type` key after a program's own text, and one behind a
+    # byte-order mark: neither starts the line with the object, so the line is read past the mark
+    # and the key cut is named wherever it is. The control: the same prefix before a whole event
+    # is read, skip line and all.
+    prefix_cut_out = text_out + 'test probe::prints ... { "type' + "\n"
+    bom_cut_out = text_out + "\ufeff" + '{"name": "probe::cut", "even' + "\n"
+    prefix_whole_out = text_out + "test probe::prints ... " + json.dumps(dict(probe_ok, stdout=nm_said + "\n")) + "\n"
+    # A child's own JSON object, with a `type` key of its own, in front of an event: every event
+    # start on the line is tried, so the event behind it is read and its skip line is a fault.
+    # A whole event and a cut one on one line: the line is read and still named.
+    child_first_out = text_out + '{"type": "log", "at": "probe"}' + json.dumps(dict(probe_ok, stdout=nm_said + "\n")) + "\n"
+    whole_then_cut_out = text_out + json.dumps(probe_ok) + '{"type": "test", "event": "ok", "name": "probe::cu' + "\n"
+    # A runner that writes a JUnit report beside its log (the ts shards) is read by that report:
+    # a whole JSON record its tests printed is the program's own output, and a line its shard cut
+    # short is no report line of this run either, because this log is no report of it.
+    bun_log, bun_junit = "sc-res-probe/logs/bun.log", "sc-res-probe/logs/bun.junit.xml"
+    bun_out = 'running 1 test\n{"recallRequests":1}\n{"rate":2,"states":{"a":1}}\n{"type'
+    bun_junit_out = ('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites><testsuite name="bun" tests="1" failures="0">'
+                     '<testcase name="recalls" classname="bun/recalls.test.ts" time="0.1"/></testsuite></testsuites>\n')
     step_cases["a truncated event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: truncated_out})
     step_cases["a truncated event, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {probe_log: truncated_out})
     step_cases["an event cut inside the type key, the row planned"] = ({}, False, None, None, None, planned, {probe_log: key_cut_out})
     step_cases["false, 0, [], {} and null as stdout, the row planned"] = ({}, False, None, None, None, planned, {probe_log: falsey_out})
     step_cases["ordinary text and whole JSON records beside the events, the row planned"] = ({}, False, None, None, None, planned, {probe_log: plain_out})
     step_cases["no stdout at all, the row planned"] = ({}, False, None, None, None, planned, {probe_log: silent_out})
+    step_cases["a prefixed event cut inside its key, the row planned"] = ({}, False, None, None, None, planned, {probe_log: prefix_cut_out})
+    step_cases["a byte-order mark before a cut object, the row planned"] = ({}, False, None, None, None, planned, {probe_log: bom_cut_out})
+    step_cases["a prefixed whole event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: prefix_whole_out})
+    step_cases["a child's JSON object in front of an event, the row planned"] = ({}, False, None, None, None, planned,
+                                                                                 {probe_log: child_first_out})
+    step_cases["a whole event and a cut one on one line, the row planned"] = ({}, False, None, None, None, planned,
+                                                                              {probe_log: whole_then_cut_out})
+    step_cases["a runner's log beside its JUnit report, the row planned"] = ({}, False, None, None, None, planned,
+                                                                            {bun_log: bun_out, bun_junit: bun_junit_out})
     step_cases["a fault beside an unreadable event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: fault_out})
     # A skip-forms list the step cannot read stops it on any plan: the tested commit holding no such
     # file at all stops a run that plans only checkts, where the tree's own regular file leaves it
@@ -4896,6 +4950,12 @@ def selftest():
                               "probe.log:4 (`stdout` is dict, not text)", "probe.log:5 (`stdout` is NoneType, not text)")),
                             ("ordinary text and whole JSON records beside the events, the row planned", ("report(s) could not be read",)),
                             ("no stdout at all, the row planned", ("report(s) could not be read",)),
+                            ("a prefixed event cut inside its key, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("a byte-order mark before a cut object, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("a child's JSON object in front of an event, the row planned", (nm_said,)),
+                            ("a whole event and a cut one on one line, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("a prefixed whole event, the row planned", ("report(s) could not be read",)),
+                            ("a runner's log beside its JUnit report, the row planned", ("report(s) could not be read",)),
                             ("a fault beside an unreadable event, the row planned", ("report(s) could not be read",)))},
           {"a truncated event, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
            "a truncated event, the row not planned": (0, "PASS", None, "PASS", False),
@@ -4903,6 +4963,12 @@ def selftest():
            "false, 0, [], {} and null as stdout, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
            "ordinary text and whole JSON records beside the events, the row planned": (0, "PASS", "PASS", "PASS", False),
            "no stdout at all, the row planned": (0, "PASS", "PASS", "PASS", False),
+           "a prefixed event cut inside its key, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a byte-order mark before a cut object, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a child's JSON object in front of an event, the row planned": (1, "FAIL", "FAIL", "PASS", True),
+           "a whole event and a cut one on one line, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a prefixed whole event, the row planned": (1, "FAIL", "FAIL", "PASS", False),
+           "a runner's log beside its JUnit report, the row planned": (0, "PASS", "PASS", "PASS", False),
            "a fault beside an unreadable event, the row planned": (1, "FAIL", "FAIL", "PASS", False)})
     # The rust-test-compare job's comparison step, run as that job runs it, reads the tested commit's
     # rust-test-known-failures.txt (tree/), the list the seeded and cold gates ran with (the gate
