@@ -4,6 +4,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -236,6 +237,57 @@ describe("AgentSession handoff", () => {
 		await session?.dispose();
 		await tempDir.remove().catch(() => {});
 		vi.restoreAllMocks();
+	});
+
+	it("routes a real handoff request to the live conversation at an Anthropic gateway", async () => {
+		const requests: Array<{ headers: Headers; userId: string }> = [];
+		const gateway = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				const body = (await request.json()) as { metadata: { user_id: string } };
+				requests.push({ headers: request.headers, userId: body.metadata.user_id });
+				const text = requests.length === 1 ? "Ready" : HANDOFF_TEXT;
+				const frames = [
+					{
+						type: "message_start",
+						message: { id: `msg_${requests.length}`, usage: { input_tokens: 16, output_tokens: 0 } },
+					},
+					{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+					{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+					{ type: "content_block_stop", index: 0 },
+					{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 8 } },
+					{ type: "message_stop" },
+				];
+				return new Response(
+					frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""),
+					{
+						headers: { "content-type": "text/event-stream" },
+					},
+				);
+			},
+		});
+		try {
+			const gatewayModel = { ...model, baseUrl: gateway.url.origin };
+			await rebuild({
+				agent: {
+					initialState: { model: gatewayModel },
+					streamFn: streamSimple,
+					getApiKey: () => "test-key",
+				},
+				config: { sideStreamFn: streamSimple },
+			});
+			await session.prompt("Keep this conversation for the handoff.");
+			await session.compact(undefined, { mode: "handoff" });
+
+			expect(requests).toHaveLength(2);
+			const parent = requests[0].headers.get("x-claude-code-session-id");
+			expect(parent).toBe(session.sessionId);
+			expect(requests[1].headers.get("x-claude-code-session-id")).toBe(parent);
+			expect(JSON.parse(requests[1].userId).session_id).toBe(parent);
+		} finally {
+			await gateway.stop(true);
+		}
 	});
 
 	it.each([
