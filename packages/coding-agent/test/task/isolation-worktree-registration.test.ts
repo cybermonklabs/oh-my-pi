@@ -359,13 +359,16 @@ async function registeredCheckouts(repo: string): Promise<string[]> {
 	return checkouts.sort();
 }
 
-/** Whether `pid` is a live process. A zombie has exited, even before anyone reaps it. */
+/**
+ * Whether `pid` is a live process. A zombie has exited, even before anyone reaps it. A process that exits between the
+ * open of its `/proc/<pid>/stat` and the read of it gives ESRCH, which says the same as ENOENT: it is gone.
+ */
 function processAlive(pid: number): boolean {
 	let stat: string;
 	try {
 		stat = readFileSync(`/proc/${pid}/stat`, "utf8");
 	} catch (error) {
-		if (isEnoent(error)) return false;
+		if (isEnoent(error) || (error as NodeJS.ErrnoException).code === "ESRCH") return false;
 		throw error;
 	}
 	// The state follows the command name, which is in parentheses and may hold spaces or parentheses itself.
@@ -1186,13 +1189,19 @@ describe.skipIf(process.platform !== "linux")(
 					};
 					console.log("READER-OWNERSHIP", state, JSON.stringify(observed));
 					expect(writersIntent, "control: the writer's intent was written").toEqual([name, String(writer.pid)]);
+					const quoted = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+					// The notice names what each side records, so that a reader sees both readings.
+					const cannotTell = (records: string) =>
+						new RegExp(
+							`^cannot tell which checkout the worktree registration \\S*/worktrees/${name} belongs to: ${records}, and the omp process that died was writing ${quoted(ownCheckout)}: `,
+						);
 					const unknown = expect.arrayContaining([
 						expect.stringMatching(
 							state === "the record of what is being written cannot be read"
 								? /^cannot read \S*omp-worktree-registrations\.intent, which names the worktree registrations omp processes are writing: /
-								: new RegExp(
-										`^cannot read which checkout the worktree registration \\S*/worktrees/${name} belongs to: `,
-									),
+								: state === "its gitdir cannot be read"
+									? cannotTell("the checkout it records cannot be read")
+									: cannotTell(`it records the checkout ${quoted(alias)}`),
 						),
 					]);
 					if (state === "control: its gitdir names another checkout") {
@@ -1256,3 +1265,111 @@ describe.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+/**
+ * `git worktree add` writes a registration's `gitdir` from the real path of the checkout (`strbuf_realpath`), while a
+ * start names the checkout as its caller spelled it, and Git 2.48 and later write that path from the registration
+ * under `worktree.useRelativePaths`. PAUSE_GIT writes the path as given, so no row above reads the two spellings of
+ * one checkout a symlink in the path leaves. These stand-ins write `gitdir` as each of those gits writes it.
+ */
+const PAUSE_GIT_REAL = PAUSE_GIT.replace(
+	'echo "$checkout/.git" > "$reg/gitdir"',
+	'echo "$(cd "$checkout" && pwd -P)/.git" > "$reg/gitdir"',
+);
+const PAUSE_GIT_RELATIVE = PAUSE_GIT.replace(
+	'echo "$checkout/.git" > "$reg/gitdir"',
+	'echo "$(realpath --relative-to="$reg" "$(cd "$checkout" && pwd -P)")/.git" > "$reg/gitdir"',
+);
+
+describe.skipIf(process.platform !== "linux")("a dead omp writer's registration git spelled its own way", () => {
+	for (const state of [
+		"control: the path holds no symlink and the checkout is there",
+		"control: the path holds no symlink and the checkout is gone",
+		"control: the path goes through a symlink and the checkout is there",
+		"the path goes through a symlink and the checkout is gone",
+		"the gitdir is written from the registration and the checkout is gone",
+	] as const) {
+		it(`is removed where ${state}`, async () => {
+			const relative = state.startsWith("the gitdir is written from the registration");
+			const standIn = relative ? PAUSE_GIT_RELATIVE : PAUSE_GIT_REAL;
+			expect(standIn, "control: the stand-in writes gitdir as git writes it").not.toBe(PAUSE_GIT);
+			const probe = await makeRepo(standIn);
+			if (state.includes("through a symlink")) {
+				await fs.mkdir(path.join(root, "iso-real"));
+				await fs.symlink(path.join(root, "iso-real"), path.join(root, "iso"), "dir");
+			}
+			const writer = spawnProbe(probe, "start", "a", {
+				PROBE_PARTIAL: "1",
+				PROBE_REPO: probe.repo,
+				PROBE_HEAD: git(probe, "rev-parse", "HEAD"),
+			});
+			let pidOfGit = 0;
+			try {
+				await waitUntil("half-written registration", () => existsSync(path.join(probe.state, "entered")), writer);
+				pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
+				const name = (await fs.readFile(path.join(probe.state, "partial-name"), "utf8")).trim();
+				const admin = path.join(probe.repo, ".git", "worktrees", name);
+				const intentFile = path.join(probe.repo, ".git", "omp-worktree-registrations.intent");
+				const intended = ((await readIfExists(intentFile)) ?? "").split("\n")[3] ?? "";
+				const recorded = (await fs.readFile(path.join(admin, "gitdir"), "utf8")).trim();
+				// The checkout as the start named it, and as git records it, while both are still there to read.
+				const given = path.join(root, "iso", "a", "m");
+				const real = await fs.realpath(given);
+				const spelled = {
+					absolute: path.isAbsolute(recorded),
+					leadsToTheCheckout: path.resolve(admin, path.dirname(recorded)) === real,
+					asGiven: recorded === path.join(given, ".git"),
+				};
+				writer.process.kill("SIGKILL");
+				await writer.process.exited;
+				await waitUntil("git writer exit", () => !processAlive(pidOfGit));
+				// A later add can reuse the name, so this file, not the name, says the original registration is there.
+				const original = path.join(admin, "original-registration");
+				await fs.writeFile(original, String(writer.pid));
+				const originalThere = async () => (await readIfExists(original)) === String(writer.pid);
+				if (state.endsWith("the checkout is gone")) {
+					await fs.rm(real, { recursive: true });
+					await expect(fs.stat(real), "control: the checkout is gone").rejects.toMatchObject({ code: "ENOENT" });
+				}
+				const blocked = await spawnProbe(probe, "start", "b").done;
+				const keptOriginal = await originalThere();
+				const afterBlocked = ((await readIfExists(intentFile)) ?? "").split("\n").slice(0, 2);
+				const next = await spawnProbe(probe, "start", "c").done;
+				const observed = {
+					recorded,
+					intended,
+					spelled,
+					afterBlocked,
+					keptOriginal,
+					blocked: resultOf(blocked),
+					blockedNotices: noticesOf(blocked).map(notice => notice.notice),
+					next: resultOf(next),
+					originalLeft: await originalThere(),
+				};
+				console.log("READER-REALPATH", state, JSON.stringify(observed));
+				expect(spelled, "control: how the stand-in spelled the checkout").toEqual({
+					absolute: !relative,
+					leadsToTheCheckout: true,
+					asGiven: !relative && !state.includes("through a symlink"),
+				});
+				expect({
+					intendedAsGitRecordsIt: intended === real,
+					keptOriginal,
+					originalLeft: observed.originalLeft,
+					blocked: observed.blocked,
+					next: observed.next,
+				}).toEqual({
+					intendedAsGitRecordsIt: true,
+					keptOriginal: false,
+					originalLeft: false,
+					blocked: "ok",
+					next: "ok",
+				});
+			} finally {
+				await fs.writeFile(path.join(probe.state, "release"), "");
+				const deadline = Date.now() + 5_000;
+				while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
+			}
+		}, 60_000);
+	}
+});

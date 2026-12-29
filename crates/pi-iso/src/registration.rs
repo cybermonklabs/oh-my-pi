@@ -242,9 +242,12 @@ pub struct RegistrationGuard {
 impl RegistrationGuard {
 	/// Record, before this holder writes the registration `name` for the
 	/// checkout `checkout`, that it does, so that the next holder can remove
-	/// it should this process die half way. A no-op under the fallback to this
-	/// process, where no intent is read, and where this process cannot read
-	/// its own start time.
+	/// it should this process die half way. The checkout is recorded the way
+	/// `git worktree add` records it ([`as_git_records_it`]), so that the two
+	/// records of one checkout read the same where the caller named it
+	/// through a symlink; as given, where that spelling cannot be read. A
+	/// no-op under the fallback to this process, where no intent is read, and
+	/// where this process cannot read its own start time.
 	pub fn intend(&mut self, name: &str, checkout: &Path) -> io::Result<()> {
 		let (Some(_), Some(start)) = (&self.file, *OWN_START) else {
 			return Ok(());
@@ -258,7 +261,8 @@ impl RegistrationGuard {
 				"{INTENT_FILE} could not be read, so this registration cannot be recorded in it"
 			)));
 		}
-		let mut record = intent_record(name, std::process::id(), start, checkout);
+		let checkout = as_git_records_it(checkout).unwrap_or_else(|_| checkout.to_path_buf());
+		let mut record = intent_record(name, std::process::id(), start, &checkout);
 		// The dead writers' intents this holder kept stay after its own.
 		record.extend(self.kept.iter().map(Intent::record));
 		self.intended = Some(name.to_owned());
@@ -620,13 +624,22 @@ fn cannot_look(admin: &Path, err: &io::Error) {
 }
 
 /// Tell that which checkout the registration `admin` belongs to cannot be
-/// read, and so it is left as it is: its dead writer's intent stays, and a
-/// later holder looks again.
-fn cannot_own(admin: &Path, err: &io::Error) {
+/// told, and so it is left as it is: its dead writer's intent stays, and a
+/// later holder looks again. `recorded` is the checkout the registration
+/// names, where that could be read, and `intended` the one the dead writer
+/// was writing; both are named, so that a reader sees what the two readings
+/// were.
+fn cannot_own(admin: &Path, recorded: Option<&Path>, intended: &Path, err: &io::Error) {
+	let records = match recorded {
+		Some(recorded) => format!("it records the checkout {}", git_spelling(recorded).display()),
+		None => "the checkout it records cannot be read".to_owned(),
+	};
 	notice(&format!(
-		"cannot read which checkout the worktree registration {} belongs to: {err}; it is left as \
-		 it is, and the next start of the repository looks again",
-		git_spelling(admin).display()
+		"cannot tell which checkout the worktree registration {} belongs to: {records}, and the omp \
+		 process that died was writing {}: {err}; it is left as it is, and the next start of the \
+		 repository looks again",
+		git_spelling(admin).display(),
+		git_spelling(intended).display()
 	));
 }
 
@@ -705,11 +718,11 @@ fn remove_dead_writers_registrations(common_dir: &Path) -> Option<Vec<Intent>> {
 			// It names another checkout: not this intent's registration, and
 			// no business of this holder's.
 			Owned::Other => continue,
-			// Which checkout it belongs to cannot be read. Another process's
+			// Which checkout it belongs to cannot be told. Another process's
 			// registration is removed by taking that for a yes, so nothing is
 			// removed and the intent stays.
-			Owned::Unknown(err) => {
-				cannot_own(&admin, &err);
+			Owned::Unknown { recorded, err } => {
+				cannot_own(&admin, recorded.as_deref(), &intent.checkout, &err);
 				kept.push(intent);
 				continue;
 			},
@@ -845,35 +858,72 @@ enum Owned {
 	/// Its `gitdir` names another checkout.
 	Other,
 	/// Its `gitdir`, or a checkout one of the two names, could not be read.
-	Unknown(io::Error),
+	/// `recorded` is the checkout its `gitdir` names, where that much was
+	/// read.
+	Unknown { recorded: Option<PathBuf>, err: io::Error },
+}
+
+/// `path` spelled as `git worktree add` records a checkout: every part of it
+/// that is there resolved, as `realpath` resolves it, and the rest, which no
+/// directory holds yet, as given. Git writes a registration's `gitdir` from
+/// the checkout's real path, so a symlink, another case or a short name in
+/// the path omp was given spells one checkout two ways. The error of the
+/// deepest part that is there and cannot be read, where there is one:
+/// nothing is then known about which directory the path leads to.
+fn as_git_records_it(path: &Path) -> io::Result<PathBuf> {
+	let path = std::path::absolute(path)?;
+	let mut head = path.as_path();
+	let mut gone = Vec::new();
+	loop {
+		match fs::canonicalize(head) {
+			Ok(mut real) => {
+				real.extend(gone.iter().rev());
+				return Ok(real);
+			},
+			Err(err) if err.kind() == io::ErrorKind::NotFound => {
+				let (Some(parent), Some(leaf)) = (head.parent(), head.file_name()) else {
+					return Err(err);
+				};
+				gone.push(leaf.to_owned());
+				head = parent;
+			},
+			Err(err) => return Err(err),
+		}
+	}
 }
 
 /// Whether `recorded`, the checkout a registration's `gitdir` names, is
 /// `intended`, the checkout its intent names. The same path, written the
-/// same way, is the same checkout without reading either: a checkout taken
-/// away while its registration was half written is read by neither side, and
-/// git wrote that path from the one omp gave it. Otherwise the file system
-/// says which paths lead to one directory, since a symlink, another case or
-/// a `\\?\` prefix leads there too. A path that is not there leads to no
-/// directory, and so is not the other one; any other failure to read one
-/// proves neither way.
+/// same way, is the same checkout without reading either. Otherwise each is
+/// spelled as git records a checkout ([`as_git_records_it`]), which resolves
+/// a symlink, another case or a `\\?\` prefix in the part that is there, and
+/// keeps the part that is gone: a checkout taken away while its registration
+/// was half written is still one directory, spelled two ways. Two spellings
+/// with nothing left to resolve lead to two directories, unless the file
+/// system gives one directory both (a bind mount, a share of a local drive),
+/// which its identity says where both are there. A part that is there and
+/// cannot be read proves neither way.
 fn same_checkout(recorded: &Path, intended: &Path) -> Owned {
 	if recorded.components().eq(intended.components()) {
 		return Owned::Ours;
 	}
-	match crate::same_file(recorded, intended) {
+	let unknown = |err| Owned::Unknown { recorded: Some(recorded.to_path_buf()), err };
+	let real_recorded = match as_git_records_it(recorded) {
+		Ok(path) => path,
+		Err(err) => return unknown(err),
+	};
+	let real_intended = match as_git_records_it(intended) {
+		Ok(path) => path,
+		Err(err) => return unknown(err),
+	};
+	if real_recorded == real_intended {
+		return Owned::Ours;
+	}
+	match crate::same_file(&real_recorded, &real_intended) {
 		Ok(true) => Owned::Ours,
-		Ok(false) => Owned::Other,
-		Err(err) => {
-			let gone = |path: &Path| {
-				fs::metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-			};
-			if gone(recorded) || gone(intended) {
-				Owned::Other
-			} else {
-				Owned::Unknown(err)
-			}
-		},
+		// Where one of them is not there, no identity says they are one, and
+		// the two spellings say they are not.
+		Ok(false) | Err(_) => Owned::Other,
 	}
 }
 
@@ -910,7 +960,10 @@ impl Intent {
 	/// a `gitdir`, when written, naming this intent's checkout. A `gitdir`
 	/// that cannot be read answers neither yes nor no: it is the record of
 	/// whose registration this is, and a holder that reads a failure as a yes
-	/// removes another checkout's registration.
+	/// removes another checkout's registration. Git writes that path
+	/// relative to the registration under `worktree.useRelativePaths` (Git
+	/// 2.48 and later), and the registration, not this process's working
+	/// directory, is what such a path leads from.
 	fn owns(&self, admin: &Path) -> Owned {
 		if admin
 			.file_name()
@@ -924,14 +977,15 @@ impl Intent {
 			// and then fills it: nothing is written yet that could name
 			// another checkout, and only this intent names the name.
 			Err(err) if err.kind() == io::ErrorKind::NotFound => return Owned::Ours,
-			Err(err) => return Owned::Unknown(err),
+			Err(err) => return Owned::Unknown { recorded: None, err },
 		};
 		let recorded = gitdir.trim();
 		if recorded.is_empty() {
 			return Owned::Ours;
 		}
 		match Path::new(recorded).parent() {
-			Some(checkout) => same_checkout(checkout, &self.checkout),
+			Some(checkout) if checkout.is_absolute() => same_checkout(checkout, &self.checkout),
+			Some(checkout) => same_checkout(&admin.join(checkout), &self.checkout),
 			None => Owned::Ours,
 		}
 	}
@@ -2091,5 +2145,184 @@ mod tests {
 			"PROBE-GROWTH after a holder that died"
 		);
 		assert_eq!(at_end, (true, false, false), "PROBE-GROWTH once removable");
+	}
+
+	/// What a reading of [`same_checkout`] says, for a row to compare.
+	fn owned(read: &Owned) -> &'static str {
+		match read {
+			Owned::Ours => "ours",
+			Owned::Other => "other",
+			Owned::Unknown { .. } => "unknown",
+		}
+	}
+
+	/// One checkout the registration and the intent spell the same way is
+	/// read as one, whether it is there or gone, and two checkouts are read
+	/// as two. These readings are the ones `git worktree add` leaves on
+	/// every platform, so each platform's test run reads them.
+	#[test]
+	fn same_checkout_reads_one_spelling_of_a_checkout_and_two_checkouts() {
+		let dir = scratch("own-spellings");
+		let (checkout, other) = (dir.join("m"), dir.join("other"));
+		fs::create_dir_all(&checkout).unwrap();
+		fs::create_dir_all(&other).unwrap();
+		let there =
+			(owned(&same_checkout(&checkout, &checkout)), owned(&same_checkout(&other, &checkout)));
+		fs::remove_dir_all(&checkout).unwrap();
+		fs::remove_dir_all(&other).unwrap();
+		let gone =
+			(owned(&same_checkout(&checkout, &checkout)), owned(&same_checkout(&other, &checkout)));
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(there, ("ours", "other"), "the checkout is there");
+		assert_eq!(gone, ("ours", "other"), "the checkout is gone");
+	}
+
+	/// `git worktree add` records a checkout by its real path, so a start
+	/// that named it through a symlink leaves two spellings of one checkout.
+	/// They are one checkout to this reading, also once the checkout is
+	/// gone, and a symlink to another directory is still another checkout.
+	#[cfg(unix)]
+	#[test]
+	fn same_checkout_reads_the_real_path_git_records_and_the_path_omp_was_given_as_one() {
+		let dir = scratch("own-symlink");
+		let real = dir.join("real");
+		let other = dir.join("other");
+		fs::create_dir_all(&real).unwrap();
+		fs::create_dir_all(&other).unwrap();
+		std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+		std::os::unix::fs::symlink(&other, dir.join("elsewhere")).unwrap();
+		let recorded = fs::canonicalize(&real).unwrap().join("m");
+		let (named, away) = (dir.join("link").join("m"), dir.join("elsewhere").join("m"));
+		// The control of the fixture: the two spellings differ.
+		assert_ne!(recorded, named, "the fixture spells the checkout one way");
+		fs::create_dir_all(&named).unwrap();
+		fs::create_dir_all(&away).unwrap();
+		let there =
+			(owned(&same_checkout(&recorded, &named)), owned(&same_checkout(&recorded, &away)));
+		fs::remove_dir_all(&recorded).unwrap();
+		fs::remove_dir_all(&away).unwrap();
+		let gone =
+			(owned(&same_checkout(&recorded, &named)), owned(&same_checkout(&recorded, &away)));
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(there, ("ours", "other"), "the checkout is there");
+		assert_eq!(gone, ("ours", "other"), "the checkout is gone");
+	}
+
+	/// Windows spells one directory with either separator, and resolved with
+	/// a `\\?\` prefix: each spelling is the one checkout, there or gone.
+	/// Windows reads `/` and `\` as one separator, so the two are one path to
+	/// a comparison of paths and two to a comparison of what is written.
+	#[cfg(windows)]
+	#[test]
+	fn same_checkout_reads_the_windows_spellings_of_one_checkout_as_one() {
+		let dir = scratch("own-windows");
+		let checkout = dir.join("m");
+		fs::create_dir_all(&checkout).unwrap();
+		let shown = checkout.display().to_string();
+		let slashed = PathBuf::from(shown.replace('\\', "/"));
+		let resolved = fs::canonicalize(&checkout).unwrap();
+		// The control of the fixture: each is written differently from the
+		// spelling the intent would hold.
+		assert_ne!(
+			slashed.as_os_str(),
+			checkout.as_os_str(),
+			"the fixture writes the checkout one way"
+		);
+		assert_ne!(
+			resolved.as_os_str(),
+			checkout.as_os_str(),
+			"canonicalize writes the same spelling"
+		);
+		let other = dir.join("other");
+		let there = (
+			owned(&same_checkout(&slashed, &checkout)),
+			owned(&same_checkout(&resolved, &checkout)),
+			owned(&same_checkout(&other, &checkout)),
+		);
+		fs::remove_dir_all(&checkout).unwrap();
+		let gone =
+			(owned(&same_checkout(&slashed, &checkout)), owned(&same_checkout(&other, &checkout)));
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(
+			there,
+			("ours", "ours", "other"),
+			"the checkout is there: {slashed:?}, {resolved:?}, {other:?} against {checkout:?}"
+		);
+		assert_eq!(
+			gone,
+			("ours", "other"),
+			"the checkout is gone: {slashed:?}, {other:?} against {checkout:?}"
+		);
+	}
+
+	/// A part of a path that is there and cannot be read tells nothing: the
+	/// reading is neither this checkout nor another.
+	#[cfg(unix)]
+	#[test]
+	fn same_checkout_tells_neither_way_where_a_path_cannot_be_read() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let dir = scratch("own-blocked");
+		let shut = dir.join("shut");
+		let checkout = shut.join("m");
+		fs::create_dir_all(&checkout).unwrap();
+		let mode = fs::metadata(&shut).unwrap().permissions().mode() & 0o777;
+		fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+		// The control: with no permission left, the read this asks for fails.
+		// Nothing blocks a process that runs as root, and the row says so
+		// rather than reading a pass out of it.
+		let blocked = fs::canonicalize(&checkout).is_err();
+		let read = owned(&same_checkout(&checkout, &dir.join("m")));
+		fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).unwrap();
+		let _ = fs::remove_dir_all(&dir);
+		assert!(blocked, "the permission taken from {} blocks no read", shut.display());
+		assert_eq!(read, "unknown");
+	}
+
+	/// Git writes a registration's `gitdir` relative to the registration
+	/// under `worktree.useRelativePaths` (Git 2.48 and later). It leads from
+	/// the registration, not from this process's working directory.
+	#[test]
+	fn owns_reads_a_gitdir_written_relative_to_the_registration() {
+		let dir = scratch("own-relative");
+		let admin = dir.join(".git").join("worktrees").join("m");
+		let checkout = dir.join("iso").join("m");
+		fs::create_dir_all(&admin).unwrap();
+		fs::create_dir_all(&checkout).unwrap();
+		let intent = Intent { name: "m".to_owned(), pid: std::process::id(), start: 0, checkout };
+		fs::write(admin.join("gitdir"), "../../../iso/m/.git\n").unwrap();
+		let ours = owned(&intent.owns(&admin));
+		fs::write(admin.join("gitdir"), "../../../other/m/.git\n").unwrap();
+		let other = owned(&intent.owns(&admin));
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!((ours, other), ("ours", "other"));
+	}
+
+	/// The intent records the checkout as git will write it, so that one
+	/// checkout a start named through a symlink reads as one checkout.
+	#[cfg(unix)]
+	#[test]
+	fn an_intent_records_the_checkout_as_git_writes_it() {
+		let dir = scratch("intent-real-path");
+		let real = dir.join("real");
+		fs::create_dir_all(&real).unwrap();
+		std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+		let named = dir.join("link").join("m");
+		// Read while the holder holds the lock: it takes its own intent away
+		// again when it lets go.
+		let (recorded, _) = noticed(Arc::default(), || {
+			let mut guard = lock_worktree_registrations(&dir).unwrap();
+			guard.intend("m", &named).unwrap();
+			intents_in(&dir)
+				.into_iter()
+				.map(|intent| intent.checkout)
+				.collect::<Vec<_>>()
+		});
+		let as_git_writes_it = fs::canonicalize(&real).unwrap().join("m");
+		let _ = fs::remove_dir_all(&dir);
+		assert!(OWN_START.is_some(), "this platform reads no start time, so no intent is written");
+		assert_eq!(recorded, vec![as_git_writes_it]);
+		// The control: what the start named is not what is recorded.
+		assert_ne!(recorded, vec![named]);
 	}
 }
