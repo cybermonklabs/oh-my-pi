@@ -142,15 +142,32 @@ postgresTest(
 
 /**
  * THIS store releases a claim and claims the same session again while the release is paused at the statement
- * before its DELETE, then lets that DELETE through inside the release bound, so it is sent and committed
- * rather than stopped. It therefore lands after the newer claim's row exists, and the only thing that keeps
- * it from removing that row is that it names the acquisition that sent it.
+ * before its DELETE. With `openBeforeReclaim` the pause ends at once, inside the release bound, so the DELETE is
+ * sent and commits before the claim; without it the pause outlasts the bound, which stops the release before it
+ * sends the DELETE. A statement trigger on the lease table counts the DELETE statements that committed
+ * (`committedDeletes`), so a row reads which of the two it ran.
  */
-async function reclaimBeforeTheDeleteLands(lagMs = 0) {
+async function reclaimBeforeTheDeleteLands(lagMs = 0, openBeforeReclaim = false) {
 	await using db = await openLeaseDb("postgres", POSTGRES!);
 	const deleteGate = pauseBeforeLeaseDelete(lagMs);
 	const { storage, manager, file } = await seededManager(db, deleteGate.wrap);
 	const id = manager.getSessionId();
+	const witness = `public.${db.leaseTable}_dw`;
+	await db.sql(`CREATE TABLE ${witness} (seen integer NOT NULL)`);
+	await db.sql(
+		`CREATE FUNCTION ${witness}() RETURNS trigger LANGUAGE plpgsql AS $$ ` +
+			`BEGIN INSERT INTO ${witness} VALUES (1); RETURN NULL; END; $$`,
+	);
+	await db.sql(
+		`CREATE TRIGGER lease_delete_witness AFTER DELETE ON public.${db.leaseTable} ` +
+			`FOR EACH STATEMENT EXECUTE FUNCTION ${witness}()`,
+	);
+	const committedDeletes = async () => {
+		const [row] = await db.sql(`SELECT count(*)::int AS n FROM ${witness}`);
+		if (!row) throw new Error("UNKNOWN: the lease DELETE witness returned no count");
+		return Number(row.n);
+	};
+	expect(await committedDeletes()).toBe(0);
 	const releasing = within(storage.releaseHeldClaims!(), 8000, "releaseHeldClaims to return");
 	void releasing.catch(() => undefined);
 	try {
@@ -160,6 +177,7 @@ async function reclaimBeforeTheDeleteLands(lagMs = 0) {
 		// holds until the release's own bound stops it, about 2250 ms after it started; so the claim's 4000 ms
 		// start when the release ends, not at the gate, where they would leave the claim only what the release
 		// did not use.
+		if (openBeforeReclaim) deleteGate.open();
 		const claiming = storage.acquireSessionClaim!(id, file);
 		await releasing;
 		const again = await within(claiming, 4000, "the same store to claim again");
@@ -171,28 +189,42 @@ async function reclaimBeforeTheDeleteLands(lagMs = 0) {
 		});
 		await releasing;
 		const after = await db.leases(id);
+		const deletes = await committedDeletes();
 		again?.();
-		return { reclaimed: typeof again, holderBefore: String(row?.holder), after };
+		return { reclaimed: typeof again, holderBefore: String(row?.holder), after, committedDeletes: deletes };
 	} finally {
 		deleteGate.open();
 		await manager.close().catch(() => undefined);
+		await db.sql(`DROP TRIGGER IF EXISTS lease_delete_witness ON public.${db.leaseTable}`);
+		await db.sql(`DROP FUNCTION IF EXISTS ${witness}()`);
+		await db.sql(`DROP TABLE IF EXISTS ${witness}`);
 	}
 }
 
 postgresTest(
-	"a lease DELETE committed after a newer claim by the same store leaves that claim's row in place",
+	"a same-store reclaim while its release waits past the bound claims again, and the release sends no DELETE",
 	async () => {
-		const { reclaimed, holderBefore, after } = await reclaimBeforeTheDeleteLands();
-		// A control: the same store did claim the session again, and the earlier release's transaction did end
-		// after it, which is the DELETE committing. Without both, the row below would hold for another reason.
+		const { reclaimed, holderBefore, after, committedDeletes } = await reclaimBeforeTheDeleteLands();
+		// The same store did claim the session again.
 		expect(reclaimed).toBe("function");
-		// One row, still the newer claim's. On the published carrier 66a77c47 this is the row a late DELETE
-		// removed. Read what this pins honestly: on this revision a new claim of a session waits for that
-		// session's release in flight (`LeaseClaim.after`), so the two are serialised and this row holds even
-		// with one holder token for the whole store — a mutation to a per-store token leaves it green. What
-		// the per-acquisition token covers is the window that serialisation leaves open: a release whose
-		// bound resolved while its COMMIT was already on the server, which no close can recall. That window
-		// is a race, so no row can take it deterministically; the token makes the outcome the same either way.
+		// The bound stopped the release at the statement before its DELETE: no DELETE committed, before the claim
+		// or after it. So this row pins that a claim waits for the release in flight (`LeaseClaim.after`) and
+		// keeps its row, not a late DELETE. No product path commits a DELETE after a newer claim's row exists:
+		// the claim writes the same primary key, so it waits for the DELETE's transaction to end first. A DELETE
+		// whose COMMIT lands after its release returned is the "close lands after the lock is released" row below.
+		expect(committedDeletes).toBe(0);
+		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
+	},
+	SLOW,
+);
+
+postgresTest(
+	"a same-store reclaim after its release's DELETE committed inside the bound claims again with a row of its own",
+	async () => {
+		const { reclaimed, holderBefore, after, committedDeletes } = await reclaimBeforeTheDeleteLands(0, true);
+		expect(reclaimed).toBe("function");
+		// A control for the witness: the DELETE that ran inside the bound is the one statement it counts.
+		expect(committedDeletes).toBe(1);
 		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
 	},
 	SLOW,
