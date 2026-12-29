@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
+import { type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -220,6 +220,31 @@ describe("createSettingsAwareStreamFn", () => {
 		const fitted = calls[1]?.options?.maxTokens ?? Number.POSITIVE_INFINITY;
 		expect(fitted).toBe(fresh.calls[0]?.options?.maxTokens ?? Number.NaN);
 		expect(4_763 + fitted).toBeLessThanOrEqual(10_000);
+	});
+
+	it("fits with the tokenizer of a model registered again under the same name", () => {
+		// The session keeps one tokenizer per model name; a model registered again with another tokenizer family
+		// must be counted with that family, or a retry fitted with the old one can grow on the wire.
+		const encodings: Tokenizer["encoding"][] = [];
+		const countMessages = Tokenizer.prototype.countMessages;
+		vi.spyOn(Tokenizer.prototype, "countMessages").mockImplementation(function (
+			this: Tokenizer,
+			...args: Parameters<Tokenizer["countMessages"]>
+		) {
+			encodings.push(this.encoding);
+			return countMessages.apply(this, args);
+		});
+		const cl100k: Model = { ...getBundledModel("openai", "gpt-4o-mini"), contextWindow: 10_000, tokenizer: "cl100k" };
+		const o200k: Model = { ...cl100k, tokenizer: "o200k" };
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), captureBase().fn);
+
+		wrapped(cl100k, stubContext, { maxTokens: 8_000 });
+		wrapped(o200k, stubContext, { maxTokens: 8_000 });
+		vi.restoreAllMocks();
+
+		const expected = [new Tokenizer(cl100k).encoding, new Tokenizer(o200k).encoding];
+		expect(expected[0]).not.toBe(expected[1]);
+		expect(encodings).toEqual(expected);
 	});
 
 	it("recounts replayed reasoning for a model it does not replay to", () => {
