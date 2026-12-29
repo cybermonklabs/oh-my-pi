@@ -80,16 +80,35 @@ pub fn signal_aborted(signal: &Unknown) -> bool {
 impl CancelToken {
 	/// Create a new cancel token from optional timeout and abort signal.
 	pub fn new(timeout_ms: Option<u32>, signal: Option<Unknown>) -> Self {
+		Self::with_abort_hook(timeout_ms, signal, || {})
+	}
+
+	/// [`Self::new`] that also runs `hook` when `signal` aborts, at the abort
+	/// itself: on the JavaScript thread, inside the signal's `abort` event,
+	/// after the token is aborted. A signal already aborted runs `hook` here,
+	/// before this returns. Work that must stop when the signal fires (end a
+	/// child process) does it in `hook` rather than in a task that waits for
+	/// the token, which runs only when the runtime next schedules it, and not
+	/// at all once the process is exiting.
+	pub fn with_abort_hook(
+		timeout_ms: Option<u32>,
+		signal: Option<Unknown>,
+		hook: impl Fn() + 'static,
+	) -> Self {
 		let mut result = Self { core: core_cancel::CancelToken::new(timeout_ms) };
 		if let Some(raw_signal) = signal {
 			// `on_abort` only fires for a future JS `abort` event. Do not wrap an
 			// already-aborted signal: napi's wrapper replaces its `onabort`
-			// handler.
+			// handler. The same replacement is why one handler does both steps.
 			if signal_aborted(&raw_signal) {
 				result.emplace_abort_token().abort(AbortReason::Signal);
+				hook();
 			} else if let Ok(signal) = AbortSignal::from_unknown(raw_signal) {
 				let abort_token = result.emplace_abort_token();
-				signal.on_abort(move || abort_token.abort(AbortReason::Signal));
+				signal.on_abort(move || {
+					abort_token.abort(AbortReason::Signal);
+					hook();
+				});
 			}
 		}
 		result

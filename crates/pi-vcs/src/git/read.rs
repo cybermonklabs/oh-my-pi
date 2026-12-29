@@ -9,6 +9,7 @@ use gix::bstr::ByteSlice;
 
 use super::{
 	GitRepo,
+	cli::GitCancel,
 	open::{load_index_or_empty, status_with_fresh_index},
 };
 use crate::{
@@ -23,12 +24,32 @@ use crate::{
 /// at all?". One status entry is enough; a few KiB leaves room for long paths.
 const DIRTY_PROBE_CAPTURE_LIMIT: usize = 4 * 1024;
 
+/// Whether a cancellable status may run the lock-taking stat-cache refresh.
+///
+/// Measured on a stat-less checkout of this repository (11,945 files): a
+/// lock-free status took 10-13 s, the refresh 10-12 s, and a status after
+/// the refresh 2.4-3.1 s. A status line that never refreshes pays the slow
+/// read on every poll until something else repairs the cache, so it does
+/// refresh where a cancel cannot strand the lock: on unix the cancel's
+/// SIGTERM makes git remove `index.lock` itself. Windows has no SIGTERM and a
+/// killed refresh leaves the lock, so there a cancellable status does not
+/// refresh.
+const CANCELLABLE_REFRESH: bool = cfg!(unix);
+
 impl GitRepo {
 	/// Resolve the repository HEAD, preserving an unborn symbolic branch.
 	pub fn head(&self) -> Result<HeadState> {
+		self.head_with_cancel(None)
+	}
+
+	/// [`Self::head`] that a fired `cancel` ends while it reads: a reftable
+	/// repository's HEAD is read by `git symbolic-ref` and `git rev-parse`, and
+	/// the cancel ends whichever runs (see [`GitCancel`]). Other repositories
+	/// read HEAD from files, which `cancel` does not stop.
+	pub fn head_with_cancel(&self, cancel: Option<&GitCancel>) -> Result<HeadState> {
 		if self.is_reftable() {
-			let symbolic = cli_try(self.root(), &["symbolic-ref", "HEAD"])?;
-			let commit = cli_try(self.root(), &["rev-parse", "--verify", "HEAD"])?;
+			let symbolic = cli_try_cancellable(self.root(), &["symbolic-ref", "HEAD"], cancel)?;
+			let commit = cli_try_cancellable(self.root(), &["rev-parse", "--verify", "HEAD"], cancel)?;
 			return Ok(match symbolic {
 				Some(ref_name) => HeadState::Ref {
 					branch: ref_name.strip_prefix("refs/heads/").map(str::to_owned),
@@ -52,12 +73,22 @@ impl GitRepo {
 
 	/// Return the commit currently named by HEAD, if HEAD is born.
 	pub fn head_sha(&self) -> Result<Option<String>> {
-		Ok(self.head()?.commit().map(str::to_owned))
+		self.head_sha_with_cancel(None)
+	}
+
+	/// [`Self::head_sha`] with the cancel of [`Self::head_with_cancel`].
+	pub fn head_sha_with_cancel(&self, cancel: Option<&GitCancel>) -> Result<Option<String>> {
+		Ok(self.head_with_cancel(cancel)?.commit().map(str::to_owned))
 	}
 
 	/// Return the checked-out local branch, or `None` for detached HEAD.
 	pub fn current_branch(&self) -> Result<Option<String>> {
-		Ok(match self.head()? {
+		self.current_branch_with_cancel(None)
+	}
+
+	/// [`Self::current_branch`] with the cancel of [`Self::head_with_cancel`].
+	pub fn current_branch_with_cancel(&self, cancel: Option<&GitCancel>) -> Result<Option<String>> {
+		Ok(match self.head_with_cancel(cancel)? {
 			HeadState::Ref { ref_name, branch, .. } => Some(branch.unwrap_or(ref_name)),
 			HeadState::Detached { .. } => None,
 		})
@@ -65,9 +96,15 @@ impl GitRepo {
 
 	/// Return the default branch advertised by origin or upstream.
 	pub fn default_branch(&self) -> Result<Option<String>> {
+		self.default_branch_with_cancel(None)
+	}
+
+	/// [`Self::default_branch`] that a fired `cancel` ends while a reftable
+	/// repository's remote HEAD is read by git (see [`GitCancel`]).
+	pub fn default_branch_with_cancel(&self, cancel: Option<&GitCancel>) -> Result<Option<String>> {
 		for remote in ["origin", "upstream"] {
 			let name = format!("refs/remotes/{remote}/HEAD");
-			let Some(value) = self.read_ref(&name)? else {
+			let Some(value) = self.read_ref_cancellable(&name, cancel)? else {
 				continue;
 			};
 			let Some(target) = value.strip_prefix("ref:").map(str::trim) else {
@@ -216,7 +253,7 @@ impl GitRepo {
 	/// `true`.
 	pub fn is_dirty(&self) -> Result<bool> {
 		self
-			.status_porcelain_capped(&StatusOptions::default(), DIRTY_PROBE_CAPTURE_LIMIT)
+			.status_porcelain_capped(&StatusOptions::default(), DIRTY_PROBE_CAPTURE_LIMIT, None)
 			.map(|status| !status.is_empty())
 	}
 
@@ -266,7 +303,28 @@ impl GitRepo {
 	/// cache stale runs one separate, lock-taking refresh after its lock-free
 	/// status read.
 	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
-		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES)
+		self.status_porcelain_with_cancel(options, None)
+	}
+
+	/// [`Self::status_porcelain`] as a cancellable read: a fired `cancel` ends
+	/// git's process tree and the call returns [`Error::Canceled`] (see
+	/// [`GitCancel`]). A caller that gives up on the status (a disposed status
+	/// line) leaves no process of that tree running; a daemon git started in a
+	/// session of its own (an fsmonitor daemon) is outside the tree and stays.
+	///
+	/// On unix a call given `cancel` still runs the stat-cache refresh, which
+	/// takes `index.lock`, and a cancel during it ends it with SIGTERM first:
+	/// git removes the lock from its SIGTERM handler. Windows has no SIGTERM,
+	/// and a killed refresh leaves the lock, which fails every later git write
+	/// in the worktree until someone deletes it; there a call given `cancel`
+	/// runs no refresh, and the next status without a cancel repairs a stale
+	/// cache. See [`CANCELLABLE_REFRESH`].
+	pub fn status_porcelain_with_cancel(
+		&self,
+		options: &StatusOptions,
+		cancel: Option<&GitCancel>,
+	) -> Result<String> {
+		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES, cancel)
 	}
 
 	/// [`Self::status_porcelain`] with an explicit retention cap for the
@@ -276,8 +334,14 @@ impl GitRepo {
 	/// git status itself always runs lock-free, as for every other read. A
 	/// whole-worktree call with stale stat data then runs the separate refresh
 	/// selected by [`Self::stat_cache_repair_due`]. A status with pathspecs
-	/// refreshes only the entries they match, so it is never that call.
-	fn status_porcelain_capped(&self, options: &StatusOptions, limit: usize) -> Result<String> {
+	/// refreshes only the entries they match, so it is never that call, and
+	/// neither is a cancellable one where [`CANCELLABLE_REFRESH`] is false.
+	fn status_porcelain_capped(
+		&self,
+		options: &StatusOptions,
+		limit: usize,
+		cancel: Option<&GitCancel>,
+	) -> Result<String> {
 		let mut args = vec!["status".to_owned(), "--porcelain".to_owned()];
 		args.push(match options.untracked {
 			UntrackedMode::No => "--untracked-files=no".to_owned(),
@@ -291,19 +355,27 @@ impl GitRepo {
 			args.push("--".to_owned());
 			args.extend(options.pathspecs.iter().cloned());
 		}
-		let repair = if options.pathspecs.is_empty() {
+		let repair = if options.pathspecs.is_empty() && (cancel.is_none() || CANCELLABLE_REFRESH) {
 			self.stat_cache_repair_due()
 		} else {
 			None
 		};
 		let timeout = super::cli::COMMAND_TIMEOUT;
-		let result = cli_text_owned_capped(self.root(), &args, timeout, limit);
+		let result = cli_text_owned_capped(self.root(), &args, timeout, limit, cancel);
 		if let Some(repair) = repair {
-			if result.is_ok() && refresh_index_stat_cache(self.root(), timeout).is_ok() {
+			if result.is_ok()
+				&& !cancel.is_some_and(GitCancel::is_cancelled)
+				&& refresh_index_stat_cache(self.root(), timeout, cancel).is_ok()
+			{
 				self.settle_stat_cache_repair(repair);
 			} else {
 				Self::abandon_stat_cache_repair(&repair);
 			}
+		}
+		if cancel.is_some_and(GitCancel::is_cancelled) {
+			// A cancel during the refresh: the status read before it is not
+			// reported as an answer to a caller that gave up.
+			return Err(Error::Canceled);
 		}
 		match result {
 			Err(err) if !self.is_reftable() && super::cli::prefers_in_process(&err) => {
@@ -537,10 +609,16 @@ impl GitRepo {
 
 	/// Count staged, unstaged, and untracked status entries.
 	pub fn status_summary(&self) -> Result<StatusSummary> {
-		let text = self.status_porcelain(&StatusOptions {
-			untracked: UntrackedMode::Normal,
-			..Default::default()
-		})?;
+		self.status_summary_with_cancel(None)
+	}
+
+	/// [`Self::status_summary`] as a cancellable read (see
+	/// [`Self::status_porcelain_with_cancel`]).
+	pub fn status_summary_with_cancel(&self, cancel: Option<&GitCancel>) -> Result<StatusSummary> {
+		let text = self.status_porcelain_with_cancel(
+			&StatusOptions { untracked: UntrackedMode::Normal, ..Default::default() },
+			cancel,
+		)?;
 		let mut summary = StatusSummary::default();
 		for line in text.lines().filter(|line| line.len() >= 2) {
 			let bytes = line.as_bytes();
@@ -886,7 +964,20 @@ impl GitRepo {
 
 	/// List index paths, or untracked paths when `others` is true.
 	pub fn ls_files(&self, others: bool, exclude_standard: bool) -> Result<Vec<String>> {
-		self.ls_files_at_paths(others, exclude_standard, &BTreeSet::new())
+		self.ls_files_with_cancel(others, exclude_standard, None)
+	}
+
+	/// [`Self::ls_files`] as a cancellable read: a fired `cancel` ends git's
+	/// process tree (see [`GitCancel`]), and stops the in-process walk at its
+	/// next entry, without writing back the stat data it refreshed. Either way
+	/// the call returns [`Error::Canceled`].
+	pub fn ls_files_with_cancel(
+		&self,
+		others: bool,
+		exclude_standard: bool,
+		cancel: Option<&GitCancel>,
+	) -> Result<Vec<String>> {
+		self.ls_files_at_paths(others, exclude_standard, &BTreeSet::new(), cancel)
 	}
 
 	/// Untracked listing (`others`) is a whole-worktree walk, the same shape
@@ -898,12 +989,13 @@ impl GitRepo {
 	/// Tracked listing is a bounded index read and stays in-process (reftable
 	/// repos excepted: unreadable in-process).
 	/// `-z` keeps paths raw — the newline form quotes non-ASCII names, which the
-	/// gitoxide path does not.
+	/// gitoxide path does not. `cancel`: see [`Self::ls_files_with_cancel`].
 	pub(crate) fn ls_files_at_paths(
 		&self,
 		others: bool,
 		exclude_standard: bool,
 		paths: &BTreeSet<String>,
+		cancel: Option<&GitCancel>,
 	) -> Result<Vec<String>> {
 		if self.is_reftable() || others {
 			let mut args = vec!["ls-files".to_owned(), "-z".to_owned()];
@@ -924,7 +1016,8 @@ impl GitRepo {
 			} else {
 				super::cli::SYNC_TIMEOUT
 			};
-			match cli_text_owned_capped(self.root(), &args, timeout, path_list_capture_limit()) {
+			match cli_text_owned_capped(self.root(), &args, timeout, path_list_capture_limit(), cancel)
+			{
 				// The subprocess capture is capped, and this output is the
 				// return value rather than a diagnostic: a short list would
 				// silently hide paths, so re-run the walk in-process. Reftable
@@ -982,6 +1075,9 @@ impl GitRepo {
 			.map_err(|e| Error::backend("git ls-files", e))?;
 		let mut out = Vec::new();
 		for item in &mut iter {
+			if cancel.is_some_and(GitCancel::is_cancelled) {
+				return Err(Error::Canceled);
+			}
 			if let gix::status::index_worktree::Item::DirectoryContents { entry, .. } =
 				item.map_err(|e| Error::backend("git ls-files", e))?
 			{
@@ -1113,14 +1209,23 @@ impl GitRepo {
 	}
 
 	fn read_ref(&self, name: &str) -> Result<Option<String>> {
+		self.read_ref_cancellable(name, None)
+	}
+
+	/// [`Self::read_ref`]; `cancel` ends the git a reftable read runs.
+	fn read_ref_cancellable(
+		&self,
+		name: &str,
+		cancel: Option<&GitCancel>,
+	) -> Result<Option<String>> {
 		if !valid_ref_path(name) {
 			return Ok(None);
 		}
 		if self.is_reftable() {
-			if let Some(target) = cli_try(self.root(), &["symbolic-ref", name])? {
+			if let Some(target) = cli_try_cancellable(self.root(), &["symbolic-ref", name], cancel)? {
 				return Ok(Some(format!("ref: {target}")));
 			}
-			return cli_try(self.root(), &["rev-parse", "--verify", name]);
+			return cli_try_cancellable(self.root(), &["rev-parse", "--verify", name], cancel);
 		}
 		for dir in [&self.info().git_dir, &self.info().common_dir] {
 			if let Ok(value) = std::fs::read_to_string(dir.join(name))
@@ -1249,8 +1354,23 @@ fn set_worktree(
 }
 
 fn cli_try(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
+	cli_try_cancellable(cwd, args, None)
+}
+
+/// [`cli_try`] whose git ends when `cancel` fires ([`Error::Canceled`]).
+fn cli_try_cancellable(
+	cwd: &Path,
+	args: &[&str],
+	cancel: Option<&GitCancel>,
+) -> Result<Option<String>> {
 	let owned: Vec<_> = args.iter().map(|v| (*v).to_owned()).collect();
-	let out = super::cli::run_sync(cwd, &owned, super::cli::SYNC_TIMEOUT)?;
+	let out = super::cli::run_sync_capped(
+		cwd,
+		&owned,
+		super::cli::SYNC_TIMEOUT,
+		super::cli::OUTPUT_LIMIT_BYTES,
+		cancel,
+	)?;
 	if out.exit_code != 0 {
 		return Ok(None);
 	}
@@ -1267,14 +1387,16 @@ fn cli_text_owned(cwd: &Path, args: &[String], timeout: std::time::Duration) -> 
 }
 
 /// [`cli_text_owned`] with an explicit retention cap, for reads whose output is
-/// the return value rather than a diagnostic.
+/// the return value rather than a diagnostic. `cancel` ends git's process tree
+/// early (see [`GitCancel`]).
 fn cli_text_owned_capped(
 	cwd: &Path,
 	args: &[String],
 	timeout: std::time::Duration,
 	limit: usize,
+	cancel: Option<&GitCancel>,
 ) -> Result<String> {
-	Ok(super::cli::run_sync_capped(cwd, args, timeout, limit)?
+	Ok(super::cli::run_sync_capped(cwd, args, timeout, limit, cancel)?
 		.into_checked(args)?
 		.stdout)
 }
@@ -1285,7 +1407,15 @@ fn cli_text_owned_capped(
 /// `--ignore-missing`, `--ignore-submodules`, and `--unmerged` make entries
 /// that cannot receive stat data a successful no-op, so the caller can settle
 /// their repair floor instead of retrying every poll.
-fn refresh_index_stat_cache(cwd: &Path, timeout: std::time::Duration) -> Result<()> {
+///
+/// `cancel` ends it as it ends a read: SIGTERM to git's process group, which
+/// git answers by removing `index.lock` before it exits. Callers pass a
+/// cancel only where [`CANCELLABLE_REFRESH`] holds.
+fn refresh_index_stat_cache(
+	cwd: &Path,
+	timeout: std::time::Duration,
+	cancel: Option<&GitCancel>,
+) -> Result<()> {
 	let args = vec![
 		"update-index".to_owned(),
 		"-q".to_owned(),
@@ -1294,8 +1424,14 @@ fn refresh_index_stat_cache(cwd: &Path, timeout: std::time::Duration) -> Result<
 		"--unmerged".to_owned(),
 		"--refresh".to_owned(),
 	];
-	super::cli::run_sync_writable_capped(cwd, &args, timeout, super::cli::OUTPUT_LIMIT_BYTES)?
-		.into_checked(&args)?;
+	super::cli::run_sync_writable_capped(
+		cwd,
+		&args,
+		timeout,
+		super::cli::OUTPUT_LIMIT_BYTES,
+		cancel,
+	)?
+	.into_checked(&args)?;
 	Ok(())
 }
 
@@ -1650,8 +1786,9 @@ fn stat_cache_checks() -> std::sync::MutexGuard<'static, HashMap<PathBuf, StatCa
 
 #[cfg(test)]
 mod tests {
-	// `env` serves only the Linux-only lock-skip test and its re-executed child.
-	#[cfg(target_os = "linux")]
+	// `env` serves only the unix tests that re-execute this binary with a
+	// private `PATH` (the lock-skip and slow-SIGTERM refresh tests).
+	#[cfg(unix)]
 	use std::env;
 	use std::{fs, process::Command};
 
@@ -1820,6 +1957,7 @@ mod tests {
 			&["ls-files".to_owned(), "-z".to_owned(), "--others".to_owned()],
 			super::super::cli::SYNC_TIMEOUT,
 			256,
+			None,
 		)?;
 		assert!(super::super::cli::is_truncated(&capped), "fixture must overflow the cap");
 
@@ -2695,6 +2833,382 @@ PATH="${PATH#*:}" exec git "$@"
 				.iter()
 				.any(|e| bytes_to_path(e.path(&after)) == "staged-concurrently"),
 			"stat-refresh write-back must not discard a concurrently staged file",
+		);
+		Ok(())
+	}
+
+	/// A `core.fsmonitor` hook: `body` after a `#!/bin/sh` line. Git for
+	/// Windows runs it through its own shell too. On unix a child writes it
+	/// (`testprog`), so no fork by another test's thread can keep it open for
+	/// writing and make its exec fail ("Text file busy").
+	#[cfg_attr(
+		unix,
+		allow(clippy::unnecessary_wraps, reason = "only the write off unix can fail here")
+	)]
+	fn fsmonitor_hook(
+		dir: &Path,
+		body: &str,
+	) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+		let hook = dir.join("hook.sh");
+		#[cfg(unix)]
+		crate::testprog::write(&hook, &format!("#!/bin/sh\n{body}"));
+		#[cfg(not(unix))]
+		fs::write(&hook, format!("#!/bin/sh\n{body}"))?;
+		Ok(hook)
+	}
+
+	/// `path` with forward slashes, the form a shell on Windows reads.
+	fn slash(path: &Path) -> String {
+		path.to_string_lossy().replace('\\', "/")
+	}
+
+	/// The cancellable reads refresh a stale stat cache only where a cancel
+	/// cannot strand `index.lock` ([`CANCELLABLE_REFRESH`]: unix). Elsewhere
+	/// they leave it to the next plain read, which is the control: it does
+	/// refresh, and fills the stat data.
+	#[test]
+	fn a_cancellable_status_refreshes_only_where_a_cancel_cannot_strand_the_lock() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		for name in ["one", "two", "three"] {
+			fs::write(root.join(name), format!("{name}\n"))?;
+		}
+		git(root, &["add", "-A"])?;
+		git(root, &["commit", "-m", "seed"])?;
+		clear_index_stat(root)?;
+		assert_eq!(entries_missing_stat(root)?, 3, "fixture must start stat-less");
+
+		let cancel = GitCancel::new();
+		let status = repo.status_porcelain_with_cancel(&StatusOptions::default(), Some(&cancel))?;
+		let summary = repo.status_summary_with_cancel(Some(&cancel))?;
+		let cancellable = (
+			status,
+			summary.staged + summary.unstaged + summary.untracked,
+			entries_missing_stat(root)?,
+		);
+		repo.status_porcelain(&StatusOptions::default())?;
+		// Spelled out, not read from the constant, so a change to it fails here.
+		let left_stat_less = if cfg!(unix) { 0 } else { 3 };
+		assert_eq!(
+			(cancellable, entries_missing_stat(root)?, root.join(".git").join("index.lock").exists()),
+			((String::new(), 0, left_stat_less), 0, false),
+		);
+		Ok(())
+	}
+
+	/// A cancel while the cancellable status's refresh holds `index.lock`
+	/// leaves no lock: the group SIGTERM makes git remove it. An fsmonitor
+	/// hook keeps the refresh running; it returns at once under the lock-free
+	/// read (`GIT_OPTIONAL_LOCKS=0`) and sleeps under the refresh. The call
+	/// returns before git has exited, so git gets a moment to remove the lock;
+	/// a SIGKILL leaves it for good. UNKNOWN when the refresh was never seen
+	/// holding the lock.
+	#[cfg(unix)]
+	#[test]
+	fn a_cancel_during_the_refresh_leaves_no_index_lock() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path().to_path_buf();
+		commit(&root, "a", "a\n", "seed")?;
+		let hooks = tempfile::tempdir()?;
+		let marker = hooks.path().join("refresh-started");
+		let hook = fsmonitor_hook(
+			hooks.path(),
+			&format!(
+				"if [ \"${{GIT_OPTIONAL_LOCKS:-}}\" = 0 ]; then exit 1; fi\necho started > '{}'\nexec \
+				 sleep 20\n",
+				slash(&marker)
+			),
+		)?;
+		git(&root, &["config", "core.fsmonitor", &slash(&hook)])?;
+		clear_index_stat(&root)?;
+		let lock = root.join(".git").join("index.lock");
+		let cancel = GitCancel::new();
+		let reader = {
+			let cancel = cancel.clone();
+			std::thread::spawn(move || {
+				repo.status_porcelain_with_cancel(&StatusOptions::default(), Some(&cancel))
+			})
+		};
+		let waited = std::time::Instant::now();
+		while !(marker.exists() && lock.exists()) {
+			if waited.elapsed() > std::time::Duration::from_secs(60) || reader.is_finished() {
+				cancel.cancel();
+				let joined = reader.join().map_err(|_| "status thread panicked")?;
+				return Err(
+					format!("UNKNOWN: the refresh never held index.lock (read: {joined:?})").into(),
+				);
+			}
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+		let cancelled_at = std::time::Instant::now();
+		cancel.cancel();
+		let result = reader.join().map_err(|_| "status thread panicked")?;
+		let elapsed = cancelled_at.elapsed();
+		let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+		while lock.exists() && std::time::Instant::now() < until {
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		assert_eq!(
+			(matches!(result, Err(Error::Canceled)), elapsed < CANCEL_RETURN_BOUND, lock.exists()),
+			(true, true, false),
+			"read: {result:?} after {elapsed:?}",
+		);
+		Ok(())
+	}
+
+	/// The repository the re-executed child of
+	/// [`a_cancelled_refresh_that_ends_slowly_on_sigterm_leaves_no_index_lock`]
+	/// reads.
+	#[cfg(unix)]
+	const ENV_SLOW_TERM_REPO: &str = "PI_VCS_TEST_SLOW_TERM_REPO";
+
+	/// A `git` wrapper for that child. Its `update-index` (the stat-cache
+	/// refresh) takes `index.lock` as git's does and marks that it runs. On
+	/// SIGTERM it takes 8 s, more than the runner's 5 s grace before a SIGKILL
+	/// (`TERMINATE_GRACE`), to remove the lock and exit, as a refresh in the
+	/// middle of a large index write may; a SIGKILL in those 8 s leaves the
+	/// lock. Every other command is real git.
+	#[cfg(unix)]
+	const SLOW_TERM_GIT_WRAPPER: &str = r#"#!/bin/sh
+if [ "$1" != update-index ]; then
+	PATH="${PATH#*:}" exec git "$@"
+fi
+dir=$(PATH="${PATH#*:}" git rev-parse --absolute-git-dir) || exit 128
+: > "$dir/index.lock"
+trap 'echo term > "$dir/refresh-term"; sleep 8; rm -f "$dir/index.lock"; echo done > "$dir/refresh-done"; exit 143' TERM
+echo $$ > "$dir/refresh-started"
+while :; do sleep 1; done
+"#;
+
+	/// A cancelled refresh never gets a SIGKILL while it runs: one that takes
+	/// longer than the grace to end on SIGTERM still removes `index.lock`, and
+	/// the cancelled call returns within the bound all the same. A re-executed
+	/// child gives the wrapper above a private `PATH`. Controls: the wrapper
+	/// held the lock when the cancel fired, and got the SIGTERM. UNKNOWN when
+	/// the refresh never ran.
+	#[cfg(unix)]
+	#[test]
+	fn a_cancelled_refresh_that_ends_slowly_on_sigterm_leaves_no_index_lock() -> TestResult {
+		if let Some(root) = env::var_os(ENV_SLOW_TERM_REPO) {
+			let root = PathBuf::from(root);
+			let repo = GitRepo::require(&root)?;
+			let git_dir = root.join(".git");
+			let [started, term, done, lock] =
+				["refresh-started", "refresh-term", "refresh-done", "index.lock"]
+					.map(|name| git_dir.join(name));
+			let cancel = GitCancel::new();
+			let reader = {
+				let cancel = cancel.clone();
+				std::thread::spawn(move || {
+					repo.status_porcelain_with_cancel(&StatusOptions::default(), Some(&cancel))
+				})
+			};
+			let waited = std::time::Instant::now();
+			while !started.exists() {
+				if waited.elapsed() > std::time::Duration::from_secs(60) || reader.is_finished() {
+					cancel.cancel();
+					let joined = reader.join().map_err(|_| "status thread panicked")?;
+					return Err(format!("UNKNOWN: the refresh never ran (read: {joined:?})").into());
+				}
+				std::thread::sleep(std::time::Duration::from_millis(5));
+			}
+			let held = lock.exists();
+			let cancelled_at = std::time::Instant::now();
+			cancel.cancel();
+			let result = reader.join().map_err(|_| "status thread panicked")?;
+			let returned = cancelled_at.elapsed();
+			// The wrapper ends 8 s after the SIGTERM.
+			let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+			while !done.exists() && std::time::Instant::now() < until {
+				std::thread::sleep(std::time::Duration::from_millis(20));
+			}
+			assert_eq!(
+				(
+					held,
+					matches!(result, Err(Error::Canceled)),
+					returned < CANCEL_RETURN_BOUND,
+					term.exists(),
+					done.exists(),
+					lock.exists()
+				),
+				(true, true, true, true, true, false),
+				"(held, canceled, returned in bound, got TERM, ended, lock left); read: {result:?} \
+				 after {returned:?}",
+			);
+			return Ok(());
+		}
+
+		let (dir, _repo) = repo()?;
+		let root = dir.path();
+		commit(root, "a", "a\n", "seed")?;
+		clear_index_stat(root)?;
+		let bin = tempfile::tempdir()?;
+		crate::testprog::write(&bin.path().join("git"), SLOW_TERM_GIT_WRAPPER);
+		let mut path = vec![bin.path().to_path_buf()];
+		path.extend(env::split_paths(&env::var_os("PATH").ok_or("PATH must be set")?));
+		let path = env::join_paths(path)?;
+		let name = format!(
+			"{}::a_cancelled_refresh_that_ends_slowly_on_sigterm_leaves_no_index_lock",
+			module_path!()
+				.split_once("::")
+				.expect("crate-qualified module path")
+				.1
+		);
+		let child = Command::new(env::current_exe()?)
+			.args(["--exact", &name, "--nocapture", "--test-threads=1"])
+			.env(ENV_SLOW_TERM_REPO, root)
+			.env("PATH", path)
+			.output()?;
+		assert!(
+			child.status.success(),
+			"slow SIGTERM refresh child failed:\n{}{}",
+			String::from_utf8_lossy(&child.stdout),
+			String::from_utf8_lossy(&child.stderr),
+		);
+		Ok(())
+	}
+
+	/// A cancel that fires before the call starts no git: the hook, which
+	/// every git status here runs, never runs.
+	#[test]
+	fn a_fired_cancel_starts_no_git() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		commit(root, "a", "a\n", "seed")?;
+		let hooks = tempfile::tempdir()?;
+		let ran = hooks.path().join("ran");
+		let hook = fsmonitor_hook(hooks.path(), &format!("echo x >> '{}'\nexit 1\n", slash(&ran)))?;
+		git(root, &["config", "core.fsmonitor", &slash(&hook)])?;
+		let cancel = GitCancel::new();
+		cancel.cancel();
+		let fired = repo.status_porcelain_with_cancel(&StatusOptions::default(), Some(&cancel));
+		let listed = repo.ls_files_with_cancel(true, true, Some(&cancel));
+		let ran_after_fired = ran.exists();
+		// Control: the hook does run for a status nobody cancelled.
+		repo.status_porcelain_with_cancel(&StatusOptions::default(), Some(&GitCancel::new()))?;
+		assert_eq!(
+			(
+				matches!(fired, Err(Error::Canceled)),
+				matches!(listed, Err(Error::Canceled)),
+				ran_after_fired,
+				ran.exists()
+			),
+			(true, true, false, true),
+			"status: {fired:?}, ls-files: {listed:?}",
+		);
+		Ok(())
+	}
+
+	/// Start a cancellable status whose fsmonitor hook runs `hook_body` after
+	/// it wrote its pid to the returned file, wait until the hook runs, fire
+	/// the cancel, and return the read's result, the time from the cancel to
+	/// its return, and the hook's pid (as its shell reports it). Fails with
+	/// UNKNOWN when the hook never ran.
+	fn cancel_status_during_hook(
+		hook_body: &str,
+	) -> std::result::Result<(Result<String>, std::time::Duration, String), Box<dyn std::error::Error>>
+	{
+		let (dir, repo) = repo()?;
+		let root = dir.path().to_path_buf();
+		commit(&root, "a", "a\n", "seed")?;
+		let hooks = tempfile::tempdir()?;
+		let pid_file = hooks.path().join("hook.pid");
+		let hook = fsmonitor_hook(
+			hooks.path(),
+			&format!("echo $$ > '{}.tmp'\nmv '{0}.tmp' '{0}'\n{hook_body}", slash(&pid_file)),
+		)?;
+		git(&root, &["config", "core.fsmonitor", &slash(&hook)])?;
+		let cancel = GitCancel::new();
+		let reader = {
+			let cancel = cancel.clone();
+			std::thread::spawn(move || {
+				repo.status_porcelain_with_cancel(&StatusOptions::default(), Some(&cancel))
+			})
+		};
+		let waited = std::time::Instant::now();
+		while !pid_file.exists() {
+			if waited.elapsed() > std::time::Duration::from_secs(60) || reader.is_finished() {
+				cancel.cancel();
+				let joined = reader.join().map_err(|_| "status thread panicked")?;
+				return Err(format!("UNKNOWN: the fsmonitor hook never ran (read: {joined:?})").into());
+			}
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+		let cancelled_at = std::time::Instant::now();
+		cancel.cancel();
+		let result = reader.join().map_err(|_| "status thread panicked")?;
+		let elapsed = cancelled_at.elapsed();
+		let pid = fs::read_to_string(&pid_file)?.trim().to_owned();
+		drop(dir);
+		Ok((result, elapsed, pid))
+	}
+
+	/// Whether the unix process `pid` is still running, given up to `wait` to
+	/// end: a process the kill just reached exits a moment later.
+	#[cfg(unix)]
+	fn still_running(
+		pid: &str,
+		wait: std::time::Duration,
+	) -> std::result::Result<bool, Box<dyn std::error::Error>> {
+		let pid: libc::pid_t = pid.parse()?;
+		let until = std::time::Instant::now() + wait;
+		loop {
+			// SAFETY: signal 0 only checks that `pid` exists.
+			let exists = unsafe { libc::kill(pid, 0) } == 0;
+			let zombie = fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+				stat
+					.rsplit_once(')')
+					.is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+			});
+			if !exists || zombie {
+				return Ok(false);
+			}
+			if std::time::Instant::now() >= until {
+				return Ok(true);
+			}
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+	}
+
+	/// How long a cancelled read may take to return when every process of
+	/// git's tree ends on the cancel. Below the runner's 5 s pipe bound
+	/// (`PIPE_DRAIN`), which a read waits out when a process git started
+	/// outlives git and holds git's stderr, as an fsmonitor hook does.
+	const CANCEL_RETURN_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+
+	/// A cancel ends the hook git started, not git alone: the hook inherits
+	/// git's stderr, so a hook left running would hold the read until the
+	/// pipe bound, and run on after it.
+	#[test]
+	fn a_cancel_ends_the_hook_git_started_and_returns_within_the_bound() -> TestResult {
+		let (result, elapsed, pid) = cancel_status_during_hook("exec sleep 20\n")?;
+		#[cfg(unix)]
+		let hook_running = still_running(&pid, std::time::Duration::from_secs(1))?;
+		#[cfg(not(unix))]
+		let hook_running = {
+			let _ = pid;
+			false
+		};
+		assert_eq!(
+			(matches!(result, Err(Error::Canceled)), elapsed < CANCEL_RETURN_BOUND, hook_running),
+			(true, true, false),
+			"read: {result:?} after {elapsed:?}",
+		);
+		Ok(())
+	}
+
+	/// A process of git's tree that ignores SIGTERM is killed once git has
+	/// exited: the cancel's SIGTERM ends git, and the SIGKILL that follows
+	/// reaches the rest of the group.
+	#[cfg(unix)]
+	#[test]
+	fn a_cancel_kills_a_process_of_the_tree_that_ignores_sigterm() -> TestResult {
+		let (result, elapsed, pid) = cancel_status_during_hook("trap '' TERM\nexec sleep 20\n")?;
+		let hook_running = still_running(&pid, std::time::Duration::from_secs(1))?;
+		assert_eq!(
+			(matches!(result, Err(Error::Canceled)), elapsed < CANCEL_RETURN_BOUND, hook_running),
+			(true, true, false),
+			"read: {result:?} after {elapsed:?}",
 		);
 		Ok(())
 	}

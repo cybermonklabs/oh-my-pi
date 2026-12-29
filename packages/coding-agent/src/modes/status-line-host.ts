@@ -58,8 +58,14 @@ export const statusLineHost: StatusLineHost<StatusLineHostSession> = {
 	canFetchUsageReports: session => typeof session.fetchUsageReports === "function",
 	fetchUsageReports: (session, signal) => session.fetchUsageReports?.(signal) ?? Promise.resolve(null),
 	resolveActiveRepo: resolveActiveRepoContextSync,
-	lookupPullRequest: cwd =>
-		github.run(cwd, ["pr", "view", "--json", "number,url"], AbortSignal.timeout(GH_COMMAND_TIMEOUT_MS)),
+	lookupPullRequest: (cwd, signal) => {
+		const timeout = AbortSignal.timeout(GH_COMMAND_TIMEOUT_MS);
+		return github.run(
+			cwd,
+			["pr", "view", "--json", "number,url"],
+			signal ? AbortSignal.any([signal, timeout]) : timeout,
+		);
+	},
 	calculateTokensPerSecond,
 	limitMatchesActiveAccount,
 	classifyResetExpiry,

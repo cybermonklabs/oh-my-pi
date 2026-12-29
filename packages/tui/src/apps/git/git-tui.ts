@@ -196,6 +196,8 @@ class GitTuiComponent implements Component {
 	#highlightAbort: AbortController | null = null;
 	#generationAbort: AbortController | null = null;
 	#aiStageAbort: AbortController | null = null;
+	/** Aborted by `dispose`: ends the git status of a refresh in flight. */
+	readonly #refreshAbort = new AbortController();
 	#refreshTimer: NodeJS.Timeout | undefined;
 	#busy = false;
 	#status = "";
@@ -254,6 +256,7 @@ class GitTuiComponent implements Component {
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		this.#refreshAbort.abort();
 		this.#loadAbort?.abort();
 		this.#highlightAbort?.abort();
 		this.#generationAbort?.abort();
@@ -269,11 +272,13 @@ class GitTuiComponent implements Component {
 	async #refresh(force: boolean): Promise<void> {
 		if (this.#disposed) return;
 		try {
-			const changed = await this.#model.refresh();
-			if (!changed && !force) return;
+			// The dispose abort ends the git status this read runs.
+			const changed = await this.#model.refresh(this.#refreshAbort.signal);
+			if (this.#disposed || (!changed && !force)) return;
 			this.#syncSidebar(true);
 			this.#loadDeferredDetails();
 		} catch (error) {
+			if (this.#disposed) return;
 			this.#setError(error);
 		}
 	}

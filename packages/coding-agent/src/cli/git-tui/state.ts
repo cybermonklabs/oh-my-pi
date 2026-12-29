@@ -242,8 +242,11 @@ export class GitModel {
 		return this.unstaged.length === 0 && this.staged.length === 0;
 	}
 
-	/** Re-read fast repository state; expensive numstats load separately. */
-	async refresh(): Promise<boolean> {
+	/**
+	 * Re-read fast repository state; expensive numstats load separately. An
+	 * abort of `signal` ends the git children of the reads and rejects.
+	 */
+	async refresh(signal?: AbortSignal): Promise<boolean> {
 		if (this.pinnedSha) {
 			if (this.#fingerprint === this.pinnedSha) return false;
 			this.#fingerprint = this.pinnedSha;
@@ -252,9 +255,12 @@ export class GitModel {
 			return true;
 		}
 		const [statusText, branchName, headSha] = await Promise.all([
-			this.#repo.statusPorcelain({ nulTerminated: true, untracked: "all" }).catch(() => null),
-			this.#repo.currentBranch(),
-			this.#repo.headSha(),
+			this.#repo.statusPorcelain({ nulTerminated: true, untracked: "all" }, signal).catch(error => {
+				if (signal?.aborted) throw error;
+				return null;
+			}),
+			this.#repo.currentBranch(signal),
+			this.#repo.headSha(signal),
 		]);
 		if (statusText === null) throw new Error("Not a git repository");
 		const fingerprint = `${headSha ?? ""}\u0000${statusText}`;
