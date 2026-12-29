@@ -91,6 +91,8 @@ const IMAGE_LINE = `{"type":"message","image":"blob:sha256:${IMAGE_HASH}"}\n`;
 const ICON = Buffer.from("an icon");
 const ICON_HASH = sha256Hex(ICON);
 
+const REFS_COMPLETE = { path: "#omp-refs-complete", sha256: "0".repeat(64) };
+
 const SESSIONS = '"public".omp_session_files';
 const BLOBS = '"public".omp_session_files_blobs';
 const REFS = '"public".omp_session_files_refs';
@@ -141,6 +143,9 @@ const LOCK_BLOBS_SHARED = /^SELECT sha256 FROM "public"\.omp_session_files_blobs
 const LOCK_BLOBS_EXCLUSIVE = /^SELECT sha256 FROM "public"\.omp_session_files_blobs WHERE .* FOR UPDATE$/;
 const INSERT_REF = /^INSERT INTO "public"\.omp_session_files_refs /;
 const REFERENCED = /^SELECT (?:DISTINCT )?sha256 FROM "public"\.omp_session_files_refs WHERE sha256 IN /;
+const REFS_OF = /^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /;
+const REFERENCE_ROOTS =
+	/^SELECT DISTINCT r\.sha256 AS sha256 FROM "public"\.omp_session_files_refs AS r JOIN "public"\.omp_session_files AS f ON f\.path = r\.path$/;
 const CLAIM_BOUND = /^SET LOCAL lock_timeout = \d+$/;
 const CLAIM_LOCK = /^SELECT pg_catalog\.pg_try_advisory_xact_lock\(\d+, .* AS locked$/;
 const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
@@ -668,6 +673,10 @@ function answer(
 	}
 	if (REFERENCED.test(sql)) {
 		return reply(server.refs.filter(ref => strings.includes(ref.sha256)).map(ref => ({ sha256: ref.sha256 })));
+	}
+	if (REFERENCE_ROOTS.test(sql)) {
+		const hashes = new Set(server.refs.filter(ref => server.sessions.has(ref.path)).map(ref => ref.sha256));
+		return reply([...hashes].map(sha256 => ({ sha256 })));
 	}
 	if (sql.startsWith(`DELETE FROM ${REFS} `)) {
 		const sha256 = String(bound[1]);
@@ -2241,6 +2250,71 @@ const OPERATIONS = {
 			[INSERT_REF, "write"],
 		],
 	},
+	backfillReferences: {
+		async drive(fake) {
+			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
+			fake.server.foreign.add(ID);
+			const storage = await claiming(fake);
+			fake.server.readOnly = { setting: "on", reset_val: "on" };
+			await expect(storage.blobTier.backfillReferences!(FILE, [ICON_HASH])).rejects.toThrow(READ_ONLY_REFUSAL);
+			expect(fake.server.refs).toEqual([]);
+			fake.server.readOnly = { setting: "off", reset_val: "off" };
+			await storage.blobTier.backfillReferences!(FILE, [ICON_HASH, IMAGE_HASH]);
+			expect(fake.server.refs).toEqual([{ path: FILE, sha256: ICON_HASH }]);
+			expect(fake.server.claimed.has(ID)).toBe(false);
+		},
+		sites: [
+			[LOCK_BLOBS_SHARED, "write"],
+			[INSERT_REF, "write"],
+		],
+	},
+	markReferencesComplete: {
+		async drive(fake) {
+			const storage = await claiming(fake);
+			fake.server.readOnly = { setting: "on", reset_val: "on" };
+			await expect(storage.blobTier.markReferencesComplete!()).rejects.toThrow(READ_ONLY_REFUSAL);
+			expect(fake.server.refs).toEqual([]);
+			fake.server.readOnly = { setting: "off", reset_val: "off" };
+			await storage.blobTier.markReferencesComplete!();
+			expect(fake.server.refs).toEqual([REFS_COMPLETE]);
+		},
+		sites: [[INSERT_REF, "write"]],
+	},
+	referencesComplete: {
+		async drive(fake) {
+			const storage = await claiming(fake);
+			fake.server.readOnly = { setting: "on", reset_val: "on" };
+			expect(await storage.blobTier.referencesComplete!()).toBe(false);
+			fake.server.refs.push({ path: REFS_COMPLETE.path, sha256: ICON_HASH });
+			expect(await storage.blobTier.referencesComplete!()).toBe(false);
+			fake.server.refs.push(REFS_COMPLETE);
+			expect(await storage.blobTier.referencesComplete!()).toBe(true);
+		},
+		sites: [[REFS_OF, "read"]],
+	},
+	referenced: {
+		async drive(fake) {
+			fake.server.refs.push({ path: FILE, sha256: ICON_HASH });
+			const storage = await claiming(fake);
+			fake.server.readOnly = { setting: "on", reset_val: "on" };
+			expect(await storage.blobTier.referenced!([ICON_HASH, IMAGE_HASH])).toEqual(new Set([ICON_HASH]));
+		},
+		sites: [[REFERENCED, "read"]],
+	},
+	referenceRoots: {
+		async drive(fake) {
+			fake.server.refs.push(
+				{ path: FILE, sha256: ICON_HASH },
+				{ path: GONE, sha256: IMAGE_HASH },
+				{ path: `blob:sha256:${ICON_HASH}`, sha256: IMAGE_HASH },
+				REFS_COMPLETE,
+			);
+			const storage = await claiming(fake);
+			fake.server.readOnly = { setting: "on", reset_val: "on" };
+			expect(await storage.blobTier.referenceRoots!()).toEqual(new Set([ICON_HASH]));
+		},
+		sites: [[REFERENCE_ROOTS, "read"]],
+	},
 	sweep: {
 		async drive(fake) {
 			fake.server.blobs
@@ -2455,6 +2529,30 @@ describe("every operation runs on reserved connections that begin with the openi
 			expect(fake.bare).toEqual([]);
 			expect(transactionProblems(fake)).toEqual([]);
 			expect(missingSites(fake, driver.sites)).toEqual([]);
+		});
+	}
+});
+
+describe("complete-reference operations repair a refused connection", () => {
+	for (const [operation, site] of [
+		["backfillReferences", LOCK_BLOBS_SHARED],
+		["markReferencesComplete", INSERT_REF],
+		["referencesComplete", REFS_OF],
+		["referenced", REFERENCED],
+		["referenceRoots", REFERENCE_ROOTS],
+	] as const) {
+		it(operation, async () => {
+			const repairs = watchRepairs();
+			const fake = fakePostgres({ sessions: new Map([[FILE, 0]]) });
+			fake.server.refuse.push({ match: site, sqlstate: "25006", once: true });
+			await OPERATIONS[operation].drive(fake);
+			await fake.settled();
+			expect(fake.bare).toEqual([]);
+			expect(fake.connections.filter(connection => connection.closes > 0)).toHaveLength(1);
+			expect(repairs()).toMatchObject([
+				{ operation: operation === "backfillReferences" ? "blob.reference" : "blob.mark", sqlstate: "25006" },
+			]);
+			expect(missingSites(fake, OPERATIONS[operation].sites)).toEqual([]);
 		});
 	}
 });

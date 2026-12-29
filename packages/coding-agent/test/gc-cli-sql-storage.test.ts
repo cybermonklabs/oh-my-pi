@@ -112,6 +112,60 @@ async function* smallChunks(
 }
 
 describe("omp gc --blobs under session.storage: sql", () => {
+	test("the CLI rejects a backfill flag value, then backfills references without --apply", async () => {
+		if (!client) throw new Error("Expected the SQL test client");
+		const sql = client;
+		const file = path.join(getSessionsDir(root), "project", "older.jsonl");
+		const text = transcript("older", `blob:sha256:${hashFor("named")}`);
+		await sql.unsafe("INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, ?, ?, ?)", [
+			file,
+			text,
+			Date.now(),
+			Buffer.byteLength(text),
+		]);
+		await sql.unsafe(
+			"INSERT INTO omp_session_files_blobs (sha256, content, byte_len, mime_type, created_ms) VALUES (?, ?, ?, ?, ?)",
+			[hashFor("named"), Buffer.from("named"), 5, "image/png", Date.now() - 3 * 86_400_000],
+		);
+		const orphan = await agedBlob("orphan");
+		const run = async (flag: string) => {
+			const proc = Bun.spawn([process.execPath, CLI_ENTRY, "gc", "--agent-dir", root, "--blobs", flag, "--json"], {
+				cwd: root,
+				env: {
+					...process.env,
+					NO_COLOR: "1",
+					PI_CODING_AGENT_DIR: root,
+					OMP_SESSION_STORAGE: "sql",
+					OMP_SESSION_SQL_DSN_FILE: path.join(root, "session.dsn"),
+				},
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [exitCode, stdout, stderr] = await Promise.all([
+				proc.exited,
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+			]);
+			return { exitCode, stdout, stderr };
+		};
+
+		const invalid = await run("--backfill-refs=invalid");
+		expect(invalid.exitCode, invalid.stderr).toBe(1);
+		expect(await sql.unsafe("SELECT path, sha256 FROM omp_session_files_refs")).toEqual([]);
+		const valid = await run("--backfill-refs");
+		expect(valid.exitCode, `${valid.stdout}\n${valid.stderr}`).toBe(0);
+		expect(JSON.parse(valid.stdout)).toMatchObject({
+			apply: false,
+			blobs: { backfill: { sessions: 1, marked: true }, errors: [], deleted: 0 },
+		});
+		expect(await sql.unsafe("SELECT path, sha256 FROM omp_session_files_refs ORDER BY path")).toEqual([
+			{ path: "#omp-refs-complete", sha256: "0".repeat(64) },
+			{ path: file, sha256: hashFor("named") },
+		]);
+		expect(await Bun.file(orphan).text()).toBe("orphan");
+	}, 60_000);
+
 	const parent = () => path.join(getSessionsDir(root), "project", "2026-10-01_root.jsonl");
 	// Each row is a transcript position the file scan cannot prove unreferenced.
 	const placements: Array<[string, () => string]> = [

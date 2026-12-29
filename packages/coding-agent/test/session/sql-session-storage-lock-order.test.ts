@@ -236,6 +236,11 @@ describe("SqlSessionStorage lock order", () => {
 						"open-time write-back",
 						() => storage.blobTier.reference(c, [hashes[5] as string, hashes[0] as string]),
 					],
+					[
+						"reference backfill without a session claim",
+						() => storage.blobTier.backfillReferences!(c, [hashes[5] as string, hashes[0] as string]),
+					],
+					["complete reference mark", () => storage.blobTier.markReferencesComplete!()],
 					["replacing rename, source before destination", () => storage.rename(a, c)],
 					["delete with artifacts", () => storage.deleteSessionWithArtifacts(d)],
 					[

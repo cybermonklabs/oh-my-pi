@@ -469,23 +469,34 @@ describe("resolveSessionStorage", () => {
 		},
 	);
 
-	it("refuses a blob tier whose readToFile capability is not callable", async () => {
-		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "bad-blob-reader.mjs");
-		await Bun.write(
-			modulePath,
-			`export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), {
-				blobTier: {
-					store() {}, sizes() {}, read() {}, repair() {}, reference() {}, sweep() {},
-					readToFile: 1,
-				},
-			});\n`,
-		);
-		const error = await rejection(
-			resolveSessionStorage({
+	// If this regresses, a malformed provider starts, and fails only when `omp gc` or a session load calls the method.
+	it.each([
+		"readToFile",
+		"referencesComplete",
+		"markReferencesComplete",
+		"backfillReferences",
+		"referenced",
+		"referenceRoots",
+	])("refuses a blob tier whose %s capability is not callable", async capability => {
+		const resolveTier = async (value: string) => {
+			const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "blob-tier.mjs");
+			await Bun.write(
+				modulePath,
+				`export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), {
+					blobTier: {
+						store() {}, sizes() {}, read() {}, repair() {}, reference() {}, sweep() {},
+						${capability}: ${value},
+					},
+				});\n`,
+			);
+			return resolveSessionStorage({
 				settings: Settings.isolated(),
 				env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
-			}),
-		);
+			});
+		};
+		// The same tier with a callable is taken, so the refusal below is for this capability alone.
+		expect(await resolveTier("() => {}")).toBeInstanceOf(MemorySessionStorage);
+		const error = await rejection(resolveTier("1"));
 		expect(error).toBeInstanceOf(SessionStorageConfigError);
 		expect(error.message).toContain("default export must return a SessionStorage");
 	});

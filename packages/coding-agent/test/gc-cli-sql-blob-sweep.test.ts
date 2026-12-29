@@ -1,11 +1,9 @@
 /**
- * `omp gc --blobs` under `session.storage: sql`: it reads every stored transcript, after it has loaded every
- * stored session's path, size and time, also into a store that had loaded only one directory, and deletes no
- * blob a stored transcript names. A parted blob (one larger than a row takes, stored as parts) a transcript
- * names keeps every part its row lists, at every depth, whatever references the table holds, and a part a
- * transcript names stays when its parted blob goes. A references mark an earlier build wrote
- * (`#omp-refs-complete`) is not trusted, and `--apply` deletes it. SQLite always; PostgreSQL and MySQL when
- * `OMP_TEST_SQL_POSTGRES_URL` and `OMP_TEST_SQL_MYSQL_URL` name throwaway databases.
+ * `omp gc --blobs` under `session.storage: sql` loads all session metadata before a sweep. Unmarked
+ * stores read every transcript; marked stores read references. Both keep every transitive part a named
+ * blob's row lists even when part-reference rows are missing, and keep a named part when its parent goes.
+ * SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` and `OMP_TEST_SQL_MYSQL_URL`
+ * name throwaway databases.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -154,8 +152,7 @@ async function readBack(store: SqlSessionStorage, hash: string): Promise<Buffer 
 /** A store's read of every session row's path, size and time: its whole refresh, which reads no transcript. */
 const WHOLE_LOAD = /^SELECT path, mtime_ms, byte_len FROM \S+$/;
 
-/** The mark an earlier build's `omp gc --blobs --backfill-refs` wrote. */
-const LEGACY_MARK = { path: "#omp-refs-complete", sha256: "0".repeat(64) };
+const REFS_MARK = { path: "#omp-refs-complete", sha256: "0".repeat(64) };
 
 /**
  * The store gc resolves for `session.storage: sql`, recording its statements in `sent`; with `loaded`, one that
@@ -266,48 +263,79 @@ describe("omp gc --blobs under SQL session storage", () => {
 		);
 
 		test.skipIf(!url)(
-			`does not trust a mark an earlier build wrote: reads every transcript, keeps a blob only a transcript names, and --apply deletes the mark, on ${adapter}`,
+			`an explicit backfill rereads transcripts despite an existing mark, and later sweeps retain the mark, on ${adapter}`,
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const store = await gcStore(db, []);
-				// A session an older build wrote: its blob has no reference row, so a gc that trusted the mark took it.
 				await tableBlob(db, "named");
 				await directSession(db, sessionFile("older"), transcript("older", `blob:sha256:${hashFor("named")}`));
 				await tableBlob(db, "orphan");
 				const orphanFile = await localBlob("orphan");
 				await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, [
-					LEGACY_MARK.path,
-					LEGACY_MARK.sha256,
+					REFS_MARK.path,
+					REFS_MARK.sha256,
 				]);
 				const readChunks = spyOn(store, "readChunks");
 
-				// A dry run writes nothing: no reference, no mark, and it deletes no row.
-				const before = { refs: await refRows(db), blobs: await tableHashes(db) };
-				const dry = await runGcCommand({ flags: { agentDir: root, blobs: true } });
-				expect(dry.blobs?.errors).toEqual([]);
-				expect({ refs: await refRows(db), blobs: await tableHashes(db) }).toEqual(before);
+				const dry = await runGcCommand({ flags: { agentDir: root, blobs: true, backfillRefs: true } });
+				expect(dry.blobs).toMatchObject({ backfill: { sessions: 1, marked: true }, errors: [] });
+				expect(await tableHashes(db)).toEqual([hashFor("named"), hashFor("orphan")].sort());
+				expect(await refRows(db)).toEqual(
+					[`${REFS_MARK.path} ${REFS_MARK.sha256}`, `${sessionFile("older")} ${hashFor("named")}`].sort(),
+				);
 				expect(readChunks.mock.calls.map(call => call[0])).toContain(sessionFile("older"));
 
 				readChunks.mockClear();
 				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-				expect(result.blobs?.errors).toEqual([]);
-				expect(readChunks.mock.calls.map(call => call[0])).toContain(sessionFile("older"));
+				expect(result.blobs).toMatchObject({ fromReferences: true, errors: [] });
+				expect(readChunks).not.toHaveBeenCalled();
 				expect(await tableHashes(db)).toEqual([hashFor("named")]);
 				expect(await present(orphanFile)).toBe(false);
-				expect(await refRows(db)).not.toContain(`${LEGACY_MARK.path} ${LEGACY_MARK.sha256}`);
+				expect(await refRows(db)).toContain(`${REFS_MARK.path} ${REFS_MARK.sha256}`);
+				const again = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+				expect(again.blobs).toMatchObject({ fromReferences: true, errors: [] });
+				expect(readChunks).not.toHaveBeenCalled();
 			},
 		);
 
 		test.skipIf(!url)(
-			`keeps every part of a parted blob a transcript names, though its reference to one part is missing, on ${adapter}`,
+			`a failed reference backfill writes no complete mark and deletes no blob, on ${adapter}`,
 			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const store = await gcStore(db, []);
+				await tableBlob(db, "named");
+				const file = sessionFile("older");
+				await directSession(db, file, transcript("older", `blob:sha256:${hashFor("named")}`));
+				const orphan = await localBlob("orphan");
+				const failure = spyOn(store.blobTier, "backfillReferences").mockRejectedValue(
+					new Error("reference write refused"),
+				);
+				const result = await runGcCommand({
+					flags: { agentDir: root, blobs: true, backfillRefs: true, apply: true },
+				});
+				failure.mockRestore();
+				expect(result.blobs).toMatchObject({ backfill: { sessions: 0, marked: false }, deleted: 0 });
+				expect(result.blobs?.errors.join("\n")).toContain("reference write refused");
+				expect(await refRows(db)).toEqual([]);
+				expect(await present(orphan)).toBe(true);
+				const reads = spyOn(store, "readChunks");
+				const next = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+				expect(next.blobs?.fromReferences).toBeUndefined();
+				expect(reads.mock.calls.map(call => call[0])).toContain(file);
+				expect(await tableHashes(db)).toEqual([hashFor("named")]);
+				expect(await present(orphan)).toBe(false);
+			},
+		);
+
+		test.skipIf(!url).each([false, true])(
+			`keeps every part of a parted blob with a missing part reference, marked=%s, on ${adapter}`,
+			async marked => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const store = await gcStore(db, []);
 				const writer = await db.open({ claims: false, maxBlobBytes: 128 });
 				const data = seededBytes(1, 256);
 				const hash = await writeBlob(writer, data);
 				const parts = await listedParts(db, hash);
-				// The premise: two parts of 128 bytes, the parted blob's own row listing them.
 				expect(parts).toHaveLength(2);
 				await store.writeText(sessionFile("parted"), transcript("parted", `blob:sha256:${hash}`));
 				await store.drain();
@@ -315,11 +343,17 @@ describe("omp gc --blobs under SQL session storage", () => {
 				await tableBlob(db, "orphan");
 				const orphanFile = await localBlob("orphan");
 				await ageBlobs(db);
+				if (marked) {
+					const backfill = await runGcCommand({ flags: { agentDir: root, blobs: true, backfillRefs: true } });
+					expect(backfill.blobs?.backfill).toEqual({ sessions: 1, marked: true });
+				}
+				const reads = spyOn(store, "readChunks");
 
 				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 
 				expect(result.blobs?.errors).toEqual([]);
-				// Every byte reads back, and the unrelated orphan goes: the sweep ran.
+				expect(result.blobs?.fromReferences).toBe(marked ? true : undefined);
+				if (marked) expect(reads).not.toHaveBeenCalled();
 				const read = await readBack(store, hash);
 				expect({ bytes: read?.byteLength, hash: read && sha256Hex(read) }).toEqual({ bytes: 256, hash });
 				expect(await tableHashes(db)).toEqual([hash, ...parts].sort());
@@ -327,13 +361,11 @@ describe("omp gc --blobs under SQL session storage", () => {
 			},
 		);
 
-		test.skipIf(!url)(
-			`keeps every part, at every depth, of a parted blob a transcript names whose part is itself parted, on ${adapter}`,
-			async () => {
+		test.skipIf(!url).each([false, true])(
+			`keeps every nested part with a missing part reference, marked=%s, on ${adapter}`,
+			async marked => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const store = await gcStore(db, []);
-				// A blob of 320 bytes parted at 128, then one of 640 parted at 320 whose first part is that blob: the
-				// writer finds its row and lists it, so the outer blob's first part is itself parted.
 				const inner = seededBytes(2, 320);
 				const innerHash = await writeBlob(await db.open({ claims: false, maxBlobBytes: 128 }), inner);
 				const outer = Buffer.concat([inner, seededBytes(3, 320)]);
@@ -345,17 +377,23 @@ describe("omp gc --blobs under SQL session storage", () => {
 					outer: 2,
 					inner: 3,
 				});
-				// Only the outer blob is named, and the inner one's reference to its middle part is missing.
 				await store.writeText(sessionFile("nested"), transcript("nested", `blob:sha256:${outerHash}`));
 				await store.drain();
 				await dropPartReference(db, innerHash, innerParts[1] ?? "");
 				await tableBlob(db, "orphan");
 				const orphanFile = await localBlob("orphan");
 				await ageBlobs(db);
+				if (marked) {
+					const backfill = await runGcCommand({ flags: { agentDir: root, blobs: true, backfillRefs: true } });
+					expect(backfill.blobs?.backfill).toEqual({ sessions: 1, marked: true });
+				}
+				const reads = spyOn(store, "readChunks");
 
 				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 
 				expect(result.blobs?.errors).toEqual([]);
+				expect(result.blobs?.fromReferences).toBe(marked ? true : undefined);
+				if (marked) expect(reads).not.toHaveBeenCalled();
 				expect(await tableHashes(db)).toEqual([outerHash, ...outerParts, ...innerParts].sort());
 				expect(await present(orphanFile)).toBe(false);
 				const read = await readBack(store, innerHash);
@@ -363,24 +401,30 @@ describe("omp gc --blobs under SQL session storage", () => {
 			},
 		);
 
-		test.skipIf(!url)(
-			`keeps a part a transcript names when the parted blob that lists it goes, on ${adapter}`,
-			async () => {
+		test.skipIf(!url).each([false, true])(
+			`keeps a named part when its unreferenced parted parent goes, marked=%s, on ${adapter}`,
+			async marked => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const store = await gcStore(db, []);
 				const writer = await db.open({ claims: false, maxBlobBytes: 128 });
 				const data = seededBytes(4, 256);
 				const hash = await writeBlob(writer, data);
 				const [first, second] = await listedParts(db, hash);
-				// A transcript an older build wrote names the first part on its own, with no reference row; nothing
-				// names the parted blob, so the sweep takes it, and with it every part only it references.
 				await directSession(db, sessionFile("part"), transcript("part", `blob:sha256:${first}`));
+				await tableBlob(db, "orphan");
 				const orphanFile = await localBlob("orphan");
 				await ageBlobs(db);
+				if (marked) {
+					const backfill = await runGcCommand({ flags: { agentDir: root, blobs: true, backfillRefs: true } });
+					expect(backfill.blobs?.backfill).toEqual({ sessions: 1, marked: true });
+				}
+				const reads = spyOn(store, "readChunks");
 
 				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 
 				expect(result.blobs?.errors).toEqual([]);
+				expect(result.blobs?.fromReferences).toBe(marked ? true : undefined);
+				if (marked) expect(reads).not.toHaveBeenCalled();
 				expect({ kept: await tableHashes(db), second: second !== undefined }).toEqual({
 					kept: [first],
 					second: true,
