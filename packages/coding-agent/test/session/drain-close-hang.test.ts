@@ -78,12 +78,16 @@ describe("a close and a flush against a write that never settles (map-backed sto
 		await manager.ensureOnDisk();
 		manager.appendMessage(createAssistantMessage(HELD));
 		await backend.issued.promise;
+		// Which wait holds: a flush reaches the disk queue and the drain of this manager own file, and nothing else a
+		// close waits for. A flush that ends while the close hangs puts the wait in one of the close own waits.
+		const flushing = manager.flush();
+		const flushed = await within(flushing, DEADLINE_MS);
 		const closing = manager.close();
 		const outcome = await within(closing, DEADLINE_MS);
 		backend.release();
-		await closing.catch(() => undefined);
+		await Promise.allSettled([flushing, closing]);
 		// A close that ends is right whether it reports the unsettled write or not; a close that hangs is the stall.
-		expect(outcome).not.toBe("hung");
+		expect({ flushed, closed: outcome }).toEqual({ flushed: "ended", closed: "ended" });
 	}, 30_000);
 
 	it("H2: a flush and a close end although an unrelated session's write never settles", async () => {
@@ -131,11 +135,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.flush();
 			manager.appendMessage(createAssistantMessage(HELD));
 			await hold.met;
+			// Which wait holds; see the map-backed probe of the same name.
+			const flushing = manager.flush();
+			const flushed = await within(flushing, DEADLINE_MS);
 			const closing = manager.close();
 			const outcome = await within(closing, DEADLINE_MS);
 			hold.open();
-			await closing.catch(() => undefined);
-			expect(outcome).not.toBe("hung");
+			await Promise.allSettled([flushing, closing]);
+			expect({ flushed, closed: outcome }).toEqual({ flushed: "ended", closed: "ended" });
 		}, 60_000);
 
 		it("H2: a flush and a close end although an unrelated session's write never settles", async () => {
