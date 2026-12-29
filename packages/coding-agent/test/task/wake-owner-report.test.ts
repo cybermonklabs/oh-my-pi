@@ -315,7 +315,7 @@ it.each(["explicit", "optional", "reregister", "normal"] as const)(
 );
 
 /**
- * The round-4 unasked-yield probe: a broadcast wakes the child, which yields a report nobody asked for. Before the
+ * The round-4 unasked-yield probe: a progress note wakes the child, which yields a report nobody asked for. Before the
  * yield the owner stays ("same"), runs `/new` ("new"), or runs `/branch` from the spawning conversation's first prompt
  * into a session file that never spawned the child ("branch"): a branch is another conversation, as a `/new` is.
  */
@@ -341,11 +341,11 @@ it.each(["same", "new", "branch"] as const)(
 				from: parent,
 				to: child,
 				body: "progress for everyone",
-				broadcast: true,
+				progress: true,
 				fromInstance: main.instanceId,
 			});
 			expect(sent.outcome).toBe("woken");
-			await withTimeout(ready.promise, 3_000, "the broadcast did not wake the child");
+			await withTimeout(ready.promise, 3_000, "the progress note did not wake the child");
 			expect(manager.getJob(child)).toBeUndefined();
 			if (conversation === "new") expect(await main.newSession()).toBe(true);
 			if (conversation === "branch") {

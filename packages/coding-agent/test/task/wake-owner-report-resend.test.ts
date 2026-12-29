@@ -196,16 +196,16 @@ async function settle(live: AgentSession, manager: AsyncJobManager, owner: Agent
 	await withTimeout(owner.waitForIdle(), 5_000, "the parent did not finish");
 }
 
-async function wakeByBroadcast(main: AgentSession, ready: Promise<void>): Promise<void> {
+async function wakeByProgress(main: AgentSession, ready: Promise<void>): Promise<void> {
 	const sent = await IrcBus.global().send({
 		from: parent,
 		to: child,
 		body: "progress for everyone",
-		broadcast: true,
+		progress: true,
 		fromInstance: main.instanceId,
 	});
 	expect(sent.outcome).toBe("woken");
-	await withTimeout(ready, 3_000, "the broadcast did not wake the child");
+	await withTimeout(ready, 3_000, "the progress note did not wake the child");
 }
 
 it.each(["after", "during"] as const)(
@@ -217,7 +217,7 @@ it.each(["after", "during"] as const)(
 		const { live, ready, go } = yieldingChild(manager, spawner);
 		const toParent = sendsToParent();
 		try {
-			await wakeByBroadcast(main, ready.promise);
+			await wakeByProgress(main, ready.promise);
 			if (when === "after") {
 				expect(await main.newSession()).toBe(true);
 				go.resolve();
@@ -257,7 +257,7 @@ it("sends the wake monitor's marked report again once the owner's switch to anot
 	const { live, ready, go } = yieldingChild(manager, spawner);
 	const toParent = sendsToParent();
 	try {
-		await wakeByBroadcast(main, ready.promise);
+		await wakeByProgress(main, ready.promise);
 		const transition = holdFlush(main);
 		const switching = main.switchSession(SessionManager.createEmptySessionFile(rows.dir));
 		await transition.reached();

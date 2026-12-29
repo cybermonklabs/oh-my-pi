@@ -375,7 +375,9 @@ export class IrcBridge {
 			}
 			return "injected";
 		}
-		if (this.#host.planModeEnabled()) {
+		// A broadcast starts no agent: a leg that reaches a session no longer streaming (its run ended after the
+		// send) goes into the conversation without a turn, which the session's next turn reads.
+		if (msg.broadcast === true || this.#host.planModeEnabled()) {
 			// Admission into the context decides the message's fate, so it is the last step: a journal write that throws
 			// admitted nothing, and the bus keeps the message for a later read; once admitted, nothing after it can throw
 			// and make the bus keep (and later deliver) a second copy.

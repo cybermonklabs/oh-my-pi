@@ -186,13 +186,13 @@ type Ask = "spawned" | "asked";
 
 /**
  * The asking conversation's request, made where its leaf is now: a spawn (the child yields unasked, woken by a
- * broadcast, which asks nothing), or a stamped message from the owner that wakes the child.
+ * progress note, which asks nothing), or a stamped message from the owner that wakes the child.
  */
 async function ask(manager: AsyncJobManager, main: AgentSession, how: Ask) {
 	const held = heldChild(manager, how === "spawned" ? conversationOf(main) : undefined);
 	const sent = await IrcBus.global().send(
 		how === "spawned"
-			? { from: parent, to: child, body: "progress for everyone", broadcast: true, fromInstance: main.instanceId }
+			? { from: parent, to: child, body: "progress for everyone", progress: true, fromInstance: main.instanceId }
 			: {
 					from: parent,
 					to: child,
