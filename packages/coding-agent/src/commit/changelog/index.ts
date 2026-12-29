@@ -5,6 +5,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger } from "@oh-my-pi/pi-utils";
 import { CHANGELOG_CATEGORIES } from "../../commit/types";
 import { renderStat } from "../utils";
+import { repositoryPath, topPathspec } from "../../utils/git-pathspec";
 import { detectChangelogBoundaries } from "./detect";
 import { generateChangelogEntries } from "./generate";
 import { parseUnreleasedSection } from "./parse";
@@ -50,6 +51,7 @@ export async function runChangelogFlow({
 }: ChangelogFlowInput): Promise<string[]> {
 	if (stagedFiles.length === 0) return [];
 	const repo = vcs.requireGit(cwd);
+	const repoRoot = repo.info().repoRoot;
 	onProgress?.("Detecting changelog boundaries...");
 	const boundaries = await detectChangelogBoundaries(cwd, stagedFiles);
 	if (boundaries.length === 0) return [];
@@ -58,9 +60,10 @@ export async function runChangelogFlow({
 	const updated: string[] = [];
 	for (const boundary of boundaries) {
 		onProgress?.(`Generating entries for ${boundary.changelogPath}…`);
-		const diff = await repo.diffText({ cached: true, files: boundary.files });
+		const pathspecs = boundary.files.map(topPathspec);
+		const diff = await repo.diffText({ cached: true, files: pathspecs });
 		if (!diff.trim()) continue;
-		const stat = renderStat(await repo.numstat({ cached: true, files: boundary.files }));
+		const stat = renderStat(await repo.numstat({ cached: true, files: pathspecs }));
 		const diffForPrompt = truncateDiff(diff, maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS);
 		const changelogContent = await Bun.file(boundary.changelogPath).text();
 		let unreleased: { startLine: number; endLine: number; entries: Record<string, string[]> };
@@ -71,7 +74,7 @@ export async function runChangelogFlow({
 			continue;
 		}
 		const existingEntries = formatExistingEntries(unreleased.entries);
-		const isPackageChangelog = path.resolve(boundary.changelogPath) !== path.resolve(cwd, "CHANGELOG.md");
+		const isPackageChangelog = path.resolve(boundary.changelogPath) !== path.resolve(repoRoot, "CHANGELOG.md");
 		const generated = await generateChangelogEntries({
 			model,
 			apiKey,
@@ -88,7 +91,7 @@ export async function runChangelogFlow({
 		const updatedContent = applyChangelogEntries(changelogContent, unreleased, generated.entries);
 		if (!dryRun) {
 			await Bun.write(boundary.changelogPath, updatedContent);
-			await repo.stageFiles([path.relative(cwd, boundary.changelogPath)]);
+			await repo.stageFiles([repositoryPath(repoRoot, boundary.changelogPath)]);
 		}
 		updated.push(boundary.changelogPath);
 	}
@@ -133,7 +136,7 @@ export async function applyChangelogProposals({
 		const updatedContent = applyChangelogEntries(changelogContent, unreleased, normalized, normalizedDeletions);
 		if (!dryRun) {
 			await Bun.write(proposal.path, updatedContent);
-			await repo.stageFiles([path.relative(cwd, proposal.path)]);
+			await repo.stageFiles([repositoryPath(repo.info().repoRoot, proposal.path)]);
 		}
 		updated.push(proposal.path);
 	}
