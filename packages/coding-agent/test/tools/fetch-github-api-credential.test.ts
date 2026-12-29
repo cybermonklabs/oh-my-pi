@@ -742,6 +742,53 @@ esac
 		expect(api.seen).toEqual([{ path: "/repos/acme/widgets", authorization: null }]);
 	});
 
+	it("keeps a token the API echoes back out of a GitHub page the handler renders", async () => {
+		process.env.GH_TOKEN = ENV_TOKEN;
+		// An API answer that repeats what it was sent, in a field the handler renders.
+		const api = serveApi(request =>
+			new URL(request.url).pathname.includes("/git/trees/")
+				? Response.json({ tree: [{ path: "README.md", type: "blob" }] })
+				: Response.json({
+						full_name: "acme/widgets",
+						// The answer repeats what it was sent, in a field the handler renders.
+						description: request.headers.get("authorization"),
+						default_branch: "main",
+						stargazers_count: 1,
+					}),
+		);
+
+		const result = await handleGitHub("https://github.com/acme/widgets", 5);
+
+		expect(api.seen[0]?.authorization).toBe(`Bearer ${ENV_TOKEN}`); // The control: a token did go out.
+		for (const secret of ALL_TOKENS) expect(result?.content ?? "").not.toContain(secret);
+	});
+
+	it("keeps a token out of the address a read shows after a redirect", async () => {
+		process.env.GH_TOKEN = ENV_TOKEN;
+		const api = serveApi((request, origin) =>
+			new URL(request.url).pathname === "/repos/acme/widgets"
+				? Response.redirect(`${origin}/repos/acme/${ENV_TOKEN}`, 302)
+				: Response.json({ full_name: "acme/widgets" }),
+		);
+
+		const text = await read(`${api.origin}/repos/acme/widgets`);
+
+		expect(api.seen[0]?.authorization).toBe(`Bearer ${ENV_TOKEN}`); // The control: a token did go out.
+		for (const secret of ALL_TOKENS) expect(text).not.toContain(secret);
+	});
+
+	it("keeps a token out of the path it writes into the call log", async () => {
+		process.env.GH_TOKEN = ENV_TOKEN;
+		process.env.OMP_GITHUB_CALL_LOG_DIR = path.join(scratch, "calls");
+		const api = serveApi();
+
+		await read(`${api.origin}/repos/acme/${ENV_TOKEN}`);
+
+		expect(callRecords()).toHaveLength(1); // The control: the read was recorded.
+		const written = JSON.stringify(callRecords());
+		for (const secret of ALL_TOKENS) expect(written).not.toContain(secret);
+	});
+
 	it("keeps a token the API echoes back out of the text a read returns", async () => {
 		process.env.GH_TOKEN = ENV_TOKEN;
 		const api = serveApi(request => Response.json({ sent: request.headers.get("authorization") }));

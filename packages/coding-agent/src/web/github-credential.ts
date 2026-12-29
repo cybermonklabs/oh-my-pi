@@ -44,6 +44,8 @@ interface CommandAnswer {
 }
 
 let apiOrigin = GITHUB_API_ORIGIN;
+/** Every token this process has sent, so no output path can repeat one back to the caller. */
+const sentTokens = new Set<string>();
 const commandAnswers = new Map<string, CommandAnswer>();
 let launchEnv: Record<string, string> | undefined;
 const launchCwd = process.cwd();
@@ -111,7 +113,8 @@ export async function withGithubApiToken<T extends { status?: number }>(
 	// authenticated quota once for each try, and the census counts requests, not reads.
 	const recorder = (source: TokenSource) => (status: number | undefined) =>
 		recordRead(url, owner, source, status, options.settings);
-	let result = withoutToken(await send(`Bearer ${token.value}`, recorder(token.source)), token.value);
+	sentTokens.add(token.value);
+	let result = withoutToken(await send(`Bearer ${token.value}`, recorder(token.source)));
 	// A 401 from another origin after a redirect is no answer about this token.
 	const refused =
 		result.status === 401 && onApiOrigin(result as { finalUrl?: string }) && token.source !== "inherited";
@@ -121,20 +124,40 @@ export async function withGithubApiToken<T extends { status?: number }>(
 		if (commandAnswers.get(key) === answer) commandAnswers.delete(key);
 		const renewed = await findToken(owner, command, options.signal);
 		if (renewed && renewed.token.value !== token.value) {
-			result = withoutToken(
-				await send(`Bearer ${renewed.token.value}`, recorder(renewed.token.source)),
-				renewed.token.value,
-			);
+			sentTokens.add(renewed.token.value);
+			result = withoutToken(await send(`Bearer ${renewed.token.value}`, recorder(renewed.token.source)));
 		}
 	}
 	return result;
 }
 
-/** An API that answers with the token it was sent must not put it in the text a caller reads. */
-function withoutToken<T extends { status?: number }>(result: T, token: string): T {
-	const content = (result as { content?: unknown }).content;
-	if (typeof content !== "string" || !content.includes(token)) return result;
-	return { ...result, content: content.replaceAll(token, "[redacted GitHub token]") };
+/**
+ * Text a caller is about to read, with every token this process has sent replaced. An API that
+ * answers with the token it was sent, a redirect that carries it in its target, and a URL that
+ * holds one in its path all end here, whatever the output path: rendered text, an address shown to
+ * the caller, an error, or a call record.
+ */
+export function withoutGithubTokens(text: string): string {
+	let safe = text;
+	for (const token of sentTokens) {
+		if (token && safe.includes(token)) safe = safe.replaceAll(token, REDACTED);
+	}
+	return safe;
+}
+
+const REDACTED = "[redacted GitHub token]";
+
+/** The same for a result of a read: its text, the address it shows, and its error. */
+function withoutToken<T extends { status?: number }>(result: T): T {
+	const fields = result as { content?: unknown; finalUrl?: unknown; error?: unknown };
+	const changed: Record<string, string> = {};
+	for (const name of ["content", "finalUrl", "error"] as const) {
+		const value = fields[name];
+		if (typeof value !== "string") continue;
+		const safe = withoutGithubTokens(value);
+		if (safe !== value) changed[name] = safe;
+	}
+	return Object.keys(changed).length === 0 ? result : { ...result, ...changed };
 }
 
 /**
@@ -282,7 +305,7 @@ function recordRead(
 		command: "omp-read",
 		args: [],
 		method: "GET",
-		path: new URL(url).pathname,
+		path: withoutGithubTokens(new URL(url).pathname),
 		profile: null,
 		owner: owner || null,
 		token: source,
@@ -313,5 +336,6 @@ function recordRead(
 export function resetGithubApiTokenForTests(origin: string = GITHUB_API_ORIGIN): void {
 	apiOrigin = origin;
 	commandAnswers.clear();
+	sentTokens.clear();
 	launchEnv = undefined;
 }

@@ -1,5 +1,5 @@
 import { ptree, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { githubApiUrl, withGithubApiToken } from "../github-credential";
+import { githubApiUrl, withGithubApiToken, withoutGithubTokens } from "../github-credential";
 import type { RenderResult, SpecialHandler } from "./types";
 import { buildResult, formatMediaDuration, loadPage } from "./types";
 
@@ -704,6 +704,15 @@ export const handleGitHub: SpecialHandler = async (
 	timeout: number,
 	signal?: AbortSignal,
 ): Promise<RenderResult | null> => {
+	const rendered = await renderGitHubPage(url, timeout, signal);
+	// An API answer that repeats the token it was sent reaches this page through parsed JSON, so
+	// every token goes out here, at the boundary, and not only in the generic reader's own text.
+	if (!rendered) return rendered;
+	const safe = withoutGithubTokens(rendered.content);
+	return safe === rendered.content ? rendered : { ...rendered, content: safe };
+};
+
+const renderGitHubPage = async (url: string, timeout: number, signal?: AbortSignal): Promise<RenderResult | null> => {
 	const gh = parseGitHubUrl(url);
 	if (!gh) return null;
 
