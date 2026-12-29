@@ -1,0 +1,539 @@
+// restore.ts <label> <mode>: the real omp, in a terminal, three runs over one session, for 5ea95175e208 ("record every
+// relaunched subagent before the first one starts"). Scratch branch of tester SmallLossesTester (INFRA-8609).
+//   run 1: a new session ("PARENT-RS"); the scripted model answers with a `task` call that starts N subagents
+//          ("SUBTASK:S1".."SUBTASK:SN") and holds each subagent's request open; once all N asked, SIGKILL.
+//   run 2: `omp --restore <id>`; SIGKILL at the arrival of the first request of a relaunched subagent.
+//   run 3: `omp --restore <id>` again; which subagents ask the model (relaunched), by marker.
+// mode: file      sessions in JSONL files
+//       pg-none   sessions in PostgreSQL (OMP_SESSION_STORAGE=sql) through a TCP proxy that passes everything
+//       pg-all    the same, the proxy holds every answer of the database DELAY_ALL_MS during run 2 (a slow database)
+//       pg-rec    the same, the proxy holds DELAY_REC_MS, during run 2, each write that carries a
+//                 `subagent_reactivation` entry (a slow write of the relaunch records)
+// env: OMP_CMD (JSON argv prefix of omp), RUNS, ROUNDS (3), N (3), PG_URL (pg modes), DELAY_ALL_MS (250), DELAY_REC_MS (4000)
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import * as net from "node:net";
+import * as path from "node:path";
+import { SQL } from "bun";
+
+const [label, mode] = process.argv.slice(2);
+if (!label || !["file", "pg-none", "pg-all", "pg-rec"].includes(mode)) throw new Error("usage: restore.ts <label> <file|pg-none|pg-all|pg-rec>");
+const CMD: string[] = JSON.parse(process.env.OMP_CMD ?? "[]");
+if (CMD.length === 0) throw new Error("OMP_CMD not set");
+const RUNS = process.env.RUNS ?? "runs";
+const ROUNDS = Number(process.env.ROUNDS ?? 3);
+const N = Number(process.env.N ?? 3);
+const PG_URL = process.env.PG_URL ?? "";
+const DELAY_ALL = Number(process.env.DELAY_ALL_MS ?? 250);
+const DELAY_REC = Number(process.env.DELAY_REC_MS ?? 4000);
+const pg = mode.startsWith("pg");
+if (pg && !PG_URL) throw new Error("PG_URL not set");
+mkdirSync(RUNS, { recursive: true });
+const base = mkdtempSync(path.join(RUNS, `restore-${label}-${mode}-`));
+const sleep = (ms: number) => Bun.sleep(ms);
+const now = () => Date.now();
+const say = (s: string) => console.log(`[${new Date().toISOString()}] ${s}`);
+
+// ---- the scripted model (Anthropic Messages) ----
+interface Req {
+	at: number;
+	phase: string;
+	rel: number;
+	n: number;
+	kind: string;
+	marker?: string;
+	afterTool: boolean;
+	tools: number;
+	path: string;
+	stream: boolean;
+	msgs: number;
+	taskProps?: string[];
+	answered: string;
+}
+const reqs: Req[] = [];
+let phase = "idle";
+let phaseStart = now();
+let parentAnswered = false;
+let onSub: ((r: Req) => void) | undefined;
+const modelLog = path.join(base, "model.jsonl");
+writeFileSync(modelLog, "");
+const enc = new TextEncoder();
+const frame = (e: any) => enc.encode(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+const texts = (m: any): string[] =>
+	typeof m?.content === "string"
+		? [m.content]
+		: Array.isArray(m?.content)
+			? m.content.filter((p: any) => p?.type === "text").map((p: any) => String(p.text ?? ""))
+			: [];
+let nReq = 0;
+
+function taskInputs(taskTool: any): object[] {
+	const props = taskTool?.input_schema?.properties ?? {};
+	const itemOf = (i: number, itemProps: Record<string, unknown>) => {
+		const text = `SUBTASK:S${i} Wait for the next instruction.`;
+		return {
+			name: `S${i}`,
+			agent: "task",
+			...("steps" in itemProps && !("task" in itemProps) ? { steps: [text] } : { task: text }),
+			solutionSpace: "one fixed step",
+		};
+	};
+	const ids = Array.from({ length: N }, (_, k) => k + 1);
+	if ("tasks" in props) {
+		const itemProps = props.tasks?.items?.properties ?? { task: {} };
+		return [{ context: "A test of restore.", tasks: ids.map(i => itemOf(i, itemProps)) }];
+	}
+	return ids.map(i => itemOf(i, props));
+}
+
+const server = Bun.serve({
+	hostname: "127.0.0.1",
+	port: 0,
+	idleTimeout: 255,
+	async fetch(req) {
+		const url = new URL(req.url);
+		if (req.method !== "POST") return new Response("not found", { status: 404 });
+		const body: any = await req.json().catch(() => ({}));
+		if (url.pathname.endsWith("/count_tokens")) return Response.json({ input_tokens: 10 });
+		const no = ++nReq;
+		const msgs: any[] = Array.isArray(body.messages) ? body.messages : [];
+		const userText = msgs
+			.filter(m => m.role === "user")
+			.flatMap(texts)
+			.join("\n");
+		const last = msgs.at(-1);
+		const afterTool = Array.isArray(last?.content) && last.content.some((p: any) => p?.type === "tool_result");
+		const tools: any[] = Array.isArray(body.tools) ? body.tools : [];
+		const warm = typeof body.max_tokens === "number" && body.max_tokens <= 1;
+		let kind = "other";
+		let marker: string | undefined;
+		if (warm) kind = "warm";
+		else if (userText.includes("PARENT-RS")) kind = "parent";
+		else {
+			const m = /SUBTASK:(S\d+)/.exec(userText);
+			if (m) {
+				kind = "sub";
+				marker = m[1];
+			}
+		}
+		const taskTool = tools.find(t => t?.name === "task");
+		const r: Req = {
+			at: now(),
+			phase,
+			rel: now() - phaseStart,
+			n: no,
+			kind,
+			marker,
+			afterTool,
+			tools: tools.length,
+			path: url.pathname,
+			stream: body.stream === true,
+			msgs: msgs.length,
+			taskProps: taskTool ? Object.keys(taskTool.input_schema?.properties ?? {}) : undefined,
+			answered: "",
+		};
+		const usage = { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+		const start = { type: "message_start", message: { id: `m${no}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage } };
+		const finish = (events: any[]) => {
+			appendFileSync(modelLog, `${JSON.stringify(r)}\n`);
+			if (body.stream !== true) {
+				const content = events.filter(e => e.type === "content_block_start").map(e => e.content_block);
+				return Response.json({ ...start.message, content, stop_reason: r.answered.startsWith("task") ? "tool_use" : "end_turn" });
+			}
+			return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+		};
+		const answer = (text: string) => {
+			r.answered = "text";
+			return finish([
+				start,
+				{ type: "content_block_start", index: 0, content_block: { type: "text", text } },
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { ...usage, output_tokens: 2 } },
+				{ type: "message_stop" },
+			]);
+		};
+		reqs.push(r);
+		if (kind === "sub" && onSub) onSub(r);
+		if (warm || (kind === "other" && tools.length === 0)) return answer("ok");
+		if (kind === "parent" && phase === "run1" && !afterTool && !parentAnswered && taskTool) {
+			parentAnswered = true;
+			const inputs = taskInputs(taskTool);
+			r.answered = `task x${inputs.length}`;
+			const events: any[] = [start];
+			inputs.forEach((input, i) => {
+				events.push(
+					{ type: "content_block_start", index: i, content_block: { type: "tool_use", id: `toolu_${no}_${i}`, name: "task", input: {} } },
+					{ type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } },
+					{ type: "content_block_stop", index: i },
+				);
+			});
+			events.push({ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { ...usage, output_tokens: 5 } }, { type: "message_stop" });
+			if (body.stream !== true) {
+				appendFileSync(modelLog, `${JSON.stringify(r)}\n`);
+				return Response.json({ ...start.message, content: inputs.map((input, i) => ({ type: "tool_use", id: `toolu_${no}_${i}`, name: "task", input })), stop_reason: "tool_use" });
+			}
+			return finish(events);
+		}
+		// Every other request is held open: the turn neither ends nor fails while the run lasts.
+		r.answered = "held";
+		appendFileSync(modelLog, `${JSON.stringify(r)}\n`);
+		if (body.stream !== true) return await Promise.withResolvers<Response>().promise;
+		let timer: ReturnType<typeof setInterval> | undefined;
+		return new Response(
+			new ReadableStream({
+				start(c) {
+					c.enqueue(frame(start));
+					timer = setInterval(() => {
+						try {
+							c.enqueue(frame({ type: "ping" }));
+						} catch {
+							clearInterval(timer);
+						}
+					}, 5000);
+				},
+				cancel() {
+					clearInterval(timer);
+				},
+			}),
+			{ headers: { "content-type": "text/event-stream" } },
+		);
+	},
+});
+say(`model on 127.0.0.1:${server.port}; mode ${mode}; ${ROUNDS} rounds of ${N} subagents; omp ${JSON.stringify(CMD)}`);
+
+// ---- the database proxy (pg modes) ----
+type ProxyMode = "pass" | "all" | "rec";
+let proxyMode: ProxyMode = "pass";
+const proxyLog = path.join(base, "proxy.jsonl");
+writeFileSync(proxyLog, "");
+let proxyPort = 0;
+let viaProxy = "";
+if (pg) {
+	const pgUrl = new URL(PG_URL);
+	const pgPort = Number(pgUrl.port || 5432);
+	let conns = 0;
+	const proxy = net.createServer(client => {
+		const id = ++conns;
+		const upstream = net.connect(pgPort, "127.0.0.1");
+		const chains = { up: Promise.resolve(), down: Promise.resolve() };
+		let tail = "";
+		const pass = (dir: "up" | "down", to: net.Socket, chunk: Buffer) => {
+			let wait = 0;
+			if (dir === "down" && proxyMode === "all") wait = DELAY_ALL;
+			if (dir === "up") {
+				const s = tail + chunk.toString("latin1");
+				tail = s.slice(-48);
+				if (proxyMode === "rec" && s.includes("subagent_reactivation")) {
+					wait = DELAY_REC;
+					appendFileSync(proxyLog, `${JSON.stringify({ at: now(), phase, rel: now() - phaseStart, conn: id, held: wait, bytes: chunk.length, records: (s.match(/subagent_reactivation/g) ?? []).length })}\n`);
+				}
+			}
+			chains[dir] = chains[dir].then(async () => {
+				if (wait) await sleep(wait);
+				if (!to.destroyed) to.write(chunk);
+				else if (wait) appendFileSync(proxyLog, `${JSON.stringify({ at: now(), phase, conn: id, dropped: chunk.length, note: "peer gone before the held write was passed" })}\n`);
+			});
+		};
+		client.on("data", c => pass("up", upstream, Buffer.from(c)));
+		upstream.on("data", c => pass("down", client, Buffer.from(c)));
+		client.on("close", () => upstream.destroy());
+		upstream.on("close", () => client.destroy());
+		client.on("error", () => {});
+		upstream.on("error", () => {});
+	});
+	const listening = Promise.withResolvers<void>();
+	proxy.listen(0, "127.0.0.1", () => listening.resolve());
+	await listening.promise;
+	proxyPort = (proxy.address() as net.AddressInfo).port;
+	const u = new URL(PG_URL);
+	u.port = String(proxyPort);
+	viaProxy = u.toString();
+	say(`database proxy on 127.0.0.1:${proxyPort}`);
+}
+const db = pg ? new SQL(PG_URL) : undefined;
+
+// ---- omp in a terminal ----
+class Omp {
+	proc: Bun.Subprocess;
+	terminal: any;
+	bytes = 0;
+	startedAt = now();
+	constructor(args: string[], env: Record<string, string>, cwd: string, public log: string) {
+		writeFileSync(log, "");
+		const dec = new TextDecoder();
+		this.terminal = new (Bun as any).Terminal({
+			cols: 160,
+			rows: 50,
+			data: (_t: unknown, d: Uint8Array) => {
+				this.bytes += d.length;
+				if (this.bytes < 4 * 1024 * 1024) appendFileSync(log, dec.decode(d, { stream: true }));
+			},
+			exit() {},
+		});
+		this.proc = Bun.spawn([...CMD, ...args], { cwd, env, terminal: this.terminal } as any);
+	}
+	killNow(sig: "SIGKILL" | "SIGTERM" = "SIGKILL") {
+		try {
+			this.proc.kill(sig);
+		} catch {}
+	}
+	async end(): Promise<number | null> {
+		if (this.proc.exitCode === null && this.proc.signalCode === null) {
+			this.killNow("SIGTERM");
+			const t = setTimeout(() => this.killNow("SIGKILL"), 10_000);
+			await this.proc.exited;
+			clearTimeout(t);
+		}
+		await this.proc.exited;
+		try {
+			this.terminal.close();
+		} catch {}
+		return this.proc.exitCode;
+	}
+	async killed(): Promise<void> {
+		this.killNow("SIGKILL");
+		await this.proc.exited;
+		try {
+			this.terminal.close();
+		} catch {}
+	}
+}
+
+async function until(pred: () => boolean, ms: number, step = 50): Promise<boolean> {
+	const end = now() + ms;
+	while (now() < end) {
+		if (pred()) return true;
+		await sleep(step);
+	}
+	return pred();
+}
+
+const subsIn = (p: string) => reqs.filter(r => r.phase === p && r.kind === "sub");
+const markersIn = (p: string) => [...new Set(subsIn(p).map(r => r.marker!))].sort();
+
+/** Every file under `dir` (recursively) with a name ending in `suffix`. */
+function filesUnder(dir: string, pred: (name: string) => boolean): string[] {
+	const out: string[] = [];
+	if (!existsSync(dir)) return out;
+	const walk = (d: string) => {
+		for (const name of readdirSync(d)) {
+			const full = path.join(d, name);
+			let st;
+			try {
+				st = statSync(full);
+			} catch {
+				continue;
+			}
+			if (st.isDirectory()) walk(full);
+			else if (pred(name)) out.push(full);
+		}
+	};
+	walk(dir);
+	return out;
+}
+
+/** The text of the main session `uuid` as stored: its JSONL file, or its rows in the database (head and parts). */
+async function storedSession(home: string, uuid: string): Promise<{ where: string; text: string } | undefined> {
+	if (!pg) {
+		const f = filesUnder(path.join(home, ".omp", "agent"), n => n.endsWith(`_${uuid}.jsonl`) || n === `${uuid}.jsonl`);
+		if (f.length === 0) return undefined;
+		return { where: path.relative(home, f[0]!), text: readFileSync(f[0]!, "utf8") };
+	}
+	const tables: { table_name: string }[] = await db!`SELECT DISTINCT table_name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'content' AND table_name IN (SELECT table_name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'path')`;
+	let text = "";
+	const where: string[] = [];
+	for (const { table_name } of tables) {
+		const cols: { column_name: string }[] = await db!`SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ${table_name}`;
+		const hasOffset = cols.some(c => c.column_name === "start_offset");
+		const rows: { path: string; content: unknown }[] = await db!.unsafe(
+			`SELECT path, content FROM ${table_name} WHERE position($1 in path) > 0 AND path NOT LIKE $2 ${hasOffset ? "ORDER BY start_offset" : ""}`,
+			[`_${uuid}.jsonl`, `%_${uuid}/%`],
+		);
+		for (const row of rows) {
+			if (typeof row.content !== "string") continue;
+			where.push(`${table_name}:${row.path}`);
+			text += `${row.content}\n`;
+		}
+	}
+	if (!text) return undefined;
+	return { where: [...new Set(where)].join(", "), text };
+}
+
+/** The session's activations and relaunch records, in the order of their times. */
+function recordsOf(text: string): { activations: string[]; records: { id: string; at: string }[] } {
+	const activations: string[] = [];
+	const records: { id: string; at: string }[] = [];
+	const seen = new Set<string>();
+	for (const line of text.split("\n")) {
+		if (!line.includes("session_activation") && !line.includes("subagent_reactivation")) continue;
+		let e: any;
+		try {
+			e = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (e?.type !== "custom" || seen.has(e.id)) continue;
+		seen.add(e.id);
+		if (e.customType === "session_activation") activations.push(e.timestamp);
+		if (e.customType === "subagent_reactivation") records.push({ id: String(e.data), at: e.timestamp });
+	}
+	activations.sort();
+	records.sort((a, b) => a.at.localeCompare(b.at));
+	return { activations, records };
+}
+
+/** Lines of omp's own logs under `home` that name a restore decision. */
+function restoreLogLines(home: string): string[] {
+	const out: string[] = [];
+	for (const f of filesUnder(home, n => n.endsWith(".log") || n.endsWith(".jsonl") || n.endsWith(".ndjson"))) {
+		if (f.includes(`${path.sep}sessions${path.sep}`)) continue;
+		let text: string;
+		try {
+			text = readFileSync(f, "utf8");
+		} catch {
+			continue;
+		}
+		for (const line of text.split("\n")) {
+			if (/Restored interrupted subagents|not active in the session's last run|Interrupted subagent|Previous session activation/.test(line)) out.push(line.slice(0, 400));
+		}
+	}
+	return out;
+}
+
+// ---- the rounds ----
+const COMMON = ["--model", "stub/a", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--no-title", "--no-prewalk"];
+const rows: any[] = [];
+for (let round = 1; round <= ROUNDS; round++) {
+	const dir = path.join(base, `round-${round}`);
+	const home = path.join(dir, "home");
+	const agent = path.join(home, ".omp", "agent");
+	const ws = path.join(dir, "ws");
+	for (const d of [agent, ws, path.join(home, "tmp")]) mkdirSync(d, { recursive: true });
+	writeFileSync(
+		path.join(agent, "models.yml"),
+		`providers:\n  stub:\n    baseUrl: http://127.0.0.1:${server.port}\n    auth: none\n    api: anthropic-messages\n    models:\n      - id: a\n        name: a\n        contextWindow: 200000\n        maxTokens: 1000\n        reasoning: false\n`,
+	);
+	writeFileSync(
+		path.join(agent, "config.yml"),
+		JSON.stringify({
+			modelRoles: { default: "stub/a" },
+			retry: { enabled: false },
+			compaction: { enabled: false },
+			providers: { cacheWarming: "off" },
+			startup: { showSplash: false, setupWizard: false, changelogMode: "hidden", checkUpdate: false },
+			marketplace: { autoUpdate: "off" },
+			telemetry: { otlpExportEnabled: false },
+		}),
+	);
+	const env: Record<string, string> = {
+		HOME: home,
+		USERPROFILE: home,
+		PATH: "/usr/local/bin:/usr/bin:/bin",
+		TMPDIR: path.join(home, "tmp"),
+		TERM: "xterm-256color",
+		LANG: "C.UTF-8",
+		PI_CODING_AGENT_DIR: agent,
+		OMP_TUI_NATIVE: "0",
+		PI_TUI_NATIVE: "0",
+		OMP_LOG_LEVEL: "debug",
+	};
+	if (process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH) env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH;
+	if (pg) {
+		const dsn = path.join(dir, "dsn");
+		writeFileSync(dsn, viaProxy, { mode: 0o600 });
+		env.OMP_SESSION_STORAGE = "sql";
+		env.OMP_SESSION_SQL_DSN_FILE = dsn;
+	}
+	const uuid = crypto.randomUUID();
+	const row: any = { round, uuid, run1: {}, run2: {}, run3: {} };
+	parentAnswered = false;
+	onSub = undefined;
+	proxyMode = "pass";
+	try {
+		// run 1
+		phase = `r${round}-run1`;
+		phaseStart = now();
+		const a = new Omp(["--session-id", uuid, ...COMMON, "PARENT-RS start the subtasks"], env, ws, path.join(dir, "run1.pty.log"));
+		const all1 = await until(() => markersIn(phase).length >= N || a.proc.exitCode !== null, 180_000);
+		row.run1.parentRequests = reqs.filter(r => r.phase === phase && r.kind === "parent").map(r => ({ rel: r.rel, answered: r.answered, taskProps: r.taskProps }));
+		row.run1.subs = markersIn(phase);
+		row.run1.firstSubRel = subsIn(phase)[0]?.rel;
+		row.run1.others = reqs.filter(r => r.phase === phase && r.kind === "other").map(r => ({ rel: r.rel, tools: r.tools, answered: r.answered }));
+		if (all1) await sleep(pg ? 3000 : 2000);
+		await a.killed();
+		row.run1.exit = a.proc.signalCode ?? a.proc.exitCode;
+		if (row.run1.subs.length < N) throw new Error(`run 1: ${row.run1.subs.length} of ${N} subagents asked the model`);
+		const after1 = await storedSession(home, uuid);
+		row.run1.stored = after1 ? { where: after1.where, ...recordsOf(after1.text) } : "session not found in the store";
+
+		// run 2
+		phase = `r${round}-run2`;
+		phaseStart = now();
+		proxyMode = mode === "pg-all" ? "all" : mode === "pg-rec" ? "rec" : "pass";
+		let b: Omp | undefined;
+		let killedAt: number | undefined;
+		onSub = r => {
+			if (r.phase !== phase || killedAt !== undefined) return;
+			killedAt = now();
+			b?.killNow("SIGKILL");
+		};
+		b = new Omp(["--restore", uuid, ...COMMON], env, ws, path.join(dir, "run2.pty.log"));
+		const got2 = await until(() => killedAt !== undefined || b!.proc.exitCode !== null || b!.proc.signalCode !== null, 240_000);
+		onSub = undefined;
+		await b.killed();
+		proxyMode = "pass";
+		row.run2.killedAtRel = killedAt === undefined ? undefined : killedAt - phaseStart;
+		row.run2.subsBeforeKill = subsIn(phase).map(r => ({ marker: r.marker, rel: r.rel }));
+		row.run2.parentRequests = reqs.filter(r => r.phase === phase && r.kind === "parent").map(r => r.rel);
+		row.run2.exit = b.proc.signalCode ?? b.proc.exitCode;
+		row.run2.heldRecordWrites = readFileSync(proxyLog, "utf8")
+			.split("\n")
+			.filter(Boolean)
+			.map(l => JSON.parse(l))
+			.filter(e => e.phase === phase);
+		if (!got2 || killedAt === undefined) throw new Error("run 2: no relaunched subagent asked the model");
+		await sleep(500);
+		const after2 = await storedSession(home, uuid);
+		if (after2) {
+			const rec = recordsOf(after2.text);
+			const lastAct = rec.activations.at(-1) ?? "";
+			row.run2.stored = { where: after2.where, activations: rec.activations, records: rec.records };
+			row.run2.recordsOfRun2 = rec.records.filter(x => x.at >= lastAct).map(x => x.id);
+		} else row.run2.stored = "session not found in the store";
+
+		// run 3
+		phase = `r${round}-run3`;
+		phaseStart = now();
+		const c = new Omp(["--restore", uuid, ...COMMON], env, ws, path.join(dir, "run3.pty.log"));
+		await until(() => markersIn(phase).length >= N || c.proc.exitCode !== null, 240_000);
+		const first3 = subsIn(phase)[0];
+		if (first3 && markersIn(phase).length < N) await until(() => markersIn(phase).length >= N, 30_000);
+		await sleep(2000);
+		row.run3.exit = await c.end();
+		row.run3.relaunched = markersIn(phase);
+		row.run3.subs = subsIn(phase).map(r => ({ marker: r.marker, rel: r.rel }));
+		row.run3.parentRequests = reqs.filter(r => r.phase === phase && r.kind === "parent").map(r => r.rel);
+		const after3 = await storedSession(home, uuid);
+		if (after3) {
+			const rec = recordsOf(after3.text);
+			const lastAct = rec.activations.at(-1) ?? "";
+			row.run3.activations = rec.activations.length;
+			row.run3.recordsOfRun3 = rec.records.filter(x => x.at >= lastAct).map(x => x.id);
+		}
+		row.logLines = restoreLogLines(home).slice(-30);
+		row.verdict = `${row.run3.relaunched.length}/${N}`;
+	} catch (e) {
+		row.error = String(e);
+		row.verdict = "UNKNOWN";
+		row.logLines = restoreLogLines(home).slice(-30);
+	}
+	rows.push(row);
+	writeFileSync(path.join(base, "rows.json"), JSON.stringify(rows, null, 1));
+	say(
+		`ROUND ${round}: ${row.verdict} relaunched in run 3 ${JSON.stringify(row.run3.relaunched ?? [])}; run 1 subagents ${JSON.stringify(row.run1.subs ?? [])}; run 2 killed at ${row.run2.killedAtRel ?? "-"} ms after start on ${JSON.stringify(row.run2.subsBeforeKill ?? [])}, its records ${JSON.stringify(row.run2.recordsOfRun2 ?? "?")}; run 3 records ${JSON.stringify(row.run3.recordsOfRun3 ?? "?")}${row.error ? `; ERROR ${row.error}` : ""}`,
+	);
+	console.log(`     detail ${JSON.stringify(row).slice(0, 6000)}`);
+}
+const verdicts = rows.map(r => r.verdict);
+say(`SUMMARY ${label} ${mode}: run 3 relaunched per round: ${verdicts.join(", ")}; run 2 records per round: ${rows.map(r => (Array.isArray(r.run2.recordsOfRun2) ? r.run2.recordsOfRun2.length : "?")).join(", ")}${verdicts.every(v => v === "UNKNOWN") ? " (UNKNOWN: no round completed)" : ""}`);
+server.stop(true);
+process.exit(0);

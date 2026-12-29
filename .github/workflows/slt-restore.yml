@@ -1,0 +1,75 @@
+name: small losses tester, restore
+
+# Scratch branch infra-8609/small-losses-tester only (INFRA-8609, tester SmallLossesTester, lane restore). Judges
+# 5ea95175e208 ("record every relaunched subagent before the first one starts") with the real omp in a terminal and a
+# scripted model: run 1 starts three subagents and is killed, run 2 (`omp --restore`) is killed when the first
+# relaunched subagent asks the model, run 3 (`omp --restore`) shows which subagents are relaunched. Trees: green
+# (e02821018319), red (the same with the commit's change to restore.ts taken out), published (the release binary).
+# Sessions in files, or in a PostgreSQL of this job through a proxy (none, all answers slow, relaunch records slow).
+# Gates nothing.
+on:
+  push:
+    branches: [infra-8609/small-losses-tester]
+    paths:
+      - .github/workflows/slt-restore.yml
+      - .github/slt/restore/**
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  RUNS: ${{ github.workspace }}/runs
+  HEAD_SHA: e02821018319f6c3535b6aa84728a985aab6790b
+  PG_URL: postgres://postgres:sltpw@127.0.0.1:5432/omp
+
+jobs:
+  real:
+    name: ${{ matrix.tree }} ${{ matrix.mode }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [green, red, published]
+        mode: [file, pg-none, pg-all, pg-rec]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: sltpw, POSTGRES_DB: omp }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.tree != 'published'
+        with:
+          path: tree
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.tree != 'published'
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun and the program (${{ matrix.tree }})
+        run: bash tool/.github/slt/restore/prepare.sh "${{ matrix.tree }}"
+      - name: three runs per round (${{ matrix.mode }})
+        run: bash tool/.github/slt/restore/run.sh "${{ matrix.tree }}" "${{ matrix.mode }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-restore-${{ matrix.tree }}-${{ matrix.mode }}
+          path: ${{ github.workspace }}/runs/
+          retention-days: 14
