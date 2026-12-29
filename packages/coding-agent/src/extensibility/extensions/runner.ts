@@ -656,6 +656,8 @@ export class ExtensionRunner {
 	#sessionApprovals = new Set<string>();
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
+	/** What {@link emitError} has logged: a handler that fails at every event writes one line, not one per event. */
+	#loggedErrors = new Set<string>();
 	#getModel: () => Model | undefined = () => undefined;
 	/** `ctx.models`' cooldowns: the session that owns this runner binds its router ({@link setModelCooldowns}). */
 	#modelCooldowns: ExtensionModelCooldowns | undefined;
@@ -742,7 +744,7 @@ export class ExtensionRunner {
 	 * timer is cleared on session teardown via {@link clearManagedTimers}.
 	 */
 	#managedTimers = new ManagedTimers((event, error, stack) =>
-		this.emitError({ extensionPath: "<timer>", event, error, stack }),
+		this.emitError({ extensionPath: "<timer>", event, error, stack }, true),
 	);
 	/**
 	 * Disposers for the trampolines installed via {@link addFileWriteFallback} and
@@ -1681,7 +1683,17 @@ export class ExtensionRunner {
 		return () => this.#errorListeners.delete(listener);
 	}
 
-	emitError(error: ExtensionError): void {
+	/**
+	 * Report `error` to the listeners, and log it the first time this runner meets it: a host may show it to nobody (RPC
+	 * hands its client a frame). `logged` says that the caller has logged it.
+	 */
+	emitError(error: ExtensionError, logged = false): void {
+		const { extensionPath, event, error: message } = error;
+		const key = JSON.stringify([extensionPath, event, message]);
+		if (!logged && !this.#loggedErrors.has(key)) {
+			this.#loggedErrors.add(key);
+			logger.warn("Extension error", { extensionPath, event, error: message });
+		}
 		for (const listener of this.#errorListeners) {
 			listener(error);
 		}
@@ -1850,12 +1862,8 @@ export class ExtensionRunner {
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				logger.warn("link_activate handler failed", { extensionPath: owner.path, url, error: message });
-				this.emitError({
-					extensionPath: owner.path,
-					event: event.type,
-					error: message,
-					stack: error instanceof Error ? error.stack : undefined,
-				});
+				const stack = error instanceof Error ? error.stack : undefined;
+				this.emitError({ extensionPath: owner.path, event: event.type, error: message, stack }, true);
 			}
 		}
 		return true;
@@ -2353,11 +2361,7 @@ export class ExtensionRunner {
 				event: event.type,
 				timeoutMs,
 			});
-			this.emitError({
-				extensionPath: ext.path,
-				event: event.type,
-				error,
-			});
+			this.emitError({ extensionPath: ext.path, event: event.type, error }, true);
 			return onFailure?.("timeout", error);
 		}
 		if (handlerFailure) {
