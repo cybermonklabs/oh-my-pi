@@ -991,19 +991,28 @@ return { boxKeys, results, flip, events: await tab.evaluate(() => window.events)
 		});
 	}, 40_000);
 
-	test("fill keeps an activation the page spent on its input, however late the zero-match watchdog looks", async () => {
-		// The watchdog's look, a Puppeteer query, requests user activation. Here it starts once the text is in the field,
-		// or after a while when the fill waits for it.
-		const html = `<!doctype html><input id="q">
+	test.each([
+		["tab.fill", `await tab.fill("#q", "to base64");`],
+		["tab.fill after tab.waitFor", `await tab.waitFor("#q"); await tab.fill("#q", "to base64");`],
+		["the fill of a handle", `await (await tab.waitFor("#q")).fill("to base64");`],
+		["a frame's fill", `await (await tab.frame("inner")).fill("#q", "to base64");`],
+	])(
+		"%s leaves an activation spent on its input spent, however late a watchdog looks",
+		async (_name, fill) => {
+			// The zero-match watchdog's look, a Puppeteer query, requests user activation. Here the first one starts once the
+			// text is in the field, or after a while when the fill waits for it.
+			const field = `<input id="q">
 <script>
 q.addEventListener("input", () => window.open()?.close());
-q.addEventListener("keyup", () => { document.title = q.value + " active:" + navigator.userActivation.isActive; });
+q.addEventListener("keyup", () => { top.document.title = q.value + " active:" + navigator.userActivation.isActive; });
 </script>`;
-		const code = `const frame = page.mainFrame();
+			const html = fill.includes("tab.frame") ? `<iframe name="inner" srcdoc='${field}'></iframe>` : field;
+			const code = `const frame = page.mainFrame();
 const query = frame.$$.bind(frame);
 const typed = Promise.withResolvers();
 const looked = Promise.withResolvers();
 frame.$$ = async selector => {
+	frame.$$ = query;
 	await Promise.race([typed.promise, new Promise(resolve => setTimeout(resolve, 500))]);
 	return await query(selector).finally(looked.resolve);
 };
@@ -1013,10 +1022,12 @@ page.keyboard.sendCharacter = async text => {
 	typed.resolve();
 	await looked.promise;
 };
-await tab.fill("#q", "to base64");
+${fill}
 return await tab.title();`;
-		expect(await runInTab(html, code, 25)).toBe("to base64 active:false");
-	}, 40_000);
+			expect(await runInTab(`<!doctype html>${html}`, code, 25)).toBe("to base64 active:false");
+		},
+		40_000,
+	);
 
 	test("clearing a field with an empty fill reports the change to the page", async () => {
 		// The input listener mirrors a framework value tracker (React's): it records
