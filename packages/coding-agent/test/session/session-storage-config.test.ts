@@ -1412,8 +1412,15 @@ describe("resolveSessionStorage's cleanup after a failed open", () => {
 	 * the client it holds are recorded as `the configuration's client` from the moment it hands the client on. A
 	 * store read the store's boundary did not hold would be held here by `openFailure`, which holds what the open
 	 * threw; the store's own census, in sql-session-driver-text.test.ts, has no `openFailure` and names it.
+	 *
+	 * What this row shows of the cleanup is where its `end()` sits: inside the boundary, recorded, and the only
+	 * member let go. That a throw or a rejection there is caught, shown nowhere and leaves the refusal word for
+	 * word is shown by the two rows above, each of which plants one error in one `end()` and reads its own
+	 * `unhandledRejection` listener. A census plants an error in every member in turn, and a rejection the code
+	 * under test drops lands on whichever row the runner has started by then, so this row is no evidence of a
+	 * catch either way.
 	 */
-	it("the census of a failed open: each read is held, but the cleanup's end(), which is dropped and leaves the refusal as it was", async () => {
+	it("the census of a failed open: every read is held, and the cleanup's end() is the only member let go", async () => {
 		const dsnFile = await writeDsnFile("sqlite://:memory:");
 		const create = SqlSessionStorage.create.bind(SqlSessionStorage);
 		const census = await clientCensus({

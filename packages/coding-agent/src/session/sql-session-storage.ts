@@ -1225,6 +1225,10 @@ interface SliceRow extends TitleColumns, SizeRow {
 	start_offset: number | bigint | string;
 	head: ArrayBufferView | null;
 	tail: ArrayBufferView | null;
+	/** How many bytes of the head window this row holds: the length of the very substring it projects. */
+	head_want: number | bigint | string;
+	/** The same for the tail window. */
+	tail_want: number | bigint | string;
 }
 
 /** `readHeads` row: kind 0 is a session row, with its title, kind 1 a part in its head window. */
@@ -1233,6 +1237,8 @@ interface HeadRow extends TitleColumns, SizeRow {
 	path: string;
 	start_offset: number | bigint | string;
 	head: ArrayBufferView | null;
+	/** How many bytes of the head window this row holds: the length of the very substring it projects. */
+	head_want: number | bigint | string;
 }
 
 /** `readFrom` row: kind 0 is the session row (with its size and title), kind 1 a part covering the window. */
@@ -1241,6 +1247,8 @@ interface ReadFromRow extends TitleColumns {
 	start_offset: number | bigint | string;
 	byte_len: number | bigint | string | null;
 	bytes: ArrayBufferView | null;
+	/** How many bytes of the window this row holds: the length of the very substring it projects. */
+	want: number | bigint | string;
 }
 
 /**
@@ -3258,12 +3266,18 @@ function buildQueries(
 				`CASE WHEN @prefix > 0 THEN substr(${contentBytes}, 1, @prefix) ELSE ${emptyBytes} END AS head, ` +
 				`CASE WHEN @suffix > 0 AND byte_len - @suffix < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position(`${greatest}(0, byte_len - @suffix) + 1`)}) ` +
-				`ELSE ${emptyBytes} END AS tail, title, title_source, title_updated_at, byte_len FROM ${table} ` +
+				`ELSE ${emptyBytes} END AS tail, ` +
+				`CASE WHEN @prefix > 0 THEN ${least}(${bigint("@prefix")}, ${contentByteLength}) ELSE 0 END AS head_want, ` +
+				`CASE WHEN @suffix > 0 AND byte_len - @suffix < ${contentByteLength} ` +
+				`THEN ${contentByteLength} - ${greatest}(0, byte_len - @suffix) ELSE 0 END AS tail_want, ` +
+				`title, title_source, title_updated_at, byte_len FROM ${table} ` +
 				`WHERE path = @path ` +
 				`UNION ALL SELECT 1, start_offset, substr(${contentBytes}, 1, ${position("@prefix - start_offset")}), NULL, ` +
+				`${least}(${contentByteLength}, ${bigint("@prefix")} - start_offset), 0, ` +
 				`NULL, NULL, NULL, NULL FROM ${parts} WHERE path = @path AND start_offset < @prefix ` +
 				`UNION ALL SELECT 2, start_offset, NULL, ` +
-				`substr(${contentBytes}, ${position(`${greatest}(0, ${tailStart} - start_offset) + 1`)}), NULL, NULL, NULL, ` +
+				`substr(${contentBytes}, ${position(`${greatest}(0, ${tailStart} - start_offset) + 1`)}), ` +
+				`0, ${contentByteLength} - ${greatest}(0, ${tailStart} - start_offset), NULL, NULL, NULL, ` +
 				`NULL FROM ${parts} WHERE @suffix > 0 AND path = @path AND start_offset >= (` +
 				`SELECT coalesce(max(start_offset), -1) FROM ${parts} WHERE path = @path AND start_offset <= ${tailStart})`,
 		),
@@ -3273,8 +3287,10 @@ function buildQueries(
 			sql(
 				`SELECT 0 AS kind, path, 0 AS start_offset, ` +
 					`CASE WHEN @prefix > 0 THEN substr(${contentBytes}, 1, @prefix) ELSE ${emptyBytes} END AS head, ` +
+					`CASE WHEN @prefix > 0 THEN ${least}(${bigint("@prefix")}, ${contentByteLength}) ELSE 0 END AS head_want, ` +
 					`title, title_source, title_updated_at, byte_len FROM ${table} WHERE path IN (${inList("p", count)}) ` +
 					`UNION ALL SELECT 1, path, start_offset, substr(${contentBytes}, 1, ${position("@prefix - start_offset")}), ` +
+					`${least}(${contentByteLength}, ${bigint("@prefix")} - start_offset), ` +
 					`NULL, NULL, NULL, NULL FROM ${parts} WHERE path IN (${inList("p", count)}) AND start_offset < @prefix`,
 			),
 		// The session row holds bytes [0, length(content)), its parts the rest. The
@@ -3291,28 +3307,43 @@ function buildQueries(
 				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ELSE ${emptyBytes} END ` +
 				`ELSE CASE WHEN ${bigint("@titled_offset")} < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position("@titled_row_from")}, ${position("@titled_take")}) ` +
-				`ELSE ${emptyBytes} END END AS bytes, title, title_source, title_updated_at FROM ${table} WHERE path = @path ` +
+				`ELSE ${emptyBytes} END END AS bytes, ` +
+				`CASE WHEN coalesce(${titleTimeBytes}, 0) = 0 ` +
+				`THEN CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
+				`THEN ${least}(${bigint("@take")}, ${contentByteLength} - ${bigint("@offset")}) ELSE 0 END ` +
+				`ELSE CASE WHEN ${bigint("@titled_offset")} < ${contentByteLength} ` +
+				`THEN ${least}(${bigint("@titled_take")}, ${contentByteLength} - ${bigint("@titled_offset")}) ELSE 0 END END AS want, ` +
+				`title, title_source, title_updated_at FROM ${table} WHERE path = @path ` +
 				`UNION ALL SELECT 1, start_offset, NULL, ` +
 				`substr(${contentBytes}, ${position(`${greatest}(0, ${windowBound("offset", bigint)} - start_offset) + 1`)}, ` +
-				`${windowBound("take", position)}), NULL, NULL, NULL ` +
+				`${windowBound("take", position)}), ` +
+				`${least}(${windowBound("take", bigint)}, ` +
+				`${contentByteLength} - ${greatest}(0, ${windowBound("offset", bigint)} - start_offset)), NULL, NULL, NULL ` +
 				`FROM ${parts} WHERE path = @path AND start_offset < ${windowBound("end", bigint)} ` +
 				`AND start_offset + ${contentByteLength} > ${windowBound("offset", bigint)} AND start_offset >= (` +
 				`SELECT coalesce(max(start_offset), -1) FROM ${parts} WHERE path = @path ` +
 				`AND start_offset <= ${windowBound("offset", bigint)})`,
 		),
-		// Return only overlapping bytes, not a whole first or last part. The outer projection returns no offset,
-		// title or size payload, so the physical data returned equals the requested range's bytes and the kind
-		// that says which rows hold them: the session row's own bytes (kind 0), which are `''` where the range
-		// misses its content, and a part's (kind 1), which the row is selected for only where it overlaps.
+		// Return only overlapping bytes, not a whole first or last part. Beside the bytes the outer projection
+		// returns `want`, the count of bytes this row holds for the range, which is the length of the very
+		// substring the row projects: zero for a session row the range misses and for a zero-width range, and the
+		// row's whole overlap with the range otherwise. A read answers the range only from rows that hold the
+		// bytes `want` says they do ({@link SqlSessionStorage.readRange}), so no row shortens a range in silence.
+		// The session row also brings its `byte_len` as `size` (a part row `NULL`), so the read knows how much of
+		// the range the file holds and refuses rows that together hold less. No offset or title payload: the
+		// physical data returned is the requested range's bytes and at most three integers per row.
 		readRange: sql(
-			`SELECT kind, bytes FROM (` +
-				`SELECT 0 AS kind, 0 AS range_start, CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
-				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ELSE ${emptyBytes} END AS bytes ` +
-				`FROM ${table} WHERE path = @path ` +
-				`UNION ALL SELECT 1, start_offset AS range_start, ` +
+			`SELECT want, bytes, size FROM (` +
+				`SELECT 0 AS range_start, CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
+				`THEN ${least}(${bigint("@take")}, ${contentByteLength} - ${bigint("@offset")}) ELSE 0 END AS want, ` +
+				`CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
+				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ELSE ${emptyBytes} END AS bytes, ` +
+				`byte_len AS size FROM ${table} WHERE path = @path ` +
+				`UNION ALL SELECT start_offset AS range_start, ` +
+				`${least}(${bigint("@end")}, start_offset + ${contentByteLength}) - ${greatest}(${bigint("@offset")}, start_offset) AS want, ` +
 				`substr(${contentBytes}, ${position(`${greatest}(${bigint("@offset")}, start_offset) - start_offset + 1`)}, ` +
-				`${position(`${least}(${bigint("@end")}, start_offset + ${contentByteLength}) - ${greatest}(${bigint("@offset")}, start_offset)`)}) AS bytes ` +
-				`FROM ${parts} WHERE path = @path AND start_offset < ${bigint("@end")} ` +
+				`${position(`${least}(${bigint("@end")}, start_offset + ${contentByteLength}) - ${greatest}(${bigint("@offset")}, start_offset)`)}) AS bytes, ` +
+				`NULL FROM ${parts} WHERE path = @path AND start_offset < ${bigint("@end")} ` +
 				`AND start_offset + ${contentByteLength} > ${bigint("@offset")} AND start_offset >= (` +
 				`SELECT coalesce(max(p.start_offset), -1) FROM ${parts} AS p WHERE p.path = @path AND p.start_offset <= ${bigint("@offset")})` +
 				`) AS range_bytes ORDER BY range_start`,
@@ -3955,6 +3986,36 @@ const CLIENT_COLUMN_NOT_A_VIEW = "a client's row holds no byte view in a column 
 const CLIENT_COLUMN_WITHOUT_BYTES = "a client's row has no bytes in a required column";
 
 /**
+ * The refusal of a column a client's row answers with fewer bytes than the statement's own count of them says it
+ * holds; held as a client error. Read as given, a read would return fewer bytes than it asked a row for and say
+ * nothing of the ones it dropped.
+ */
+const CLIENT_COLUMN_SHORT_OF_BYTES = "a client's row holds fewer bytes than its own count of them";
+
+/**
+ * The refusal of a count column a client's row answers with something that is no whole count of bytes: a negative
+ * number, a fraction, or text that only begins with digits. Read as the number such a value begins with, a count
+ * of `-1` or of `"3 bytes"` lets through the very short answer the statement's own count refuses, so no number is
+ * read from it at all and the statement is refused instead.
+ */
+const CLIENT_COLUMN_NOT_A_COUNT = "a client's row holds no whole count of bytes where the statement projects one";
+
+/**
+ * The refusal of a column a statement reads as text that a client's row answers with `NULL`, with nothing, or
+ * with a value of another kind; held as a client error. Read as given, the text of that value would join the
+ * read's own text and reach a caller as the file's.
+ */
+const CLIENT_COLUMN_WITHOUT_TEXT = "a client's row has no text in a column the statement reads as text";
+
+/**
+ * The refusal of a window whose rows, by their own counts, hold fewer bytes than the window the statement read of
+ * a file of the size the session row measures. Each row is checked against its own count ({@link windowRowBytes});
+ * this is the check of the set, so a client that leaves a row out cannot answer a window with the bytes around the
+ * hole joined up and have that read as the window itself.
+ */
+const CLIENT_ROWS_SHORT_OF_WINDOW = "a client's rows hold fewer bytes than the window the statement read";
+
+/**
  * `what` of `column`, which names the statement that read it and the column within its row (`readRange.bytes`,
  * `part.content`): the store's own refusal, so its message says which read of which column found nothing and
  * reaches a caller's printer and this repository's logs as the store's words. The client's answer is its cause,
@@ -3987,6 +4048,75 @@ const EMPTY_BYTES = new Uint8Array(0);
  */
 function requiredRowBytes(value: unknown, column: string): Uint8Array {
 	return rowBytes(value, column) ?? columnRefused(CLIENT_COLUMN_WITHOUT_BYTES, column);
+}
+
+/**
+ * The text of a column a statement reads as text ({@link SqlStatements.readFull}'s `content`), where `column`
+ * names the read and the column. Every such column is `NOT NULL` in this schema, so a client that answers one
+ * with `NULL`, with nothing, or with a value of another kind holds the row's text nowhere the store can read it.
+ * Joined into a read as JavaScript joins it, such a value puts the text of `null` into a transcript and calls
+ * that the file, so it is refused under {@link CLIENT_COLUMN_WITHOUT_TEXT} instead.
+ */
+function rowText(value: unknown, column: string): string {
+	return typeof value === "string" ? value : columnRefused(CLIENT_COLUMN_WITHOUT_TEXT, column);
+}
+
+/**
+ * The bytes a row holds for a window, where `want` is the length of the very substring the statement projects for
+ * that row and `whole` the window's own length. A row that projects none of the window — the session row a window
+ * misses, every row of a window of no width — is the statement's own empty value, which a client may answer with
+ * nothing (`null` here, and the read goes on). A row that projects some must hold them all: a client that answers
+ * with fewer is refused, since a short answer would drop bytes from the middle of a read and call it a success.
+ *
+ * A count that is no number is a column the client did not answer, and says nothing of how much of the window its
+ * row holds; it is not a count of none. The whole window is required of such a row, so a client cannot shorten a
+ * read by dropping the count either.
+ */
+function windowRowBytes(value: unknown, want: number, whole: number, column: string): Uint8Array | null {
+	const need = Number.isFinite(want) ? want : whole;
+	const held = need > 0 ? requiredRowBytes(value, column) : rowBytes(value, column);
+	if (held !== null && held.byteLength < need) columnRefused(CLIENT_COLUMN_SHORT_OF_BYTES, column);
+	return held;
+}
+
+/**
+ * The count of a window's bytes a row says it holds, as the statement projects it: a whole number of bytes at or
+ * above zero, or {@link Number.NaN} for a column the client answered with nothing at all, which
+ * {@link windowRowBytes} reads as a dropped count and answers by requiring the whole window. A value that is
+ * neither — `-1`, `3.5`, `"3 bytes"`, a boolean — counts nothing, and reading the number it begins with would let
+ * a client pass a short answer under a count that refuses it; it is refused under {@link CLIENT_COLUMN_NOT_A_COUNT}.
+ */
+function rowWant(value: unknown, column: string): number {
+	if (value === null || value === undefined) return Number.NaN;
+	const count =
+		typeof value === "bigint"
+			? Number(value)
+			: typeof value === "number"
+				? value
+				: typeof value === "string" && /^\s*\d+\s*$/.test(value)
+					? Number(value)
+					: Number.NaN;
+	if (!Number.isInteger(count) || count < 0) columnRefused(CLIENT_COLUMN_NOT_A_COUNT, column);
+	return count;
+}
+
+/**
+ * What a row adds to a window's own count of the bytes its rows hold: the count it projected, or, for a row whose
+ * count the client dropped, the bytes it had to hold for the read to go on at all (see {@link windowRowBytes}).
+ */
+function rowCovered(want: number, held: Uint8Array | null): number {
+	return Number.isFinite(want) ? want : (held?.byteLength ?? 0);
+}
+
+/**
+ * The whole window, covered: `covered` is what the rows hold of it by their own counts and `expected` the window's
+ * length within the file the session row measures. Short of it, a row the client left out is missing from the
+ * answer, and the bytes after the hole would read as the bytes at the hole, so the statement is refused under
+ * {@link CLIENT_ROWS_SHORT_OF_WINDOW}. A size no row measured is no window to compare with, and the per-row rule
+ * stands alone there, as it does for a client that answers with more bytes than the window asked for.
+ */
+function windowCovered(covered: number, expected: number, column: string): void {
+	if (Number.isFinite(expected) && covered < expected) columnRefused(CLIENT_ROWS_SHORT_OF_WINDOW, column);
 }
 
 /**
@@ -8527,12 +8657,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const parts: Array<{ offset: number; content: string }> = [];
 		for (const row of rows) {
 			if (rowNumber(row.kind) === 0) session = row;
-			else parts.push({ offset: rowNumber(row.start_offset), content: row.content });
+			else parts.push({ offset: rowNumber(row.start_offset), content: rowText(row.content, "readFull.content") });
 		}
 		if (session === undefined) return null;
-		this.#measured(path, session.byte_len);
+		const size = this.#measured(path, session.byte_len);
 		parts.sort((a, b) => a.offset - b.offset);
-		return { text: session.content + parts.map(part => part.content).join(""), title: rowTitle(session) };
+		const text = rowText(session.content, "readFull.content") + parts.map(part => part.content).join("");
+		// A whole read is whole: the row's own content and its parts hold the file's `byte_len` bytes between
+		// them. Read as given, a part a client answers with nothing or with fewer characters, or a row's content
+		// answered with `NULL`, would hand a caller a short transcript — or the text of `null` — as the file.
+		windowCovered(Buffer.byteLength(text), size, "readFull.content");
+		return { text, title: rowTitle(session) };
 	}
 
 	async readSlices(
@@ -8553,34 +8688,42 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let session: SliceRow | undefined;
 		const headParts: Array<{ offset: number; bytes: Uint8Array }> = [];
 		const tailParts: Array<{ offset: number; bytes: Uint8Array }> = [];
+		let headCovered = 0;
+		let tailCovered = 0;
 		for (const row of rows) {
 			const kind = rowNumber(row.kind);
 			// Each kind reads the column its branch of the statement projects; the other branch's is the union's
-			// own `NULL` placeholder, which no read here takes bytes from. A part row is read only where it
-			// overlaps the window, so its column holds bytes and is required; the session row's own column is
-			// the statement's `''` where the window misses its content, which a client may answer with nothing.
+			// own `NULL` placeholder, which no read here takes bytes from. Every row says how many bytes of the
+			// window it holds, and holds at least them ({@link windowRowBytes}); a row that holds none of the
+			// window is the statement's own empty value, which a client may answer with nothing.
 			if (kind === 0) session = row;
 			else if (kind === 1) {
-				headParts.push({
-					offset: rowNumber(row.start_offset),
-					bytes: requiredRowBytes(row.head, "readSlices.head"),
-				});
+				const want = rowWant(row.head_want, "readSlices.head");
+				const bytes = windowRowBytes(row.head, want, prefixBytes, "readSlices.head") ?? EMPTY_BYTES;
+				headCovered += rowCovered(want, bytes);
+				headParts.push({ offset: rowNumber(row.start_offset), bytes });
 			} else {
-				tailParts.push({
-					offset: rowNumber(row.start_offset),
-					bytes: requiredRowBytes(row.tail, "readSlices.tail"),
-				});
+				const want = rowWant(row.tail_want, "readSlices.tail");
+				const bytes = windowRowBytes(row.tail, want, suffixBytes, "readSlices.tail") ?? EMPTY_BYTES;
+				tailCovered += rowCovered(want, bytes);
+				tailParts.push({ offset: rowNumber(row.start_offset), bytes });
 			}
 		}
 		if (!session) throw enoent(path);
-		this.#measured(path, session.byte_len);
+		const size = this.#measured(path, session.byte_len);
+		const headWant = rowWant(session.head_want, "readSlices.head");
+		const head = windowRowBytes(session.head, headWant, prefixBytes, "readSlices.head") ?? EMPTY_BYTES;
+		headCovered += rowCovered(headWant, head);
+		const tailWant = rowWant(session.tail_want, "readSlices.tail");
+		const tail = windowRowBytes(session.tail, tailWant, suffixBytes, "readSlices.tail") ?? EMPTY_BYTES;
+		tailCovered += rowCovered(tailWant, tail);
+		// Each window holds the whole of itself the file has: the first `prefix` bytes of a file of `size`, and
+		// its last `suffix`. A client that leaves a row out of either answers it with a hole joined up.
+		windowCovered(headCovered, Math.min(prefixBytes, size), "readSlices.head");
+		windowCovered(tailCovered, Math.min(suffixBytes, size), "readSlices.tail");
 		return [
-			(keepBom ? utf8DecoderKeepingBom : utf8Decoder).decode(
-				joinSliceBytes(rowBytes(session.head, "readSlices.head") ?? EMPTY_BYTES, headParts),
-			),
-			utf8DecoderKeepingBom.decode(
-				joinSliceBytes(rowBytes(session.tail, "readSlices.tail") ?? EMPTY_BYTES, tailParts),
-			),
+			(keepBom ? utf8DecoderKeepingBom : utf8Decoder).decode(joinSliceBytes(head, headParts)),
+			utf8DecoderKeepingBom.decode(joinSliceBytes(tail, tailParts)),
 			rowTitle(session),
 		];
 	}
@@ -8618,22 +8761,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			)) as HeadRow[];
 			const sessions = new Map<string, HeadRow>();
 			const parts = new Map<string, Array<{ offset: number; bytes: Uint8Array }>>();
+			/** What the part rows of each path say they hold of its head window (see {@link windowCovered}). */
+			const covered = new Map<string, number>();
 			for (const row of rows) {
 				if (rowNumber(row.kind) === 0) {
 					sessions.set(row.path, row);
 					continue;
 				}
-				const piece = { offset: rowNumber(row.start_offset), bytes: requiredRowBytes(row.head, "readHeads.head") };
+				const want = rowWant(row.head_want, "readHeads.head");
+				const bytes = windowRowBytes(row.head, want, prefixBytes, "readHeads.head") ?? EMPTY_BYTES;
+				covered.set(row.path, (covered.get(row.path) ?? 0) + rowCovered(want, bytes));
+				const piece = { offset: rowNumber(row.start_offset), bytes };
 				const pieces = parts.get(row.path);
 				if (pieces) pieces.push(piece);
 				else parts.set(row.path, [piece]);
 			}
 			for (const [path, session] of sessions) {
-				this.#measured(path, session.byte_len);
+				const size = this.#measured(path, session.byte_len);
+				const want = rowWant(session.head_want, "readHeads.head");
+				const head = windowRowBytes(session.head, want, prefixBytes, "readHeads.head") ?? EMPTY_BYTES;
+				// The rows of this path hold the whole head window the file has: a client that leaves one out
+				// answers a head with a hole joined up, which would read as the file's own first bytes.
+				windowCovered(
+					rowCovered(want, head) + (covered.get(path) ?? 0),
+					Math.min(prefixBytes, size),
+					"readHeads.head",
+				);
 				heads.set(path, {
-					head: decoder.decode(
-						joinSliceBytes(rowBytes(session.head, "readHeads.head") ?? EMPTY_BYTES, parts.get(path) ?? []),
-					),
+					head: decoder.decode(joinSliceBytes(head, parts.get(path) ?? [])),
 					title: rowTitle(session),
 				});
 			}
@@ -8642,22 +8797,36 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async readRange(path: string, offset: number, bytes: number): Promise<Uint8Array | null> {
+		const bounds = readFromBounds(offset, bytes);
 		const rows = (await this.#exclusive(() =>
-			this.#readOne("readRange", this.#q.readRange, { path, ...readFromBounds(offset, bytes) }),
-		)) as Array<{ kind: number; bytes: ArrayBufferView | null }>;
+			this.#readOne("readRange", this.#q.readRange, { path, ...bounds }),
+		)) as Array<{
+			size: number | bigint | string | null;
+			want: number | bigint | string;
+			bytes: ArrayBufferView | null;
+		}>;
 		if (rows.length === 0) return null;
+		// The session row's own `byte_len`, which the statement brings along so the range this read answers can be
+		// compared with the range the file holds: a row no build measured is refused as every read of one is.
+		const measured = rows.find(row => row.size !== null && row.size !== undefined);
+		const size = this.#measured(path, measured?.size ?? null);
 		const sink = new ConcatSink();
+		let covered = 0;
 		for (const row of rows) {
-			// A part row is read only where it overlaps the range, so its column holds the range's bytes and is
-			// required: read as empty it would shorten the range and call that a successful read. The session
-			// row's own column is the statement's `''` where the range misses its content, which a client may
-			// answer with nothing; the statement projects the kind so this read tells them apart.
-			const bytes =
-				rowNumber(row.kind) === 0
-					? (rowBytes(row.bytes, "readRange.bytes") ?? EMPTY_BYTES)
-					: requiredRowBytes(row.bytes, "readRange.bytes");
-			if (bytes.byteLength) sink.append(bytes);
+			// Each row says how many bytes of the range it holds, as the statement's own substring length, and
+			// holds at least them ({@link windowRowBytes}): a column with none, with fewer bytes than its own
+			// count, or a row without the count at all would shorten the range and call that a successful read. A
+			// row that holds none of the range — the session row the range misses, and every row of a range of no
+			// width — is the statement's own empty value, which a client may answer with nothing.
+			const want = rowWant(row.want, "readRange.bytes");
+			const held = windowRowBytes(row.bytes, want, bounds.take, "readRange.bytes");
+			covered += rowCovered(want, held);
+			if (held === null) continue;
+			if (held.byteLength) sink.append(held);
 		}
+		// And the rows together hold the whole range the file has there: a client that drops one of them answers
+		// with the bytes around it joined up, which read as the range itself would move every byte after the hole.
+		windowCovered(covered, Math.max(0, Math.min(bounds.end, size) - bounds.offset), "readRange.bytes");
 		return sink.flush() ?? new Uint8Array(0);
 	}
 
@@ -8681,21 +8850,35 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		)) as ReadFromRow[];
 		let size: number | undefined;
 		let session: ReadFromRow | undefined;
-		const pieces: Array<{ offset: number; bytes: Uint8Array }> = [];
+		const partRows: ReadFromRow[] = [];
 		for (const row of rows) {
 			if (rowNumber(row.kind) !== 0) {
-				pieces.push({ offset: rowNumber(row.start_offset), bytes: requiredRowBytes(row.bytes, "readFrom.bytes") });
+				partRows.push(row);
 				continue;
 			}
 			size = this.#measured(path, row.byte_len);
 			session = row;
 		}
 		if (size === undefined || session === undefined) return null;
-		// The session row's own bytes are the statement's `''` where the window starts past its content.
-		const bytes = joinSliceBytes(rowBytes(session.bytes, "readFrom.bytes") ?? EMPTY_BYTES, pieces);
 		// The statement read the window the row's title time picked: the one its title picks here.
 		const title = rowTitle(session);
 		const bounds = title ? titledBounds : untitledBounds;
+		// Every row says how many bytes of that window it holds, and holds at least them: a row short of its own
+		// count would drop bytes from the middle of the window. A row that holds none of it — the session row a
+		// window past its content misses, every row of a window of no width — is the statement's own empty value.
+		// The rows together hold the whole window the file has there, so a dropped row is refused, not joined up.
+		let covered = 0;
+		const pieces = partRows.map(row => {
+			const want = rowWant(row.want, "readFrom.bytes");
+			const held = windowRowBytes(row.bytes, want, bounds.take, "readFrom.bytes") ?? EMPTY_BYTES;
+			covered += rowCovered(want, held);
+			return { offset: rowNumber(row.start_offset), bytes: held };
+		});
+		const sessionWant = rowWant(session.want, "readFrom.bytes");
+		const sessionBytes = windowRowBytes(session.bytes, sessionWant, bounds.take, "readFrom.bytes") ?? EMPTY_BYTES;
+		covered += rowCovered(sessionWant, sessionBytes);
+		windowCovered(covered, Math.max(0, Math.min(bounds.end, size) - bounds.offset), "readFrom.bytes");
+		const bytes = joinSliceBytes(sessionBytes, pieces);
 		// Each piece is capped on its own; the window is capped as a whole.
 		const capped = (title ? titled.maxBytes : maxBytes) !== undefined;
 		return { bytes: capped ? bytes.subarray(0, bounds.take) : bytes, size, title };
@@ -9033,12 +9216,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let skip = Math.max(0, fromByte - pass.next);
 		// SQLite: the last part fetched, which the next page's query finds unchanged; none yet.
 		let last = this.#adapter === "sqlite" ? { last: -1, last_content: "" } : undefined;
-		// The row's own content from `fromByte`, which the statement projects as `''` where the read starts past
-		// that content: required only where the read returns bytes from it, as every read point here requires it.
+		// The row's own content from `fromByte`, which this read takes bytes from only where it starts inside that
+		// content — a session an older version of this store wrote into its row. The statement projects `''`
+		// otherwise, which a client may answer with nothing. Where the read does take bytes from it, the column
+		// must hold the ones between `fromByte` and the end of the row's content or of the read, whichever comes
+		// first: read short, the chunks would be missing bytes from the middle of the session and say nothing.
+		const ownBytes = rowNumber(row.content_len);
+		const wantHead = fromByte < ownBytes ? Math.min(ownBytes - fromByte, Math.max(0, stop - fromByte)) : 0;
 		const rowHead =
-			fromByte < rowNumber(row.content_len)
+			wantHead > 0
 				? requiredRowBytes(row.head, "readChunksStart.head")
 				: (rowBytes(row.head, "readChunksStart.head") ?? EMPTY_BYTES);
+		if (rowHead.byteLength < wantHead) columnRefused(CLIENT_COLUMN_SHORT_OF_BYTES, "readChunksStart.head");
 		const head = rowHead.byteLength > 0 ? rowHead : undefined;
 		// The first query gave the head, or, for a read whose storage lays the title over its bytes and that
 		// runs in no snapshot, the title: the end check pairs it with the pages, as a head.
@@ -9649,17 +9838,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}>;
 		if ((newlinesOf(counted?.newlines) ?? 0) >= 2) return;
 		const rows = (await run(transaction, this.#q.readSlices, { path, prefix: at, suffix: 0 })) as SliceRow[];
+		const sessionHead = rows.find(row => rowNumber(row.kind) === 0);
 		// The file's bytes from offset 0, as a full write passes them to the rule: a leading U+FEFF stays.
 		const before = utf8DecoderKeepingBom.decode(
 			joinSliceBytes(
-				// The same rule as every read of these rows: the session row's own head is the statement's empty
-				// value where this prefix misses its content, and each part row holds the bytes it was read for.
-				rowBytes(rows.find(row => rowNumber(row.kind) === 0)?.head, "readSlices.head") ?? EMPTY_BYTES,
+				// The same rule as every read of these rows: each row holds the bytes of this prefix its own count
+				// says it holds, and a row that holds none of it may be answered with nothing. A row that is not
+				// there at all holds none of the prefix; a row that IS there and drops its count says nothing of
+				// how much it holds, so the whole prefix is required of it ({@link windowRowBytes}) — otherwise a
+				// client could drop the count, answer short, and have the append write an id row for a header the
+				// file does not hold.
+				(sessionHead === undefined
+					? EMPTY_BYTES
+					: windowRowBytes(
+							sessionHead.head,
+							rowWant(sessionHead.head_want, "readSlices.head"),
+							at,
+							"readSlices.head",
+						)) ?? EMPTY_BYTES,
 				rows
 					.filter(row => rowNumber(row.kind) === 1)
 					.map(row => ({
 						offset: rowNumber(row.start_offset),
-						bytes: requiredRowBytes(row.head, "readSlices.head"),
+						bytes:
+							windowRowBytes(row.head, rowWant(row.head_want, "readSlices.head"), at, "readSlices.head") ??
+							EMPTY_BYTES,
 					})),
 			),
 		);
