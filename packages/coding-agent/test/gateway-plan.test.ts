@@ -149,18 +149,21 @@ describe("gateway list opt-in", () => {
 				provider: "anthropic",
 				api: "anthropic-messages",
 				listed: "anthropic/claude-sonnet-4-5",
+				offered: ["anthropic/claude-sonnet-4-5", "claude-sonnet-4-5"],
 				header: "x-api-key",
 			},
 			{
 				provider: "openai",
 				api: "openai-responses",
 				listed: "openai/gpt-5.3-codex",
+				offered: ["gpt-5.3-codex", "openai/gpt-5.3-codex"],
 				header: "authorization",
 			},
 			{
 				provider: "google",
 				api: "openai-completions",
 				listed: "vertex_ai/gemini-4-argon",
+				offered: ["vertex_ai/gemini-4-argon"],
 				header: "authorization",
 			},
 		] as const) {
@@ -177,8 +180,9 @@ describe("gateway list opt-in", () => {
 			]);
 			const models = registry(net.fetch);
 			await models.refreshProvider(row.provider, "online");
-			// Offered, found and sent under the id the gateway listed.
-			expect(offered(models, row.provider)).toEqual([row.listed]);
+			// Offered, found and sent under the id the gateway listed. A catalog model listed under its
+			// provider's own prefix is offered under its catalog name too.
+			expect(offered(models, row.provider)).toEqual([...row.offered]);
 			const model = models.find(row.provider, row.listed);
 			expect(model?.api).toBe(row.api);
 			expect(model?.requestModelId ?? model?.id).toBe(row.listed);
