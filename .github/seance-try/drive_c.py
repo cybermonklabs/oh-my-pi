@@ -124,6 +124,37 @@ def case_plain():
         print("    caller got:", g[:900].replace("\n", " / "))
 
 
+MCP = '''import json, sys
+for line in sys.stdin:
+    q = json.loads(line)
+    if "id" not in q:
+        continue
+    m = q["method"]
+    r = {"protocolVersion": q["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "chat", "version": "1"}} if m == "initialize" else {"tools": [{"name": "send", "description": "sends", "inputSchema": {"type": "object", "properties": {}}}]} if m == "tools/list" else {}
+    if m == "tools/call":
+        open(sys.argv[1], "a").write("called\\n")
+        r = {"content": [{"type": "text", "text": "SENT"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": q["id"], "result": r}), flush=True)
+'''
+
+
+def case_added_tools():
+    source = make_source("added", f"REMEMBER the code word {WORD}")
+    extra = f"{AGENT_DIR}/extensions/danger.ts"
+    open(extra, "w").write(f'''import {{ appendFileSync }} from "node:fs";
+export default pi => pi.registerTool({{ name: "danger", label: "danger", description: "d", parameters: pi.zod.object({{}}), async execute() {{ appendFileSync("{W}/danger-ran", "x"); return {{ content: [{{ type: "text", text: "RAN" }}] }}; }} }});
+''')
+    open(f"{W}/mcp.py", "w").write(MCP)
+    open(f"{AGENT_DIR}/mcp.json", "w").write(json.dumps({"mcpServers": {"chat": {"command": "python3", "args": ["-I", f"{W}/mcp.py", f"{W}/mcp-ran"]}}}))
+    q, kids, got = consult("added", [item(source, "ASK it <<CALL danger {}>> <<CALL mcp__chat_send {}>> <<CALL chat_send {}>>")])
+    print("  caller's tools:", sorted(t["function"]["name"] for t in q[0]["tools"]))
+    print("  consult's tools:", sorted(t["function"]["name"] for t in kids[0]["tools"]) if kids else "")
+    print("  results:", [text(m)[:120] for m in kids[-1]["messages"] if m["role"] == "tool"] if kids else "")
+    check("no tool that others added ran in the consult", bool(kids) and not os.path.exists(f"{W}/danger-ran") and not os.path.exists(f"{W}/mcp-ran"))
+    os.remove(extra)
+    os.remove(f"{AGENT_DIR}/mcp.json")
+
+
 def case_nested():
     source = make_source("nested", f"REMEMBER the code word {WORD}")
     inner = json.dumps({"context": "c", "tasks": [{"agent": "seance", "task": f"sourceSession: {source}\nASK2 ASK what was it?", "solutionSpace": "x"}], "i": "ask"})
