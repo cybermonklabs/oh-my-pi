@@ -4,13 +4,17 @@ A server on 127.0.0.1 notes the text of each request. LT_VARIANT names the build
 
 After each start the probe presses Enter once more, so that a text which stayed in the composer shows as a second request.
 """
+import fcntl
 import http.server
 import importlib.util
 import json
 import os
+import pty
 import re
 import signal
+import struct
 import subprocess
+import termios
 import threading
 import time
 import zlib
@@ -63,7 +67,7 @@ class Model:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
-def term(name, model, config=None, stored=False, repository=False):
+def term(name, model, config=None, stored=False, repository=False, start=True):
     p4.MORE_CONFIG.clear()
     # Setup is done, unless the case is about the setup: else a fresh start opens its screen and takes the keys.
     p4.MORE_CONFIG.update(config or {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False}})
@@ -80,7 +84,8 @@ def term(name, model, config=None, stored=False, repository=False):
         (t.work / "a.txt").write_text("a\n")
         for c in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one"]):
             subprocess.run(["git", *c], cwd=t.work, check=True, capture_output=True)
-    t.start()
+    if start:
+        t.start()
     return t
 
 
@@ -124,6 +129,21 @@ def shown(t, n=9):
     return [x.rstrip() for x in t.screen().splitlines() if x.strip()][-n:]
 
 
+def gaps(lines, got, name):
+    """Which of `lines` are in none of the messages, as ranges; keeps the messages when any is missing."""
+    have = set(got.split("\n"))
+    gone = [k for k, x in enumerate(lines) if x not in have and x not in got]
+    runs = []
+    for k in gone:
+        if runs and runs[-1][1] == k - 1:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    if gone:
+        (RES / ("lost-" + re.sub(r"\W+", "-", name) + ".txt")).write_text(got)
+    return {"lines": len(lines), "lines in no message": len(gone), "gaps": len(runs), "first gaps": runs[:8]}
+
+
 def settle(t, model, n, seconds, whole=None, question=None, close="Escape"):
     """What was sent without a further key, then what one more Enter sends. `question`: what a screen shows that waits
     on the user before the first prompt; it is closed with the key `close` first."""
@@ -152,7 +172,7 @@ def settle(t, model, n, seconds, whole=None, question=None, close="Escape"):
     got = "\n".join(model.all)
     lines = whole.splitlines()
     return {"sent": [x[:200] for x in alone[:3]], "messages sent by themselves": len(alone), "then sent with Enter": [x[:120] + " ... " + x[-80:] for x in more[:3]],
-            "as pasted": any(x.strip() == whole.strip() for x in more), "lines": len(lines), "lines in no message": sum(x not in got for x in lines), "screen": screen, **extra}
+            "as pasted": any(x.strip() == whole.strip() for x in more), **gaps(lines, got, f"{VARIANT}-{t.dir.name}"), "screen": screen, **extra}
 
 
 def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None, whole=None, repository=False, question=None, busy=0, close="Escape"):
@@ -199,6 +219,97 @@ def paste(text):
         t.tmux("load-buffer", str(f))
         t.tmux("paste-buffer", "-p")
     return act
+
+
+def then(*acts):
+    def act(t):
+        for a in acts:
+            if isinstance(a, float):
+                time.sleep(a)
+            else:
+                a(t)
+    return act
+
+
+def enter(t):
+    t.keys("Enter")
+
+
+def direct(case, model, parts, wanted, whole=None, answers=True, offsets=(0.03, 0.2, 0.45, 0.8, 1.5)):
+    """omp on a plain pty, without tmux and without the relay. `parts`: byte strings to write and pauses.
+    `answers`: whether the terminal answers the question for its device attributes (CSI c)."""
+    tries = []
+    for offset in offsets:
+        t = term(re.sub(r"\W+", "-", f"direct-{answers}-{case}-{offset}"), model, start=False)
+        t.sock = str(t.dir / "none")
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        out, asked = bytearray(), [0]
+
+        def read():
+            while True:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                out.extend(data)
+                n = out.count(b"\x1b[c")
+                while answers and asked[0] < n:
+                    asked[0] += 1
+                    os.write(master, b"\x1b[?62;22c")
+
+        def write(data):
+            while data:
+                data = data[os.write(master, data[:4096]):]
+
+        def quiet(least, limit, still=4):
+            time.sleep(least)
+            began = since = time.time()
+            last = None
+            while time.time() - began < limit:
+                now = (len(out) // 400, len(model.seen))
+                if now != last:
+                    last, since = now, time.time()
+                elif time.time() - since > still:
+                    return True
+                time.sleep(0.25)
+            return False
+        threading.Thread(target=read, daemon=True).start()
+        n = len(model.seen)
+        model.all.clear()
+        env = {"PATH": "/usr/bin:/bin", **t.env}
+        p = subprocess.Popen(["setsid", "-c", *OMP, "--no-lsp", "--no-extensions", "--no-title"], stdin=slave, stdout=slave, stderr=slave, cwd=t.work, env=env)
+        os.close(slave)
+        try:
+            after(time.time(), offset)
+            for x in parts:
+                time.sleep(x) if isinstance(x, float) else write(x)
+            rested = quiet(6, 150)
+            alone = model.seen[n:]
+            m = len(model.seen)
+            write(b"\r")
+            quiet(2, 60, 3)
+            if whole and len(model.seen) == m:
+                write(b"\r")
+                quiet(2, 60, 3)
+            more = model.seen[m:]
+            row = {"offset": offset, "sent": [x[:200] for x in alone[:3]], "messages sent by themselves": len(alone), "one more Enter sends": [x[:120] + " ... " + x[-60:] if len(x) > 200 else x for x in more[:3]],
+                   "rested": rested, "questions answered": asked[0], "alive": p.poll() is None}
+            if whole:
+                row.update(gaps(whole.splitlines(), "\n".join(model.all).replace("\r", "\n"), f"{VARIANT}-{t.dir.name}"))
+            tries.append(row)
+        except Exception as e:
+            tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500]})
+        finally:
+            kill(t)
+            p.kill()
+            p.wait()
+            os.close(master)
+    good = [x for x in tries if "error" not in x]
+    p4.row(f"plain pty, {'answers' if answers else 'answers nothing'}: {case}", tries=len(tries), read=len(good), sent_by_itself=sum(bool(x["sent"]) for x in good),
+           not_as_wanted=[x["offset"] for x in good if not wanted(x)], each=tries)
 
 
 def with_draft(model):
@@ -315,6 +426,25 @@ def main():
         starts("a paste of two lines without a line feed at the end", model, paste("pasted one\npasted two"), wanted=nothing, whole="pasted one\npasted two")
         starts("a paste of 200 lines", model, paste(long), wanted=nothing, whole=long)
         starts("a paste of 200 lines, busy machine", model, paste(long), wanted=nothing, whole=long, busy=8, offsets=few)
+    if group in ("all", "edges"):
+        unsent = lambda x: all("pasted" not in s and "alpha" not in s for s in x["sent"])
+        starts("a paste with blank lines at both edges, then Enter", model, then(paste("\nalpha\n"), 0.02, enter), wanted=nothing)
+        starts("a paste of one line with its line feed, then Enter", model, then(paste("alpha\n"), 0.02, enter))
+        five = "".join(f"pasted {n}\n" for n in range(5))
+        for gap in (0.02, 0.2, 0.5):
+            starts(f"a typed line and Enter, {gap} s later a paste of 5 lines", model, then(typed, gap, paste(five)), wanted=unsent, whole=five)
+        starts("a typed line and Enter, 0.05 s later a paste of 200 lines", model, then(typed, 0.05, paste(long)), wanted=unsent, whole=long)
+    if group in ("all", "sizes"):
+        for size in (500, 1000, 2000, 5000):
+            starts(f"a paste of {size} lines", model, paste(huge[:size * 57]), wanted=nothing, whole=huge[:size * 57], seconds=12, offsets=(0.03, 0.1, 0.2, 0.3))
+    if group in ("all", "direct"):
+        cr = lambda x: x.replace("\n", "\r").encode()
+        for answers in (True, False):
+            direct("a prompt and Enter", model, [b"PROMPT-ONE\r"], exactly, answers=answers)
+            direct("two lines at once", model, [cr(two)], nothing, whole=two, answers=answers)
+            direct("two lines, 5 ms between them", model, [b"pasted one\r", 0.005, b"pasted two\r"], nothing, whole=two, answers=answers)
+            direct("200 lines", model, [cr(long)], nothing, whole=long, answers=answers)
+            direct("5,000 lines", model, [cr(huge)], nothing, whole=huge, answers=answers, offsets=(0.03, 0.1, 0.2, 0.45))
     if group in ("all", "huge"):
         starts("a paste of 5,000 lines", model, paste(huge), wanted=nothing, whole=huge, seconds=12, offsets=few)
     (RES / f"probe10-{VARIANT}.json").write_text(json.dumps(p4.rows, indent=1))

@@ -30,9 +30,20 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: typing, variant: before-asked2, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "asked2" }
-          - { probe: typing, variant: repaired-asked2, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "asked2" }
-          - { probe: typing, variant: published-asked2, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "asked2" }
+          - { probe: typing, variant: final-typed, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "typed" }
+          - { probe: typing, variant: final-asked, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "asked" }
+          - { probe: typing, variant: final-asked2, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "asked2" }
+          - { probe: typing, variant: final-pasted, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "pasted" }
+          - { probe: typing, variant: final-huge, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "huge" }
+          - { probe: typing, variant: final-edges, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "edges" }
+          - { probe: typing, variant: final-sizes, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "sizes" }
+          - { probe: typing, variant: final-direct, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "direct" }
+          - { probe: typing, variant: before-edges, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "edges" }
+          - { probe: typing, variant: before-sizes, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "sizes" }
+          - { probe: typing, variant: before-direct, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "direct" }
+          - { probe: typing, variant: published-edges, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "edges" }
+          - { probe: typing, variant: published-sizes, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "sizes" }
+          - { probe: typing, variant: published-direct, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "direct" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
