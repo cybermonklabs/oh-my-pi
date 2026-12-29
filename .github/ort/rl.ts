@@ -245,7 +245,9 @@ interface Ctx {
 	client: Client;
 	sid: string;
 	turns: any[];
-	turn(label: string, text: string, opts?: { ms?: number; session?: string; pidOf?: string; cancelAfterMs?: number; settle?: boolean }): Promise<any>;
+	// cancelAfterMs: stop the turn that long after its prompt. beforeCancel runs after that time and before the stop.
+	// cancelWith (RPC): the stop command, sent with an id; its `response` frame is kept in the row (default `abort`).
+	turn(label: string, text: string, opts?: { ms?: number; session?: string; pidOf?: string; cancelAfterMs?: number; settle?: boolean; beforeCancel?: () => Promise<void>; cancelWith?: object }): Promise<any>;
 }
 
 async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void>, opts: { toolsDump?: boolean } = {}) {
@@ -268,9 +270,14 @@ async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void
 		async turn(label, text, o = {}) {
 			const t0 = Date.now();
 			const pending = ctx.client.prompt(text, o.ms ?? 120_000, o.session, o.settle);
+			let stopResponse: any;
 			if (o.cancelAfterMs !== undefined) {
 				await sleep(o.cancelAfterMs);
-				ctx.client.cancel(o.session);
+				if (o.beforeCancel) await o.beforeCancel();
+				if (o.cancelWith && ctx.client.request) {
+					const f = await ctx.client.request(o.cancelWith, 10_000);
+					stopResponse = f ? { command: f.command, success: f.success, error: f.error, dtS: Math.round((f._t - t0) / 100) / 10 } : "NO RESPONSE IN 10 s";
+				} else ctx.client.cancel(o.session);
 			}
 			const answer = await pending;
 			const t1 = Date.now();
@@ -288,9 +295,9 @@ async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void
 							.filter(f => f._t >= t0 && f._t <= t1 + 250 && /retry/.test(String(f.type)))
 							.map(f => ({ type: f.type, dt: Math.round((f._t - t0) / 100) / 10, attempt: f.attempt, delayMs: f.delayMs, success: f.success, finalError: f.finalError }))
 					: undefined;
-			const row = { label, pid, startS: Math.round((t0 - caseT0) / 100) / 10, tookS: Math.round((t1 - t0) / 100) / 10, answer, requests: all, waits: waits(mine.filter(r => !r.sub)), subWaits: waits(all.filter(r => r.sub)), holds: last?.hist ?? null, retryEvents };
+			const row = { label, pid, startS: Math.round((t0 - caseT0) / 100) / 10, tookS: Math.round((t1 - t0) / 100) / 10, answer, requests: all, waits: waits(mine.filter(r => !r.sub)), subWaits: waits(all.filter(r => r.sub)), holds: last?.hist ?? null, retryEvents, stopResponse };
 			turns.push(row);
-			console.log(`     ${name} ${label}: ${row.tookS} s, ${JSON.stringify({ ...answer, raw: undefined })} | ${all.map(r => `${r.dt}s ${r.sub ? "sub:" : ""}${r.model}${r.warm ? "(warm)" : ""} ${r.status}${r.kind !== "answer" && r.kind !== "refuse" ? ` ${r.kind}` : ""}`).join(" | ")} | waits ${JSON.stringify(row.waits)}`);
+			console.log(`     ${name} ${label}: ${row.tookS} s, ${JSON.stringify({ ...answer, raw: undefined })} | ${all.map(r => `${r.dt}s ${r.sub ? "sub:" : ""}${r.model}${r.warm ? "(warm)" : ""} ${r.status}${r.kind !== "answer" && r.kind !== "refuse" ? ` ${r.kind}` : ""}`).join(" | ")} | waits ${JSON.stringify(row.waits)}${stopResponse ? ` | stop ${JSON.stringify(stopResponse)}` : ""}`);
 			return row;
 		},
 	};
@@ -302,7 +309,7 @@ async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void
 	} finally {
 		await ctx.client.stop().catch(() => {});
 		await sleep(500);
-		if (name.startsWith("ext-")) {
+		if (name.startsWith("ext-") || name.startsWith("abort-")) {
 			// Every frame but the streamed deltas, with its time from the case's start (the turns' `startS` clock).
 			const t0 = caseT0;
 			const keep = ctx.client.frames().filter(f => f?.type !== "message_update" && f?.params?.update?.sessionUpdate !== "agent_message_chunk");
@@ -617,28 +624,54 @@ await withCase("abort-5xx", { retries: 3, maxDelay: 15000, total: 30000 }, async
 	await c.turn("waits-529", S("PID:p4 SEQ=x529:3,a"));
 	await c.turn("after", S("PID:p5 again"));
 });
-// A4 (RPC): `/shake thinking` during the wait (the reviewer's finding against 4f4b9855757e). The client sends the
-// prompt, `/shake thinking` 2 s later (during the wait) and the abort 3.5 s after the prompt; then a plain prompt.
+// A4 (RPC): `/shake thinking` during the wait (the reviewer's finding against 4f4b9855757e; OmpRepairs' case 1 for
+// 2f4f0d5ecbf1). The client sends the prompt; 2 s later, during the wait, the prompt `/shake thinking` (a local command:
+// its `response` frame is kept, it gets no prompt_result); after that response, the stop (`abort` or `abort_retry`, its
+// response kept); then a plain prompt and the session's messages (get_messages).
 // abort-think: a's answer stops mid-stream (rate_limit_error stating 14 s) after a thinking block and some text; no
-// shake (the control). abort-shake: the same with the shake. abort-shake-429: a plain 429 stating 14 s, with a thinking
-// block in the earlier answer, and the shake.
-for (const [name, good, plan, shake] of [
-	["abort-think", "PID:p1 hello", "SEQ=mt14,a", false],
-	["abort-shake", "PID:p1 hello", "SEQ=mt14,a", true],
-	["abort-shake-429", "PID:p1 THINK hello", "RL=a:1/14", true],
+// shake, `abort` 3.5 s in (the control). abort-shake / abort-shake-retry: the same with the shake, then `abort` /
+// `abort_retry`. abort-shake-429: a plain 429 stating 14 s, with a thinking block in the earlier answer, the shake, then
+// `abort_retry`. abort-shake-nostop: the shake and no stop: the wait runs out and the retry answers (the shake alone
+// must not end the turn).
+const shake = (c: Ctx) => async () => {
+	const t0 = Date.now();
+	const f = await c.client.request!({ type: "prompt", message: "/shake thinking" }, 10_000);
+	c.turns.push({ label: "shake", startS: null, tookS: Math.round((Date.now() - t0) / 100) / 10, answer: f ? { kind: f.success ? "response ok" : "response error", raw: { command: f.command, success: f.success, error: f.error, data: f.data } } : { kind: "NO RESPONSE IN 10 s" } });
+};
+for (const [name, good, plan, withShake, stop] of [
+	["abort-think", "PID:p1 hello", "SEQ=mt14,a", false, "abort"],
+	["abort-shake", "PID:p1 hello", "SEQ=mt14,a", true, "abort"],
+	["abort-shake-retry", "PID:p1 hello", "SEQ=mt14,a", true, "abort_retry"],
+	["abort-shake-429", "PID:p1 THINK hello", "RL=a:1/14", true, "abort_retry"],
+	["abort-shake-nostop", "PID:p1 hello", "SEQ=mt14,a", true, undefined],
 ] as const)
 	if (via === "rpc")
 		await withCase(name, { retries: 3, maxDelay: 15000, total: 30000 }, async c => {
 			await c.turn("good", S(good));
-			const aborted = c.turn("aborted", S(`PID:p2 ${plan}`), { cancelAfterMs: 3500, ms: 60_000 });
-			if (shake) {
+			if (stop === undefined) {
+				const waiting = c.turn("waits", S(`PID:p2 ${plan}`), { ms: 60_000 });
 				await sleep(2000);
-				await c.turn("shake", "/shake thinking", { ms: 10_000 });
+				await shake(c)();
+				await waiting;
+			} else {
+				await c.turn("aborted", S(`PID:p2 ${plan}`), { cancelAfterMs: withShake ? 2000 : 3500, beforeCancel: withShake ? shake(c) : undefined, cancelWith: { type: stop }, ms: 60_000 });
 			}
-			await aborted;
 			await sleep(1000);
 			await c.turn("after", S("PID:p3 again"));
+			await messagesNote(c, "messages");
 		});
+// A5: a prompt stopped during its wait, then a prompt that fails for good (HTTP 400 invalid_request_error, message
+// "stub invalid_request_error on a for p3"), twice: `abort_retry` after a 429 stating 14 s, then `abort` after a
+// mid-stream refusal with a thinking block (ACP: session/cancel both times). Then a plain prompt. Expected: aborted,
+// then error with the 400's own message.
+await withCase("abort-then-400", { retries: 3, maxDelay: 15000, total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("aborted-retry", S("PID:p2 RL=a:1/14"), { cancelAfterMs: 3000, cancelWith: { type: "abort_retry" }, ms: 60_000 });
+	await c.turn("fails-400", S("PID:p3 SEQ=x400,a"));
+	await c.turn("aborted", S("PID:p4 SEQ=mt14,a"), { cancelAfterMs: 3000, cancelWith: { type: "abort" }, ms: 60_000 });
+	await c.turn("fails-400-2", S("PID:p5 SEQ=x400,a"));
+	await c.turn("after", S("PID:p6 again"));
+});
 
 // Extension commands, only by name, with ORT_EXT naming .github/ort/ext/ort-commands.ts (aaba69ed2a19: an RPC prompt
 // sent while an extension's command runs is answered at once). Each case writes every frame, with its time, to

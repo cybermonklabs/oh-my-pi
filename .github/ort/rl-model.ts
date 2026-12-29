@@ -4,7 +4,8 @@
 //   RL=a:2/3,b:-1/3   per prompt and model: refuse the first n requests (-1: every one) with HTTP 429 stating s s.
 //   SEQ=r3,t,m3,a     per prompt, over its successive requests to any model: r<s> 429 stating s; m<s> a text that
 //                     stops with a mid-stream rate_limit_error stating s (mt<s>: a thinking block first); t a tool call; a an answer;
-//                     x<code>:<s> HTTP <code> (529 overloaded_error, else api_error) stating s (none without :<s>).
+//                     x<code>:<s> HTTP <code> (529 overloaded_error, 400 invalid_request_error, else api_error; the
+//                     message names the prompt's PID) stating s (none without :<s>).
 //                     Then answers.
 //   SLOW=ms           an answer to this prompt sends its first event at once and the rest ms later.
 //   THINK             an answer to this prompt has a thinking block (with a signature) before its text.
@@ -161,9 +162,9 @@ const server = Bun.serve({
 				if (step.startsWith("x")) {
 					const [code, s] = step.slice(1).split(":").map(Number);
 					log(code, "server-error", s);
-					const type = code === 529 ? "overloaded_error" : "api_error";
+					const type = code === 529 ? "overloaded_error" : code === 400 ? "invalid_request_error" : "api_error";
 					return Response.json(
-						{ type: "error", error: { type, message: `stub ${type} on ${body.model}` } },
+						{ type: "error", error: { type, message: `stub ${type} on ${body.model} for ${pid}` } },
 						{ status: code, headers: Number.isFinite(s) ? { "retry-after": String(s) } : {} },
 					);
 				}
