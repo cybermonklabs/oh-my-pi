@@ -450,6 +450,9 @@ export class LiveSessionController {
 		const echoThreshold = Math.max(MIN_BARGE_IN_LEVEL, this.#outputLevel * OUTPUT_ECHO_RATIO);
 		if (outputActive && this.#inputLevel < echoThreshold) return;
 		try {
+			// The live model is billed for the audio it hears, so a frame leaves only while the session is under its cap:
+			// once it crossed it, between events, the next frame ends the call with the cap's error instead.
+			this.#session.costGate?.admit();
 			this.#transport.pushAudio(samples);
 		} catch (cause) {
 			this.#reportFailure(toError(cause));

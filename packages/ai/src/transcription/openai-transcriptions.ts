@@ -12,6 +12,11 @@ export interface TranscriptionOptions {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
+	/**
+	 * Runs right before each POST leaves, after its credential is resolved (the replay after a 401 included): a
+	 * throw sends nothing and the transcription rejects with it.
+	 */
+	beforeSend?: () => void;
 }
 
 /** Non-2xx response from an OpenAI-compatible transcription endpoint. */
@@ -40,12 +45,23 @@ function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
+/**
+ * USD per second of billed audio for transcription models priced by duration, which a catalog token rate cannot
+ * express. OpenAI's Whisper costs $0.006 a minute (https://developers.openai.com/api/docs/models/whisper-1) and its
+ * reply reports the seconds (`usage: { type: "duration", seconds }`) with no cost. OpenRouter's duration-priced rows
+ * need no entry: their replies always carry `usage.cost`.
+ */
+const DURATION_USD_PER_SECOND: Readonly<Record<string, number>> = {
+	"openai/whisper-1": 0.006 / 60,
+};
+
 function decodeUsage(model: Model<Api>, raw: unknown): { usage: Usage; seconds?: number } {
 	const upstream = raw && typeof raw === "object" ? (raw as UpstreamUsage) : {};
 	const input = finiteNumber(upstream.input_tokens) ?? 0;
 	const output = finiteNumber(upstream.output_tokens) ?? 0;
 	const reportedTotal = finiteNumber(upstream.total_tokens);
 	const reportedCost = finiteNumber(upstream.cost);
+	const seconds = finiteNumber(upstream.seconds);
 	const usage: Usage = {
 		input,
 		output,
@@ -54,8 +70,12 @@ function decodeUsage(model: Model<Api>, raw: unknown): { usage: Usage; seconds?:
 		totalTokens: reportedTotal ?? input + output,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: reportedCost ?? 0 },
 	};
-	if (reportedCost === undefined) calculateCost(model, usage);
-	return { usage, seconds: finiteNumber(upstream.seconds) };
+	if (reportedCost === undefined) {
+		calculateCost(model, usage);
+		const perSecond = DURATION_USD_PER_SECOND[`${model.provider}/${model.id}`];
+		if (perSecond !== undefined && seconds !== undefined) usage.cost.total += perSecond * seconds;
+	}
+	return { usage, seconds };
 }
 
 async function responseError(response: Response, model: Model<Api>): Promise<TranscriptionApiError> {
@@ -91,6 +111,7 @@ export async function transcribeOpenAI(
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
+			options.beforeSend?.();
 			const attempt = await fetchImpl(url, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },

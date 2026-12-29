@@ -13,7 +13,7 @@ import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
 import { truncateApproxTokens } from "../mnemopi/config";
 import consolidateInputTemplate from "../prompts/memories/sharpshooter-consolidate-input.md" with { type: "text" };
 import consolidateSystemTemplate from "../prompts/memories/sharpshooter-consolidate-system.md" with { type: "text" };
-import type { CostGateApi } from "../session/cost-gate";
+import { admitSideCall, type CostGateApi, type CostLedger, type SideCallCharge } from "../session/cost-gate";
 import { resolveSharpshooterModel } from "./extract";
 import {
 	readSharpshooterState,
@@ -91,6 +91,10 @@ export async function runSharpshooterConsolidation(options: {
 	sessionId: string;
 	/** The cost gate of the session the pass works for: read in the step that sends, and charged what it cost. */
 	costGate?: () => CostGateApi | undefined;
+	/** That session's journal: what the pass cost is written there too, so a gate rebuilt from it counts it. */
+	ledger?: CostLedger;
+	/** Whether that session still holds the bank's timer: a pass for one that released it sends nothing. */
+	holds?: () => boolean;
 	force?: boolean;
 }): Promise<SharpshooterConsolidationResult> {
 	const bankDir = sharpshooterBankDir(options.agentDir, options.cwd);
@@ -124,6 +128,8 @@ async function consolidateLocked(
 		modelRegistry: ModelRegistry;
 		sessionId: string;
 		costGate?: () => CostGateApi | undefined;
+		ledger?: CostLedger;
+		holds?: () => boolean;
 		force?: boolean;
 	},
 	bankDir: string,
@@ -161,7 +167,37 @@ async function consolidateLocked(
 			maxFileLines: SHARPSHOOTER_MAX_FILE_LINES,
 		});
 
-		const response = await retryTransientCompletion(
+		// Each attempt is admitted as the transport dispatches it (`admitAttempt` below), and what it cost, a failed
+		// attempt's reported usage included, is charged before the retry decision: a retry reads the cap with it counted.
+		let charge: SideCallCharge | undefined;
+		const admitAttempt = (): void => {
+			if (options.holds && !options.holds()) {
+				throw new Error("The session this pass worked for released the bank's timer, so the request was not sent.");
+			}
+			charge = admitSideCall(options.costGate, options.ledger);
+		};
+		// Read in its own function: the attempt's admission runs inside the transport's dispatch hold, which the
+		// flow of the attempt below cannot see.
+		const chargeAttempt = (message: Awaited<ReturnType<typeof retryTransientCompletion>>): void => {
+			const attemptCharge = charge;
+			charge = undefined;
+			attemptCharge?.({
+				purpose: "sharpshooter-consolidation",
+				api: message.api,
+				provider: message.provider,
+				model: message.model,
+				usage: message.usage,
+				stopReason: message.stopReason,
+			});
+		};
+		const retryCharged: typeof retryTransientCompletion = (run, retryOptions) =>
+			retryTransientCompletion(async attempt => {
+				charge = undefined;
+				const message = await run(attempt);
+				chargeAttempt(message);
+				return message;
+			}, retryOptions);
+		const response = await retryCharged(
 			() =>
 				completeSimple(
 					model,
@@ -180,12 +216,11 @@ async function consolidateLocked(
 						// `/pause` holds the request here until the resume; then each
 						// attempt reads the cap of the session the pass works for as
 						// the transport dispatches it (`CostCapError`, nothing sent).
-						beforeDispatch: agentPauseGate.dispatchHold(undefined, () => options.costGate?.()?.admit()),
+						beforeDispatch: agentPauseGate.dispatchHold(undefined, admitAttempt),
 					},
 				),
 			{ provider: model.provider },
 		);
-		options.costGate?.()?.record(response.usage.cost.total);
 		if (response.stopReason === "error") {
 			throw new Error(errorDisplayText(response) || "sharpshooter consolidation model error");
 		}

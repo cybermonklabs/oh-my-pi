@@ -1,6 +1,9 @@
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import type { ModelUsageEntry } from "./session-entries";
+import type { SessionManager } from "./session-manager";
 import { cfgSessionMaxCost, cfgSessionWarnCost } from "./settings";
 
 /** `notice` source of cost-gate warnings and refusals. */
@@ -139,5 +142,49 @@ export function guardStreamFn(streamFn: StreamFn, currentGate: () => CostGateApi
 		if (refusal) return Promise.reject(new CostCapError(refusal));
 		const stream = streamFn(model, context, options);
 		return stream instanceof Promise ? stream.then(sent => gate.meter(sent)) : gate.meter(stream);
+	};
+}
+
+/** The session journal a side request's cost is written to, as a `model_usage` entry under the session's leaf. */
+export type CostLedger = Pick<SessionManager, "appendModelUsage" | "getSessionId" | "getLeafId">;
+
+/** A side request's reported usage, as its `model_usage` entry records it. */
+export type SideCallUsage = Pick<
+	ModelUsageEntry,
+	"purpose" | "api" | "provider" | "model" | "usage" | "stopReason" | "errorMessage"
+>;
+
+/** Charges one admitted side request's reported usage; see {@link admitSideCall}. */
+export type SideCallCharge = (call: SideCallUsage) => void;
+
+/**
+ * Admits one side request (a request the session's own stream does not send) in the step that sends it, and returns
+ * how to charge it. A session-bound sender (`gate` given) sends nothing before its session's gate exists, and nothing
+ * once the session crossed `session.maxCost` ({@link CostCapError}). The charge goes to the gate that admitted the
+ * request and, through `ledger`, to the journal of the session current at admission, so a cost reported after a
+ * session switch stays on the session that made the request, and a gate rebuilt from the session's recorded usage
+ * counts it. The journal drops the entry of a session its manager no longer holds, as for every side call.
+ */
+export function admitSideCall(
+	gate: (() => CostGateApi | undefined) | undefined,
+	ledger: CostLedger | undefined,
+): SideCallCharge {
+	const admitted = gate?.();
+	if (gate && !admitted)
+		throw new Error("The session's cost gate is not built yet, so the model request was not sent.");
+	admitted?.admit();
+	const owner = ledger && { sessionId: ledger.getSessionId(), parentId: ledger.getLeafId() };
+	return call => {
+		if (!(call.usage.cost.total > 0)) return;
+		admitted?.record(call.usage.cost.total);
+		if (!ledger || !owner) return;
+		try {
+			ledger.appendModelUsage(call, owner);
+		} catch (error) {
+			logger.warn("cost-gate: journaling a side request's usage failed", {
+				purpose: call.purpose,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	};
 }

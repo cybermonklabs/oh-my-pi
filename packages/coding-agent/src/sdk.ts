@@ -3154,10 +3154,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The Spotlight experiment starts before the first prompt build: its shaping rule rides the system prompt
 		// and its shaping replaces the native read summarizer / bash minimizer for the session.
 		// Helper sessions (security scan, spec generation) stay out of it.
+		// The warm-up is a priced ranking, so it waits for the session that pays for it: `currentCostGate` answers
+		// only once `session` exists, and a resumed session already past its cap must send nothing at all.
 		const spotlightExperiment =
 			options.bindProcessState === false
 				? undefined
-				: startSpotlightExperiment(settings, sessionManager, currentCostGate);
+				: startSpotlightExperiment(settings, sessionManager, currentCostGate, { warm: false });
 		if (spotlightExperiment) toolSession.spotlight = spotlightExperiment;
 		let browserPrelude: EvalPreludeDefinition | undefined;
 		let computerPrelude: EvalPreludeDefinition | undefined;
@@ -6029,6 +6031,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		session.beginInitialAdvisorCostRestore({ refresh: sessionHadEntries });
 		// Lines already seen follow the live context on their own (`getContextMessages`); a new session file starts over.
 		if (spotlightExperiment) session.registerSessionChangeCallback(() => spotlightExperiment.onSessionChange());
+		// The session's cost gate exists now: Spotlight's warm-up is admitted by it and charged to it.
+		spotlightExperiment?.client.warm();
 		// Extension factories normally register tools before session construction,
 		// but Pi-compatible extensions may discover them asynchronously from a
 		// session_start handler. Install those late registrations into the live

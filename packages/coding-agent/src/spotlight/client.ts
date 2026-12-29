@@ -1,5 +1,5 @@
 import { logger } from "@oh-my-pi/pi-utils";
-import type { CostGateApi } from "../session/cost-gate";
+import { admitSideCall, type CostGateApi, type CostLedger } from "../session/cost-gate";
 import { StencilCredential } from "../stencil/credential";
 import { DEFAULT_SPOTLIGHT_MODEL, DEFAULT_SPOTLIGHT_URL, type SpotlightThinking } from "./types";
 
@@ -63,9 +63,12 @@ export interface SpotlightClientOptions {
 	fetch?: typeof fetch;
 	/**
 	 * The cost gate of the session the rankings serve: read right before each request leaves, so a session past
-	 * `session.maxCost` sends none (`CostCapError`). Unset outside a session (`omp find`).
+	 * `session.maxCost` sends none (`CostCapError`), and the gate that admitted a ranking is the one charged for it.
+	 * Unset outside a session (`omp find`).
 	 */
 	costGate?: () => CostGateApi | undefined;
+	/** That session's journal: a ranking's cost is written there too, so a gate rebuilt from it counts it. */
+	ledger?: CostLedger;
 }
 
 /**
@@ -81,6 +84,7 @@ export class SpotlightClient {
 	#ownsCredential: boolean;
 	#fetch: typeof fetch;
 	readonly #costGate: (() => CostGateApi | undefined) | undefined;
+	readonly #ledger: CostLedger | undefined;
 	#warming?: Promise<void>;
 
 	constructor(options: SpotlightClientOptions) {
@@ -91,6 +95,7 @@ export class SpotlightClient {
 		this.#ownsCredential = options.credential === undefined;
 		this.#fetch = options.fetch ?? fetch;
 		this.#costGate = options.costGate;
+		this.#ledger = options.ledger;
 	}
 
 	/**
@@ -116,8 +121,9 @@ export class SpotlightClient {
 		const deadline = AbortSignal.timeout(timeoutMs);
 		const started = performance.now();
 		let response: Response;
-		// Each ranking is priced per call: the session's cap is read after the credential wait, in the step that sends.
-		this.#costGate?.()?.admit();
+		// Each ranking is priced per call: the session's cap is read after the credential wait, in the step that sends,
+		// and the gate that admitted it is charged, whatever the session did while the answer was on its way.
+		const charge = admitSideCall(this.#costGate, this.#ledger);
 		try {
 			response = await this.#fetch(this.url, {
 				method: "POST",
@@ -133,6 +139,25 @@ export class SpotlightClient {
 				timedOut ? "timeout" : "transport",
 			);
 		}
+		// What the ranking cost goes on the session tree's spend before the reply is read, so a priced answer this
+		// client cannot read or parse still counts. An account Stencil exempts is charged nothing and reports the
+		// would-be price, so its gate counts a ceiling, never less than it spent.
+		const costUsd = Number(response.headers.get("stencil-cost-usd") ?? 0) || 0;
+		charge({
+			purpose: "spotlight",
+			api: "spotlight",
+			provider: "stencil",
+			model: this.model,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: costUsd },
+			},
+			stopReason: response.status === 200 ? "stop" : "error",
+		});
 		const text = await response.text();
 		const ms = Math.round(performance.now() - started);
 		if (response.status !== 200) {
@@ -148,11 +173,6 @@ export class SpotlightClient {
 			throw new SpotlightError(`spotlight HTTP ${response.status}: ${message}`, response.status, code);
 		}
 		const reply = parseReply(text, Object.keys(request.questions), request.items.length);
-		const costUsd = Number(response.headers.get("stencil-cost-usd") ?? 0) || 0;
-		// What the ranking cost goes on the session tree's spend, so these calls bring the cap nearer as the session's
-		// own requests do. An account Stencil exempts is charged nothing and reports the would-be price, so its gate
-		// counts a ceiling, never less than it spent.
-		this.#costGate?.()?.record(costUsd);
 		return {
 			...reply,
 			costUsd,

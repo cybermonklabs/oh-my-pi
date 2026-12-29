@@ -2,7 +2,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import type { CostGateApi } from "../session/cost-gate";
+import type { CostGateApi, CostLedger } from "../session/cost-gate";
 import { runSharpshooterConsolidation } from "./consolidate";
 import { readSharpshooterState, sharpshooterBankDir } from "./paths";
 import { sharpshooterQueueDepth } from "./queue";
@@ -20,6 +20,8 @@ interface SchedulerHolder {
 	sessionId: string;
 	/** The holder session's cost gate; a capped holder's pass sends nothing. */
 	costGate?: () => CostGateApi | undefined;
+	/** The holder session's journal, where what its pass cost is written. */
+	ledger?: CostLedger;
 }
 
 interface SchedulerEntry {
@@ -33,8 +35,9 @@ const schedulers = new Map<string, SchedulerEntry>();
 /**
  * Starts (or joins) the consolidation timer of the project bank `options.cwd` names. Sessions of one bank share one
  * timer; each tick works for the oldest session still holding it, so the pass sends with that session's id and
- * credentials and reads that session's cap: once it crossed `session.maxCost`, the tick sends nothing. Returns the
- * holder's release; the timer stops with its last holder.
+ * credentials and reads that session's cap: once it crossed `session.maxCost`, the tick sends nothing, and a session
+ * released during the tick gets no pass (the next tick works for the oldest holder then). Returns the holder's
+ * release; the timer stops with its last holder.
  */
 export function startSharpshooterScheduler(options: SchedulerHolder): () => void {
 	const bankDir = sharpshooterBankDir(options.agentDir, options.cwd);
@@ -49,22 +52,26 @@ export function startSharpshooterScheduler(options: SchedulerHolder): () => void
 	const tick = async (): Promise<void> => {
 		const current = holders[0];
 		if (!current) return;
+		const capped = (): boolean => {
+			if (!current.costGate?.()?.check()) return false;
+			logger.debug("sharpshooter scheduler tick skipped: the session's cost cap is reached", {
+				sessionId: current.sessionId,
+			});
+			return true;
+		};
 		try {
-			const refusal = current.costGate?.()?.check();
-			if (refusal) {
-				logger.debug("sharpshooter scheduler tick skipped: the session's cost cap is reached", {
-					sessionId: current.sessionId,
-				});
-				return;
-			}
+			if (capped()) return;
 			const [depth, state] = await Promise.all([
 				sharpshooterQueueDepth(current.agentDir, current.cwd),
 				readSharpshooterState(current.agentDir, current.cwd),
 			]);
+			// Read again after the disk read: the session may have been released, or crossed its cap, while it ran.
+			const holds = (): boolean => holders.includes(current);
+			if (!holds() || capped()) return;
 			const intervalMinutes = cfgSharpshooterIntervalMinutes.get(current.settings);
 			const due = Date.now() - state.lastConsolidatedAt >= intervalMinutes * 60_000;
 			if (depth === 0 && !due) return;
-			await runSharpshooterConsolidation(current);
+			await runSharpshooterConsolidation({ ...current, holds });
 		} catch (error) {
 			logger.debug("sharpshooter scheduler tick failed", {
 				error: error instanceof Error ? error.message : String(error),
