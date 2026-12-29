@@ -12,6 +12,8 @@
 //   SUB=<pid> SUBRL=<plan>  the prompt's first request answers with a call of the `task` tool whose assignment is
 //                     "PID:<pid> RL=<plan> ..."; SUBARGS is a JSON object merged into the tool input.
 //   HDR=ms            state waits in a `retry-after-ms` header instead of `retry-after`.
+//   BG=<s>            the prompt's first request answers with a call of `bash` that runs `sleep <s>` as a background
+//                     job (`async: true`); after its result, an answer.
 // A cache warm-up (max_tokens <= 1) is answered at once and never refused.
 import { appendFileSync, writeFileSync } from "node:fs";
 
@@ -22,6 +24,7 @@ const seqAt = new Map<string, number>();
 const coolUntil = new Map<string, number>();
 const coolSeen = new Set<string>();
 const subDone = new Set<string>();
+const bgDone = new Set<string>();
 let n = 0;
 let dumped = false;
 
@@ -184,6 +187,11 @@ const server = Bun.serve({
 				tasks: [{ name: "RlSub", agent: "task", task: `PID:${sub[1]} RL=${subPlan} SUBTASK: answer with one word.`, solutionSpace: "one word" }],
 				...(extra ? JSON.parse(extra) : {}),
 			});
+		}
+		const bg = /\bBG=(\d+)/.exec(prompt);
+		if (bg && !afterTool && !bgDone.has(pid)) {
+			bgDone.add(pid);
+			return toolCall("bash", { command: `sleep ${bg[1]}; echo bg-done-${pid}`, async: true });
 		}
 		return answer(`served by ${body.model} for ${pid}`);
 	},

@@ -12,6 +12,8 @@ if (!tree || !["acp", "rpc"].includes(via) || !["off", "on", "zero"].includes(se
 const run = new Run(`rl-${treeName}-${via}-${setting}`);
 const only = (process.env.CASES ?? "").split(/[ ,]+/).filter(Boolean);
 const rows: any[] = [];
+// ORT_EXT=<path>: every omp loads that extension (`-e`); its commands log to <case dir>/ext.jsonl.
+const extArgs = process.env.ORT_EXT ? ["-e", process.env.ORT_EXT] : [];
 
 interface Cfg {
 	retries?: number; // retry.maxRetries; undefined: omp's default
@@ -105,7 +107,7 @@ function acpAnswer(r: any): Answer {
 async function acpClient(dir: string, h: string): Promise<Client> {
 	const ws = path.join(dir, "ws");
 	mkdirSync(ws, { recursive: true });
-	const omp = new Omp(tree, h, ws, ["--model", "stub/a"]);
+	const omp = new Omp(tree, h, ws, ["--model", "stub/a", ...extArgs], { env: { ORT_EXT_LOG: path.join(dir, "ext.jsonl") } });
 	await omp.init();
 	let first: string | undefined;
 	return {
@@ -123,7 +125,7 @@ async function acpClient(dir: string, h: string): Promise<Client> {
 		async stop() {
 			await omp.stop();
 		},
-		frames: () => omp.lines.map(l => l.msg),
+		frames: () => omp.lines.map(l => ({ ...l.msg, _t: l.t })),
 		// for resume
 		...({ omp } as object),
 	} as Client;
@@ -132,9 +134,9 @@ async function acpClient(dir: string, h: string): Promise<Client> {
 async function rpcClient(dir: string, h: string, extraArgs: string[] = []): Promise<Client> {
 	const ws = path.join(dir, "ws");
 	mkdirSync(ws, { recursive: true });
-	const proc = Bun.spawn([...ompArgv(tree), "--mode", "rpc", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--model", "stub/a", ...extraArgs], {
+	const proc = Bun.spawn([...ompArgv(tree), "--mode", "rpc", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--model", "stub/a", ...extArgs, ...extraArgs], {
 		cwd: ws,
-		env: { HOME: h, PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: path.join(h, "tmp"), TERM: "dumb", PI_CODING_AGENT_DIR: path.join(h, "agent") },
+		env: { HOME: h, PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: path.join(h, "tmp"), TERM: "dumb", PI_CODING_AGENT_DIR: path.join(h, "agent"), ORT_EXT_LOG: path.join(dir, "ext.jsonl") },
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
@@ -237,13 +239,14 @@ interface Ctx {
 
 async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void>, opts: { toolsDump?: boolean } = {}) {
 	if (only.length && !only.includes(name)) return;
-	if (!only.length && (name.startsWith("long-") || name.startsWith("abort-"))) return;
+	if (!only.length && (name.startsWith("long-") || name.startsWith("abort-") || name.startsWith("ext-"))) return;
 	const dir = run.sub(name);
 	const stub = await new Stub(path.join(dir, "model.jsonl"), opts.toolsDump ? path.join(dir, "tools.json") : undefined).start();
 	const h = home(dir, stub.port, cfg, cfg.globalSetting ?? setting);
 	const client = via === "acp" ? await acpClient(dir, h) : await rpcClient(dir, h);
 	const sid = await client.newSession();
 	const turns: any[] = [];
+	const caseT0 = Date.now();
 	const ctx: Ctx = {
 		dir,
 		stub,
@@ -274,7 +277,7 @@ async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void
 							.filter(f => f._t >= t0 && f._t <= t1 + 250 && /retry/.test(String(f.type)))
 							.map(f => ({ type: f.type, dt: Math.round((f._t - t0) / 100) / 10, attempt: f.attempt, delayMs: f.delayMs, success: f.success, finalError: f.finalError }))
 					: undefined;
-			const row = { label, pid, tookS: Math.round((t1 - t0) / 100) / 10, answer, requests: all, waits: waits(mine.filter(r => !r.sub)), subWaits: waits(all.filter(r => r.sub)), holds: last?.hist ?? null, retryEvents };
+			const row = { label, pid, startS: Math.round((t0 - caseT0) / 100) / 10, tookS: Math.round((t1 - t0) / 100) / 10, answer, requests: all, waits: waits(mine.filter(r => !r.sub)), subWaits: waits(all.filter(r => r.sub)), holds: last?.hist ?? null, retryEvents };
 			turns.push(row);
 			console.log(`     ${name} ${label}: ${row.tookS} s, ${JSON.stringify({ ...answer, raw: undefined })} | ${all.map(r => `${r.dt}s ${r.sub ? "sub:" : ""}${r.model}${r.warm ? "(warm)" : ""} ${r.status}${r.kind !== "answer" && r.kind !== "refuse" ? ` ${r.kind}` : ""}`).join(" | ")} | waits ${JSON.stringify(row.waits)}`);
 			return row;
@@ -288,6 +291,12 @@ async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void
 	} finally {
 		await ctx.client.stop().catch(() => {});
 		await sleep(500);
+		if (name.startsWith("ext-")) {
+			// Every frame but the streamed deltas, with its time from the case's start (the turns' `startS` clock).
+			const t0 = caseT0;
+			const keep = ctx.client.frames().filter(f => f?.type !== "message_update" && f?.params?.update?.sessionUpdate !== "agent_message_chunk");
+			writeFileSync(path.join(dir, "frames.jsonl"), keep.map(f => JSON.stringify({ dt: Math.round(((f._t ?? 0) - t0) / 100) / 10, ...f })).join("\n"));
+		}
 		rows.push({ case: name, via, tree: treeName, setting, cfg, turns, idle: stub.calls().filter(c => c.t > Date.now() - 400).length });
 		writeFileSync(path.join(run.dir, "rows.json"), JSON.stringify(rows, null, 1));
 		stub.stop();
@@ -597,6 +606,78 @@ await withCase("abort-5xx", { retries: 3, maxDelay: 15000, total: 30000 }, async
 	await c.turn("waits-529", S("PID:p4 SEQ=x529:3,a"));
 	await c.turn("after", S("PID:p5 again"));
 });
+
+// Extension commands, only by name, with ORT_EXT naming .github/ort/ext/ort-commands.ts (aaba69ed2a19: an RPC prompt
+// sent while an extension's command runs is answered at once). Each case writes every frame, with its time, to
+// frames.jsonl.
+// X1: a command that never ends (as Legion's start command); prompts sent while it runs.
+await withCase("ext-forever", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	const cmd = c.turn("cmd", "/ort-forever", { ms: 25_000 });
+	await sleep(2000);
+	await c.turn("during", S("PID:p2 while the command runs"), { ms: 15_000 });
+	await c.turn("during-2", S("PID:p3 again"), { ms: 15_000 });
+	await cmd;
+});
+// X2: a command that ends after 12 s; a prompt sent 2 s in, and one after it ended.
+await withCase("ext-wait", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	const cmd = c.turn("cmd", "/ort-wait 12", { ms: 25_000 });
+	await sleep(2000);
+	await c.turn("during", S("PID:p2 while the command runs"), { ms: 20_000 });
+	await cmd;
+	await c.turn("after", S("PID:p3 after the command"));
+});
+// X3: a command that sends a user message (a turn of 3 s starts): ends at once / waits for idle / never ends; a prompt
+// sent while the last one runs.
+await withCase("ext-send", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("cmd-send", "/ort-send s1 SLOW=3000", { ms: 20_000 });
+	await sleep(500);
+	await c.turn("cmd-send-idle", "/ort-send-idle s3 SLOW=3000", { ms: 20_000 });
+	await sleep(500);
+	const forever = c.turn("cmd-send-forever", "/ort-send-forever s2 SLOW=3000", { ms: 20_000 });
+	await sleep(1000);
+	await c.turn("during", S("PID:p4 while the command runs"), { ms: 20_000 });
+	await forever;
+});
+// X4: work that holds the run: a background job (bash, 6 s) and a child agent, from a prompt and from a command's send.
+await withCase("ext-hold", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("bg-job", S("PID:p2 BG=6"), { ms: 30_000, settle: true });
+	await c.turn("child", S("PID:p3 SUB=c1 SUBRL=a:0/1"), { ms: 60_000, settle: true });
+	await c.turn("cmd-bg-job", "/ort-send s4 BG=6", { ms: 30_000, settle: true });
+	await c.turn("cmd-child", "/ort-send s5 SUB=c2 SUBRL=a:0/1", { ms: 60_000, settle: true });
+	await c.turn("after", S("PID:p6 again"));
+});
+// X5: the terminal (interactive mode in a pseudo-terminal, tui.py; ORT_PY names a python with pyte): the screen while a
+// plain turn runs and after it, while /ort-wait 8 runs and after it, while /ort-forever runs, and a prompt sent then.
+if (via === "rpc" && process.env.ORT_EXT)
+	await withCase("ext-tui", { total: 30000 }, async c => {
+		const out = path.join(c.dir, "tui.jsonl");
+		const ws = path.join(c.dir, "tui-ws");
+		mkdirSync(ws, { recursive: true });
+		const script = [
+			"sleep:12", "snap:start",
+			"type:PID:t1 SLOW=4000 hello", "sleep:0.3", "enter", "sleep:1.5", "snap:turn-1.5s", "sleep:6", "snap:turn-ended",
+			"type:/ort-wait 8", "sleep:0.5", "snap:typed-cmd", "enter", "sleep:1.5", "snap:cmd-1.5s", "sleep:3", "snap:cmd-4.5s", "sleep:6", "snap:cmd-ended-10s",
+			"type:/ort-forever", "sleep:0.5", "enter", "sleep:2", "snap:forever-2s", "sleep:8", "snap:forever-10s",
+			"type:PID:t2 during the command", "sleep:0.3", "enter", "sleep:4", "snap:during-4s",
+		].join("|");
+		const proc = Bun.spawn(
+			[process.env.ORT_PY ?? "python3", path.join(import.meta.dir, "tui.py"), out, script, "--", ...ompArgv(tree), "--no-skills", "--no-rules", "--no-lsp", "--no-extensions", ...extArgs, "--model", "stub/a"],
+			{
+				cwd: ws,
+				env: { HOME: c.h, PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: path.join(c.h, "tmp"), TERM: "xterm-256color", PI_CODING_AGENT_DIR: path.join(c.h, "agent"), ORT_EXT_LOG: path.join(c.dir, "ext-tui.jsonl") },
+				stdout: "inherit",
+				stderr: "inherit",
+			},
+		);
+		await proc.exited;
+		const snaps = readFileSync(out, "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l));
+		for (const s of snaps) console.log(`     ext-tui ${s.label} @${s.t}s: Working=${/Working/.test(s.screen)} | ${s.screen.split("\n").filter((x: string) => x.trim()).slice(-6).join(" / ").slice(0, 400)}`);
+		c.turns.push({ label: "tui", snaps: snaps.map(s => ({ t: s.t, label: s.label, ended: s.ended, working: /Working/.test(s.screen), screen: s.screen })) });
+	});
 
 const bad = rows.filter(r => r.turns.some((t: any) => t.driverError || t.answer?.kind === "no answer")).map(r => r.case);
 run.check(rows.length > 0, "at least one case ran", rows.map(r => r.case));

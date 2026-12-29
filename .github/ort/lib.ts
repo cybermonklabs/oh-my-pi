@@ -102,6 +102,7 @@ export function makeHome(run: Run, name: string, port: number, config = "", mode
 export interface Line {
 	bytes: number; // with its newline
 	msg: any;
+	t?: number; // when it was read (ms since the epoch)
 }
 
 export class Omp {
@@ -170,7 +171,7 @@ export class Omp {
 			this.unparsed.push({ bytes, head: line.subarray(0, 120).toString() });
 			return;
 		}
-		this.lines.push({ bytes, msg });
+		this.lines.push({ bytes, msg, t: Date.now() });
 		if (msg.method && msg.id !== undefined) void this.#answer(msg);
 		else if (msg.id !== undefined) {
 			this.#pending.get(msg.id)?.(msg);
