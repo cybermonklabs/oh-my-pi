@@ -61,6 +61,16 @@ describe("the shared reader of a provider response body", () => {
 			code: undefined,
 		});
 	});
+
+	// A string `error` names no code; a Responses event can carry one beside a `response.error` object that does.
+	it("reads the code of an error object past a string error", () => {
+		expect(responseErrorCode({ error: "boom", response: { error: { code: "server_error" } } })).toBe("server_error");
+	});
+
+	it("reads OpenAI's refusal sentence in an error object past a string error", () => {
+		const flagged = { message: "This content was flagged for possible cybersecurity risk." };
+		expect(responseErrorCode({ error: "boom", response: { error: flagged } })).toBe("cyber_policy");
+	});
 });
 
 // The one-line reason and code a provider error built from a failed response body carries: the code through the
