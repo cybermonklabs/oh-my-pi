@@ -101,6 +101,9 @@ import * as logger from "@oh-my-pi/pi-utils/logger";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
+const KIMI_FAST = "fireworks/kimi-k3-fast";
+const KIMI = "fireworks/kimi-k3";
+const RETRIES_OFF = { "retry.enabled": false };
 const USAGE_AWARE = { "retry.usageAwareFallback": true };
 const RESERVE_CONFIRM = { ...USAGE_AWARE, "retry.usageReservePolicy": "confirm" };
 const RESERVE_AUTO = { ...USAGE_AWARE, "retry.usageReservePolicy": "auto" };
@@ -4886,6 +4889,58 @@ describe("AgentSession retry fallback", () => {
 		// Switching sessions in place must not describe the new session's model as fallback-routed.
 		vi.spyOn(session.sessionManager, "getSessionId").mockReturnValue("some-other-session");
 		expect(session.servingModel).toEqual(servedBy(base, false));
+	});
+
+	// A subagent held to its own model list (`exclusiveRetryFallbackRole`) gets no Fast-to-Standard move outside
+	// that list, so `retry.enabled` and `retry.fallbackOn` hold for its Fast model as for any other.
+	it.each([
+		{ name: "retries off, held to that model alone", list: [], settings: RETRIES_OFF, expected: [KIMI_FAST] },
+		{
+			name: "retries off, held to a list that names a second model",
+			list: [MINI],
+			settings: RETRIES_OFF,
+			expected: [KIMI_FAST],
+		},
+		{
+			name: "retries on, held to that model alone",
+			list: [],
+			settings: { "retry.maxRetries": 1 },
+			expected: [KIMI_FAST, KIMI_FAST],
+		},
+		{
+			name: "retries off, held to a list that names Standard",
+			list: [KIMI],
+			settings: RETRIES_OFF,
+			expected: [KIMI_FAST],
+		},
+		{ name: "retries off, not held", list: undefined, settings: RETRIES_OFF, expected: [KIMI_FAST, KIMI] },
+		{
+			name: "retries on, held to a list that names Standard",
+			list: [KIMI],
+			settings: {},
+			expected: [KIMI_FAST, KIMI],
+		},
+		{
+			name: "fallback on usage limits only, held to a list that names Standard",
+			list: [KIMI],
+			settings: { "retry.maxRetries": 1, "retry.fallbackOn": "usage-limit" },
+			expected: [KIMI_FAST, KIMI_FAST],
+		},
+	])("after a Fireworks Fast 503 ($name), the turn asks $expected", async row => {
+		const { session, requested } = h.fallback({
+			model: KIMI_FAST,
+			...(row.list && {
+				chains: { "subagent:held": row.list },
+				roles: { default: KIMI_FAST, "subagent:held": KIMI_FAST },
+				session: { exclusiveRetryFallbackRole: "subagent:held" },
+			}),
+			settings: row.settings,
+			respond: { [KIMI_FAST]: { throw: OVERLOADED_503 } },
+		});
+
+		await turn(session, "Fast refuses every request");
+
+		expect(requested).toEqual(row.expected);
 	});
 
 	it("sends no over-window request when a run returns to a smaller-window requested model in the auto-continue path", async () => {

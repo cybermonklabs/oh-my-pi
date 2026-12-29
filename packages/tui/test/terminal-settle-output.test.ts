@@ -8,7 +8,7 @@ import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink
 import { activeTerminalDriver, emergencyTerminalRestore, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { startHost } from "@oh-my-pi/pi-tui/host";
 import { UiNode } from "@oh-my-pi/pi-tui/node";
-import { createSurface } from "@oh-my-pi/pi-tui/surface";
+import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { KittyTerminal } from "kitty-vt-wasm";
@@ -282,6 +282,120 @@ describe("terminal hand-back output ordering", () => {
 		}
 	});
 
+	it("waits a second time, without a second discard, when the terminal still does not read", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const sink = new HeldSink();
+		const { driver } = await setup(sink);
+		sink.stall();
+		driver.present({ viewport: ["reply"], cursor: null });
+		for (const written of ["", TITLE_RESTORE]) {
+			if (written) writeTerminalSequence(written);
+			const settling = driver.settleOutput();
+			vi.advanceTimersByTime(1000);
+			expect(await settling).toBe(false);
+		}
+		driver.present({ viewport: ["late frame"], cursor: null });
+		sink.release();
+		await driver.stop();
+		const output = sink.delivered.join("");
+		expect(sink.discards).toBe(1);
+		expect(output.split(TITLE_RESTORE)).toHaveLength(2);
+		expect(output).not.toContain("late frame");
+	});
+
+	it("draws from the viewport's own row once the terminal reads again after a discard cut a frame", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const term = KittyTerminal.createSync({ columns: 40, rows: 12, scrollback: 100 });
+		term.write("$ ls\r\nfile\r\n$ omp\r\n");
+		const sink = new HeldSink();
+		const driver = createTerminalDriver({
+			env: {},
+			sink,
+			input: port => {
+				const input = new HandoffInput(port);
+				input.queryCursor = async () => ({ row: 3, col: 0 });
+				return input;
+			},
+		});
+		await driver.start();
+		driver.present({ viewport: ["reply", "editor"], cursor: { row: 1, col: 0 } });
+		await sink.flush();
+		sink.stall();
+		driver.present({ viewport: ["reply", "goes", "on", "editor"], cursor: { row: 3, col: 0 } });
+		const settling = driver.settleOutput();
+		vi.advanceTimersByTime(1000);
+		expect(await settling).toBe(false);
+		// The part of the frame the terminal had read before the cut left its cursor in the middle of the viewport.
+		sink.delivered.push("\x1b[8;5Hcut");
+		const again = driver.settleOutput();
+		vi.advanceTimersByTime(500);
+		sink.release();
+		expect(await again).toBe(true);
+
+		driver.present({
+			history: { id: 1, rows: ["reply", "goes", "on"] },
+			viewport: ["end"],
+			cursor: null,
+			flush: true,
+		});
+		await driver.stop();
+
+		term.write(sink.delivered.join("").replaceAll(INPUT_RESTORE, "").replaceAll("<release>", ""));
+		const rows = term.dump({ history: true }).split("\n");
+		expect(rows.map(row => row.trimEnd()).filter(Boolean)).toEqual([
+			"$ ls",
+			"file",
+			"$ omp",
+			"reply",
+			"goes",
+			"on",
+			"end",
+		]);
+		expect(term.cursor).toMatchObject({ x: 0, y: 7, visible: true });
+	});
+
+	it("retires the shutdown history when the terminal reads again before the stop", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const sink = new HeldSink();
+		const surface = createSurface(() => ({ main: new UiNode("rows", { lines: ["unretired reply"] }) }));
+		const host = await startHost({
+			surface,
+			theme: () => PLAIN_THEME,
+			native: false,
+			driver: { env: {}, sink, input: port => new HandoffInput(port) },
+		});
+		await sink.flush();
+		const node = surface.main()[0]!;
+		settle(node);
+		sink.stall();
+		host.driver.writeRaw("x".repeat(100_000));
+		// The order of `InteractiveMode.shutdown`: settle, give the title back, stop.
+		const settling = host.driver.settleOutput();
+		vi.advanceTimersByTime(1000);
+		expect(await settling).toBe(false);
+		writeTerminalSequence(TITLE_RESTORE);
+		const before = sink.delivered.length;
+		const stopping = host.stop();
+		try {
+			vi.advanceTimersByTime(500);
+			expect(host.retired(node)).toBe(false);
+			sink.release();
+			await stopping;
+			const output = sink.delivered.slice(before).join("");
+			expect(host.retired(node)).toBe(true);
+			expect(output.indexOf("unretired reply")).toBeGreaterThan(output.indexOf(TITLE_RESTORE));
+			expect(output.indexOf(TITLE_RESTORE)).toBeGreaterThan(-1);
+			expect(sink.discards).toBe(1);
+		} finally {
+			sink.release();
+			await stopping;
+			surface.dispose();
+		}
+	});
+
 	it("replays a fullscreen leave and its keyboard restoration when settling drops the close", async () => {
 		vi.useFakeTimers();
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
@@ -342,6 +456,7 @@ describe("terminal hand-back output ordering", () => {
 			});
 			await sink.flush();
 			const node = surface.main()[0]!;
+			settle(node);
 			expect(host.retired(node)).toBe(false);
 			const acknowledged: string[] = [];
 			host.onFrame(frame => {
