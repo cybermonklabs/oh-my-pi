@@ -62,7 +62,8 @@ class Model:
 
 def term(name, model, config=None, stored=False):
     p4.MORE_CONFIG.clear()
-    p4.MORE_CONFIG.update(config or {})
+    # Setup is done, unless the case is about the setup: else a fresh start opens its screen and takes the keys.
+    p4.MORE_CONFIG.update(config or {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False}})
     t = p4.Term(name, {})
     f = t.home / ".omp" / "agent" / "models.yml"
     m = json.loads(f.read_text())

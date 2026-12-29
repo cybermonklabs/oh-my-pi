@@ -97,7 +97,7 @@ def configure(home, port):
     provider["models"][0].update(contextWindow=100000)
     (agent / "models.yml").write_text(json.dumps(models))
     (agent / "config.yml").write_text(json.dumps({
-        "modelRoles": {"default": "fake/m"}, "retry": {"enabled": False}, "startup": {"quiet": True},
+        "modelRoles": {"default": "fake/m"}, "retry": {"enabled": False}, "startup": {"quiet": True, "setupWizard": False}, "setupVersion": 3,
         "compaction": {"enabled": True, "methodOrder": ["soft"], "asyncEnabled": False, "autoContinue": False, "keepRecentTokens": 1}}))
 
 
@@ -106,11 +106,19 @@ def stored(home):
     return [f for f in (home / ".omp" / "agent" / "sessions").rglob("*.jsonl") if f.parent.parent.name == "sessions"]
 
 
+def saved(template):
+    return template.dir / "saved-home"
+
+
 def attempt(template, model, offset):
     t = p4.Term(f"race{offset}", {})
     shutil.rmtree(t.home)
+    # The same HOME path for each try, put back from the copy: the session's stored path must stay true.
+    t.home = template.home
+    t.env["HOME"] = str(t.home)
+    shutil.rmtree(t.home)
     # Without the sockets of the template's own background process.
-    shutil.copytree(template.home, t.home, symlinks=True, ignore=shutil.ignore_patterns("*.sock", "run"))
+    shutil.copytree(saved(template), t.home, symlinks=True)
     # The session belongs to a working directory: use the template's.
     t.work = template.work
     model.release.clear()
@@ -118,7 +126,7 @@ def attempt(template, model, offset):
     try:
         t.start()
         t.omp()
-        t.wait("the main session", lambda: "AFTER-THE-CUT" in t.screen(), 90)
+        t.wait("the main session", lambda: "AFTER-THE-CUT" in t.everything(), 90)
         time.sleep(1.5)
         t.keys("GO-NOW", literal=True)
         t.keys("Enter")
@@ -165,7 +173,7 @@ def attempt(template, model, offset):
     finally:
         model.release.set()
         t.stop()
-        shutil.rmtree(t.home, ignore_errors=True)
+        time.sleep(1)
 
 
 def main():
@@ -186,6 +194,7 @@ def main():
         if g.returncode:
             raise RuntimeError(f"UNKNOWN: the long session was not made: {g.stderr[-600:]}")
         add("set-up", **json.loads(g.stdout.strip().splitlines()[-1]), bytes=files[0].stat().st_size)
+        shutil.copytree(template.home, saved(template), symlinks=True, ignore=shutil.ignore_patterns("*.sock", "run"))
         model.mode = "race"
         tries = []
         for offset in (-3, 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.3, 1.6, 2.0, 3.0):
