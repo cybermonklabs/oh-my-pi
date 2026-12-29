@@ -747,16 +747,23 @@ pub struct Kernel {
 	pub callout_labels:     Vec<(u32, Vpid)>,
 	/// The root's background jobs (their vpids) as its current script
 	/// started: an earlier script's work, which a cancel of this one spares
-	/// (`Shell::apply_requests`). Set at every root run start; not imaged.
+	/// (`Shell::apply_requests`) unless the host marks its commands
+	/// ([`Self::marks_commands`]). Set at every root run start; not imaged.
 	pub prior_jobs:         Vec<Vpid>,
 	/// The root's jobs as the host's current command started
 	/// ([`Shell::start_command`]): earlier commands' work, of which that
-	/// command's output gives no notice (`killed::earlier_command_job`).
-	/// Empty for a host that never calls it, whose root scripts run as one
-	/// script, as bash runs one. Not imaged: a host that calls it starts each
-	/// command on an idle shell and images only between commands, and the
-	/// next command sets it again.
+	/// command's output gives no notice (`killed::earlier_command_job`), and
+	/// which a cancel of the command spares, in place of
+	/// [`Self::prior_jobs`]. Empty for a host that never calls it, whose root
+	/// scripts run as one script, as bash runs one. Not imaged: a host that
+	/// calls it starts each command on an idle shell and images only between
+	/// commands, and the next command sets it again.
 	pub earlier_cmd_jobs:   Vec<Vpid>,
+	/// The host marks its commands ([`Shell::start_command`]): one command
+	/// can run as several root scripts, and a cancel spares only earlier
+	/// commands' jobs ([`Self::earlier_cmd_jobs`]), not the jobs an earlier
+	/// root script of the same command started. Not imaged, as that list.
+	pub marks_commands:     bool,
 	/// The last root run that `exit` or `set -e` ended
 	/// ([`Shell::ended_by_exit`]); not imaged.
 	pub exited:             Option<RunId>,
@@ -993,6 +1000,7 @@ impl Kernel {
 			callout_labels: Vec::new(),
 			prior_jobs: Vec::new(),
 			earlier_cmd_jobs: Vec::new(),
+			marks_commands: false,
 			exited: None,
 			exec_signals: HashMap::new(),
 			reported_signal: None,
@@ -3590,14 +3598,22 @@ impl Shell {
 		hits.sort_unstable();
 	}
 
-	/// Whether `vpid` runs in a background job an earlier root script
-	/// started ([`Kernel::prior_jobs`]): it leads one or descends from one.
+	/// Whether `vpid` runs in a background job that earlier work started: it
+	/// leads one or descends from one. Earlier work is an earlier command's
+	/// ([`Kernel::earlier_cmd_jobs`]) when the host marks its commands
+	/// ([`Kernel::marks_commands`]), else an earlier root script's
+	/// ([`Kernel::prior_jobs`]).
 	fn in_prior_job(&self, mut vpid: Vpid) -> bool {
-		if self.k.prior_jobs.is_empty() {
+		let prior = if self.k.marks_commands {
+			&self.k.earlier_cmd_jobs
+		} else {
+			&self.k.prior_jobs
+		};
+		if prior.is_empty() {
 			return false;
 		}
 		loop {
-			if self.k.prior_jobs.contains(&vpid) {
+			if prior.contains(&vpid) {
 				return true;
 			}
 			let Some(parent) = self
@@ -4269,8 +4285,11 @@ impl Shell {
 	/// earlier commands' work, and none of them gives a notice in this
 	/// command's output, its later root scripts' included (a command run as
 	/// several root scripts, [`Self::ended_by_exit`]). The command's own
-	/// jobs keep their notices ([`Kernel::earlier_cmd_jobs`]).
+	/// jobs keep their notices ([`Kernel::earlier_cmd_jobs`]). A cancel of
+	/// the command, in any of its root scripts, ends the jobs any of them
+	/// started and spares the earlier commands' ([`Kernel::marks_commands`]).
 	pub fn start_command(&mut self) {
+		self.k.marks_commands = true;
 		self.k.earlier_cmd_jobs.clear();
 		if let Some(root) = self.procs.first() {
 			self

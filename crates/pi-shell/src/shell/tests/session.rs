@@ -1542,6 +1542,50 @@ async fn timeout_spares_background_jobs_of_earlier_commands() {
 	assert_eq!(probe.exit_code, Some(0), "the earlier job died with the timed-out command");
 }
 
+/// A timeout ends the background job its command started also when the
+/// minimizer runs the command as several scripts and the timeout comes in a
+/// later one, where the job's script is an earlier one; a job an earlier
+/// command started still lives on, and so does the session. The unminimized
+/// arm is the control.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeout_in_a_later_minimizer_segment_ends_the_commands_own_job() {
+	let _guard = shell_test_lock().lock().await;
+	let root = tempfile::tempdir().expect("scratch directory");
+	let mut seen = Vec::new();
+	for minimized in [false, true] {
+		let minimizer =
+			minimized.then(|| printf_minimizer(&root.path().join("minimizer.toml"), None));
+		let shell = Shell::new(Some(ShellOptions { minimizer, ..Default::default() }));
+		let run = async |command: &str, timeout_ms: Option<u32>| {
+			let (tx, rx) = flume::unbounded::<String>();
+			let opts = ShellRunOptions { command: command.to_owned(), ..Default::default() };
+			let result = time::timeout(
+				Duration::from_secs(120),
+				shell.run(opts, Some(tx), CancelToken::new(timeout_ms)),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("{command:?} ran for 120 s"))
+			.expect("shell result");
+			(result.timed_out, rx.drain().collect::<String>())
+		};
+		let defined = run("start_job() { sh -c 'sleep 30' & }; x=kept", None).await;
+		assert_eq!(defined, (false, String::new()));
+		let (timed_out, _) = run("start_job; sleep 30", Some(3000)).await;
+		let own = (timed_out, shell.live_background_job_count().await);
+		// The timeout left the session and its state.
+		let (_, state) = run("type start_job >/dev/null && echo \"$x\"", None).await;
+		run("sh -c 'sleep 30' & early=$!", None).await;
+		let (timed_out, _) = run("start_job; sleep 30", Some(3000)).await;
+		let earlier = (timed_out, shell.live_background_job_count().await);
+		let (_, probe) = run("kill -0 \"$early\" && echo alive", None).await;
+		seen.push((minimized, own, state, earlier, probe));
+	}
+	let want =
+		|minimized| (minimized, (true, 0), "kept\n".to_owned(), (true, 1), "alive\n".to_owned());
+	assert_eq!(seen, [want(false), want(true)]);
+}
+
 /// The status and merged output of `command` on `shell`, run in `cwd`, and
 /// how many root scripts it ran as (the minimizer runs a chain as several).
 /// Fails, naming `command`, if it runs for longer than 120 s.

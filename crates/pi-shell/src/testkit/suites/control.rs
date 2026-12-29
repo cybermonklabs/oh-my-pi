@@ -41,6 +41,46 @@ fn cancel_kill_ends_every_run_and_the_shell_stays_usable() {
 	assert_eq!(r.host.stdout.bytes(), b"after\n");
 }
 
+/// A cancel of a root script spares the job an earlier root script started
+/// (bash's interrupt reaches only the foreground job) when the host does not
+/// mark its commands. When it does ([`Shell::start_command`]), an earlier
+/// root script of the same command is no earlier work, and the cancel ends
+/// its job too.
+#[test]
+fn a_cancel_spares_an_earlier_scripts_job_unless_the_host_marks_one_command() {
+	let mut seen = Vec::new();
+	for marked in [false, true] {
+		let mut r = rig();
+		if marked {
+			r.shell().start_command();
+		}
+		let started = r.run(Script::command(&b"{ while :; do :; done; } & p=$!"[..]), Fault::None);
+		assert_eq!(started, 0);
+		let busy = r
+			.shell()
+			.submit(Script::command(&b"while :; do :; done"[..]));
+		let small = Budget { max_ops: 50, max_ns: u64::MAX };
+		let (shell, host, store) = r.parts();
+		assert_eq!(advance(shell, host, store, busy, small), Stop::Yield);
+		shell.control().cancel(Signal::Kill);
+		let status = loop {
+			match advance(shell, host, store, busy, Budget::default()) {
+				Stop::Done(status) => break status,
+				Stop::Yield => {},
+				other => panic!("unexpected {other:?} after the cancel"),
+			}
+		};
+		assert_eq!(status, 137);
+		if marked {
+			r.shell().start_command();
+		}
+		let probe = b"kill -0 \"$p\" 2>/dev/null && echo alive || echo gone";
+		assert_eq!(r.run(Script::command(&probe[..]), Fault::None), 0);
+		seen.push((marked, String::from_utf8_lossy(&r.host.stdout.bytes()).into_owned()));
+	}
+	assert_eq!(seen, [(false, "alive\n".to_owned()), (true, "gone\n".to_owned())]);
+}
+
 #[test]
 fn virtual_term_signal_to_all_kills_like_bash() {
 	let mut r = rig();
