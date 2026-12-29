@@ -1002,6 +1002,31 @@ describe("a running background job's card after the transcript", () => {
 		}, 60_000);
 	}
 
+	it("shows a job's last frame in the card it has behind the cap, and draws neither at the next rebuild", async () => {
+		const jobs: RunningJobStub[] = [{ id: "job-1", type: "bash" }];
+		const shown = await showSession({
+			turns: 30,
+			limit: 8,
+			running: jobs,
+			jobAt: 0,
+			job: writer => writeJobTurn(writer, "strip-call", "job-1"),
+			frames: [bashFrame("strip-call", "job-1", "running", "FRAME-ONE")],
+		});
+		const reads = shown.rebuild();
+		const rebuilt = shown.text();
+		await shown.frame(bashFrame("strip-call", "job-1", "completed", "FRAME-LAST"), "FRAME-LAST");
+		const settled = shown.text();
+		jobs.length = 0;
+		const readsAfterEnd = shown.rebuild();
+		expect({
+			card: rebuilt.includes("FRAME-ONE"),
+			call: rebuilt.includes("JOB-PROMPT"),
+			cards: [settled.includes("FRAME-ONE"), settled.split("FRAME-LAST").length - 1],
+			left: shown.text().includes("FRAME-"),
+			reads: readsAfterEnd,
+		}).toEqual({ card: true, call: false, cards: [false, 1], left: false, reads });
+	}, 60_000);
+
 	it("puts the card of a job's first frame in place of its row when that frame is its last", async () => {
 		const shown = await showSession({
 			turns: 10,
