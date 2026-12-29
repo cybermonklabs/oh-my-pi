@@ -7,7 +7,7 @@ bash "$here/sami-checks/bun.sh"
 export PATH="$HOME/.bun/bin:$PATH"
 (cd "$SC_TREE" && bun install --frozen-lockfile)
 bash "$here/sami-checks/bun.sh" addon
-if [ "${LT_VARIANT:-}" = published ]; then
+if [[ "${LT_VARIANT:-}" == published* ]]; then
 	mkdir -p "$RUNNER_TEMP/pub"
 	gh release download v18.18.6-sami.20261226-171551 --repo cybermonklabs/oh-my-pi --pattern '*linux-x64.tar.gz' --output - | tar -xz -C "$RUNNER_TEMP/pub"
 	exe=$(find "$RUNNER_TEMP/pub" -type f -name omp -perm -u+x | head -n 1)

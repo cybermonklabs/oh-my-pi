@@ -103,30 +103,59 @@ def after(began, offset):
     time.sleep(max(0, began + offset - time.time()))
 
 
-def settle(t, model, n, seconds, whole=None):
-    """What was sent without a further key, then what one more Enter sends."""
-    time.sleep(seconds)
-    alone = model.seen[n:]
-    screen = [x.rstrip() for x in t.screen().splitlines() if x.strip()]
+def rest(t, model, least, limit=150, still=3):
+    """Wait `least` seconds, then until neither the screen nor the number of requests has changed for `still` seconds."""
+    time.sleep(least)
+    began = since = time.time()
+    last = None
+    while time.time() - began < limit:
+        now = (t.screen(), len(model.seen))
+        if now != last:
+            last, since = now, time.time()
+        elif time.time() - since > still:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def shown(t, n=9):
+    return [x.rstrip() for x in t.screen().splitlines() if x.strip()][-n:]
+
+
+def settle(t, model, n, seconds, whole=None, question=None):
+    """What was sent without a further key, then what one more Enter sends. `question`: what a screen shows that waits
+    on the user before the first prompt; it is closed with Escape first."""
+    rested = rest(t, model, seconds)
+    alone, screen, extra = model.seen[n:], shown(t), {}
+    if question:
+        extra["question was open"] = bool(re.search(question, t.screen()))
+        for _ in range(14):
+            if not re.search(question, t.screen()):
+                break
+            t.keys("Escape")
+            rest(t, model, 1, 20, 1.5)
+        extra.update({"question closed": not re.search(question, t.screen()), "sent when it closed": model.seen[n + len(alone):], "screen then": shown(t)})
     m = len(model.seen)
     t.keys("Enter")
-    time.sleep(1.5)
+    after_enter = rest(t, model, 1.5, 90, 2)
     more = model.seen[m:]
+    extra.update({"rested": rested, "rested after Enter": after_enter})
     if whole is None:
-        return {"sent": alone, "one more Enter sends": more, "screen": screen[-9:]}
+        return {"sent": alone, "one more Enter sends": more, "screen": screen, **extra}
     # A long paste may first open a menu that asks how to take it.
     if not alone and not more:
         t.keys("Enter")
-        time.sleep(2.5)
+        rest(t, model, 2.5, 90, 2)
         more = model.seen[m:]
     got = "\n".join(model.all)
     lines = whole.splitlines()
     return {"sent": [x[:200] for x in alone[:3]], "messages sent by themselves": len(alone), "then sent with Enter": [x[:120] + " ... " + x[-80:] for x in more[:3]],
-            "lines": len(lines), "lines in no message": sum(x not in got for x in lines), "screen": screen[-9:]}
+            "as pasted": any(x.strip() == whole.strip() for x in more), "lines": len(lines), "lines in no message": sum(x not in got for x in lines), "screen": screen, **extra}
 
 
-def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None, whole=None, repository=False):
+def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None, whole=None, repository=False, question=None, busy=0):
     tries = []
+    load = [subprocess.Popen(["python3", "-c", "while True: pass"]) for _ in range(busy)]
     for offset in offsets:
         t = None
         try:
@@ -136,12 +165,15 @@ def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS
             began = launch(t, *args)
             after(began, offset)
             act(t)
-            tries.append({"offset": offset, **settle(t, model, n, seconds, whole)})
+            tries.append({"offset": offset, **settle(t, model, n, seconds, whole, question)})
         except Exception as e:
             tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500]})
         finally:
             if t:
                 kill(t)
+    for p in load:
+        p.kill()
+        p.wait()
     good = [x for x in tries if "error" not in x]
     p4.row(case, tries=len(tries), read=len(good), sent_by_itself=sum(bool(x["sent"]) for x in good),
            **({"not_as_wanted": [x["offset"] for x in good if not wanted(x)]} if wanted else {}), each=tries)
@@ -247,22 +279,32 @@ def main():
     never_joined = lambda x: all("AND-MORE" not in s for s in x["sent"])
     nothing = lambda x: not x["sent"]
     long = "".join(f"pasted line {n:03d} of a text that nobody wants to send yet\n" for n in range(200))
-    paths(model)
-    starts("a prompt and Enter during a start", model, typed, wanted=exactly)
-    starts("a prompt and Enter, then more text", model, edited, wanted=never_joined)
-    starts("a paste of two lines that ends with a line feed", model, paste("pasted one\npasted two\n"), wanted=nothing, whole="pasted one\npasted two\n")
-    starts("a paste of one line that ends with a line feed", model, paste("pasted alone\n"), whole="pasted alone\n")
-    starts("a paste of two lines without a line feed at the end", model, paste("pasted one\npasted two"), wanted=nothing, whole="pasted one\npasted two")
-    starts("a paste of 200 lines", model, paste(long), wanted=nothing, whole=long)
     huge = "".join(f"pasted line {n:04d} of a text that nobody wants to send yet\n" for n in range(5000))
-    starts("a paste of 5,000 lines", model, paste(huge), wanted=nothing, whole=huge, seconds=12)
-    starts("a prompt and Enter, --continue with a long session", model, typed, args=("--continue",), stored=True, wanted=exactly, seconds=9)
-    starts("a prompt and Enter, then more text, --continue with a long session", model, edited, args=("--continue",), stored=True, wanted=never_joined, seconds=9)
-    starts("a prompt and Enter, the very first start with its setup", model, typed, config={"setupVersion": 0, "startup": {"setupWizard": True}}, wanted=nothing)
-    ask = {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False}, "worktree": {"onStart": "ask"}}
-    starts("a prompt and Enter, a start that asks about a worktree", model, typed, config=ask, repository=True, wanted=nothing)
-    starts("only Enter, --resume with its list of sessions", model, lambda t: t.keys("Enter"), args=("--resume",), stored=True)
-    with_draft(model)
+    two = "pasted one\npasted two\n"
+    few = (0.03, 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1.0, 1.7, 3.0)
+    group = os.environ.get("LT_CASES") or "all"
+    if group in ("all", "typed"):
+        paths(model)
+        starts("a prompt and Enter during a start", model, typed, wanted=exactly)
+        starts("a prompt and Enter during a start, busy machine", model, typed, wanted=exactly, busy=8, offsets=few)
+        starts("a prompt and Enter, then more text", model, edited, wanted=never_joined)
+        starts("a prompt and Enter, --continue with a long session", model, typed, args=("--continue",), stored=True, wanted=exactly, seconds=9)
+        starts("a prompt and Enter, then more text, --continue with a long session", model, edited, args=("--continue",), stored=True, wanted=never_joined, seconds=9)
+    if group in ("all", "asked"):
+        starts("a prompt and Enter, the very first start with its setup", model, typed, config={"setupVersion": 0, "startup": {"setupWizard": True}}, wanted=nothing, question="exit setup")
+        ask = {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False}, "worktree": {"onStart": "ask"}}
+        starts("a prompt and Enter, a start that asks about a worktree", model, typed, config=ask, repository=True, wanted=nothing, question="(?i)worktree\\?|start in a|new worktree|isolat")
+        starts("only Enter, --resume with its list of sessions", model, lambda t: t.keys("Enter"), args=("--resume",), stored=True)
+        with_draft(model)
+    if group in ("all", "pasted"):
+        starts("a paste of two lines that ends with a line feed", model, paste(two), wanted=nothing, whole=two)
+        starts("a paste of two lines that ends with a line feed, busy machine", model, paste(two), wanted=nothing, whole=two, busy=8, offsets=few)
+        starts("a paste of one line that ends with a line feed", model, paste("pasted alone\n"), whole="pasted alone\n")
+        starts("a paste of two lines without a line feed at the end", model, paste("pasted one\npasted two"), wanted=nothing, whole="pasted one\npasted two")
+        starts("a paste of 200 lines", model, paste(long), wanted=nothing, whole=long)
+        starts("a paste of 200 lines, busy machine", model, paste(long), wanted=nothing, whole=long, busy=8, offsets=few)
+    if group in ("all", "huge"):
+        starts("a paste of 5,000 lines", model, paste(huge), wanted=nothing, whole=huge, seconds=12, offsets=few)
     (RES / f"probe10-{VARIANT}.json").write_text(json.dumps(p4.rows, indent=1))
 
 
