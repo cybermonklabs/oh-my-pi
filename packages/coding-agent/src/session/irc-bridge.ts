@@ -22,6 +22,8 @@ export interface IrcBridgeHost {
 	sessionManager: SessionManager;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
+	/** Why a wake for a record may not start now, as the session's IRC wake hold reads it; a test's host holds nothing. */
+	wakeHold?(): IrcHoldReason | undefined;
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
@@ -545,6 +547,13 @@ export class IrcBridge {
 		if (this.#host.planModeEnabled()) {
 			this.#host.agent.appendMessage(record);
 			this.#host.sessionManager.appendCustomMessage(record);
+			return "injected";
+		}
+		// A route stop, or input admitted beside a stalled bracket: the record waits in the queue for whatever ends it.
+		const hold = this.#host.wakeHold?.();
+		if (hold !== undefined) {
+			this.queueAside([record]);
+			this.logHold(hold, [record]);
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);
