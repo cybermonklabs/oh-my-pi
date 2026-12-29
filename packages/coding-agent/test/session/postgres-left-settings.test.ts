@@ -89,6 +89,21 @@ const CASE_TIMEOUT_MS = 180_000;
 const STEP_BOUND_MS = 30_000;
 /** The after-case read, the server-log reads and the waits for a closed backend to go. */
 const READ_BOUND_MS = 15_000;
+/** PostgreSQL time allowed for one cleanup statement. */
+const CLEANUP_STATEMENT_MS = 5_000;
+const CLEANUP_BUDGET_MS = 24_000;
+/** PostgreSQL time a cleanup statement may wait for a lock on its first try, before any object is retried. */
+const CLEANUP_FIRST_TRY_MS = 250;
+/** How much longer a cleanup statement's `statement_timeout` is than its `lock_timeout`, so a lock wait ends as one. */
+const LOCK_REPORT_MS = 100;
+/**
+ * PostgreSQL time allowed for the DROP DATABASE of the read-only database. That drop waits on no lock of a test:
+ * PostgreSQL's dropdb requests an immediate checkpoint and waits for it, after any checkpoint already running.
+ * Under four loops of other PostgreSQL test files on the same server, drops took 0.6 s to about 25 s, all in
+ * `IPC:CheckpointStart` and `IPC:CheckpointDone`, with no blocking backend. A lock still ends the drop after
+ * CLEANUP_STATEMENT_MS, its `lock_timeout`, so a held lock is named as soon as any other cleanup statement's.
+ */
+const DATABASE_DROP_MS = 60_000;
 const SETTLE_BOUND_MS = 10_000;
 /** How long the held-row append is given to show waiting in `pg_stat_activity`. */
 const HELD_WAIT_MS = 10_000;
@@ -237,8 +252,11 @@ let root: TempDir | undefined;
 const records: LeftRecord[] = [];
 /** Every case's tables, dropped after the case and again at the end. */
 const madeTables: CaseTables[] = [];
-/** Tables of this run that the case drops missed, found and dropped at the end (see the leg's afterAll). */
-const leftTables: string[] = [];
+/**
+ * The read-only database's drop, once started: by its case when it ends, or by the hook if that case did not run.
+ * It never rejects; it resolves to why the drop failed, or undefined, and the hook awaits it.
+ */
+let databaseDrop: Promise<string | undefined> | undefined;
 let sequence = 0;
 
 function needAdmin(): SQL {
@@ -299,14 +317,83 @@ function storeOptions(client: LeftStoreClient, tables: CaseTables) {
 	return { client, table: tables.table, leaseTable: tables.leaseTable, claims: true, lease: LEASE };
 }
 
-async function dropTables(tables: CaseTables): Promise<void> {
-	const { table, leaseTable } = tables;
-	await admin
-		?.unsafe(
-			`DROP TABLE IF EXISTS public.${table}_refs, public.${table}_blobs, public.${table}_parts, public.${table}, ` +
-				`public.${table}_ids, public.${leaseTable}`,
+/**
+ * Run `statement` in a transaction of `db` whose `lock_timeout` is the smaller of `capMs` and the time left before
+ * `deadline` (`performance.now()`), counted once the transaction holds its connection: a statement that waited for a
+ * pooled connection never starts with time it no longer has. `statement_timeout` is LOCK_REPORT_MS longer, so a
+ * statement stopped by a held lock fails as a lock timeout, which names that cause; any other wait is ended on the
+ * server just after, whatever client `db` is.
+ */
+async function boundedInTransaction(db: SQL, statement: string, deadline: number, capMs: number): Promise<void> {
+	await db.begin(async tx => {
+		const ms = Math.min(capMs, Math.floor(deadline - performance.now()));
+		if (ms <= 0) throw new Error("cleanup deadline expired");
+		await tx.unsafe(`SET LOCAL lock_timeout = ${ms}`);
+		await tx.unsafe(`SET LOCAL statement_timeout = ${ms + LOCK_REPORT_MS}`);
+		await tx.unsafe(statement);
+	});
+}
+
+/**
+ * Drop the read-only database on a connection of its own, bounded on the server: `lock_timeout` ends the drop on a
+ * held lock after CLEANUP_STATEMENT_MS, and `statement_timeout` gives its checkpoint wait (see DATABASE_DROP_MS) up
+ * to `ms`. The promise resolves to why the drop failed, or undefined; it never rejects.
+ */
+function dropReadOnlyDatabase(ms: number): Promise<string | undefined> {
+	const bound = Math.max(1, Math.floor(ms));
+	const started = performance.now();
+	const dropper = new SQL(ADMIN, {
+		max: 1,
+		connectionTimeout: 5,
+		connection: {
+			lock_timeout: String(Math.min(CLEANUP_STATEMENT_MS, bound)),
+			statement_timeout: String(bound),
+		},
+	});
+	const label = `drop database ${READ_ONLY_DATABASE}`;
+	return dropper
+		.unsafe(`DROP DATABASE IF EXISTS ${identifier(READ_ONLY_DATABASE)} WITH (FORCE)`)
+		.then(
+			() => {
+				console.log(`left-setting database drop leg=${LEG} ms=${Math.round(performance.now() - started)}`);
+				return undefined;
+			},
+			(err: unknown) => `${label}: ${errorText(err)} after ${Math.round(performance.now() - started)} ms`,
 		)
-		.catch(() => undefined);
+		.finally(() => dropper.close({ timeout: 0 }).catch(() => undefined));
+}
+
+function dropTablesStatement(relnames: string[]): string {
+	return `DROP TABLE IF EXISTS ${relnames.map(name => `public.${identifier(name)}`).join(", ")}`;
+}
+
+function caseRelationNames({ table, leaseTable }: CaseTables): string[] {
+	return [`${table}_refs`, `${table}_blobs`, `${table}_parts`, table, `${table}_ids`, leaseTable];
+}
+
+async function dropTables(tables: CaseTables): Promise<void> {
+	// A case's own tables, dropped while the leg runs: in one statement, then one statement each, so a table another
+	// connection holds stops only its own drop. Every statement is bounded on the server once it has a connection,
+	// and the case waits no longer than the same deadline even while the admin pool has no connection free. What it
+	// cannot drop here the hook's leftover scan finds and reports, so the failure belongs there and not in the middle
+	// of the next case.
+	const db = admin;
+	if (!db) return;
+	const names = caseRelationNames(tables);
+	const deadline = performance.now() + CLEANUP_STATEMENT_MS;
+	const drop = async () => {
+		try {
+			await boundedInTransaction(db, dropTablesStatement(names), deadline, CLEANUP_STATEMENT_MS);
+			return;
+		} catch {}
+		for (const name of names) {
+			if (performance.now() >= deadline) return;
+			await boundedInTransaction(db, dropTablesStatement([name]), deadline, CLEANUP_STATEMENT_MS).catch(
+				() => undefined,
+			);
+		}
+	};
+	await within(drop(), Math.max(0, deadline - performance.now()), "the case's table drop").catch(() => undefined);
 }
 
 function withUrl(url: string, change: (parsed: URL) => void): string {
@@ -1207,43 +1294,179 @@ describe("SQL session store under a session setting another client left on Postg
 			await make("server log offset", async () => String(await logSize(db)));
 		});
 
-		afterAll(async () => {
-			const db = admin;
-			if (db) {
-				for (const tables of madeTables) await dropTables(tables);
-				// A table of this run that the drops above do not name (the store gained a table) is dropped here by
-				// its exact name and fails the run, so the shared server keeps none and the list above is mended.
-				const rows = (await db
-					.unsafe(
-						"SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
-							"WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND pg_catalog.starts_with(c.relname, $1)",
-						[`omp_left_${SUFFIX}_`],
-					)
-					.catch(() => [])) as Array<{ relname: string }>;
-				for (const { relname } of rows) {
-					leftTables.push(relname);
-					await db.unsafe(`DROP TABLE IF EXISTS public.${identifier(relname)}`).catch(() => undefined);
+		afterAll(async function cleanupLeftSettings() {
+			const started = performance.now();
+			const deadline = started + CLEANUP_BUDGET_MS;
+			const failures: string[] = [];
+			const attempt = async (label: string, run: () => Promise<unknown>, ms = deadline - performance.now()) => {
+				try {
+					if (ms <= 0) throw new Error("cleanup deadline expired");
+					await within(run(), ms, label);
+				} catch (err) {
+					failures.push(`${label}: ${errorText(err)}`);
 				}
-				if (made.has("read-only database")) {
-					await db
-						.unsafe(`DROP DATABASE IF EXISTS ${identifier(READ_ONLY_DATABASE)} WITH (FORCE)`)
-						.catch(() => undefined);
+			};
+			const cleaner =
+				admin &&
+				new SQL(ADMIN, {
+					max: 1,
+					connectionTimeout: 5,
+					connection: {
+						lock_timeout: String(CLEANUP_STATEMENT_MS),
+						statement_timeout: String(CLEANUP_STATEMENT_MS),
+					},
+				});
+			try {
+				if (cleaner) {
+					// The read-only database's drop was started by its case as soon as that case ended, so its checkpoint
+					// wait (see DATABASE_DROP_MS) overlapped the cases after it, on a connection of its own. If that case
+					// did not run, it starts here, with the budget left, and runs beside the statements below.
+					if (LEG === "direct") {
+						databaseDrop ??= dropReadOnlyDatabase(Math.min(DATABASE_DROP_MS, deadline - performance.now()));
+					}
+					// Every other object gets one short try first, CLEANUP_FIRST_TRY_MS on the server, the leftover tables
+					// and the roles alike, so one held object cannot use up the time of the ones beside it. Only then are
+					// the objects still there retried, each with an equal share of the budget left.
+					type Retry = { label: string; run: (until: number, capMs: number) => Promise<void>; error: string };
+					const retries: Retry[] = [];
+					// The first tries may run up to here; the rest of the budget is kept for the retries.
+					const firstTriesEnd = deadline - 2 * CLEANUP_STATEMENT_MS;
+					const tryOnce = async (label: string, run: Retry["run"]) => {
+						try {
+							if (performance.now() >= firstTriesEnd) throw new Error("no first try, its time ran out");
+							await within(run(firstTriesEnd, CLEANUP_FIRST_TRY_MS), CLEANUP_FIRST_TRY_MS + 1_000, label);
+						} catch (err) {
+							retries.push({ label, run, error: errorText(err) });
+						}
+					};
+					const dropTable =
+						(name: string): Retry["run"] =>
+						(until, capMs) =>
+							boundedInTransaction(cleaner, dropTablesStatement([name]), until, capMs);
+					// Most tables went with their case: drop what is left of them in one statement, the usual path. If
+					// that fails, the scan below finds every table it left and each gets a try of its own.
+					await boundedInTransaction(
+						cleaner,
+						dropTablesStatement(madeTables.flatMap(caseRelationNames)),
+						firstTriesEnd,
+						CLEANUP_FIRST_TRY_MS,
+					).catch(() => undefined);
+					let leftover: string[] = [];
+					await attempt("scan public for leftover case tables", async () => {
+						const rows = (await cleaner.unsafe(
+							"SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
+								"WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND pg_catalog.starts_with(c.relname, $1)",
+							[`omp_left_${SUFFIX}_`],
+						)) as Array<{ relname: string }>;
+						leftover = rows.map(row => row.relname);
+					});
+					if (leftover.length > 0) {
+						failures.push(`case drops missed ${leftover.join(", ")}`);
+						for (const name of leftover) await tryOnce(`drop ${name}`, dropTable(name));
+					}
+					const held = leftover.filter(name => retries.some(retry => retry.label === `drop ${name}`));
+					if (held.length > 0) {
+						// A table left behind is usually held by a connection another test process left open, and its
+						// drop then fails on the lock rather than on the table. Read who held it after its first try, so
+						// the failure names the holder and not only the table. Read-only, and bounded on the server as
+						// well as here, since it borrows the one connection the cleanup has: no connection is ended,
+						// because another test process may still be using it.
+						await attempt(
+							"read the holders of the leftover tables, as they were before the retry",
+							async () => {
+								const holders = (await cleaner.begin(async tx => {
+									await tx.unsafe("SET LOCAL statement_timeout = '1500ms'");
+									return await tx.unsafe(
+										"SELECT c.relname, l.pid, l.mode, a.application_name, a.state " +
+											"FROM pg_catalog.pg_locks l " +
+											"JOIN pg_catalog.pg_class c ON c.oid = l.relation " +
+											"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
+											"LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid " +
+											"WHERE l.granted AND l.locktype = 'relation' AND l.mode <> 'SIReadLock' " +
+											"AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d " +
+											"WHERE d.datname = pg_catalog.current_database()) " +
+											"AND n.nspname = 'public' AND c.relname = ANY($1) " +
+											"AND l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()",
+										[held],
+									);
+								})) as Array<{
+									relname: string;
+									pid: number | null;
+									mode: string;
+									application_name: string | null;
+									state: string | null;
+								}>;
+								if (holders.length === 0) return;
+								failures.push(
+									`locks seen before the retry: ${holders
+										.map(
+											row =>
+												`${row.relname} ${row.mode} ` +
+												// A null pid is a prepared transaction: it holds the lock with no backend.
+												`${row.pid === null ? "prepared transaction" : `pid ${row.pid}`} ` +
+												`${row.application_name || "?"} ${row.state ?? "?"}`,
+										)
+										.join("; ")}`,
+								);
+							},
+							Math.min(2_000, deadline - performance.now()),
+						);
+					}
+					for (const role of [READ_ONLY_LOGIN, NORIGHTS_ROLE]) {
+						await tryOnce(`drop role ${role}`, (until, capMs) =>
+							boundedInTransaction(cleaner, `DROP ROLE IF EXISTS ${identifier(role)}`, until, capMs),
+						);
+					}
+					// The retries: each object still there gets an equal share of what is left of the budget, at most
+					// one statement's bound, so an object that goes at once leaves its share to the ones after it.
+					for (const [index, retry] of retries.entries()) {
+						const left = deadline - performance.now();
+						if (left <= 0) {
+							failures.push(`${retry.label}: ${retry.error}; not retried, cleanup deadline expired`);
+							continue;
+						}
+						const share = left / (retries.length - index);
+						try {
+							await within(
+								retry.run(performance.now() + share, CLEANUP_STATEMENT_MS),
+								Math.min(share, CLEANUP_STATEMENT_MS) + 1_000,
+								retry.label,
+							);
+						} catch (err) {
+							failures.push(`${retry.label}: ${errorText(err)}`);
+						}
+					}
+					const drop = databaseDrop;
+					if (drop) {
+						// Awaited even when the budget is spent: its outcome is known by then if it has one.
+						await attempt(
+							"the read-only database's drop",
+							async () => {
+								const failed = await drop;
+								if (failed !== undefined) throw new Error(failed);
+							},
+							Math.max(100, deadline - performance.now()),
+						);
+					}
 				}
-				// The case tables dropped above include any the read-only login made, so it owns nothing; DROP ROLE
-				// also revokes its membership in the store's login.
-				for (const role of [READ_ONLY_LOGIN, NORIGHTS_ROLE]) {
-					await db.unsafe(`DROP ROLE IF EXISTS ${identifier(role)}`).catch(() => undefined);
-				}
-				await db.close();
+			} finally {
+				await attempt(
+					"close admin connections",
+					() => Promise.all([cleaner?.close({ timeout: 0 }), admin?.close({ timeout: 0 })]),
+					1_000,
+				);
+				if (originalAgentDir !== undefined) setAgentDir(originalAgentDir);
+				await attempt(
+					"remove temporary directories",
+					() => Promise.all([agentDir?.remove(), root?.remove()]),
+					1_000,
+				);
+				console.log(
+					`left-setting leg=${LEG} cases=${CASES.length} cleanupMs=${Math.round(performance.now() - started)}`,
+				);
 			}
-			if (originalAgentDir !== undefined) setAgentDir(originalAgentDir);
-			agentDir?.removeSync();
-			root?.removeSync();
-			console.log(`left-setting leg=${LEG} cases=${CASES.length}`);
-			if (leftTables.length > 0) {
-				throw new Error(`left-setting: the case drops missed ${leftTables.join(", ")}; dropped them now`);
-			}
-		});
+			if (failures.length > 0) throw new Error(`left-setting cleanup failed: ${failures.join(" | ")}`);
+		}, 30_000);
 
 		test("the admin URL is set, and every user setting of the server is listed", () => {
 			const unset = [
@@ -1255,6 +1478,80 @@ describe("SQL session store under a session setting another client left on Postg
 			const unlisted = (server?.userNames ?? []).filter(name => !listed.has(name));
 			if (unlisted.length > 0) throw new Error(`left-setting: PG_SESSION_SETTINGS lacks ${unlisted.join(", ")}`);
 		});
+
+		if (LEG === "direct") {
+			// The two read-only cases run first, so the read-only database's drop, which waits for a checkpoint (see
+			// DATABASE_DROP_MS), overlaps the cases after them rather than the hook's budget. Neither depends on its
+			// place: each makes its own tables, reads only the login or database the leg made for it, and no other
+			// test uses either.
+			const readOnlyDefault = async (
+				label: string,
+				url: (store: string) => string,
+				adminDatabase: string | undefined,
+			) => {
+				const db = needAdmin();
+				const tables = caseTables();
+				const harness = leftClient({ url: url(STORE), max: 1, entry: label });
+				records.push(harness.record);
+				const look = adminDatabase
+					? new SQL(
+							withUrl(ADMIN, parsed => {
+								parsed.pathname = `/${adminDatabase}`;
+							}),
+							{ max: 1 },
+						)
+					: db;
+				try {
+					const error = await rejection(SqlSessionStorage.create(storeOptions(harness.client, tables)));
+					expect(errorText(error)).toContain("keeps a read-only default");
+					expect(await presentTables(look, tables)).toEqual([]);
+					expect(closedReservations(harness.record)).toEqual([]);
+				} finally {
+					await harness.end();
+					if (look !== db) await look.close();
+					await dropTables(tables);
+				}
+			};
+
+			test(
+				READ_ONLY_LOGIN_CASE,
+				async () => {
+					const login = need("read-only login");
+					await readOnlyDefault(
+						READ_ONLY_LOGIN_CASE,
+						store =>
+							withUrl(store, parsed => {
+								parsed.username = encodeURIComponent(login);
+								parsed.password = "";
+							}),
+						undefined,
+					);
+				},
+				CASE_TIMEOUT_MS,
+			);
+
+			test(
+				READ_ONLY_DATABASE_CASE,
+				async () => {
+					const database = need("read-only database");
+					try {
+						await readOnlyDefault(
+							READ_ONLY_DATABASE_CASE,
+							store =>
+								withUrl(store, parsed => {
+									parsed.pathname = `/${database}`;
+								}),
+							database,
+						);
+					} finally {
+						// The case's clients are closed and no other test uses the database: its drop starts now, and the
+						// hook awaits it.
+						databaseDrop ??= dropReadOnlyDatabase(DATABASE_DROP_MS);
+					}
+				},
+				CASE_TIMEOUT_MS,
+			);
+		}
 
 		for (const spec of CASES) test(`case ${spec.label}`, () => runCase(spec), CASE_TIMEOUT_MS);
 
@@ -1333,68 +1630,6 @@ describe("SQL session store under a session setting another client left on Postg
 		);
 
 		if (LEG === "direct") {
-			const readOnlyDefault = async (
-				label: string,
-				url: (store: string) => string,
-				adminDatabase: string | undefined,
-			) => {
-				const db = needAdmin();
-				const tables = caseTables();
-				const harness = leftClient({ url: url(STORE), max: 1, entry: label });
-				records.push(harness.record);
-				const look = adminDatabase
-					? new SQL(
-							withUrl(ADMIN, parsed => {
-								parsed.pathname = `/${adminDatabase}`;
-							}),
-							{ max: 1 },
-						)
-					: db;
-				try {
-					const error = await rejection(SqlSessionStorage.create(storeOptions(harness.client, tables)));
-					expect(errorText(error)).toContain("keeps a read-only default");
-					expect(await presentTables(look, tables)).toEqual([]);
-					expect(closedReservations(harness.record)).toEqual([]);
-				} finally {
-					await harness.end();
-					if (look !== db) await look.close();
-					await dropTables(tables);
-				}
-			};
-
-			test(
-				READ_ONLY_LOGIN_CASE,
-				async () => {
-					const login = need("read-only login");
-					await readOnlyDefault(
-						READ_ONLY_LOGIN_CASE,
-						store =>
-							withUrl(store, parsed => {
-								parsed.username = encodeURIComponent(login);
-								parsed.password = "";
-							}),
-						undefined,
-					);
-				},
-				CASE_TIMEOUT_MS,
-			);
-
-			test(
-				READ_ONLY_DATABASE_CASE,
-				async () => {
-					const database = need("read-only database");
-					await readOnlyDefault(
-						READ_ONLY_DATABASE_CASE,
-						store =>
-							withUrl(store, parsed => {
-								parsed.pathname = `/${database}`;
-							}),
-						database,
-					);
-				},
-				CASE_TIMEOUT_MS,
-			);
-
 			test(
 				`${REPAIRLESS_THEN_CLEAN_CASE}: the title update succeeds after ${PG_REPAIR_RETRIES} closes`,
 				() =>
