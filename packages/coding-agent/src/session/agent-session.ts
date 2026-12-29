@@ -5649,12 +5649,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#wakeReleasedRunStartWaiters();
 			}),
 		);
-		// A request waits for a model switch in progress, so the first request on the new model carries its prompt.
+		// A request waits for the view rebuild the newest selection commit began, so the first request on the new model
+		// carries its prompt; a rebuild that failed is repaired here, or refuses the request with it (design §4).
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook(() =>
 				this.#prewalkRollbacks.size > 0
-					? Promise.all(this.#prewalkRollbacks).then(() => this.#tools.settleModelSwitch())
-					: this.#tools.settleModelSwitch(),
+					? Promise.all(this.#prewalkRollbacks).then(() => this.#derivedView.repairBeforeSend())
+					: this.#derivedView.repairBeforeSend(),
 			),
 		);
 		// A held settings rebuild, and a kept restored transcript prompt, give way to this process's live build at the
@@ -15053,6 +15054,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async sendFromCommitted<T>(path: SessionRequestPath, send: (request: SessionSend) => Promise<T>): Promise<T> {
 		for (let built = 1; ; built++) {
+			await this.#derivedView.repairBeforeSend();
 			const request = this.requestSend(path);
 			let result: T;
 			try {
@@ -15458,19 +15460,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * The model-dependent view a selection commit rebuilds ({@link ViewSync}): the append-only mode, archive view and
 	 * think tool of the route the agent holds, then its system prompt where the route's prompt differs.
 	 */
-	readonly #derivedView = new ViewSync(async (_generation, isCurrent) => {
-		const model = this.#model;
-		if (model) await this.#reconcileModelDependentState(model, isCurrent);
-		if (!isCurrent()) return;
-		// While the requests stay on a retry-fallback hop's route, the prompt's Model line is the one the hop kept
-		// (`SessionTools.keepModelLineForHop`): the requests did not move, so the rebuild keeps that line and the prompt
-		// the provider caches. Otherwise the route the prompt was built for is not known here: the rebuild compares the
-		// prompt's model with the route's.
-		const onHopRoute = model !== undefined && this.#tools.promptModelString !== formatModelString(model);
-		await this.#tools.syncAfterModelChange(this.#tools.resolveActiveEditMode(), onHopRoute ? model : undefined, {
-			isCurrent,
-		});
-	});
+	readonly #derivedView = new ViewSync(
+		async (_generation, isCurrent) => {
+			const model = this.#model;
+			if (model) await this.#reconcileModelDependentState(model, isCurrent);
+			if (!isCurrent()) return;
+			// While the requests stay on a retry-fallback hop's route, the prompt's Model line is the one the hop kept
+			// (`SessionTools.keepModelLineForHop`): the requests did not move, so the rebuild keeps that line and the prompt
+			// the provider caches. Otherwise the route the prompt was built for is not known here: the rebuild compares the
+			// prompt's model with the route's.
+			const onHopRoute = model !== undefined && this.#tools.promptModelString !== formatModelString(model);
+			await this.#tools.syncAfterModelChange(this.#tools.resolveActiveEditMode(), onHopRoute ? model : undefined, {
+				isCurrent,
+			});
+		},
+		() => this.#tools.inToolRegistryMutation,
+	);
 
 	/**
 	 * The session's own part of a transition hold ({@link SessionCommitPoint.openHold}), taken right before the
