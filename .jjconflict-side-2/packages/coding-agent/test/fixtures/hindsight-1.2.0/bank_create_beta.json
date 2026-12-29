@@ -1,0 +1,19 @@
+{
+  "request": {
+    "method": "PUT",
+    "path": "/v1/default/banks/beta",
+    "body": {}
+  },
+  "status": 200,
+  "response": {
+    "bank_id": "beta",
+    "name": "beta",
+    "disposition": {
+      "skepticism": 3,
+      "literalism": 3,
+      "empathy": 3
+    },
+    "mission": "",
+    "background": ""
+  }
+}

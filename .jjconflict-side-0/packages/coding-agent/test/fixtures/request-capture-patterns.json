@@ -1,0 +1,24 @@
+[
+	["api_key", "sk-proj-A1b2C3d4E5f6G7h8J9k0", "sk-project"],
+	["github_token", "ghp_0123456789AbCdEfGhIj0123456789AbCdEf", "ghp_documentation"],
+	["slack_token", "xoxb-0000000000-test", "xoxb-example"],
+	["aws_key", "AKIA0000000000000000", "AKIA-REGION"],
+	["google_key", "AIza0123456789aBcDeFgHiJ0123456789abcde", "AIza-prefix"],
+	["tailscale_key", "tskey-0123456789AbCdEf", "tskey-example"],
+	["gitlab_token", ["glpat-", "0123456789AbCdEfGhIj"], "glpat-example"],
+	["hf_token", "hf_0123456789AbCdEfGhIj0123456789", "hf_example"],
+	["jwt", "eyJ012345678.eyJ012345678.0123456789", "eyJ.example"],
+	["private_key", "-----BEGIN PRIVATE KEY-----", "-----BEGIN PUBLIC KEY-----"],
+	["azure_signature", "sig=0123456789AbCdEf", "notsig=0123456789AbCdEf"],
+	["authorization", "Authorization: Basic Zml4dHVyZTpleGFtcGxl", "Authorization header omitted"],
+	["url_credentials", "https://fixture:example@example.invalid/path", "https://example.invalid:443/path"],
+	["environment_secret", "EXAMPLE_TOKEN=synthetic", "EXAMPLE_TOKEN=${REFERENCE}"],
+	["password", "--password synthetic", "--password ${REFERENCE}"],
+	["named_secret", "{\"apiKey\": \"synthetic\"}", "{\"max_tokens\": 4096}"],
+	[
+		"personal_token",
+		"dsp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789012345A",
+		"dsp_abcdefghijklmnopqrstuvwxyz0123456789012345a"
+	],
+	["messaging_seed", "SUAA23456723456723456723456723456723456723456723456723456A", "SUAA-explanation"]
+]

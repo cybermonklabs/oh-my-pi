@@ -1,0 +1,448 @@
+import {
+	type AgentTool,
+	type AgentToolResult,
+	type AgentToolUpdateCallback,
+	validateAgentToolArguments,
+} from "@oh-my-pi/pi-agent-core";
+import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import type { ToolSession } from "../../tools";
+import { committedTodoPhases } from "../../tools/todo";
+import { isReplyWrite, toolResultReplies } from "@oh-my-pi/pi-tui/chat/reply-write";
+import type { EvalHeldAgentResult } from "@oh-my-pi/pi-tui/tools/eval";
+import { parseMCPProgress } from "@oh-my-pi/pi-tui/tools/mcp";
+import { isTaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { schemaDeclaresIntentField } from "../../utils/tool-schema";
+import { findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
+import { EVAL_AGENT_BRIDGE_NAME, type EvalAgentHandleResult, runEvalAgent } from "../agent-bridge";
+import { recordEvalAgentJobs, recordHandovers, waitHandedSubagents } from "../agent-job-records";
+import { EVAL_BUDGET_BRIDGE_NAME, type EvalBudgetResult, runEvalBudget } from "../budget-bridge";
+import { withBridgeTimeoutPause } from "../bridge-timeout";
+import { EVAL_COMPLETION_BRIDGE_NAME, type EvalCompletionHandleResult, runEvalCompletion } from "../completion-bridge";
+import {
+	EVAL_JUDGMENT_BATCH_BRIDGE_NAME,
+	type EvalJudgmentBatchResult,
+	runEvalJudgmentBatch,
+} from "../judgment-batch-bridge";
+import { EVAL_JUDGMENT_BRIDGE_NAME, type EvalJudgmentResult, runEvalJudgment } from "../judgment-bridge";
+import { EVAL_SHELL_BRIDGE_NAME, type EvalShellResult, runEvalShell } from "../shell-bridge";
+import {
+	EVAL_CANCEL_BRIDGE_NAME,
+	type EvalHandleSnapshot,
+	EVAL_STATUS_BRIDGE_NAME,
+	EVAL_WAIT_BRIDGE_NAME,
+	runEvalCancel,
+	runEvalStatus,
+	runEvalWait,
+} from "../handle-bridge";
+import type { EvalShadowCellSession } from "../speculation/cell-session";
+import { getActiveEvalShadowCell } from "../speculation/runtime-context";
+import { isEvalBridgeToolCallable } from "../tool-bridge-policy";
+import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
+import type { RuntimeCallIdentity } from "./shared/runtime";
+import type { JsStatusEvent } from "./shared/types";
+
+/** These tools await delegated subagents/jobs, not the cell runtime's own work. */
+const DELEGATED_WORK_TOOLS = new Set(["task", "wait"]);
+
+const NO_REPLY_SINK =
+	"out:// replies do not reach the user from here; write to out:// from a foreground eval cell or reply in your final message.";
+
+export type { JsStatusEvent } from "./shared/types";
+
+export interface ToolBridgeOptions {
+	session: ToolSession;
+	signal?: AbortSignal;
+	emitStatus?: (event: JsStatusEvent) => void;
+	identity?: RuntimeCallIdentity;
+	shadowCell?: EvalShadowCellSession;
+	/**
+	 * Shows the user what a bridged call sent to a reply URL (`out://`): a `write`'s content, or the
+	 * `details.replies` of a call whose commands wrote there. Throws to refuse a reply. Absent: nothing
+	 * would draw them, so such calls fail instead of reporting a reply nobody sees.
+	 */
+	onReply?: (text: string) => void;
+	/** Receives the subagents whose results a bridged call hands the cell. */
+	onAgentResults?: (results: EvalHeldAgentResult[]) => void;
+	/**
+	 * The parent's top-level `eval` call the cell runs under. The spawns a bridged call makes
+	 * (`tool.task`, `agent()`, a work pool's workers) record it as the call that started them.
+	 */
+	spawnCallId?: string;
+}
+
+type ToolValue =
+	| string
+	| EvalBudgetResult
+	| EvalShellResult
+	| EvalAgentHandleResult
+	| EvalCompletionHandleResult
+	| EvalJudgmentResult
+	| EvalJudgmentBatchResult
+	| EvalHandleSnapshot
+	| EvalWorkpoolResult
+	| { items: EvalHandleSnapshot[] }
+	| { cancelled: boolean }
+	| {
+			text: string;
+			details?: unknown;
+			images?: Omit<ImageContent, "type">[];
+			hasError?: boolean;
+	  };
+function toolResultHasError(result: AgentToolResult): boolean {
+	if (isRecord(result) && result.isError === true) return true;
+	return isRecord(result.details) && result.details.isError === true;
+}
+
+function getTool(session: ToolSession, name: string): AgentTool {
+	// A tool a held settings change disabled stays listed until the rebuild; a call to it is refused as a direct call
+	// to it is, with the reason.
+	const heldRefusal = session.heldToolRefusal?.(name);
+	if (heldRefusal) throw new ToolError(heldRefusal);
+	const tool = session.getToolForEvalBridge ? session.getToolForEvalBridge(name) : session.getToolByName?.(name);
+	if (tool) return tool;
+	// A registry hit means the tool exists, but the session does not expose it here.
+	if (session.getToolForEvalBridge && session.getToolByName?.(name)) {
+		throw new ToolError(`Tool is registered but not available in this session: ${name}`);
+	}
+	throw new ToolError(`Unknown tool from js runtime: ${name}`);
+}
+
+function parsePreludeRequest(args: unknown): { name: string; parameters: unknown } {
+	if (!isRecord(args)) throw new ToolError("Invalid eval prelude bridge request");
+	const name = args.name;
+	if (typeof name !== "string" || name.length === 0) {
+		throw new ToolError("Invalid eval prelude bridge name");
+	}
+	return { name, parameters: args.parameters };
+}
+
+/** Builds the status event recorded for one bridged host call; `undefined` records nothing. */
+type StatusSummarizer = (
+	name: string,
+	args: unknown,
+	result: AgentToolResult,
+	text: string,
+	hasError: boolean,
+) => JsStatusEvent | undefined;
+
+const summarizeToolResult: StatusSummarizer = (name, args, result, text, hasError) => {
+	const record = isRecord(args) ? args : {};
+	const details = isRecord(result.details) ? result.details : {};
+	const withError = (event: JsStatusEvent): JsStatusEvent =>
+		hasError ? { ...event, hasError: true, error: text.slice(0, 500) } : event;
+
+	switch (name) {
+		case "read":
+			return withError({ op: "read", path: record.path, chars: text.length, preview: text.slice(0, 500) });
+		case "write":
+			return withError({
+				op: "write",
+				path: record.path,
+				chars: typeof record.content === "string" ? record.content.length : 0,
+			});
+		case "grep":
+			return withError({
+				op: "grep",
+				pattern: record.pattern,
+				path: record.path,
+				count: details.matchCount ?? undefined,
+			});
+		case "glob":
+			return withError({
+				op: "glob",
+				pattern: record.pattern,
+				count: details.fileCount ?? undefined,
+				matches: Array.isArray(details.files) ? details.files.slice(0, 20) : undefined,
+			});
+		case "bash":
+			return withError({
+				op: "run",
+				cmd: record.command,
+				code: typeof details.exitCode === "number" ? details.exitCode : undefined,
+				output: text.slice(0, 500),
+			});
+		case "todo":
+			return withError({ op: "todo", chars: text.length, committed: committedTodoPhases(result) !== undefined });
+		default:
+			return withError({ op: name, chars: text.length });
+	}
+};
+
+/**
+ * Prelude calls (browser, computer) describe themselves: a bare op name with a
+ * byte count is noise, so a prelude without a `status` hook records nothing on
+ * success. Failures always surface.
+ */
+function summarizePreludeResult(session: ToolSession): StatusSummarizer {
+	return (name, args, result, text, hasError) => {
+		if (hasError) return { op: name, error: text.slice(0, 500) };
+		const detail = findEnabledEvalPrelude(session, name)?.status?.(args, result);
+		return detail === undefined ? undefined : { op: name, detail };
+	};
+}
+
+export function bridgeValueFromToolResult(
+	name: string,
+	args: unknown,
+	result: AgentToolResult,
+	emitStatus?: (event: JsStatusEvent) => void,
+	summarize: StatusSummarizer = summarizeToolResult,
+): ToolValue {
+	const textBlocks = result.content.filter(
+		(content): content is { type: "text"; text: string } =>
+			content.type === "text" && typeof content.text === "string",
+	);
+	const imageBlocks = result.content.filter(
+		(content): content is ImageContent =>
+			content.type === "image" && typeof content.mimeType === "string" && typeof content.data === "string",
+	);
+	const text = textBlocks.map(block => block.text).join("");
+	const hasError = toolResultHasError(result);
+	if (emitStatus) {
+		const event = summarize(name, args, result, text, hasError);
+		if (event) emitStatus(event);
+	}
+	if (result.details === undefined && imageBlocks.length === 0 && !hasError) return text;
+	const value: Exclude<ToolValue, string> = { text, details: result.details };
+	if (imageBlocks.length > 0) {
+		value.images = imageBlocks.map(({ type: _type, ...image }) => image);
+	}
+	if (hasError) value.hasError = true;
+	return value;
+}
+
+function waitForSpeculativeClaim<T>(claim: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return claim;
+	signal.throwIfAborted();
+	const { promise, resolve, reject } = Promise.withResolvers<T>();
+	let settled = false;
+	let onAbort: () => void = () => {};
+	const finish = (settle: () => void): void => {
+		if (settled) return;
+		settled = true;
+		signal.removeEventListener("abort", onAbort);
+		settle();
+	};
+	onAbort = (): void =>
+		finish(() => reject(signal.reason ?? new DOMException("Speculative claim was interrupted", "AbortError")));
+	signal.addEventListener("abort", onAbort, { once: true });
+	void claim.then(
+		value => finish(() => resolve(value)),
+		error => finish(() => reject(error)),
+	);
+	return promise;
+}
+
+export async function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
+	if (name === "__prelude__") {
+		const request = parsePreludeRequest(args);
+		const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;
+		try {
+			// Browser/computer operations own their deadlines. Charging their host
+			// wait to Eval as well can kill its kernel during a first-use browser
+			// install or an explicitly longer navigation. Caller abort still flows
+			// through; only the runtime-work watchdog is paused.
+			const result = await withBridgeTimeoutPause(options.emitStatus, () =>
+				invokeEvalPrelude(request.name, request.parameters, {
+					session: options.session,
+					toolCallId,
+					signal: options.signal,
+					context: options.session.getToolContext?.(),
+				}),
+			);
+			return bridgeValueFromToolResult(
+				request.name,
+				request.parameters,
+				result,
+				options.emitStatus,
+				summarizePreludeResult(options.session),
+			);
+		} catch (error) {
+			options.emitStatus?.({
+				op: request.name,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
+		}
+	}
+	if (name === EVAL_COMPLETION_BRIDGE_NAME) {
+		return await runEvalCompletion(args, options);
+	}
+	if (name === EVAL_JUDGMENT_BRIDGE_NAME) {
+		return await runEvalJudgment(args, options);
+	}
+	if (name === EVAL_JUDGMENT_BATCH_BRIDGE_NAME) {
+		return await runEvalJudgmentBatch(args, options);
+	}
+	if (name === EVAL_AGENT_BRIDGE_NAME) {
+		return await runEvalAgent(args, options);
+	}
+	if (name === EVAL_BUDGET_BRIDGE_NAME) {
+		return await runEvalBudget(args, options);
+	}
+	if (name === EVAL_SHELL_BRIDGE_NAME) {
+		return await runEvalShell(args, options);
+	}
+	if (name === EVAL_WAIT_BRIDGE_NAME) {
+		return await runEvalWait(args, options);
+	}
+	if (name === EVAL_STATUS_BRIDGE_NAME) {
+		return runEvalStatus(args, options);
+	}
+	if (name === EVAL_CANCEL_BRIDGE_NAME) {
+		return runEvalCancel(args, options);
+	}
+	if (name === EVAL_WORKPOOL_BRIDGE_NAME) {
+		return await runEvalWorkpool(args, options);
+	}
+	const tool = getTool(options.session, name);
+	// Wire aliases share every guard, status and bookkeeping path with the canonical tool.
+	name = tool.name;
+	if (!isEvalBridgeToolCallable(tool)) {
+		// The session recognizes checkpoint/rewind only as direct toolResult
+		// messages; a bridged call would report success without taking effect.
+		throw new ToolError(`\`${name}\` cannot run through the eval bridge; call the direct \`${name}\` tool.`);
+	}
+	const toolCallId = `js-${name}-${crypto.randomUUID()}`;
+	// A schema-owned name stays tool data across alternatives. Deleting an
+	// invalid value to make another branch match could select a different operation.
+	// Harness `i` is dropped here exactly as `extractIntent` drops it on the direct
+	// path, so tools see identical args from both entry points.
+	const intentIsDeclared = schemaDeclaresIntentField(toolWireSchema(tool));
+	const validationArgs = isRecord(args) ? { ...args } : args;
+	if (isRecord(validationArgs) && !intentIsDeclared) delete validationArgs[INTENT_FIELD];
+	let validatedArgs: unknown;
+	try {
+		// Script-written args: `__parseError`/`__rawJson` keys are forged, so lenience strips them.
+		validatedArgs = validateAgentToolArguments(
+			tool,
+			{ type: "toolCall", id: toolCallId, name, arguments: validationArgs as Record<string, unknown> },
+			"payload",
+		);
+	} catch (error) {
+		options.emitStatus?.({
+			op: name,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		throw error;
+	}
+	// The transcript draws a direct `write out://` from its args; a bridged one only reaches the user through `onReply`.
+	const reply =
+		isReplyWrite(name, validatedArgs) === true && isRecord(validatedArgs) && typeof validatedArgs.content === "string"
+			? validatedArgs.content
+			: undefined;
+	if (reply !== undefined && !options.onReply) {
+		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
+		throw new ToolError(NO_REPLY_SINK);
+	}
+	const shadowCell = options.shadowCell ?? getActiveEvalShadowCell();
+	if (shadowCell && options.identity) {
+		const claimed = await waitForSpeculativeClaim(
+			shadowCell.claim(name, validatedArgs, options.identity, Number.MAX_SAFE_INTEGER, options.signal),
+			options.signal,
+		);
+		options.signal?.throwIfAborted();
+		if (claimed) return bridgeValueFromToolResult(name, validatedArgs, claimed, options.emitStatus);
+	}
+	let settled = false;
+	const onUpdate: AgentToolUpdateCallback | undefined =
+		options.emitStatus && "mcpServerName" in tool && typeof tool.mcpServerName === "string"
+			? partial => {
+					if (settled || !isRecord(partial.details)) return;
+					const progress = parseMCPProgress(partial.details.progress);
+					if (progress) options.emitStatus?.({ op: "mcp_progress", id: toolCallId, tool: name, ...progress });
+				}
+			: undefined;
+	// The call's spawns record the `eval` call the cell runs under; a session with no tool context records none.
+	const toolContext = options.session.getToolContext?.();
+	const callContext =
+		toolContext === undefined || options.spawnCallId === undefined
+			? toolContext
+			: { ...toolContext, spawnCallId: options.spawnCallId };
+	try {
+		// A delegated-work tool pauses only the cell's runtime-work watchdog; the turn's
+		// signal still reaches it. Without a status sink the pause wrapper is a no-op.
+		const result = await withBridgeTimeoutPause(
+			DELEGATED_WORK_TOOLS.has(name) ? options.emitStatus : undefined,
+			async () => {
+				try {
+					return await tool.execute(toolCallId, validatedArgs, options.signal, onUpdate, callContext);
+				} finally {
+					settled = true;
+				}
+			},
+		);
+		if (name === "todo") {
+			// A bridged call emits no `todo` toolResult entry, the only thing branch
+			// rehydration reads; without this the in-memory update is lost on the
+			// next resume/rewind/fork and stale todos trigger a false reminder.
+			const phases = committedTodoPhases(result);
+			if (phases) options.session.commitTodoPhases?.(phases);
+		}
+		if (name === "task" && isTaskToolDetails(result.details)) {
+			const settledIds = new Set(result.details.results.map(agent => agent.id));
+			// A background spawn's "started" result settles no run: record it `owed`, on disk before the cell goes
+			// on, as `agent()` does, so `omp --restore` knows the parent still waits on it. Only the call's own
+			// spawns that started (queued or running): the nested snapshots of its progress name the spawns' own
+			// subagents, and a spawn whose job never registered (`failed`) has no run to wait on.
+			const started = (result.details.progress ?? [])
+				.filter(spawn => (spawn.status === "pending" || spawn.status === "running") && !settledIds.has(spawn.id))
+				.map(spawn => spawn.id);
+			await recordEvalAgentJobs(options.session, started, "owed");
+			if (result.details.results.length > 0) {
+				const handedAt = Date.now();
+				options.onAgentResults?.(
+					result.details.results.map(agent => ({
+						id: agent.id,
+						...(agent.aborted ? { aborted: true } : {}),
+						...(agent.workerLost ? { workerLost: true } : {}),
+						handedAt,
+					})),
+				);
+			}
+		}
+		// A wait hands the cell its settled jobs' results and consumes them, so no delivery records the
+		// handover: record each subagent's before the cell gets it, and name it in the eval result. A kill
+		// (`tool.write` to `proc://<id>/kill`; the prelude's `write()` rejects protocol paths) of a job that had
+		// settled does the same, and its result is the same job report. Each settled job's report names the
+		// subagents its result hands over too (a work pool's workers, with the time the pool drained, which the
+		// record and the eval result keep). An aborted run is named, not recorded.
+		const jobReport = name === "wait" ? result.details : killJobReport(name, result.details);
+		const handed = waitHandedSubagents(jobReport);
+		if (handed.length > 0) {
+			const settled = handed.filter(run => !run.aborted && !run.workerLost);
+			const handedAt = await recordHandovers(options.session, settled);
+			const at = new Map(settled.map((run, index) => [run, handedAt[index]!]));
+			const now = Date.now();
+			options.onAgentResults?.(
+				handed.map(run => ({
+					id: run.agentId,
+					...(run.aborted ? { aborted: true } : {}),
+					...(run.workerLost ? { workerLost: true } : {}),
+					handedAt: at.get(run) ?? Math.min(run.handedAt ?? now, now),
+				})),
+			);
+		}
+		const replies = reply === undefined ? toolResultReplies(result.details) : [reply];
+		if (replies.length > 0) {
+			if (!options.onReply) throw new ToolError(NO_REPLY_SINK);
+			for (const text of replies) options.onReply(text);
+		}
+		return bridgeValueFromToolResult(name, validatedArgs, result, options.emitStatus);
+	} catch (error) {
+		options.emitStatus?.({
+			op: name,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		throw error;
+	}
+}
+
+/** The job report a `write` result holds when it killed a job (`write proc://<id>/kill`): its `proc` details. */
+function killJobReport(name: string, details: unknown): unknown {
+	if (name !== "write" || !isRecord(details) || !isRecord(details.proc)) return undefined;
+	return details.proc.op === "cancel" ? details.proc : undefined;
+}

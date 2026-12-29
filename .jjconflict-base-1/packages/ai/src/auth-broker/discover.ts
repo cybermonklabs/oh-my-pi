@@ -1,0 +1,677 @@
+/**
+ * Broker-aware auth-storage discovery used by both the coding-agent runtime and
+ * the catalog model generator. Keeps the precedence logic (env → config.yml/config.yaml →
+ * token file → local SQLite) in one place so build-time tooling sees the same
+ * credentials as the TUI.
+ *
+ * Under the test runtime a broker resolves only when the test declared it through
+ * {@link allowAuthBrokerForTests}.
+ */
+import { constants } from "node:fs";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import {
+	$envExact,
+	getAgentDbPath,
+	getAgentDir,
+	getAuthBrokerSnapshotCachePath,
+	getConfigRootDir,
+	isBunTestRuntime,
+	isEnoent,
+	logger,
+	MAIN_CONFIG_FILENAMES,
+} from "@oh-my-pi/pi-utils";
+import { YAML } from "bun";
+import {
+	type AuthAccountPolicies,
+	type AuthCredentialStore,
+	AuthStorage,
+	type AuthStorageOptions,
+	DEFAULT_USAGE_RESERVE_PCT,
+	SqliteAuthCredentialStore,
+} from "../auth-storage";
+import * as AIError from "../error";
+import { AuthBrokerClient, AuthBrokerError } from "./client";
+import { type AuthBrokerAccountPool, type AuthBrokerProviderPool, RemoteAuthCredentialStore } from "./remote-store";
+import { readAuthBrokerSnapshotCache, scheduleAuthBrokerSnapshotCacheWrite } from "./snapshot-cache";
+import { DEFAULT_SNAPSHOT_CACHE_TTL_MS, type SnapshotResponse } from "./types";
+
+export interface AuthBrokerClientConfig {
+	url: string;
+	token: string;
+}
+
+export interface ResolveAuthBrokerConfigOptions {
+	agentDir?: string;
+	configValueResolver?: (config: string) => Promise<string | undefined>;
+}
+
+export interface DiscoverAuthStorageOptions {
+	agentDir?: string;
+	configValueResolver?: (config: string) => Promise<string | undefined>;
+	cachePath?: string;
+	sourceLabel?: string;
+	/** Programmatic pool for SDK hosts. Takes precedence over the environment file. */
+	accountPool?: AuthBrokerAccountPool;
+	accountPolicies?: AuthAccountPolicies;
+	authStorageOptions?: Omit<AuthStorageOptions, "accountPolicies" | "configValueResolver" | "sourceLabel">;
+}
+
+/** Path to the local bearer token file. Created by `omp auth-broker token`. */
+export function getAuthBrokerTokenFilePath(): string {
+	return path.join(getConfigRootDir(), "auth-broker.token");
+}
+
+/**
+ * Live declarations made through {@link allowAuthBrokerForTests}, counted per origin, so a
+ * broker stays declared until every declaration of it is withdrawn.
+ */
+const testBrokerDeclarations = new Map<string, number>();
+/** Bumped by every declaration and withdrawal; see {@link getAuthBrokerDeclarationGeneration}. */
+let testBrokerDeclarationGeneration = 0;
+
+/**
+ * Let this test process connect to an auth broker it set up itself.
+ *
+ * Under the test runtime {@link resolveAuthBrokerConfig} resolves a broker only when its
+ * origin was declared here, and resolves none while nothing is declared. A test inherits
+ * `OMP_AUTH_BROKER_URL` and `OMP_AUTH_BROKER_TOKEN` from the developer's shell, and reads
+ * the developer's own `config.yml` and token file. They name the developer's real broker,
+ * so without this a test that only inherits them reads that broker's credentials, writes
+ * its own fixtures into it and reports usage to it, all with the developer's token. The
+ * declaration lives in this process: a child does not inherit it.
+ *
+ * @param broker URL of the broker; only its origin counts.
+ * @returns a handle that withdraws this declaration when disposed. The broker stays
+ *   declared while another declaration of it is still live.
+ * @throws outside the test runtime.
+ */
+export function allowAuthBrokerForTests(broker: string | URL): Disposable {
+	if (!isBunTestRuntime()) throw new Error("allowAuthBrokerForTests is test-only");
+	const { origin } = new URL(broker);
+	testBrokerDeclarations.set(origin, (testBrokerDeclarations.get(origin) ?? 0) + 1);
+	testBrokerDeclarationGeneration++;
+	let withdrawn = false;
+	return {
+		[Symbol.dispose]() {
+			if (withdrawn) return;
+			withdrawn = true;
+			const remaining = (testBrokerDeclarations.get(origin) ?? 1) - 1;
+			if (remaining > 0) testBrokerDeclarations.set(origin, remaining);
+			else testBrokerDeclarations.delete(origin);
+			testBrokerDeclarationGeneration++;
+		},
+	};
+}
+
+/**
+ * Changes whenever this test process declares or withdraws a broker through
+ * {@link allowAuthBrokerForTests}; it stays 0 outside the test runtime.
+ *
+ * {@link resolveAuthBrokerConfig} decides from the declarations live while it runs, so a
+ * memo of its result must key on this value too. Without it a memo would keep handing out
+ * a broker after the test withdrew it, and keep refusing one the test declared later. A
+ * generation rather than the set of declared origins, because a lookup refused while a
+ * withdrawal raced it must not come back when the same broker is declared again.
+ */
+export function getAuthBrokerDeclarationGeneration(): number {
+	return testBrokerDeclarationGeneration;
+}
+
+/** Whether `url` is a broker this test process declared through {@link allowAuthBrokerForTests}. */
+function isDeclaredTestBroker(url: string): boolean {
+	let origin: string;
+	try {
+		origin = new URL(url).origin;
+	} catch {
+		return false;
+	}
+	return testBrokerDeclarations.has(origin);
+}
+
+/**
+ * Default resolver for config values: checks `process.env` first, then treats
+ * the value as a literal. Does NOT execute `!command` syntax; such values are
+ * left unresolved so the caller can fall back to the token file.
+ */
+async function defaultResolveConfigValue(config: string): Promise<string | undefined> {
+	if (config.startsWith("!")) return undefined;
+	const envValue = $envExact(config);
+	return envValue || config;
+}
+
+async function readTokenFile(): Promise<string | null> {
+	try {
+		const raw = await fs.readFile(getAuthBrokerTokenFilePath(), "utf8");
+		const trimmed = raw.trim();
+		return trimmed.length > 0 ? trimmed : null;
+	} catch (err) {
+		if (isEnoent(err)) return null;
+		logger.warn("auth-broker token file unreadable", { error: String(err) });
+		return null;
+	}
+}
+
+async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientConfig> {
+	if (!path.isAbsolute(file)) {
+		throw new AIError.ConfigurationError("OMP_AUTH_BROKER_TOKEN_FILE must be an absolute path.");
+	}
+	try {
+		const noFollow = constants.O_NOFOLLOW ?? 0;
+		const before = noFollow === 0 ? await fs.lstat(file, { bigint: true }) : undefined;
+		if (before && !before.isFile()) throw new Error("not a regular file");
+		const handle = await fs.open(file, constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0));
+		try {
+			const stat = await handle.stat({ bigint: true });
+			const uid = process.getuid?.();
+			if (
+				!stat.isFile() ||
+				(before && (before.dev !== stat.dev || before.ino !== stat.ino)) ||
+				(uid !== undefined && (stat.uid !== BigInt(uid) || (stat.mode & 0o077n) !== 0n))
+			) {
+				throw new Error("not the expected private regular file");
+			}
+			const value: unknown = JSON.parse(await handle.readFile("utf8"));
+			if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("not an object");
+			const { url, token } = value as Record<string, unknown>;
+			if (typeof url !== "string" || typeof token !== "string" || !token || /[^!-~]/.test(token)) {
+				throw new Error("invalid fields");
+			}
+			const target = new URL(url);
+			if (
+				(target.protocol !== "http:" && target.protocol !== "https:") ||
+				target.username ||
+				target.password ||
+				target.search ||
+				target.hash
+			) {
+				throw new Error("invalid broker URL");
+			}
+			return { url: target.href.replace(/\/+$/, ""), token };
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		// Parse and URL errors can contain bytes from the credential file.
+		throw new AIError.ConfigurationError(
+			"OMP_AUTH_BROKER_TOKEN_FILE must name a private file with a broker HTTP(S) URL and a nonempty bearer token.",
+		);
+	}
+}
+
+interface ConfigSnapshot {
+	url?: string;
+	token?: string;
+	accountPolicies?: unknown;
+	usageReservePct?: unknown;
+}
+
+/**
+ * Resolve a dotted config key (e.g. `auth.broker.url`) against a parsed YAML
+ * record, accepting both nested form (`auth: { broker: { url } }`) and the
+ * legacy flat literal-dot key (`"auth.broker.url": ...`). Nested wins when both
+ * are present. Returns the value only when it is a string.
+ */
+function readDottedValue(record: Record<string, unknown>, dottedKey: string): unknown {
+	let current: unknown = record;
+	for (const segment of dottedKey.split(".")) {
+		if (current === null || typeof current !== "object" || Array.isArray(current)) return record[dottedKey];
+		const currentRecord = current as Record<string, unknown>;
+		if (!Object.hasOwn(currentRecord, segment)) return record[dottedKey];
+		current = currentRecord[segment];
+	}
+	return current;
+}
+
+function readDottedString(record: Record<string, unknown>, dottedKey: string): string | undefined {
+	const value = readDottedValue(record, dottedKey);
+	return typeof value === "string" ? value : undefined;
+}
+
+function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
+	if (value === undefined) return [];
+	if (!Array.isArray(value)) {
+		throw new AIError.ConfigurationError("auth.accountPolicies must be an array");
+	}
+
+	return value.map((entry, index) => {
+		const path = `auth.accountPolicies[${index}]`;
+		if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+			throw new AIError.ConfigurationError(`${path} must be an object`);
+		}
+		const policy = entry as Record<string, unknown>;
+		const unknownPolicyFields = Object.keys(policy).filter(
+			key =>
+				key !== "provider" &&
+				key !== "account" &&
+				key !== "priority" &&
+				key !== "reservePct" &&
+				key !== "reclaimAbovePct",
+		);
+		if (unknownPolicyFields.length > 0) {
+			throw new AIError.ConfigurationError(`${path} has unknown fields: ${unknownPolicyFields.join(", ")}`);
+		}
+		const provider = policy.provider;
+		if (typeof provider !== "string" || provider.length === 0) {
+			throw new AIError.ConfigurationError(`${path}.provider must be a non-empty string`);
+		}
+		if (provider.trim() !== provider) {
+			throw new AIError.ConfigurationError(`${path}.provider must not contain surrounding whitespace`);
+		}
+		if (policy.account === null || typeof policy.account !== "object" || Array.isArray(policy.account)) {
+			throw new AIError.ConfigurationError(`${path}.account must be an object`);
+		}
+
+		const accountPath = `${path}.account`;
+		const rawAccount = policy.account as Record<string, unknown>;
+		const selectorFields = ["email", "accountId", "projectId", "orgId"] as const;
+		const baseIdentityFields = ["email", "accountId", "projectId"] as const;
+		const unknownAccountFields = Object.keys(rawAccount).filter(
+			key => !selectorFields.includes(key as (typeof selectorFields)[number]),
+		);
+		if (unknownAccountFields.length > 0) {
+			throw new AIError.ConfigurationError(`${accountPath} has unknown fields: ${unknownAccountFields.join(", ")}`);
+		}
+		for (const field of selectorFields) {
+			const fieldValue = rawAccount[field];
+			if (fieldValue !== undefined && (typeof fieldValue !== "string" || fieldValue.length === 0)) {
+				throw new AIError.ConfigurationError(`${accountPath}.${field} must be a non-empty string`);
+			}
+		}
+		if (!baseIdentityFields.some(field => rawAccount[field] !== undefined)) {
+			throw new AIError.ConfigurationError(
+				`${accountPath} must include at least one of email, accountId, or projectId`,
+			);
+		}
+		if (policy.priority !== undefined && (typeof policy.priority !== "number" || !Number.isFinite(policy.priority))) {
+			throw new AIError.ConfigurationError(`${path}.priority must be a finite number`);
+		}
+		if (
+			policy.reservePct !== undefined &&
+			(typeof policy.reservePct !== "number" ||
+				!Number.isFinite(policy.reservePct) ||
+				policy.reservePct < 0 ||
+				policy.reservePct > 100)
+		) {
+			throw new AIError.ConfigurationError(`${path}.reservePct must be between 0 and 100`);
+		}
+		if (
+			policy.reclaimAbovePct !== undefined &&
+			(typeof policy.reclaimAbovePct !== "number" || !Number.isFinite(policy.reclaimAbovePct))
+		) {
+			throw new AIError.ConfigurationError(`${path}.reclaimAbovePct must be a finite number`);
+		}
+
+		return {
+			provider,
+			account: {
+				...(typeof rawAccount.email === "string" ? { email: rawAccount.email } : {}),
+				...(typeof rawAccount.accountId === "string" ? { accountId: rawAccount.accountId } : {}),
+				...(typeof rawAccount.projectId === "string" ? { projectId: rawAccount.projectId } : {}),
+				...(typeof rawAccount.orgId === "string" ? { orgId: rawAccount.orgId } : {}),
+			},
+			...(typeof policy.priority === "number" ? { priority: policy.priority } : {}),
+			...(typeof policy.reservePct === "number" ? { reservePct: policy.reservePct } : {}),
+			...(typeof policy.reclaimAbovePct === "number" ? { reclaimAbovePct: policy.reclaimAbovePct } : {}),
+		};
+	});
+}
+
+function parseUsageReservePct(value: unknown): number {
+	const reservePct = value === undefined ? DEFAULT_USAGE_RESERVE_PCT : value;
+	if (typeof reservePct !== "number" || !Number.isFinite(reservePct)) {
+		throw new AIError.ConfigurationError("retry.usageReservePct must be a finite number");
+	}
+	return reservePct;
+}
+
+async function readConfigYaml(agentDir: string): Promise<ConfigSnapshot> {
+	for (const filename of MAIN_CONFIG_FILENAMES) {
+		const configPath = path.join(agentDir, filename);
+		let raw: string;
+		try {
+			raw = await fs.readFile(configPath, "utf8");
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw new AIError.ConfigurationError(`Unable to read ${configPath}: ${String(error)}`);
+		}
+
+		let parsed: unknown;
+		try {
+			parsed = YAML.parse(raw);
+		} catch (error) {
+			throw new AIError.ConfigurationError(`${configPath} contains invalid YAML: ${String(error)}`);
+		}
+		// An empty or comment-only file parses to null: no settings, not a malformed config.
+		if (parsed === null || parsed === undefined) return {};
+		if (typeof parsed !== "object" || Array.isArray(parsed)) {
+			throw new AIError.ConfigurationError(`${configPath} must contain a YAML object`);
+		}
+		const record = parsed as Record<string, unknown>;
+		return {
+			url: readDottedString(record, "auth.broker.url"),
+			token: readDottedString(record, "auth.broker.token"),
+			accountPolicies: readDottedValue(record, "auth.accountPolicies"),
+			usageReservePct: readDottedValue(record, "retry.usageReservePct"),
+		};
+	}
+	return {};
+}
+
+export interface AuthAccountPolicyConfig {
+	accountPolicies: AuthAccountPolicies;
+	defaultReservePct: number;
+}
+
+export interface LoadAuthAccountPolicyConfigOptions {
+	agentDir?: string;
+	accountPolicies?: unknown;
+	usageReservePct?: unknown;
+}
+
+/** Load and strictly validate account-selection policy configuration, with main-config fallback. */
+export async function loadAuthAccountPolicyConfig(
+	options: LoadAuthAccountPolicyConfigOptions = {},
+): Promise<AuthAccountPolicyConfig> {
+	const agentDir = options.agentDir ?? getAgentDir();
+	const needsMainConfigFallback = options.accountPolicies === undefined || options.usageReservePct === undefined;
+	const snapshot = needsMainConfigFallback ? await readConfigYaml(agentDir) : undefined;
+	return {
+		accountPolicies: parseAuthAccountPolicies(
+			options.accountPolicies === undefined ? snapshot?.accountPolicies : options.accountPolicies,
+		),
+		defaultReservePct: parseUsageReservePct(
+			options.usageReservePct === undefined ? snapshot?.usageReservePct : options.usageReservePct,
+		),
+	};
+}
+
+export async function loadAuthBrokerAccountPool(): Promise<AuthBrokerAccountPool | undefined> {
+	const filePath = process.env.OMP_AUTH_BROKER_ACCOUNT_POOL_FILE?.trim();
+	if (!filePath) return undefined;
+
+	let parsed: unknown;
+	try {
+		const raw = await fs.readFile(filePath, "utf8");
+		parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+	} catch (error) {
+		throw new AIError.ConfigurationError(`Unable to read OMP_AUTH_BROKER_ACCOUNT_POOL_FILE at ${filePath}`, {
+			cause: error,
+		});
+	}
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new AIError.ConfigurationError("OMP_AUTH_BROKER_ACCOUNT_POOL_FILE must contain a JSON object");
+	}
+
+	const accountPool = new Map<string, ReadonlySet<string> | AuthBrokerProviderPool>();
+	for (const [provider, value] of Object.entries(parsed)) {
+		const normalizedProvider = provider.trim();
+		if (normalizedProvider.length === 0) {
+			throw new AIError.ConfigurationError("OMP_AUTH_BROKER_ACCOUNT_POOL_FILE contains an empty provider id");
+		}
+		if (provider !== normalizedProvider) {
+			throw new AIError.ConfigurationError(
+				"OMP_AUTH_BROKER_ACCOUNT_POOL_FILE contains a provider id with surrounding whitespace",
+			);
+		}
+		accountPool.set(provider, parseAccountPoolEntry(provider, value));
+	}
+	return accountPool;
+}
+
+/**
+ * One pool-file entry: an identity array (visible OAuth accounts, API keys
+ * kept), `true` (everything visible), `false` (nothing visible), or a rule
+ * object `{ "accounts"?: [...], "apiKeys"?: boolean }`.
+ */
+function parseAccountPoolEntry(provider: string, value: unknown): ReadonlySet<string> | AuthBrokerProviderPool {
+	if (Array.isArray(value)) return parseAccountPoolIdentities(provider, value);
+	if (value === true) return {};
+	if (value === false) return { accounts: new Set(), apiKeys: false };
+	if (value === null || typeof value !== "object") {
+		throw new AIError.ConfigurationError(
+			`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} must be an array of identity keys, a boolean, or an object with "accounts"/"apiKeys"`,
+		);
+	}
+	const rule: { accounts?: ReadonlySet<string>; apiKeys?: boolean } = {};
+	for (const [key, field] of Object.entries(value)) {
+		if (key === "accounts") {
+			if (!Array.isArray(field)) {
+				throw new AIError.ConfigurationError(
+					`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} has "accounts" that is not an array of identity keys`,
+				);
+			}
+			rule.accounts = parseAccountPoolIdentities(provider, field);
+		} else if (key === "apiKeys") {
+			if (typeof field !== "boolean") {
+				throw new AIError.ConfigurationError(
+					`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} has "apiKeys" that is not a boolean`,
+				);
+			}
+			rule.apiKeys = field;
+		} else {
+			throw new AIError.ConfigurationError(
+				`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} has unknown field ${JSON.stringify(key)}`,
+			);
+		}
+	}
+	return rule;
+}
+
+function parseAccountPoolIdentities(provider: string, value: unknown[]): Set<string> {
+	const identities = new Set<string>();
+	for (const identity of value) {
+		if (typeof identity !== "string" || identity.length === 0) {
+			throw new AIError.ConfigurationError(
+				`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} contains an invalid identity key`,
+			);
+		}
+		if (identity !== identity.trim()) {
+			throw new AIError.ConfigurationError(
+				`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE entry for ${provider} contains an identity key with surrounding whitespace`,
+			);
+		}
+		identities.add(identity);
+	}
+	return identities;
+}
+
+function resolveSnapshotTtlMs(): number {
+	const raw = process.env.OMP_AUTH_BROKER_SNAPSHOT_TTL_MS;
+	if (raw === undefined) return DEFAULT_SNAPSHOT_CACHE_TTL_MS;
+	const value = raw.trim();
+	if (value === "") return DEFAULT_SNAPSHOT_CACHE_TTL_MS;
+	const ttlMs = Number(value);
+	if (Number.isFinite(ttlMs) && ttlMs >= 0) return ttlMs;
+	logger.warn("Invalid OMP_AUTH_BROKER_SNAPSHOT_TTL_MS; using default", { value: raw });
+	return DEFAULT_SNAPSHOT_CACHE_TTL_MS;
+}
+
+/**
+ * Resolve broker connection configuration using the same precedence as the TUI:
+ *
+ * An explicit `OMP_AUTH_BROKER_TOKEN_FILE` supplies the URL and bearer together.
+ * Otherwise:
+ *
+ * 1. `OMP_AUTH_BROKER_URL` / `OMP_AUTH_BROKER_TOKEN` env vars.
+ * 2. `auth.broker.url` / `auth.broker.token` in `<agentDir>/config.yml` or `<agentDir>/config.yaml`.
+ * 3. `<config-root>/auth-broker.token` file (paired with a URL from env/config).
+ *
+ * Returns `null` when no broker URL is configured — callers should fall back to
+ * the local SQLite store. Throws when a URL is configured but no token is
+ * available, matching the TUI behavior. Under the test runtime it also returns
+ * `null` for every broker the test did not declare through {@link allowAuthBrokerForTests}.
+ */
+export async function resolveAuthBrokerConfig(
+	options: ResolveAuthBrokerConfigOptions = {},
+): Promise<AuthBrokerClientConfig | null> {
+	// Do not read a developer's credential file in tests with no declared broker.
+	if (isBunTestRuntime() && testBrokerDeclarations.size === 0) return null;
+	const credentialFile = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+	if (credentialFile !== undefined) {
+		const config = await readBrokerCredentialFile(credentialFile);
+		return isBunTestRuntime() && !isDeclaredTestBroker(config.url) ? null : config;
+	}
+
+	const agentDir = options.agentDir ?? getAgentDir();
+	const resolveConfig = options.configValueResolver ?? defaultResolveConfigValue;
+
+	const envUrl = process.env.OMP_AUTH_BROKER_URL;
+	const envToken = process.env.OMP_AUTH_BROKER_TOKEN;
+
+	let url = envUrl && envUrl.length > 0 ? envUrl : undefined;
+	let configToken: string | undefined;
+	if (!url || !envToken) {
+		const fromConfig = await readConfigYaml(agentDir);
+		if (!url && fromConfig.url) {
+			const resolved = await resolveConfig(fromConfig.url);
+			if (resolved && resolved.length > 0) url = resolved;
+		}
+		if (fromConfig.token) {
+			const resolved = await resolveConfig(fromConfig.token);
+			if (resolved && resolved.length > 0) configToken = resolved;
+		}
+	}
+	if (!url) return null;
+	if (isBunTestRuntime() && !isDeclaredTestBroker(url)) {
+		logger.debug("Auth broker ignored: a test process connects only to a broker it declared", { url });
+		return null;
+	}
+
+	const token =
+		(envToken && envToken.length > 0 ? envToken : undefined) ?? configToken ?? (await readTokenFile()) ?? undefined;
+	if (!token) {
+		throw new AIError.MissingApiKeyError(
+			undefined,
+			`OMP_AUTH_BROKER_URL is set (${url}) but no bearer token is available. ` +
+				`Set OMP_AUTH_BROKER_TOKEN, the \`auth.broker.token\` config entry, or place one at ${getAuthBrokerTokenFilePath()}.`,
+		);
+	}
+	return { url, token };
+}
+
+export interface OpenAuthCredentialStoreOptions {
+	/** Broker to connect to; `null` opens the local SQLite store under `agentDir`. */
+	brokerConfig: AuthBrokerClientConfig | null;
+	agentDir?: string;
+	cachePath?: string;
+	sourceLabel?: string;
+	/** Programmatic pool for SDK hosts. Takes precedence over the environment file. */
+	accountPool?: AuthBrokerAccountPool;
+}
+
+/** Credential store opened by {@link openAuthCredentialStore} plus its diagnostics label. */
+export interface OpenedAuthCredentialStore {
+	store: AuthCredentialStore;
+	sourceLabel: string;
+}
+
+/**
+ * Open the credential store {@link discoverAuthStorage} would use for
+ * `brokerConfig`: the remote broker store (fails fast when the broker has no
+ * usable snapshot) or the local SQLite store. Also feeds
+ * {@link AuthStorage.replaceStore} when broker settings change at runtime.
+ */
+export async function openAuthCredentialStore(
+	options: OpenAuthCredentialStoreOptions,
+): Promise<OpenedAuthCredentialStore> {
+	const brokerConfig = options.brokerConfig;
+	if (brokerConfig) {
+		const accountPool = options.accountPool ?? (await loadAuthBrokerAccountPool());
+		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+		const cachePath = options.cachePath ?? getAuthBrokerSnapshotCachePath();
+		const ttlMs = resolveSnapshotTtlMs();
+		// Coalesced fire-and-forget: the first snapshot lands immediately (so a
+		// fresh boot seeds the cache), bursts collapse into one trailing write,
+		// and anything pending is flushed on shutdown.
+		const persist =
+			ttlMs > 0
+				? (snapshot: SnapshotResponse): void => {
+						scheduleAuthBrokerSnapshotCacheWrite({
+							path: cachePath,
+							token: brokerConfig.token,
+							url: brokerConfig.url,
+							snapshot,
+						});
+					}
+				: undefined;
+
+		let cachedSnapshot: SnapshotResponse | undefined;
+		if (ttlMs > 0) {
+			cachedSnapshot =
+				(await readAuthBrokerSnapshotCache({
+					path: cachePath,
+					token: brokerConfig.token,
+					url: brokerConfig.url,
+					ttlMs,
+				}).catch(error => {
+					logger.debug("auth-broker snapshot cache read failed", { error: String(error) });
+					return null;
+				})) ?? undefined;
+		}
+
+		let initialSnapshot = cachedSnapshot;
+		if (!cachedSnapshot) {
+			// No usable cache: block on the broker so a misconfigured/unreachable
+			// broker or revoked token fails startup with an actionable error
+			// (issue #8096) instead of yielding an empty credential store.
+			const initialResult = await client.fetchSnapshot();
+			if (initialResult.status !== 200)
+				throw new AuthBrokerError("Auth broker returned no initial snapshot", {
+					status: initialResult.status,
+				});
+			initialSnapshot = initialResult.snapshot;
+			persist?.(initialSnapshot);
+		}
+		// Fresh cache: stale-while-revalidate. The store's constructor starts its
+		// background snapshot stream (or long-poll) immediately, which delivers
+		// the current generation within one RTT without blocking startup on a
+		// broker round trip. A token revoked since the cache was written surfaces
+		// through that background path exactly like a mid-session revocation.
+		const store = new RemoteAuthCredentialStore({
+			client,
+			initialSnapshot,
+			onSnapshot: persist,
+			accountPool,
+		});
+		return { store, sourceLabel: options.sourceLabel ?? `broker ${brokerConfig.url}` };
+	}
+
+	const dbPath = getAgentDbPath(options.agentDir ?? getAgentDir());
+	const store = await SqliteAuthCredentialStore.open(dbPath);
+	return { store, sourceLabel: options.sourceLabel ?? `local ${dbPath}` };
+}
+
+/**
+ * Create an AuthStorage instance, using the broker when configured and falling
+ * back to the local SQLite store otherwise. This is the single source of truth
+ * for the TUI and the catalog generator.
+ */
+export async function discoverAuthStorage(options: DiscoverAuthStorageOptions = {}): Promise<AuthStorage> {
+	const agentDir = options.agentDir ?? getAgentDir();
+	const brokerConfig = await resolveAuthBrokerConfig({
+		agentDir,
+		configValueResolver: options.configValueResolver,
+	});
+	const { accountPolicies, defaultReservePct } = await loadAuthAccountPolicyConfig({
+		agentDir,
+		accountPolicies: options.accountPolicies,
+		usageReservePct: options.authStorageOptions?.defaultReservePct,
+	});
+	const { store, sourceLabel } = await openAuthCredentialStore({
+		brokerConfig,
+		agentDir,
+		cachePath: options.cachePath,
+		sourceLabel: options.sourceLabel,
+		accountPool: options.accountPool,
+	});
+	const storage = new AuthStorage(store, {
+		...options.authStorageOptions,
+		configValueResolver: options.configValueResolver,
+		sourceLabel,
+		accountPolicies,
+		defaultReservePct,
+	});
+	await storage.credentials.reload();
+	return storage;
+}
