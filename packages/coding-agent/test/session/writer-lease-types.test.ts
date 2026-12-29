@@ -17,9 +17,11 @@ import {
 	SessionLeaseLostError,
 	SessionLeaseUnavailableError,
 	type SessionStorage,
+	unleasedClaimError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	beginLeaseMove,
+	beginSessionCreation,
 	confirmWriterClaim,
 	confirmWriterClaimNow,
 	copyJournalForInspection,
@@ -171,16 +173,57 @@ describe("WriterLease", () => {
 		);
 	});
 
-	it("gives a fresh session a fresh-unleased lease that writes it, which a resume, switch or restore refuses", async () => {
-		const { storage, sessionId, file, release } = claimed();
-		const unleased = markUnleasedClaim(release, sessionId, new Error("the owners directory is not private"));
-		// Without `fresh` (a resume, a switch target, a restore) such a claim gives no lease.
-		expect(confirmWriterClaimNow(storage, { sessionId, file, release: unleased })).toBeUndefined();
-		const lease = await confirmWriterClaim(storage, { sessionId, file, release: unleased }, { fresh: true });
-		expect(lease.basis).toBe("fresh-unleased");
+	it("leases a session whose id this process minted, provisionally, and only for the attempt that minted it", async () => {
+		const dir = TempDir.createSync("@writer-lease-attempt-");
+		cleanups.push(() => dir.removeSync());
+		const owners = dir.join("owners");
+		const previous = process.env.PI_TEST_SESSION_OWNERS_DIR;
+		// A symlink is no private directory this user owns, so the ownership lease cannot be taken at all.
+		fs.mkdirSync(dir.join("outside"), { recursive: true, mode: 0o700 });
+		fs.symlinkSync(dir.join("outside"), owners);
+		process.env.PI_TEST_SESSION_OWNERS_DIR = owners;
+		cleanups.push(() => {
+			if (previous === undefined) delete process.env.PI_TEST_SESSION_OWNERS_DIR;
+			else process.env.PI_TEST_SESSION_OWNERS_DIR = previous;
+		});
+		const storage = new FileSessionStorage();
+		const creation = beginSessionCreation();
+		const sessionId = creation.sessionId;
+		const file = path.join(dir.path(), `2026-12-29T00-00-00-000Z_${sessionId}.jsonl`);
+		const release = storage.claimSession(sessionId, file, { writer: true });
+		if (!release) throw new Error("a claim the store counts held without its lease was refused");
+		cleanups.push(release);
+		expect(unleasedClaimError(release)).toBeInstanceOf(SessionLeaseUnavailableError);
+		// A journal that already holds a session is no session this process is creating: the store takes no hold
+		// beside it, nothing was minted for it here, and such a claim gives no lease at all (a resume, a switch
+		// target, a restore).
+		const storedId = Bun.randomUUIDv7();
+		const stored = path.join(dir.path(), `2026-12-29T00-00-00-000Z_${storedId}.jsonl`);
+		const header = {
+			type: "session",
+			version: 3,
+			id: storedId,
+			timestamp: "2026-12-29T00:00:00.000Z",
+			cwd: dir.path(),
+		};
+		fs.writeFileSync(stored, `${JSON.stringify(header)}\n`);
+		const storedRelease = storage.claimSession(storedId, stored, { writer: true });
+		if (!storedRelease) throw new Error("a claim the store counts held without its lease was refused");
+		cleanups.push(storedRelease);
+		expect(confirmWriterClaimNow(storage, { sessionId: storedId, file: stored, release: storedRelease })).toBe(
+			undefined,
+		);
+		const lease = await confirmWriterClaim(storage, { sessionId, file, release }, { attempt: creation });
+		expect(lease.basis).toBe("fresh-attempt");
 		await journalWrite(lease, sessionId, file, { kind: "text", content: "fresh\n" });
 		expect(fs.readFileSync(file, "utf8")).toBe("fresh\n");
+		// A resume, a switch adoption, a restore and an archive refuse it while it is provisional.
 		expect(() => lease.assertConfirmed(sessionId, file)).toThrow(SessionLeaseUnavailableError);
+		// The same store confirms a claim at once where the owners directory can answer, and that lease is no
+		// exception: a confirmed lease stands for a resume, a switch adoption, a restore and an archive.
+		const ownersBack = dir.join("owners-usable");
+		fs.mkdirSync(ownersBack, { recursive: true, mode: 0o700 });
+		process.env.PI_TEST_SESSION_OWNERS_DIR = ownersBack;
 		const { sessionId: otherId, file: otherFile, lease: confirmed } = claimed();
 		expect(confirmed.basis).toBe("confirmed");
 		expect(() => confirmed.assertConfirmed(otherId, otherFile)).not.toThrow();
@@ -388,7 +431,7 @@ describe("a journal's copy for inspection", () => {
 			const sessionId = Bun.randomUUIDv7();
 			const release = storage.claimSession?.(sessionId, from, { writer: true });
 			cleanups.push(() => release?.());
-			const lease = await confirmWriterClaim(storage, { sessionId, file: from, release }, { fresh: true });
+			const lease = await confirmWriterClaim(storage, { sessionId, file: from, release });
 			await journalWrite(lease, sessionId, from, { kind: "text", content: body });
 
 			// A destination the copy did not make itself is refused, and nothing is written there.

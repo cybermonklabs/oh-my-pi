@@ -31,6 +31,7 @@ import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
+	clearUnleasedClaim,
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
@@ -42,6 +43,7 @@ import {
 	SessionReadConflictError,
 	type SessionStorage,
 	SessionWriteConflictError,
+	SessionWriterUnprovenError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -3396,6 +3398,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly sessionClaimAnswered: SessionStorage["sessionClaimAnswered"];
 	/** {@link SessionStorage.confirmSessionClaim}, set as {@link claimSession} is. */
 	readonly confirmSessionClaim: SessionStorage["confirmSessionClaim"];
+	/** {@link SessionStorage.proveWriterClaim}, set as {@link claimSession} is. */
+	readonly proveWriterClaim: SessionStorage["proveWriterClaim"];
 	/** {@link SessionStorage.sessionClaimHolder}, set as {@link claimSession} is. */
 	readonly sessionClaimHolder: SessionStorage["sessionClaimHolder"];
 	/** {@link SessionStorage.retargetWriterClaim}, set as {@link claimSession} is. */
@@ -3468,6 +3472,19 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
 		this.sessionClaimAnswered = (sessionId, file) => backend.claimAnswered(sessionId, file);
+		// A claim this store counted held without its lease row (a claim statement that failed, a SQLite lock that
+		// could not be taken) is proved again from what this store knows at once: the claim is still this store's
+		// and no other holder has taken the session. It is confirmed once the claim holds its lease row, which the
+		// claim's own statement reports (`confirmSessionClaim` clears the mark). The store never waits here.
+		this.proveWriterClaim = (sessionId, file, release) => {
+			const unproven = (what: string): Error => new SessionWriterUnprovenError(sessionId, file, what);
+			if (backend.claimLost(sessionLeaseId(file) ?? sessionId)) {
+				return unproven(`another holder took the lease of session ${sessionId}`);
+			}
+			const slot = writers.get(sessionId);
+			if (!slot || slot.count <= 0) return unproven("this process no longer holds its writer claim");
+			return unleasedClaimError(release) === undefined ? "confirmed" : "unproven";
+		};
 		// Confirming a claim waits for its statement, running it again when an earlier one failed. One that fails
 		// rather than answers holds no lease row, as `acquireSessionClaim`'s does: its release is marked unleased.
 		this.confirmSessionClaim = async (sessionId, file, release) => {
@@ -3480,6 +3497,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				throw unleasedClaimError(release) ?? err;
 			}
 			if (!held) throw new SessionLeaseLostError(file, sessionId);
+			// The claim holds its lease row now: a provisional lease on it is a confirmed one from here on.
+			clearUnleasedClaim(release);
 		};
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
 		this.retargetWriterClaim = (sessionId, file) => {

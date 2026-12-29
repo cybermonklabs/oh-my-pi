@@ -293,12 +293,14 @@ import {
 } from "./tool-result-prunes";
 import {
 	beginLeaseMove,
+	beginSessionCreation,
 	confirmWriterClaim,
 	confirmWriterClaimNow,
 	journalWrite,
 	removeSideFile,
 	retarget,
 	revokeLease,
+	type SessionCreationAttempt,
 	type SessionStorageReads,
 	type SessionStore,
 	type SessionStoreInput,
@@ -2112,6 +2114,13 @@ export class SessionManager {
 
 	#sessionId = "";
 	/**
+	 * The attempt that minted the id of the session this manager is creating now, while that is still the session it
+	 * has: the one ground a claim the store counted held without its ownership lease may rest on
+	 * ({@link SessionCreationAttempt}). A caller-supplied id never has one, and neither does a session read from the
+	 * store, so neither gets a lease from such a claim.
+	 */
+	#creation: SessionCreationAttempt | undefined;
+	/**
 	 * Every session this manager went on from, by session id: the file it last left that session at,
 	 * and the order mark of that leave. See {@link getLeftSessions}.
 	 */
@@ -2774,9 +2783,29 @@ export class SessionManager {
 			lease: confirmWriterClaimNow(
 				this.#leaseSource,
 				{ sessionId, file: sessionFile, release },
-				{ fresh: !this.#isResume() },
+				{ attempt: this.#creationAttempt(sessionId) },
 			),
 		};
+	}
+
+	/**
+	 * The attempt that minted `sessionId`, when this manager is creating that session now: what a claim the store
+	 * counted held without its ownership lease may rest on ({@link SessionCreationAttempt}). `undefined` for a
+	 * caller-supplied id, for a session opened from the store, and for any session but the one being created.
+	 */
+	#creationAttempt(sessionId: string): SessionCreationAttempt | undefined {
+		const attempt = this.#creation;
+		return attempt?.sessionId === sessionId && !this.#isResume() ? attempt : undefined;
+	}
+
+	/**
+	 * A fresh session id for a session this manager creates now, and the attempt it belongs to
+	 * ({@link beginSessionCreation}): the id no other process can name, which is what a claim held without the
+	 * store's ownership lease may rest on until the store can answer.
+	 */
+	#mintCreatedSessionId(): string {
+		this.#creation = beginSessionCreation();
+		return this.#creation.sessionId;
 	}
 
 	/** Give up the session claim `claim`: its lease is revoked (`why`), then the store's claim released. */
@@ -2816,16 +2845,16 @@ export class SessionManager {
 			return new SessionLeaseLostError(file, sessionId);
 		}
 		if (claim.lease) return currentLease(claim.lease);
-		// A session this manager created writes under a claim held without its ownership lease
-		// (`fresh-unleased`); a resume is refused under one.
-		const fresh = !this.#isResume();
+		// A session this manager is creating writes under a claim held without its ownership lease, bound to the
+		// attempt that minted its id and proved again at every write (`fresh-attempt`); nothing else does.
+		const attempt = this.#creationAttempt(sessionId);
 		const unleased = unleasedClaimError(claim.release);
-		if (unleased && !fresh) return unleased;
+		if (unleased && !attempt) return unleased;
 		if (claim.refused && claim.refused !== unleased) return claim.refused;
 		claim.lease = confirmWriterClaimNow(
 			this.#leaseSource,
 			{ sessionId, file: this.#sessionFile, release: claim.release },
-			{ fresh },
+			{ attempt },
 		);
 		if (claim.lease) return claim.lease;
 		if (unleased) return unleased;
@@ -2844,7 +2873,7 @@ export class SessionManager {
 		claim.confirming ??= confirmWriterClaim(
 			this.#leaseSource,
 			{ sessionId: claim.sessionId, file, release },
-			{ fresh: claim.sessionId === this.#sessionId && !this.#isResume() },
+			{ attempt: this.#creationAttempt(claim.sessionId) },
 		).then(
 			lease => {
 				if (claim.release === release && !claim.lease) claim.lease = lease;
@@ -3246,7 +3275,7 @@ export class SessionManager {
 			lease: confirmWriterClaimNow(
 				this.#leaseSource,
 				{ sessionId, file: sessionFile, release },
-				{ fresh: !this.#isResume() },
+				{ attempt: this.#creationAttempt(sessionId) },
 			),
 		};
 		return release ? "held" : "refused";
@@ -4252,7 +4281,7 @@ export class SessionManager {
 		const previousSessionId = this.#sessionId;
 		if (recordLeft) this.#recordLeftSession(previousSessionId, from);
 		const timestamp = nowIso();
-		this.#sessionId = mintSessionId();
+		this.#sessionId = this.#mintCreatedSessionId();
 		// The sibling is a fork of the journal left behind.
 		this.#journal = { copiedFrom: this.#journal };
 		this.#taskSiblingCandidate = undefined;
@@ -6283,7 +6312,8 @@ export class SessionManager {
 			this.#sessionDir = path.resolve(options.sessionDir);
 			this.#storage.ensureDirSync(this.#sessionDir);
 		}
-		this.#sessionId = options?.sessionId ?? mintSessionId();
+		this.#creation = undefined;
+		this.#sessionId = options?.sessionId ?? this.#mintCreatedSessionId();
 		// A session this manager creates, also under an id its caller names, is no resume.
 		this.#openedFromStore = undefined;
 		this.#taskSiblingCandidate = undefined;
@@ -8692,7 +8722,7 @@ export class SessionManager {
 		this.#recordLeftSession(parentSessionId, oldSessionFile);
 
 		const timestamp = nowIso();
-		this.#sessionId = mintSessionId();
+		this.#sessionId = this.#mintCreatedSessionId();
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#expectedDiskSize = null;
@@ -12470,7 +12500,7 @@ export class SessionManager {
 		}
 
 		const timestamp = nowIso();
-		const newSessionId = mintSessionId();
+		const newSessionId = this.#mintCreatedSessionId();
 		this.#reconcileSessionDirForFallback();
 		const newSessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${newSessionId}.jsonl`);
 		const header: SessionHeader = {
@@ -12719,7 +12749,8 @@ export class SessionManager {
 	 */
 	static createEmptySessionFile(cwd: string, storage: SessionStoreInput = defaultSessionStorage()): string {
 		const sessionDir = SessionManager.getDefaultSessionDir(cwd, undefined, storage);
-		const id = mintSessionId();
+		const creation = beginSessionCreation();
+		const id = creation.sessionId;
 		const timestamp = nowIso();
 		const header: SessionHeader = {
 			type: "session",
@@ -12736,7 +12767,7 @@ export class SessionManager {
 			const lease = confirmWriterClaimNow(
 				new WriterLeaseSource(storage),
 				{ sessionId: id, file, release },
-				{ fresh: true },
+				{ attempt: creation },
 			);
 			if (!lease) {
 				throw new Error(`Cannot create "${file}": its session's claim is not confirmed. Nothing was written.`);

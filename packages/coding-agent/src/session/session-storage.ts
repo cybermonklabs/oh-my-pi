@@ -284,10 +284,32 @@ export class SessionLeaseUnavailableError extends Error {
 				(cause instanceof SessionLeaseDirectoryError
 					? ` Make ${directory} a directory this user owns with mode 0700, then open this session again.`
 					: ""),
+			{ cause },
 		);
 		this.name = "SessionLeaseUnavailableError";
 		this.sessionId = sessionId;
 		this.directory = directory;
+	}
+}
+
+/**
+ * A write refused because this process cannot prove it is the only writer of session `sessionId`: the store counted
+ * its writer claim held without the ownership lease that would prove it, and the proof is gone — another claim for
+ * that id holds the lease, the claim was released, the journal is another session's now, or the store cannot prove
+ * such a claim at all. The message always names what could not be proved. Nothing was written, and the lease it was
+ * refused under never writes again.
+ */
+export class SessionWriterUnprovenError extends Error {
+	readonly sessionId: string;
+	readonly path: string;
+
+	constructor(sessionId: string, path: string, unproven: string) {
+		super(
+			`This process cannot prove it is the only writer of session ${sessionId}, so the write to ${path} was refused: ${unproven}. Nothing was written.`,
+		);
+		this.name = "SessionWriterUnprovenError";
+		this.sessionId = sessionId;
+		this.path = path;
 	}
 }
 
@@ -1064,6 +1086,32 @@ export interface SessionStorage {
 	 */
 	confirmSessionClaim?(sessionId: string, sessionPath: string, release: () => void): Promise<void>;
 	/**
+	 * Prove again the writer claim of `sessionId` at `sessionPath`, whose release is `release`, which the store
+	 * counted held without its ownership lease ({@link unleasedClaimError}) and which a provisional writer lease
+	 * rests on (`writer-lease.ts`, `WriterLeaseBasis`):
+	 *
+	 * - `"confirmed"`: this very claim holds the session's ownership lease now — the store took it here, or already
+	 *   had it — so nothing rests on the creating attempt any more and the lease is confirmed from now on;
+	 * - `"exclusive"`: the ownership lease still cannot be taken, and this claim holds a proof of its own that no
+	 *   other process writes this session: the hold taken beside the journal of a session being created
+	 *   ({@link tryAcquireSessionWriterHold}). Such a claim grounds a provisional lease by itself, whoever chose
+	 *   the id;
+	 * - `"unproven"`: neither can be shown now, so the lease rests on the id this process minted for the attempt
+	 *   that holds it, as it did when it was granted;
+	 * - an `Error`: the claim is no proof of a single writer, naming what could not be proved
+	 *   ({@link SessionWriterUnprovenError}) — another claim for that id holds the ownership lease, this claim was
+	 *   released, the journal holds another session now, or the hold beside it is no longer this process's.
+	 *
+	 * Asked once when the lease is granted and before every write under it, so it must answer at once and take no
+	 * lock it keeps waiting for. Only a store whose {@link claimSession} can count a claim held without its lease
+	 * implements it; without it, such a claim gives no lease at all.
+	 */
+	proveWriterClaim?(
+		sessionId: string,
+		sessionPath: string,
+		release: () => void,
+	): "confirmed" | "exclusive" | "unproven" | Error;
+	/**
 	 * The process that holds `sessionId`'s claim now, as its lease row names
 	 * it, or `undefined` when none does or it cannot be read. Only SQL storage
 	 * implements it: a launcher-named session that must stop says who holds it.
@@ -1425,13 +1473,39 @@ function publishLockPid(content: string): number | undefined {
  * has one writer in this process, exactly as it has one across processes.
  */
 interface SessionLease {
-	lease: FileLockHandle;
+	/**
+	 * The OS lock of the session's ownership lease, or `undefined` while the lock could not be taken at all and the
+	 * claim counts as held without it ({@link unleasedClaimError}); {@link FileSessionStorage.proveWriterClaim}
+	 * takes it later, which turns every claim in this record into a claim that holds the lease.
+	 */
+	lease: FileLockHandle | undefined;
+	/** Why this record holds no lock, while it holds none. */
+	unleased?: SessionLeaseUnavailableError;
+	/**
+	 * The exclusive hold this process took beside the journal of a session it is creating, while the ownership lease
+	 * could not be taken at all: the one proof left that no other process writes this session id (see
+	 * {@link tryAcquireSessionWriterHold}). Taken only for the journal of a session that does not exist yet, so it
+	 * never stands in for the lease of a session opened from the store.
+	 */
+	beside?: SessionWriterHold;
 	holders: number;
 	writers: number;
 	writerPath?: string;
 }
 
 const sessionLeases = new Map<string, SessionLease>();
+
+/** One claim of {@link FileSessionStorage.claimSession}, found again by the release it gave the caller. */
+interface SessionClaimRecord {
+	readonly sessionId: string;
+	readonly held: SessionLease;
+	readonly writer: boolean;
+	released: boolean;
+}
+
+/** Each live claim by its release: how a claim is found again ({@link FileSessionStorage.proveWriterClaim}). */
+const sessionClaimRecords = new WeakMap<() => void, SessionClaimRecord>();
+
 /**
  * Claims counted held although their ownership lease could not be taken (see
  * {@link FileSessionStorage.claimSession}), each with the refusal a resume
@@ -1447,6 +1521,14 @@ const unleasedClaims = new WeakMap<() => void, SessionLeaseUnavailableError>();
 export function markUnleasedClaim(release: () => void, sessionId: string, cause: unknown): () => void {
 	unleasedClaims.set(release, new SessionLeaseUnavailableError(sessionId, sessionOwnersDir(), cause));
 	return release;
+}
+
+/**
+ * Forget that the claim `release` releases holds no ownership lease: its store has taken the lease for this very
+ * claim, so it holds one from now on ({@link FileSessionStorage.proveWriterClaim}).
+ */
+export function clearUnleasedClaim(release: () => void): void {
+	unleasedClaims.delete(release);
 }
 
 /**
@@ -1960,6 +2042,61 @@ export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null
 		// The lock call's own message names no path (a stray entry at the lock's name gives "Is a directory", a
 		// filesystem whose locks the kernel refuses gives ENOLCK): say which lock it was about.
 		throw new Error(`${lease}.lock: ${toError(err).message}`, { cause: err });
+	}
+}
+
+/**
+ * One process's exclusive hold of a session id taken beside that session's journal: the lock, the file it was taken
+ * on, and that file's identity when it was taken, which {@link FileSessionStorage.proveWriterClaim} compares again
+ * so a hold whose file was replaced proves nothing.
+ */
+export interface SessionWriterHold {
+	readonly lease: FileLockHandle;
+	readonly path: string;
+	readonly dev: number;
+	readonly ino: number;
+}
+
+/**
+ * Take the exclusive hold of `sessionId` beside the journal it is being created at, for when the session's ownership
+ * lease cannot be taken at all (the owners directory is a symlink, another user's, or the lock call fails there):
+ * the lock of `<the journal's directory>/.<sessionId>.writer`, which every process that creates this session id in
+ * this directory asks for, whatever file name it chose. `null` while another live process holds it, which is the one
+ * case where two processes were given the same session id. The OS drops it when its process exits, so a crashed
+ * creator never blocks a later one. Throws when the lock cannot be taken for any other reason, as
+ * {@link tryAcquireSessionLease} does.
+ */
+export function tryAcquireSessionWriterHold(sessionId: string, sessionPath: string): SessionWriterHold | null {
+	const marker = path.join(path.dirname(path.resolve(sessionPath)), `.${sessionId}.writer`);
+	try {
+		fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
+	} catch (err) {
+		if (!isEnoent(err)) throw new Error(`${marker}.lock: ${toError(err).message}`, { cause: err });
+	}
+	let lease: FileLockHandle | null;
+	try {
+		lease = tryAcquireFileLock(marker);
+	} catch (err) {
+		throw new Error(`${marker}.lock: ${toError(err).message}`, { cause: err });
+	}
+	if (!lease) return null;
+	const lock = `${marker}.lock`;
+	try {
+		const st = fs.statSync(lock);
+		return { lease, path: lock, dev: st.dev, ino: st.ino };
+	} catch (err) {
+		lease.release();
+		throw new Error(`${lock}: ${toError(err).message}`, { cause: err });
+	}
+}
+
+/** Whether `hold` is still the hold this process took: its lock file is still that very file. */
+function heldWriterHold(hold: SessionWriterHold): boolean {
+	try {
+		const st = fs.statSync(hold.path);
+		return st.dev === hold.dev && st.ino === hold.ino;
+	} catch {
+		return false;
 	}
 }
 
@@ -2887,7 +3024,10 @@ export class FileSessionStorage implements SessionStorage {
 	 * drops a dead owner's claim.
 	 * Never throws: a lock that cannot be taken for another reason counts as
 	 * owned, so it never moves a session off its file; its release is
-	 * recorded with the reason ({@link unleasedClaimError}).
+	 * recorded with the reason ({@link unleasedClaimError}). Such a claim is
+	 * kept as a claim of this session like any other, so a second writer claim
+	 * for that id here meets it, and {@link proveWriterClaim} can take the
+	 * lease for it once the owners directory answers again.
 	 *
 	 * A writer claim is refused while this process already has a writer on the
 	 * journal, so the caller is diverted to a sibling file exactly as a second
@@ -2899,6 +3039,7 @@ export class FileSessionStorage implements SessionStorage {
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
 		const writer = options?.writer === true;
 		let held = sessionLeases.get(sessionId);
+		let unleased: SessionLeaseUnavailableError | undefined;
 		if (held) {
 			// A handover takes a slot beside the writer of the SAME journal, and
 			// only that: the manager being cloned keeps appending until it moves
@@ -2910,16 +3051,34 @@ export class FileSessionStorage implements SessionStorage {
 				held.writerPath !== undefined &&
 				isSameJournalFile(held.writerPath, sessionPath);
 			if (writer && held.writers > 0 && !handover) return null;
+			unleased = held.unleased;
 		} else {
 			let lease: FileLockHandle | null;
 			try {
 				lease = tryAcquireSessionLease(sessionId);
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
-				return markUnleasedClaim(() => {}, sessionId, err);
+				unleased = new SessionLeaseUnavailableError(sessionId, sessionOwnersDir(), err);
+				lease = null;
 			}
-			if (!lease) return null;
-			held = { lease, holders: 0, writers: 0 };
+			if (!lease && !unleased) return null;
+			// The lease cannot be taken at all, and this journal holds no session yet, so the caller is creating one:
+			// take the exclusive hold of the id beside its journal, the one proof left that no other process writes
+			// this session (see tryAcquireSessionWriterHold). A session opened from the store gets none: its journal
+			// is there, and the hold would say nothing about the process that wrote it.
+			let beside: SessionWriterHold | null = null;
+			if (unleased && writer && onDisk === undefined) {
+				try {
+					beside = tryAcquireSessionWriterHold(sessionId, sessionPath);
+				} catch (err) {
+					logger.debug("Session writer hold beside the journal unavailable", {
+						sessionId,
+						error: toError(err).message,
+					});
+					beside = null;
+				}
+			}
+			held = { lease: lease ?? undefined, unleased, beside: beside ?? undefined, holders: 0, writers: 0 };
 			sessionLeases.set(sessionId, held);
 		}
 		const claim = held;
@@ -2931,10 +3090,10 @@ export class FileSessionStorage implements SessionStorage {
 			claim.writerPath = sessionPath;
 			localSessionWriterChanges.record(undefined, sessionPath);
 		}
-		let released = false;
+		const record: SessionClaimRecord = { sessionId, held: claim, writer, released: false };
 		const release = () => {
-			if (released) return;
-			released = true;
+			if (record.released) return;
+			record.released = true;
 			const writerPath = claim.writerPath;
 			if (writer) {
 				claim.writers--;
@@ -2942,13 +3101,70 @@ export class FileSessionStorage implements SessionStorage {
 				localSessionWriterChanges.record(writerPath);
 			}
 			if (--claim.holders === 0) {
-				sessionLeases.delete(sessionId);
-				claim.lease.release();
+				if (sessionLeases.get(sessionId) === claim) sessionLeases.delete(sessionId);
+				claim.lease?.release();
+				claim.beside?.lease.release();
+				claim.beside = undefined;
 			}
 			// Told once the lease is settled, so a listener cannot hold it.
 			if (writer) notifyWriterClaimChange(writerPath);
 		};
+		sessionClaimRecords.set(release, record);
+		if (unleased) markUnleasedClaim(release, sessionId, unleased.cause ?? unleased);
 		return release;
+	}
+
+	/**
+	 * Prove a writer claim this store counted held without the session's ownership lease, which is all a provisional
+	 * writer lease rests on (`writer-lease.ts`): take the ownership lease for that very claim now that the owners
+	 * directory may answer again, else say whether this process still holds the session's id exclusively beside its
+	 * journal. `"confirmed"` once this claim holds the ownership lease, and from then on the lease is a confirmed
+	 * one; `"exclusive"` while the owners directory still cannot answer and this claim holds that exclusive hold;
+	 * `"unproven"` while neither can be shown and the lease rests on the attempt that minted the id. Otherwise the
+	 * refusal, naming what could not be proved: another claim for the id holds this process's lease of it, another
+	 * process holds the ownership lease, this claim was released, the journal holds another session now, or the hold
+	 * beside the journal is no longer this process's.
+	 */
+	proveWriterClaim(
+		sessionId: string,
+		sessionPath: string,
+		release: () => void,
+	): "confirmed" | "exclusive" | "unproven" | Error {
+		const unproven = (what: string): Error => new SessionWriterUnprovenError(sessionId, sessionPath, what);
+		const record = sessionClaimRecords.get(release);
+		if (!record || record.released) return unproven("its writer claim was given back");
+		if (record.sessionId !== sessionId) {
+			return unproven(`its writer claim is session ${record.sessionId}'s, not this session's`);
+		}
+		const held = record.held;
+		if (sessionLeases.get(sessionId) !== held) {
+			return unproven(`another claim for session ${sessionId} holds this process's lease of it`);
+		}
+		if (held.lease) return "confirmed";
+		const onDisk = readSessionHeaderIdSync(sessionPath);
+		if (onDisk !== undefined && onDisk !== sessionId) {
+			return unproven(`the journal at ${sessionPath} holds session ${onDisk} now`);
+		}
+		let lease: FileLockHandle | null;
+		try {
+			lease = tryAcquireSessionLease(sessionId);
+		} catch (err) {
+			// The owners directory still cannot answer, for the reason this claim was marked with: what is left is
+			// the hold this process took beside the journal of the session it is creating, and the id it minted.
+			logger.debug("Session ownership lease still unavailable", { sessionId, error: toError(err).message });
+			const beside = held.beside;
+			if (!beside) return "unproven";
+			return heldWriterHold(beside)
+				? "exclusive"
+				: unproven(`the writer hold of session ${sessionId} at ${beside.path} is no longer this process's`);
+		}
+		if (!lease) return unproven(`another process holds the ownership lease of session ${sessionId}`);
+		held.lease = lease;
+		held.unleased = undefined;
+		held.beside?.lease.release();
+		held.beside = undefined;
+		clearUnleasedClaim(release);
+		return "confirmed";
 	}
 
 	/** A fail-open journal claim is not an ownership fence for remote capture writes. */

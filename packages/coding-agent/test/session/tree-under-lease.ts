@@ -18,7 +18,7 @@ export async function leaseOn(
 ): Promise<{ lease: WriterLease; sessionId: string; release: () => void }> {
 	const sessionId = (await readSessionHeaderId(file, storage)) ?? Bun.randomUUIDv7();
 	const release = storage.claimSession?.(sessionId, file, { writer: true });
-	const lease = await confirmWriterClaim(storage, { sessionId, file, release }, { fresh: true });
+	const lease = await confirmWriterClaim(storage, { sessionId, file, release });
 	return { lease, sessionId, release: () => release?.() };
 }
 

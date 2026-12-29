@@ -47,6 +47,7 @@ import {
 	type SessionStorage,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
+	SessionWriterUnprovenError,
 	sessionLeaseId,
 	unleasedClaimError,
 	type WriteTextAtomicOptions,
@@ -167,14 +168,49 @@ const leaseFiles = new WeakMap<WriterLease, string>();
  */
 const leaseMoves = new WeakMap<WriterLease, Array<{ readonly from: string; readonly to: string }>>();
 
+/** The one key of {@link SessionCreationAttempt}: only this module makes one. */
+const ATTEMPT: unique symbol = Symbol("SessionCreationAttempt.begin");
+
+/**
+ * One attempt at creating a session: the session id this process minted for it. No other process can name that id,
+ * so this attempt is the only ground on which a claim the store counted held without its ownership lease can still
+ * say that this process is the session's one writer. Made only by {@link beginSessionCreation}, so a caller-supplied
+ * id (a launcher's chosen id, a resume, a session read from the store) never has one, and a second process given
+ * that same id gets no lease at all.
+ */
+export class SessionCreationAttempt {
+	/** The session id this attempt minted. */
+	readonly sessionId: string;
+
+	private constructor(key: typeof ATTEMPT, sessionId: string) {
+		if (key !== ATTEMPT) throw new TypeError("A SessionCreationAttempt is made only by beginSessionCreation");
+		this.sessionId = sessionId;
+	}
+
+	/** This module's mint, reachable only with its key; see {@link beginSessionCreation}. */
+	static [ATTEMPT](sessionId: string): SessionCreationAttempt {
+		return new SessionCreationAttempt(ATTEMPT, sessionId);
+	}
+}
+
+/** Begin creating a session: the fresh id this process mints for it, and the attempt that id belongs to. */
+export function beginSessionCreation(): SessionCreationAttempt {
+	return SessionCreationAttempt[ATTEMPT](Bun.randomUUIDv7());
+}
+
 /**
  * What a {@link WriterLease} rests on. `confirmed`: a claim the store answered held with its ownership lease.
- * `fresh-unleased`: a claim the store counted held without its ownership lease (`unleasedClaimError`), on a session
- * its holder created itself (a fresh id, never loaded from the store), which no other process can hold or resume; it
- * writes that session, and every resume, switch adoption, restore and archive refuses it ({@link
- * WriterLease.assertConfirmed}).
+ * `fresh-attempt`: a claim the store counted held without its ownership lease (`unleasedClaimError`), on a session
+ * whose id this process minted for the very attempt that holds the lease ({@link SessionCreationAttempt}).
+ *
+ * A `fresh-attempt` lease is provisional, never a standing exception: every use asks the store to prove the claim
+ * again ({@link SessionStorage.proveWriterClaim}), so it stops being a lease the moment the store can answer. It
+ * becomes `confirmed` when this claim takes the session's ownership lease, and it refuses — naming what it could
+ * not prove, and writing nothing more — when any other claim for that id holds it, when the claim was released, or
+ * when the store cannot prove it at all. While it is provisional, every resume, switch adoption, restore and
+ * archive refuses it ({@link WriterLease.assertConfirmed}).
  */
-export type WriterLeaseBasis = "confirmed" | "fresh-unleased";
+export type WriterLeaseBasis = "confirmed" | "fresh-attempt";
 
 interface WriterLeaseInit {
 	readonly storage: SessionStorage;
@@ -182,8 +218,10 @@ interface WriterLeaseInit {
 	readonly file: string;
 	readonly consent: string | undefined;
 	readonly basis: WriterLeaseBasis;
-	/** Why the claim holds no ownership lease, for a `fresh-unleased` lease. */
+	/** Why the claim holds no ownership lease, for a provisional (`fresh-attempt`) lease. */
 	readonly unleased: Error | undefined;
+	/** The claim's release: what the store proves a provisional lease by (`proveWriterClaim`). */
+	readonly release: (() => void) | null | undefined;
 }
 
 /** Same journal key: exactly, or the same absolute path. */
@@ -208,9 +246,10 @@ export class WriterLease {
 	 * where the store claims sessions itself.
 	 */
 	readonly consent: string | undefined;
-	/** What the lease rests on; see {@link WriterLeaseBasis}. */
-	readonly basis: WriterLeaseBasis;
-	readonly #unleased: Error | undefined;
+	/** The claim's release, which the store proves a provisional lease by; see {@link #prove}. */
+	readonly #release: (() => void) | null | undefined;
+	#basis: WriterLeaseBasis;
+	#unleased: Error | undefined;
 	#revoked: Error | undefined;
 
 	private constructor(key: typeof MINT, init: WriterLeaseInit) {
@@ -221,8 +260,14 @@ export class WriterLease {
 		this.sessionId = init.sessionId;
 		this.leaseId = sessionLeaseId(init.file) ?? init.sessionId;
 		this.consent = init.consent;
-		this.basis = init.basis;
+		this.#basis = init.basis;
 		this.#unleased = init.unleased;
+		this.#release = init.release;
+	}
+
+	/** What the lease rests on; see {@link WriterLeaseBasis}. A provisional lease that proved itself is confirmed. */
+	get basis(): WriterLeaseBasis {
+		return this.#basis;
 	}
 
 	/** This module's mint, reachable only with its key; see {@link confirmWriterClaim}. */
@@ -251,26 +296,51 @@ export class WriterLease {
 	}
 
 	/**
+	 * Prove a provisional (`fresh-attempt`) lease again, which every use of it does: `undefined` while it stands —
+	 * the store took the session's ownership lease for this very claim, so the lease is confirmed from now on, or
+	 * the store still holds this session's id exclusively beside its journal (`"exclusive"`), or it cannot answer
+	 * at all and the lease rests on the attempt that minted the id, as it did when it was granted. Otherwise the
+	 * refusal, naming what could not be proved: another claim for the id holds the ownership lease, the claim was
+	 * released, the journal is another session's now, the hold beside it is no longer this process's, or the store
+	 * cannot prove such a claim at all. A confirmed lease proves nothing again; its holder is already the store's.
+	 */
+	#prove(): Error | undefined {
+		if (this.#basis === "confirmed") return undefined;
+		const proof = proveClaim(fullStores.get(this), this.sessionId, this.file, this.#release);
+		if (proof === "unproven" || proof === "exclusive") return undefined;
+		if (proof !== "confirmed") return proof;
+		this.#basis = "confirmed";
+		this.#unleased = undefined;
+		return undefined;
+	}
+
+	/**
 	 * Refuse unless this lease is current and is the lease of session `sessionId` at `file`: throws the revocation
 	 * reason when it is revoked (lost to another holder, or given up by its holder), else
 	 * {@link SessionLeaseLostError} when `sessionId` or `file` is not the lease's. While the journal moves
-	 * ({@link beginLeaseMove}), `file` may be the key it moves to as well as its own.
+	 * ({@link beginLeaseMove}), `file` may be the key it moves to as well as its own. A provisional lease is proved
+	 * again here ({@link #prove}), so the write under it never outlives the proof it rests on.
 	 */
 	assertCurrent(sessionId: string, file: string): void {
 		const revoked = this.revoked;
 		if (revoked) throw revoked;
+		const unproven = this.#prove();
+		if (unproven) {
+			this.revoke(unproven);
+			throw unproven;
+		}
 		const covered = coveredKeys(this).some(key => sameKey(file, key));
 		if (sessionId !== this.sessionId || !covered) throw new SessionLeaseLostError(file, sessionId);
 	}
 
 	/**
 	 * {@link assertCurrent} for a resume, a switch adoption, a restore or an archive of session `sessionId` at
-	 * `file`: also refuses a `fresh-unleased` lease with the reason its claim holds no ownership lease
-	 * (`SessionLeaseUnavailableError`).
+	 * `file`: also refuses a lease that is still provisional (`fresh-attempt`) with the reason its claim holds no
+	 * ownership lease (`SessionLeaseUnavailableError`).
 	 */
 	assertConfirmed(sessionId: string, file: string): void {
 		this.assertCurrent(sessionId, file);
-		if (this.basis !== "confirmed") throw this.#unleased ?? new SessionLeaseLostError(file, sessionId);
+		if (this.#basis !== "confirmed") throw this.#unleased ?? new SessionLeaseLostError(file, sessionId);
 	}
 }
 
@@ -279,11 +349,11 @@ export interface WriterClaimOptions {
 	/** The session id a leaseless store's opt-in names (member 2); see {@link WriterLease.consent}. */
 	readonly consent?: string;
 	/**
-	 * The claim is on a session its holder created itself (a fresh id, never loaded from the store): a claim the store
-	 * counted held without its ownership lease gives a `fresh-unleased` lease ({@link WriterLeaseBasis}) rather than
-	 * none.
+	 * The attempt that minted this session's id, for a session its holder is creating now: a claim the store counted
+	 * held without its ownership lease then gives a provisional `fresh-attempt` lease ({@link WriterLeaseBasis})
+	 * rather than none. Without it such a claim gives no lease at all.
 	 */
-	readonly fresh?: boolean;
+	readonly attempt?: SessionCreationAttempt;
 }
 
 /** A writer claim a caller took on a store: what {@link confirmWriterClaim} confirms. */
@@ -321,9 +391,37 @@ function unconfirmed(storage: SessionStorage, claim: WriterClaim): Error | "pend
 }
 
 /**
+ * Ask `storage` to prove the writer claim of `sessionId` at `file`, whose release is `release`
+ * ({@link SessionStorage.proveWriterClaim}); the refusal when the store cannot prove such a claim at all.
+ */
+function proveClaim(
+	storage: SessionStorage | undefined,
+	sessionId: string,
+	file: string,
+	release: (() => void) | null | undefined,
+): "confirmed" | "exclusive" | "unproven" | Error {
+	const prove = storage?.proveWriterClaim;
+	if (!storage || !prove || !release) {
+		return new SessionWriterUnprovenError(
+			sessionId,
+			file,
+			"its store cannot prove that this process is the only writer of a session it created",
+		);
+	}
+	return prove.call(storage, sessionId, file, release);
+}
+
+/**
  * Make the lease of `claim` and check it with {@link WriterLease.assertCurrent}, the one check every use of a lease
  * makes: a claim that is not confirmed (`refusal`) makes a lease revoked with that refusal, which the check throws,
  * so no caller ever gets it.
+ *
+ * A claim the store counted held without its ownership lease gives a provisional lease only where this process can
+ * show it is the session's one writer, and only from a store that can show it again on every use
+ * (`proveWriterClaim`), so the lease ends the moment the store can answer. Either showing grounds it: the store
+ * holds this session's id exclusively beside the journal it is creating (`"exclusive"`), whoever chose the id; or
+ * this process minted the id for the attempt asking ({@link SessionCreationAttempt}), so no other process can name
+ * it. Without one, such a claim gives no lease: the first check throws the store's reason, and nothing is written.
  */
 function mint(
 	storage: SessionStorage,
@@ -331,17 +429,24 @@ function mint(
 	options: WriterClaimOptions,
 	refused: Error | undefined,
 ): WriterLease {
-	// A fresh session's claim the store counted held without its ownership lease writes that session alone.
 	const unleased = claim.release ? unleasedClaimError(claim.release) : undefined;
-	const fresh = options.fresh === true && unleased !== undefined && refused === unleased;
-	const refusal = fresh ? undefined : refused;
+	const proof =
+		unleased !== undefined && refused === unleased && storage.proveWriterClaim !== undefined
+			? proveClaim(storage, claim.sessionId, claim.file, claim.release)
+			: undefined;
+	const minted = options.attempt?.sessionId === claim.sessionId;
+	const provisional = proof === "exclusive" || (proof === "unproven" && minted);
+	// The store took the ownership lease for this very claim as it was asked: the lease is a confirmed one.
+	const confirmed = proof === "confirmed";
+	const refusal = provisional || confirmed ? undefined : refused;
 	const lease = WriterLease[MINT]({
 		storage,
 		sessionId: claim.sessionId,
 		file: claim.file,
 		consent: options.consent,
-		basis: fresh ? "fresh-unleased" : "confirmed",
-		unleased: fresh ? unleased : undefined,
+		basis: provisional ? "fresh-attempt" : "confirmed",
+		unleased: provisional ? unleased : undefined,
+		release: claim.release,
 	});
 	if (refusal) lease.revoke(refusal);
 	lease.assertCurrent(claim.sessionId, claim.file);

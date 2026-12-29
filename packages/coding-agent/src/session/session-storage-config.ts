@@ -191,6 +191,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	sessionClaimLost: true,
 	sessionClaimAnswered: true,
 	confirmSessionClaim: true,
+	proveWriterClaim: true,
 	sessionClaimHolder: true,
 	retargetWriterClaim: true,
 	releaseHeldClaims: true,
