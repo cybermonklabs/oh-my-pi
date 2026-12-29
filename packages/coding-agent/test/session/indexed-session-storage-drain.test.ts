@@ -4,7 +4,8 @@
  * store since it: the store may be refusing every write (session-manager-close-drain-latch.test.ts holds a
  * session to that). Once a later write lands the store accepts writes, and the failure is reported only to
  * its own path's drain: a subagent's failed append on a store its parent shares does not fail the parent's
- * flush or close. A drain with no path reports the first failure of any path.
+ * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
+ * path and a session manager's close wait for, and how long a close waits for a write that never settles.
  */
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -14,10 +15,18 @@ import {
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SESSION_CLOSE_DRAIN_BOUND_MS,
+	SessionCloseNotDrainedError,
+	sessionCloseDrainBoundMs,
+	SessionManager,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
-/** An in-memory backend whose writes to `failing` fail while it is set, and whose appends to `held` wait for `release()`. */
+/**
+ * An in-memory backend whose writes to `failing` fail while it is set, and whose appends to `held` wait for
+ * `release()`. {@link hold} holds further paths, each with a release of its own.
+ */
 class PathFailingBackend implements SessionStorageBackend {
 	failing: string | undefined;
 	/** Writes it failed. */
@@ -31,6 +40,7 @@ class PathFailingBackend implements SessionStorageBackend {
 	/** Whole-body writes to `held` that waited. */
 	heldFulls = 0;
 	readonly #gate = Promise.withResolvers<void>();
+	readonly #holds = new Map<string, { gate: PromiseWithResolvers<void>; waiting: number }>();
 	readonly files = new Map<string, string>();
 
 	#write(path: string): void {
@@ -43,6 +53,19 @@ class PathFailingBackend implements SessionStorageBackend {
 	release(): void {
 		this.held = undefined;
 		this.#gate.resolve();
+	}
+
+	/** Hold the appends to `path` until the returned `release()`; `waiting()` counts those that wait now. */
+	hold(path: string): { waiting: () => number; release: () => void } {
+		const hold = { gate: Promise.withResolvers<void>(), waiting: 0 };
+		this.#holds.set(path, hold);
+		return {
+			waiting: () => hold.waiting,
+			release: () => {
+				this.#holds.delete(path);
+				hold.gate.resolve();
+			},
+		};
 	}
 
 	init(): Promise<void> {
@@ -78,6 +101,12 @@ class PathFailingBackend implements SessionStorageBackend {
 			this.holding++;
 			await this.#gate.promise;
 			this.holding--;
+		}
+		const hold = this.#holds.get(path);
+		if (hold) {
+			hold.waiting++;
+			await hold.gate.promise;
+			hold.waiting--;
 		}
 		this.#write(path);
 		this.files.set(path, (this.files.get(path) ?? "") + line);
@@ -476,11 +505,13 @@ describe("IndexedSessionStorage.drain of one path", () => {
 	});
 
 	for (const held of ["the file it left", "the file it holds"] as const) {
-		it(`a close waits for a held whole-body write of ${held} only when the write is its own`, async () => {
-			// A switch drains the file it leaves, so nothing of this manager's is left on that file: a write another
-			// writer of it began afterwards is that writer's own, and a close that waited for it would stall for as
-			// long as that writer holds the file. The second case is the control: the same held write, made by the
-			// closing manager itself on the file it holds, still holds its close.
+		it(`a close waits for a held whole-body write of ${held}, whoever began it`, async () => {
+			// The close waits for every write queued on the sessions this manager had, whichever writer began it: the
+			// store knows a write by its path, and a subagent of the left session writes under it with no claim of
+			// its own. The limit this states: another manager of this process that opened the left session again
+			// holds the close for as long as it holds that file, up to the close's bound (see
+			// SESSION_CLOSE_DRAIN_BOUND_MS, which the row below reads). The second case is the control: the same
+			// held write, made by the closing manager itself on the file it holds, holds its close as it always did.
 			const { backend, storage } = await indexedStore();
 			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
 			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
@@ -521,14 +552,15 @@ describe("IndexedSessionStorage.drain of one path", () => {
 			expect({ switchedAwayFrom: left, heldWholeWrites: backend.heldFulls, closedWhileHeld }).toEqual({
 				switchedAwayFrom: [former],
 				heldWholeWrites: 1,
-				closedWhileHeld: held === "the file it left",
+				closedWhileHeld: false,
 			});
 		});
 	}
 
-	it("a close already draining returns while a new writer of the file it left holds that file", async () => {
+	it("a close already draining waits for a new writer of the file it left, and lands once that write does", async () => {
 		// The same new writer, starting after the close has entered its first drain of the file it holds: the close
-		// has nothing of its own left on the file it switched away from, whenever that writer began.
+		// looks at the sessions it had again after that drain, so a write queued on the left file meanwhile is
+		// waited for, whoever began it.
 		const { backend, storage } = await indexedStore();
 		const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
 		manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
@@ -578,8 +610,353 @@ describe("IndexedSessionStorage.drain of one path", () => {
 			storage.drain = drain;
 		}
 		expect({ closedWhileHeld, heldWholeWrites: backend.heldFulls }).toEqual({
-			closedWhileHeld: true,
+			closedWhileHeld: false,
 			heldWholeWrites: 1,
+		});
+	});
+});
+
+describe("SessionManager.close and the sessions its manager had", () => {
+	const ANSWER = "the subagent's last line";
+
+	/** A subagent's stored transcript whose next line, once queued, stays on the wire until `release()`. */
+	interface HeldWorker {
+		queue(): Promise<void>;
+		release(): void;
+		/** Whether the store has that line. */
+		stored(): boolean;
+	}
+
+	/** A subagent of the session at `file`. */
+	async function workerOf(
+		backend: PathFailingBackend,
+		storage: IndexedSessionStorage,
+		file: string,
+	): Promise<HeldWorker> {
+		const worker = `${file.slice(0, -".jsonl".length)}/Worker.jsonl`;
+		await storage.writeTextAtomic(worker, "worker\n");
+		const { waiting, release } = backend.hold(worker);
+		const queue = async () => {
+			storage.openWriter(worker).appendSync?.(`${ANSWER}\n`);
+			await until(() => waiting() > 0, "the subagent's append reaching the backend");
+		};
+		return { queue, release, stored: () => (backend.files.get(worker) ?? "").includes(ANSWER) };
+	}
+
+	/** Give the manager's current session one turn, and wait until the store has it. */
+	async function answered(manager: SessionManager): Promise<{ file: string; question: string }> {
+		const question = manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+		manager.appendMessage(assistant("an answer"));
+		await manager.flush();
+		return { file: manager.getSessionFile() as string, question };
+	}
+
+	/** Start the manager's close. `returned()` reads whether it is over after more turns than one that waits for nothing takes. */
+	function closing(manager: SessionManager) {
+		let closed = false;
+		let failure: unknown;
+		const done = manager.close().then(
+			() => {
+				closed = true;
+			},
+			(err: unknown) => {
+				closed = true;
+				failure = err;
+			},
+		);
+		const returned = async () => {
+			for (let turn = 0; turn < 400; turn++) await nextTurn();
+			return closed;
+		};
+		return { done, returned, failure: () => failure };
+	}
+
+	const leaves: Array<{
+		how: string;
+		leave: (manager: SessionManager, question: string, target: string) => unknown;
+	}> = [
+		{ how: "/new", leave: manager => manager.newSession() },
+		{ how: "a fork", leave: manager => manager.fork() },
+		{ how: "a branch", leave: (manager, question) => manager.createBranchedSession(question) },
+		{ how: "a switch", leave: (manager, _question, target) => manager.setSessionFile(target) },
+	];
+	for (const { how, leave } of leaves) {
+		for (const when of ["open when", "queued after"] as const) {
+			it(`waits for a subagent's write ${when} ${how} left its session, and a flush does not`, async () => {
+				// If this regresses, a process that exits once its session closed loses the subagent's last lines: this
+				// store has no claims whose release would wait for them.
+				const { backend, storage } = await indexedStore();
+				const other = SessionManager.create("/cwd", "/sessions/target", storage, { suppressBreadcrumb: true });
+				const target = await answered(other);
+				await other.close();
+				const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+				const { file, question } = await answered(manager);
+				const worker = await workerOf(backend, storage, file);
+				let close: Promise<void> | undefined;
+				try {
+					if (when === "open when") await worker.queue();
+					await leave(manager, question, target.file);
+					expect(manager.getSessionFile()).not.toBe(file);
+					if (when === "queued after") await worker.queue();
+					let flushed = false;
+					const flush = answered(manager).then(() => {
+						flushed = true;
+					});
+					await until(() => flushed, "the new session's flush while the left one's write is on the wire");
+					await flush;
+					const { done, returned } = closing(manager);
+					close = done;
+					expect(await returned()).toBe(false);
+				} finally {
+					worker.release();
+					await close;
+				}
+				expect(worker.stored()).toBe(true);
+			});
+		}
+	}
+
+	const [FIRST, SECOND, CURRENT] = ["the session left first", "the session left second", "the current session"];
+	for (const { held, later } of [
+		{ held: CURRENT, later: FIRST },
+		{ held: FIRST, later: CURRENT },
+		{ held: SECOND, later: FIRST },
+		{ held: FIRST, later: SECOND },
+	]) {
+		it(`waits for a write in ${later} that a subagent queues while the close waits for one in ${held}`, async () => {
+			// If this regresses, the close looks at each session once: a subagent that still works queues a line after
+			// its session's turn, and the process that exits after the close loses it.
+			const { backend, storage } = await indexedStore();
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			const workers = new Map<string, HeldWorker>();
+			for (const session of [FIRST, SECOND, CURRENT]) {
+				if (session !== FIRST) await manager.newSession();
+				workers.set(session, await workerOf(backend, storage, (await answered(manager)).file));
+			}
+			const before = workers.get(held);
+			const after = workers.get(later);
+			if (!before || !after) throw new Error("a session has no subagent");
+			let close: Promise<void> | undefined;
+			try {
+				await before.queue();
+				const { done, returned } = closing(manager);
+				close = done;
+				expect(await returned()).toBe(false);
+				await after.queue();
+				before.release();
+				expect(await returned()).toBe(false);
+			} finally {
+				before.release();
+				after.release();
+				await close;
+			}
+			expect([before.stored(), after.stored()]).toEqual([true, true]);
+		});
+	}
+
+	for (const left of [false, true]) {
+		it(`waits for a subagent's write under a session file named otherwise than by its id${left ? ", once the manager left it" : ""}`, async () => {
+			// If this regresses, the subagents of a session resumed from a file such as `current.jsonl` are not found
+			// by the session's id, and a process that exits after the close loses their last lines.
+			const { backend, storage } = await indexedStore();
+			const manager = await SessionManager.open("/sessions/current.jsonl", undefined, storage, {
+				initialCwd: "/cwd",
+				suppressBreadcrumb: true,
+			});
+			const { file } = await answered(manager);
+			expect(file).toBe("/sessions/current.jsonl");
+			const worker = await workerOf(backend, storage, file);
+			if (left) await manager.newSession();
+			await worker.queue();
+			const { done, returned } = closing(manager);
+			try {
+				expect(await returned()).toBe(false);
+			} finally {
+				worker.release();
+				await done;
+			}
+			expect(worker.stored()).toBe(true);
+		});
+	}
+
+	it("drains the whole of a store without drainSessions, and leaves out the failure that reports", async () => {
+		// If this regresses, a session on a user's storage module that has no `drainSessions`, and whose drain of a
+		// path waits for that path alone, closes while its subagent's line is on the wire, or fails for another
+		// session's line.
+		const { backend, storage } = await indexedStore();
+		Object.defineProperty(storage, "drainSessions", { value: undefined });
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+		const { file } = await answered(manager);
+		const worker = await workerOf(backend, storage, file);
+		const other = "/sessions/other.jsonl";
+		backend.failing = other;
+		storage.openWriter(other).appendSync?.("refused\n");
+		await until(() => backend.refused > 0, "the other session's refused append");
+		await nextTurn();
+		backend.failing = undefined;
+		// A write lands, so the failure counts against its own path alone.
+		await storage.writeTextAtomic(other, "other\n");
+		await worker.queue();
+		const { done, returned, failure } = closing(manager);
+		try {
+			expect(await returned()).toBe(false);
+		} finally {
+			worker.release();
+			await done;
+		}
+		expect({ stored: worker.stored(), failure: failure() }).toEqual({ stored: true, failure: undefined });
+	});
+
+	it("returns while sessions it never had have writes on the wire", async () => {
+		// If this regresses, a close waits for the other sessions of its store, and among many that write a moment
+		// with nothing queued need not come.
+		const { backend, storage } = await indexedStore();
+		const manager = await SessionManager.open("/sessions/current.jsonl", undefined, storage, {
+			initialCwd: "/cwd",
+			suppressBreadcrumb: true,
+		});
+		await answered(manager);
+		await manager.newSession();
+		await answered(manager);
+		const other = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+		const others = [
+			await workerOf(backend, storage, "/sessions/current-2.jsonl"),
+			await workerOf(backend, storage, (await answered(other)).file),
+		];
+		for (const worker of others) await worker.queue();
+		const { done, returned } = closing(manager);
+		try {
+			expect(await returned()).toBe(true);
+		} finally {
+			for (const worker of others) worker.release();
+			await done;
+		}
+		await other.close();
+	});
+
+	it("of a subagent returns while another subagent of its session has a write on the wire", async () => {
+		// If this regresses, each subagent that ends waits for a moment in which its session and all its other
+		// subagents write nothing, though each of them closes its own transcript.
+		const { backend, storage } = await indexedStore();
+		const parent = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+		const { file } = await answered(parent);
+		const sibling = await workerOf(backend, storage, file);
+		const child = await SessionManager.open(`${file.slice(0, -".jsonl".length)}/Child.jsonl`, undefined, storage, {
+			initialCwd: "/cwd",
+			suppressBreadcrumb: true,
+		});
+		await answered(child);
+		await sibling.queue();
+		const { done, returned } = closing(child);
+		try {
+			expect(await returned()).toBe(true);
+		} finally {
+			sibling.release();
+			await done;
+		}
+		await parent.close();
+	});
+});
+
+describe("SessionManager.close's bound on what it waits for", () => {
+	const BOUND_MS = 300;
+	/** A ceiling far above the bound and far below a wait with no bound at all, which this file's timeout ends. */
+	const CEILING_MS = 5_000;
+
+	/** Run `row` with the close bound at `BOUND_MS`, and give the setting back whatever it held. */
+	async function withBound(row: () => Promise<void>): Promise<void> {
+		const before = process.env.OMP_SESSION_CLOSE_DRAIN_MS;
+		process.env.OMP_SESSION_CLOSE_DRAIN_MS = String(BOUND_MS);
+		try {
+			await row();
+		} finally {
+			if (before === undefined) delete process.env.OMP_SESSION_CLOSE_DRAIN_MS;
+			else process.env.OMP_SESSION_CLOSE_DRAIN_MS = before;
+		}
+	}
+
+	/** `close`'s rejection, or `undefined` when it landed. */
+	async function failureOf(close: Promise<void>): Promise<unknown> {
+		return await close.then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+	}
+
+	it("reads the production default, and the setting when it names one", () => {
+		// If this regresses, the bench and the rows below set a bound the close does not read, and every row that
+		// states the bound passes while the close waits for as long as the default allows.
+		const before = process.env.OMP_SESSION_CLOSE_DRAIN_MS;
+		try {
+			delete process.env.OMP_SESSION_CLOSE_DRAIN_MS;
+			const byDefault = sessionCloseDrainBoundMs();
+			process.env.OMP_SESSION_CLOSE_DRAIN_MS = "250";
+			const set = sessionCloseDrainBoundMs();
+			process.env.OMP_SESSION_CLOSE_DRAIN_MS = "not a number";
+			const nonsense = sessionCloseDrainBoundMs();
+			expect({ byDefault, set, nonsense }).toEqual({
+				byDefault: SESSION_CLOSE_DRAIN_BOUND_MS,
+				set: 250,
+				nonsense: SESSION_CLOSE_DRAIN_BOUND_MS,
+			});
+		} finally {
+			if (before === undefined) delete process.env.OMP_SESSION_CLOSE_DRAIN_MS;
+			else process.env.OMP_SESSION_CLOSE_DRAIN_MS = before;
+		}
+	});
+
+	it("returns within the bound and names its own write that never settles", async () => {
+		// If this regresses, a store that stops answering holds the close for ever: the process never exits, and
+		// nothing tells its operator which session's last write is the one that never landed.
+		await withBound(async () => {
+			const { backend, storage } = await indexedStore();
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const file = manager.getSessionFile() as string;
+			backend.held = file;
+			backend.holdsFull = true;
+			const rewriting = manager.rewriteEntries().catch(() => undefined);
+			await until(() => backend.holding > 0, "this manager's own whole-body write reaching the backend");
+			const started = Date.now();
+			const failure = await failureOf(manager.close());
+			const tookMs = Date.now() - started;
+			backend.release();
+			await rewriting;
+			expect({
+				named: failure instanceof SessionCloseNotDrainedError ? failure.paths.includes(file) : failure,
+				bound: failure instanceof SessionCloseNotDrainedError ? failure.boundMs : undefined,
+				withinCeiling: tookMs < CEILING_MS,
+			}).toEqual({ named: true, bound: BOUND_MS, withinCeiling: true });
+		});
+	});
+
+	it("returns within the bound and names a session it left whose write another writer never settles", async () => {
+		// If this regresses, one writer that holds a file this manager left holds every close of this process: the
+		// limit that the drain of left sessions states is bounded by this and by nothing else.
+		await withBound(async () => {
+			const { backend, storage } = await indexedStore();
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const former = manager.getSessionFile() as string;
+			await manager.newSession();
+			manager.appendMessage({ role: "user", content: "in the new session", timestamp: Date.now() });
+			manager.appendMessage(assistant("the new session's answer"));
+			await manager.flush();
+			const { waiting, release } = backend.hold(former);
+			storage.openWriter(former).appendSync?.("another writer's line\n");
+			await until(() => waiting() > 0, "the other writer's append reaching the backend");
+			const started = Date.now();
+			const failure = await failureOf(manager.close());
+			const tookMs = Date.now() - started;
+			release();
+			expect({
+				named: failure instanceof SessionCloseNotDrainedError ? failure.paths.includes(former) : failure,
+				withinCeiling: tookMs < CEILING_MS,
+			}).toEqual({ named: true, withinCeiling: true });
 		});
 	});
 });

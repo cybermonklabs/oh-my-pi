@@ -9,6 +9,8 @@ import {
 	byteOffset,
 	byteWindow,
 	SessionLeaseLostError,
+	sessionLeaseId,
+	sessionLeaseRoot,
 	SessionWriteConflictError,
 	type SessionStorage,
 	type SessionStoragePresence,
@@ -565,6 +567,48 @@ function spelledDirPrefix(dir: string): string | undefined {
 	if (dir === "") return undefined;
 	const prefix = artifactsKeyPrefix(dir);
 	return prefix === artifactsKeyPrefix(path.resolve(dir)) ? undefined : prefix;
+}
+
+/**
+ * Whether a key belongs to one of `files`'s sessions: the session file itself, a key under its artifacts
+ * directory (its subagents' transcripts among them), or any key of the same session's lease, which takes every
+ * file of the session's tree however it is spelled. A file named otherwise than by a session id (`current.jsonl`,
+ * say) has no lease of its own, so its tree is found by its key prefix alone.
+ */
+function keysOfSessions(files: readonly string[]): (key: string) => boolean {
+	const own = new Set(files);
+	const leases = new Set<string>();
+	const prefixes: string[] = [];
+	for (const file of own) {
+		if (!file.endsWith(".jsonl")) continue;
+		const stem = file.slice(0, -".jsonl".length);
+		prefixes.push(artifactsKeyPrefix(stem));
+		const root = sessionLeaseRoot(file);
+		if (root?.stem === path.resolve(stem)) leases.add(root.id);
+	}
+	return key => {
+		if (own.has(key) || prefixes.some(prefix => key.startsWith(prefix))) return true;
+		const lease = sessionLeaseId(key);
+		return lease !== undefined && leases.has(lease);
+	};
+}
+
+/** `work`'s outcome, or `"timeout"` once `ms` passed without one. The timer never keeps the process alive. */
+function withinLeft(work: Promise<"done">, ms: number): Promise<"done" | "timeout"> {
+	const { promise, resolve, reject } = Promise.withResolvers<"done" | "timeout">();
+	const timer = setTimeout(() => resolve("timeout"), ms);
+	timer.unref();
+	work.then(
+		() => {
+			clearTimeout(timer);
+			resolve("done");
+		},
+		(err: unknown) => {
+			clearTimeout(timer);
+			reject(err);
+		},
+	);
+	return promise;
 }
 
 /** A `..` segment: a key with one can resolve outside the directory its spelling starts with. */
@@ -1445,6 +1489,30 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
+	/**
+	 * Wait until one look finds no write queued on the sessions `files` names, their subagents' transcripts and
+	 * the rest of their trees ({@link keysOfSessions}), re-reading `files` at each look, so a write queued while
+	 * this waits counts too. No other path is waited for: with many sessions writing to one store, a moment with
+	 * nothing in flight on any path need not come. Reports no failure: each stays for its own path's
+	 * {@link drain}. `boundMs` ends the wait, and the result then names the keys still queued (empty when a look
+	 * found none): the caller closes a session, after which the process may exit, so it may not wait without end
+	 * for a write the store never settles.
+	 */
+	async drainSessions(files: () => readonly string[], options?: { boundMs?: number }): Promise<readonly string[]> {
+		const bound = options?.boundMs;
+		const deadline = bound === undefined ? undefined : Date.now() + Math.max(0, bound);
+		for (;;) {
+			const open = this._openWork(files());
+			if (open.length === 0) return [];
+			const left = deadline === undefined ? undefined : deadline - Date.now();
+			if (left !== undefined && left <= 0) return [...new Set(open.map(work => work.path))];
+			const settled = Promise.allSettled(open.map(work => work.work)).then(() => "done" as const);
+			if ((await (left === undefined ? settled : withinLeft(settled, left))) === "timeout") {
+				return [...new Set(this._openWork(files()).map(work => work.path))];
+			}
+		}
+	}
+
 	ensureDirSync(_dir: string): void {
 		// Indexed backends are flat: directories are derived from key prefixes.
 	}
@@ -1470,6 +1538,18 @@ export class IndexedSessionStorage implements SessionStorage {
 	/** The paths with a backend operation queued or an asynchronous write holding a place in their write order. */
 	protected _pathsWithQueuedWrites(): string[] {
 		return [...new Set([...this.#pathPending.keys(), ...this.#asyncWriteTail.keys()])];
+	}
+
+	/**
+	 * What {@link drainSessions} waits for now, each with the key it is on: every queued write under one of
+	 * `files`'s session trees. A subclass whose store has other work of a session's own (a lease release, say)
+	 * adds it.
+	 */
+	protected _openWork(files: readonly string[]): Array<{ path: string; work: Promise<unknown> }> {
+		const ours = keysOfSessions(files);
+		return this._pathsWithQueuedWrites()
+			.filter(ours)
+			.map(path => ({ path, work: this._settleQueuedNow(path) }));
 	}
 
 	existsSync(path: string): boolean {

@@ -1142,11 +1142,24 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					};
 				},
 			});
+			// The first acquire's own outcome, read before anything else touches the lease: the claim it returned,
+			// the row it left, and a write that lands under that claim alone. A reacquire before the write would
+			// leave open whether the first acquire ever came back holding the session.
+			let first: (() => void) | undefined;
 			const outcome = await Promise.resolve(storage.acquireSessionClaim?.(ID, file)).then(
-				value => (value === null || value === undefined ? "refused" : typeof value),
+				value => {
+					if (value === null || value === undefined) return "refused";
+					first = value;
+					return typeof value;
+				},
 				() => "threw",
 			);
 			const left = await db.leases(ID);
+			const UNDER_FIRST = "written under the claim the first acquire returned";
+			await storage.writeText(file, transcript(ID, UNDER_FIRST));
+			await storage.drain();
+			const writtenUnderFirst = (await db.row(file))?.content.includes(UNDER_FIRST) ?? false;
+			const heldAfterFirst = await db.leases(ID);
 			const other = await db.open({ lease: STILL });
 			const taken = await other.acquireSessionClaim?.(ID, file, { waitMs: 0 });
 			const again = await storage.acquireSessionClaim?.(ID, file);
@@ -1158,6 +1171,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					outcome,
 					rows: left.length,
 					pid: left[0]?.pid,
+					writtenUnderFirst,
+					heldAfterFirst: heldAfterFirst.map(lease => lease.pid),
 					taken: taken ? typeof taken : "refused",
 					again: again ? typeof again : "refused",
 					written: (await db.row(file))?.content.includes("written under the row it took back"),
@@ -1166,11 +1181,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					outcome: "function",
 					rows: 1,
 					pid: process.pid,
+					writtenUnderFirst: true,
+					heldAfterFirst: [process.pid],
 					taken: "refused",
 					again: "function",
 					written: true,
 				});
 			} finally {
+				first?.();
 				taken?.();
 				again?.();
 				await storage.drain().catch(() => undefined);

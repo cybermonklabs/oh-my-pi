@@ -108,7 +108,7 @@ export function liveLeaseClients(): number {
  * (INFRA-9191). `max` widens it for a case that needs more connections of its
  * own, never for one whose subject is the store's own pool.
  */
-function leaseClient(dsn: string, max: number = SESSION_SQL_POOL_MAX): SqlClient {
+export function leaseClient(dsn: string, max: number = SESSION_SQL_POOL_MAX): SqlClient {
 	const client = new SQL(dsn, { max });
 	liveClients.add(client);
 	return client;

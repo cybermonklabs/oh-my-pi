@@ -165,6 +165,7 @@ type OptionalStorageMethod = {
 }[keyof SessionStorage];
 
 const OPTIONAL_STORAGE_METHODS = {
+	drainSessions: true,
 	confirmWrites: true,
 	existsConfirmedSync: true,
 	writeLinesSync: true,

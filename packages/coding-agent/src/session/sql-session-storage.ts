@@ -4255,6 +4255,20 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
 		}
 	}
+
+	/**
+	 * {@link IndexedSessionStorage._openWork}, and the claim release in flight of each of `files`: a release
+	 * deletes the lease row of a session this manager had, and a process that exits while one is on the wire
+	 * leaves the row for the next holder to wait out.
+	 */
+	protected override _openWork(files: readonly string[]): Array<{ path: string; work: Promise<unknown> }> {
+		const releases: Array<{ path: string; work: Promise<unknown> }> = [];
+		for (const file of files) {
+			const release = this.#backend.releaseInFlight(file);
+			if (release) releases.push({ path: file, work: release });
+		}
+		return [...super._openWork(files), ...releases];
+	}
 }
 
 /**
@@ -5482,15 +5496,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Resolve once every claim release in flight that fences `path` has finished: one that named it, and the release
-	 * of the lease that fences it by its key alone, as #fencesOf finds it (a subagent transcript under the session's
-	 * artifacts directory). Another lease's release is not waited for.
+	 * The claim release in flight that fences `path` now: one that named it, and the release of the lease that
+	 * fences it by its key alone, as #fencesOf finds it (a subagent transcript under the session's artifacts
+	 * directory). Another lease's release is left out, and so is a release that has finished.
+	 */
+	releaseInFlight(path: string): Promise<void> | undefined {
+		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
+		return this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
+	}
+
+	/**
+	 * Resolve once every claim release in flight that fences `path` ({@link releaseInFlight}) has finished, one
+	 * begun while this waited among them.
 	 */
 	async releasesSettledFor(path: string): Promise<void> {
 		for (;;) {
-			const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
-			const release =
-				this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
+			const release = this.releaseInFlight(path);
 			if (!release) return;
 			await release;
 		}
