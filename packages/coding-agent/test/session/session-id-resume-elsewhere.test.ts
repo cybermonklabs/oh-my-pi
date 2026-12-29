@@ -4,11 +4,13 @@
  * unrelated session. `--resume X` and `--resume <first 8 characters of X>`, each with `OMP_SESSION_EXCLUSIVE` unset and
  * `1`, answer not found and write nothing. Each reads the id table once, by its index: an equality on `session_id` for
  * the whole id, a range for the prefix. The predicate is read in the statements the store sends and, on PostgreSQL, in
- * the server's `pg_stat_statements`. Each PostgreSQL reader uses a fresh login role, so only its own statements
- * count even when another client uses the same database. If the server evicts statistics while the lookup runs,
+ * the server's `pg_stat_statements`. Each PostgreSQL reader uses a fresh login role, granted only the fixture's tables,
+ * so only its own statements count even when another client uses the same database, and its cleanup touches no
+ * other client's table. If the server evicts statistics while the lookup runs,
  * only the server-side count is unavailable; the client recorder still asserts the predicate and count.
  * No header or slice outside the role's own directory is read: the table names none for the requested key.
- * SQLite always; PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
+ * SQLite always; PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database on a server that preloads
+ * `pg_stat_statements` (`shared_preload_libraries`; the test makes the extension in its database).
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -135,7 +137,15 @@ for (const backend of backends) {
 							const secret = crypto.randomUUID();
 							await db.sql(`CREATE ROLE ${role} LOGIN PASSWORD '${secret}'`);
 							madeRole = true;
-							await db.sql(`GRANT ALL ON ALL TABLES IN SCHEMA public TO ${role}`);
+							// The fixture's tables only. A grant on every table of a schema other test processes share,
+							// and the cleanup's DROP OWNED BY that revokes it, rewrite the catalog rows of tables they
+							// drop meanwhile, which PostgreSQL refuses ("tuple concurrently deleted").
+							const tables = await db.sql(
+								"SELECT format('%I.%I', schemaname, tablename) AS name FROM pg_tables " +
+									"WHERE schemaname = 'public' AND (tablename = @1 OR starts_with(tablename, @2))",
+								[db.table, `${db.table}_`],
+							);
+							await db.sql(`GRANT ALL ON ${tables.map(table => String(table.name)).join(", ")} TO ${role}`);
 							const readerUrl = new URL(db.dsn);
 							readerUrl.username = role;
 							readerUrl.password = secret;
