@@ -387,6 +387,8 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityEnd(): void {
+		// The queued agent_end of an earlier run: the open window is the present run's.
+		if (this.#session.runStartedAt !== undefined) return;
 		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.since === undefined) return;

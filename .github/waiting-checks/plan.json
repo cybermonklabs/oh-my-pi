@@ -4,7 +4,7 @@
    "id": "static",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
+   "commit": "69b806caa73055e14117323db58b5d9529a5e399",
    "steps": [
     {
      "name": "types",
@@ -59,12 +59,13 @@
        "counts a run first seen under way",
        "shows the later run's start",
        "closes an idle subagent's open active-time meter",
-       "leaves no listener on a session"
+       "leaves no listener on a session",
+       "keeps a run's window open when the end of the run before it"
       ]
      },
      "tmp": 1,
      "from": [
-      "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
+      "69b806caa73055e14117323db58b5d9529a5e399",
       "packages/coding-agent/test/interactive-mode-view-switch-status.test.ts",
       "packages/coding-agent/test/status-line-restored-meters.test.ts"
      ]
@@ -80,12 +81,13 @@
      "expect": {
       "fail": [
        "is idle after the return to a main session",
-       "shows each running session's own start"
+       "shows each running session's own start",
+       "shows main's next run when the run before it ended"
       ]
      },
      "tmp": 1,
      "from": [
-      "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
+      "69b806caa73055e14117323db58b5d9529a5e399",
       "packages/coding-agent/test/interactive-mode-view-switch-status.test.ts",
       "packages/coding-agent/test/status-line-restored-meters.test.ts"
      ]
@@ -96,7 +98,7 @@
    "id": "green",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
+   "commit": "69b806caa73055e14117323db58b5d9529a5e399",
    "steps": [
     {
      "name": "new: status-line-restored-meters",
@@ -115,6 +117,50 @@
       "bun",
       "test",
       "test/interactive-mode-view-switch-status.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: modes/controllers/event-controller-superseded-agent-end",
+     "cmd": [
+      "bun",
+      "test",
+      "test/modes/controllers/event-controller-superseded-agent-end.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: modes/controllers/event-controller-run-status",
+     "cmd": [
+      "bun",
+      "test",
+      "test/modes/controllers/event-controller-run-status.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: modes/controllers/event-controller-async-wait",
+     "cmd": [
+      "bun",
+      "test",
+      "test/modes/controllers/event-controller-async-wait.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: collab/guest-lifecycle-mirror",
+     "cmd": [
+      "bun",
+      "test",
+      "test/collab/guest-lifecycle-mirror.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
@@ -203,7 +249,7 @@
    "id": "broken",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
+   "commit": "69b806caa73055e14117323db58b5d9529a5e399",
    "steps": [
     {
      "name": "broken: an opened window is not watched: status-line-restored-meters",
@@ -366,6 +412,42 @@
      }
     },
     {
+     "name": "broken: a late end closes the next run's window: status-line-restored-meters",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-restored-meters.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "keeps a run's window open when the end of the run before it"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-7.ts"
+     }
+    },
+    {
+     "name": "broken: a late end closes the next run's window: interactive-mode-view-switch-status",
+     "cmd": [
+      "bun",
+      "test",
+      "test/interactive-mode-view-switch-status.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "shows main's next run when the run before it ended"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-7.ts"
+     }
+    },
+    {
      "name": "broken: dispose leaves the listeners: status-line-restored-meters",
      "cmd": [
       "bun",
@@ -380,7 +462,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-7.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-8.ts"
      }
     }
    ]
