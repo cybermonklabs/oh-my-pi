@@ -272,10 +272,13 @@ const CYBER_POLICY_CODE_IN_TEXT = /\bcode\b["']?\s*[:=]\s*["']?cyber_policy\b/i;
 /** OpenAI's own sentence for that refusal. */
 const CYBER_POLICY_SENTENCE = /trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
 /**
- * A pair of quotation marks and what stands between them. Single quotes count only where they open and close a
- * span, never inside a word (`OpenAI's`, `don't`), so an apostrophe quotes nothing.
+ * A pair of quotation marks and what stands between them. A single quote counts only as a delimiter: a span opens
+ * at a `'` that starts a word and closes at a `'` that ends one, so an apostrophe between two letters (`request's`,
+ * `don't`) neither opens nor closes a span, and one inside a quoted span stands within it. A span runs across
+ * newlines, as a double-quoted one does, because a provider wraps a diagnostic where it likes.
  */
-const QUOTED_SPAN = /"[^"]*"|“[^”]*”|«[^»]*»|`[^`]*`|(?<![\p{L}\p{N}])['‘][^'’\n]*['’](?![\p{L}\p{N}])/gu;
+const QUOTED_SPAN =
+	/"[^"]*"|“[^”]*”|«[^»]*»|`[^`]*`|(?<![\p{L}\p{N}])['‘](?=[\p{L}\p{N}])[\s\S]*?(?<=[\p{L}\p{N}])['’](?![\p{L}\p{N}])/gu;
 
 /**
  * Whether a text names OpenAI's `cyber_policy` refusal: the code in a code position, or the refusal sentence in the
@@ -1144,7 +1147,10 @@ export function isHeldModelCall(error: unknown): boolean {
  *
  * It is read from the error's code: a `code` field, the code in a code position of the text, or OpenAI's own
  * sentence for it ({@link namesCyberPolicyRefusal}); never from the word in a provider name, a model id or a
- * reason, and never from a phrase a diagnostic only quotes. A call a model-call guard held
+ * reason, and never from a phrase a diagnostic only quotes. A machine code is the provider's verdict on the
+ * failure, so an error that names one is what its code says: the words of its message name no other failure,
+ * and only a cause of its own can carry the refusal. An error that names no code is read by its words, which is
+ * how a refusal arrives whose body carried the sentence alone. A call a model-call guard held
  * ({@link isHeldModelCall}) is no refusal, whatever its reason carries.
  */
 export function isCyberPolicyRefusal(error: unknown): boolean {
@@ -1155,10 +1161,19 @@ export function isCyberPolicyRefusal(error: unknown): boolean {
 		if (typeof link === "string") return namesCyberPolicyRefusal(link);
 		if (typeof link !== "object" || seen.has(link)) return false;
 		seen.add(link);
-		if ("code" in link && typeof link.code === "string" && CYBER_POLICY_CODE.test(link.code)) return true;
-		if ("errorMessage" in link && typeof link.errorMessage === "string" && namesCyberPolicyRefusal(link.errorMessage))
-			return true;
-		if ("message" in link && typeof link.message === "string" && namesCyberPolicyRefusal(link.message)) return true;
+		const namedCode = "code" in link && typeof link.code === "string" ? link.code.trim() : "";
+		if (namedCode) {
+			if (CYBER_POLICY_CODE.test(namedCode)) return true;
+		} else {
+			if (
+				"errorMessage" in link &&
+				typeof link.errorMessage === "string" &&
+				namesCyberPolicyRefusal(link.errorMessage)
+			)
+				return true;
+			if ("message" in link && typeof link.message === "string" && namesCyberPolicyRefusal(link.message))
+				return true;
+		}
 		link = "cause" in link ? link.cause : undefined;
 	}
 	return false;

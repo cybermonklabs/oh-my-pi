@@ -122,11 +122,13 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			// being slept-and-retried here; session recovery owns its backoff/fallback
 			// (issue #8854). An OpenAI `cyber_policy` refusal, even one a gateway relays
 			// as a 5xx, is never sent again: each copy adds to the organization's record.
+			// The body is read through the shared reader, so a refusal carried in the
+			// error's `message` alone counts as one.
 			shouldRetryResponse: async (response, bodyText) =>
 				!(init.retryRateLimits === false && response.status === 429) &&
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&
-				!AIError.isCyberPolicyRefusal(bodyText) &&
+				!AIError.bodyNamesCyberPolicyRefusal(bodyText) &&
 				(init.shouldRetryResponse === undefined || (await init.shouldRetryResponse(response, bodyText))),
 			// Bun's native fetch enforces a hard ~300s pre-response timeout (issue #2422).
 			// Cold large-context streams legitimately exceed it; the caller's

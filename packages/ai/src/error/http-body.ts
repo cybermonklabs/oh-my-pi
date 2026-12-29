@@ -99,12 +99,19 @@ function refusalCodeOf(candidate: unknown): string | undefined {
  * included. A code the body names is handed on as the body spells it, so every reader compares it as the shared
  * classifier does, without case.
  *
- * OpenAI's refusal is final, so it decides the code over any other the body names. The body names it either way:
+ * OpenAI's refusal is final, so the body's own words decide the code where the body names none. The body names
+ * the refusal two ways:
  *
- * - with a refusal code or type on any error it carries, in whatever case (`CYBER_POLICY` is that refusal);
- * - with a message that says the refusal in its own words — a bare `error` string included, which names no code
- *   but is still what the body says. The shared classifier decides what a message says: a phrase a longer
- *   diagnostic only quotes reports another failure about the refusal, and the code that body names stands.
+ * - with a refusal code or type on any error it carries, in whatever case (`CYBER_POLICY` is that refusal). This
+ *   is the provider naming it, so it decides over every other code the body carries;
+ * - with a message that says the refusal in its own words — a bare `error` string included — but only where the
+ *   body names no machine code at all. A code is the provider's own verdict about the failure, so a structured
+ *   `server_error` stays a retryable server error whatever its diagnostic talks about, quoted or not, and a
+ *   diagnostic cannot turn one failure into another. The shared classifier decides what a message says: a phrase
+ *   a longer diagnostic only quotes reports another failure about the refusal, not the refusal itself.
+ *
+ * An error's `type` is no machine code — the reader reports only a `code` — so a `type` that is not the refusal
+ * leaves the body's words to decide.
  *
  * The message itself never leaves this reader.
  */
@@ -129,14 +136,16 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 	// Every error the body carries is read for the refusal, not only the one the body reports: a refusal in
 	// `response.error` is the body's refusal beside a `response.status_details.error` object.
 	const refusalCode = candidates.map(refusalCodeOf).find(found => found !== undefined);
+	// The machine code the body reports, when it names one. It is the provider's verdict on the failure, so no
+	// message turns it into another failure; the body's words decide only where no code stands.
+	const namedCode = (isRecord(error) ? usableCode(error.code) : undefined) ?? usableCode(parsed.code);
 	const refused =
 		refusalCode !== undefined ||
-		[message, ...candidates.map(candidate => (isRecord(candidate) ? candidate.message : candidate))].some(
-			value => typeof value === "string" && isCyberPolicyRefusal(value),
-		);
-	const code = refused
-		? (refusalCode ?? "cyber_policy")
-		: ((isRecord(error) ? usableCode(error.code) : undefined) ?? usableCode(parsed.code));
+		(namedCode === undefined &&
+			[message, ...candidates.map(candidate => (isRecord(candidate) ? candidate.message : candidate))].some(
+				value => typeof value === "string" && isCyberPolicyRefusal(value),
+			));
+	const code = refused ? (refusalCode ?? "cyber_policy") : namedCode;
 	const failed = parsed.status === "failed" || (error !== undefined && error !== null);
 	return failed || code ? { code } : undefined;
 }
@@ -144,6 +153,26 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 /** The machine code of a failed provider response body ({@link responseFailure}), for callers that need only it. */
 export function responseErrorCode(body: unknown): string | undefined {
 	return responseFailure(body)?.code;
+}
+
+/**
+ * Whether a response body names OpenAI's `cyber_policy` refusal, for a transport deciding whether to send the
+ * request again. The body is read through {@link responseFailure}, so the refusal is judged on the error's own
+ * `code` and on the `message` value the body carries, never on the raw JSON text: a JSON message stands between
+ * quotation marks, and a classifier reading the whole text takes it for a phrase the body quotes and reads a
+ * genuine refusal as an ordinary failure. A body that is no JSON envelope carries no message of its own, so its
+ * whole text is what the provider said and the shared classifier reads it as it stands.
+ */
+export function bodyNamesCyberPolicyRefusal(body: unknown): boolean {
+	const code = responseFailure(body)?.code;
+	if (code !== undefined) return isCyberPolicyRefusal({ code });
+	if (typeof body !== "string") return false;
+	try {
+		JSON.parse(body);
+	} catch {
+		return isCyberPolicyRefusal(body);
+	}
+	return false;
 }
 
 /**

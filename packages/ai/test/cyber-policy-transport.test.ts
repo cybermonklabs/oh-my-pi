@@ -112,6 +112,31 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 		expect(result.stopReason).toBe("error");
 	});
 
+	// A gateway relays the refusal with the sentence alone, in the error's `message` and with no code of its own.
+	// The body is read as the provider's envelope, not as one text: a JSON message stands between quotation
+	// marks, and a reader of the whole text takes the refusal for a phrase the body quotes and sends it again.
+	// The control beside it is the same 503 whose error names `server_error`, which the transport does resend.
+	it.each([
+		["sends a refusal a gateway relays with its words alone once", { type: "invalid_request_error" }, 1, "error"],
+		["still resends an ordinary 503, as before (control)", { code: "server_error" }, 2, "stop"],
+	])("%s", async (_label, failure, calls, stopReason) => {
+		const message = failure.code === "server_error" ? "upstream unavailable" : SENTENCE;
+		const { requests, fetch } = codexFetch(
+			() =>
+				new Response(JSON.stringify({ error: { ...failure, message } }), {
+					status: 503,
+					headers: { "content-type": "application/json", "retry-after-ms": "1" },
+				}),
+		);
+
+		const result = await streamOpenAICodexResponses(model, context, {
+			apiKey: codexToken(`acct-gateway-${stopReason}`),
+			fetch,
+		}).result();
+
+		expect({ requests: requests(), stopReason: result.stopReason }).toEqual({ requests: calls, stopReason });
+	});
+
 	it("does not replay a Codex refusal event whose wording reads as transient", async () => {
 		const event = {
 			type: "error",
@@ -156,7 +181,15 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 
 	it.each([
 		["a refusal relayed as a 5xx", { error: { code: "cyber_policy", message: SENTENCE } }, 1],
+		[
+			"a refusal relayed as a 5xx with its words alone",
+			{ error: { type: "invalid_request_error", message: SENTENCE } },
+			1,
+		],
 		["an ordinary 5xx", { error: { type: "server_error", message: "upstream unavailable" } }, 3],
+		// The provider's own code is its verdict on the failure: a 5xx that names `server_error` is a server
+		// error whatever its message talks about, and the request it carries was never judged.
+		["a server_error 5xx whose message names the refusal", { error: { code: "server_error", message: SENTENCE } }, 3],
 	])("the OpenAI wire sends %s %i time(s)", async (_label, body, expected) => {
 		let attempts = 0;
 		const fetch = mockFetch(() => {

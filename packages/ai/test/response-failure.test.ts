@@ -254,23 +254,27 @@ describe("a Codex failure event's code under response.status_details", () => {
 
 // A bare `error` string beside a nested error object: the shared reader takes the object, which names the code,
 // and the string stays what the body says in words. The string is the message only while the object names none,
-// but a refusal sentence in it decides the code whatever the object says, because no retry cures a refusal.
+// and its refusal decides the code only where the object names no code of its own: a machine code is the
+// provider's verdict on the failure, and no message displaces it.
 describe("a bare error string beside a nested error object", () => {
 	const SENTENCE = "This content was flagged for possible cybersecurity risk.";
 
-	it("keeps the refusal's code when the nested object names no message", () => {
-		expect(responseFailure({ error: SENTENCE, response: { error: { code: "server_error" } } })).toEqual({
+	it("keeps the refusal's code when the nested object names no code", () => {
+		expect(responseFailure({ error: SENTENCE, response: { error: { message: "nested boom" } } })).toEqual({
 			code: "cyber_policy",
 		});
 	});
 
-	it("keeps the refusal's code when the nested object carries its own message", () => {
+	it("leaves the nested error's code when it names one, whatever the string says", () => {
+		expect(responseFailure({ error: SENTENCE, response: { error: { code: "server_error" } } })).toEqual({
+			code: "server_error",
+		});
 		expect(
 			responseErrorCode({
 				error: SENTENCE,
 				response: { error: { code: "server_error", message: "nested boom" } },
 			}),
-		).toBe("cyber_policy");
+		).toBe("server_error");
 	});
 
 	it("keeps the refusal's code when no object stands beside the string", () => {
@@ -305,13 +309,15 @@ describe("the shared reader and the Codex retry classifier read one error", () =
 		expect(createCodexProviderStreamError(shadowed).retryable).toBe(createCodexProviderStreamError(alone).retryable);
 	});
 
-	it.each(nested)("refuses retry for a refusal sentence beside %s", (_name, error) => {
+	it.each(nested)("answers for a refusal sentence beside %s", (_name, error) => {
 		const frame = { error: SENTENCE, response: { error } };
-		expect(responseErrorCode(frame)).toBe("cyber_policy");
-		expect(isRetryableCodexFailureEvent(frame)).toBe(false);
+		// The nested code is the body's verdict where it names one; the refusal decides only where none stands.
+		const expected = "code" in error ? error.code : "cyber_policy";
+		expect(responseErrorCode(frame)).toBe(expected);
+		expect(isRetryableCodexFailureEvent(frame)).toBe(expected === "server_error");
 		const streamError = createCodexProviderStreamError(frame);
-		expect(streamError.code).toBe("cyber_policy");
-		expect(streamError.retryable).toBe(false);
+		expect(streamError.code).toBe(expected);
+		expect(streamError.retryable).toBe(expected === "server_error");
 	});
 
 	// Control: the same nested errors without a refusal keep their own retry verdicts, so the rows above can fail.
@@ -375,15 +381,20 @@ describe("a refusal the body names in another error, another case or a quoted ph
 		expect(isRetryableCodexFailureEvent(frame)).toBe(true);
 	});
 
-	// Control: the refusal sentence in that same field, said and not quoted, ends the frame.
+	// Control: the refusal sentence in that same field, said and not quoted, ends a frame whose errors name no
+	// code. A code the body names is its verdict on the failure and no message displaces it, so the control
+	// carries the upstream's words without its code (`a quoted span and a structured code in a failed frame`).
 	it("ends the frame when the field says the refusal itself (control)", () => {
-		const frame = { error: SENTENCE, response: { error: UPSTREAM } };
+		const frame = { error: SENTENCE, response: { error: { message: UPSTREAM.message } } };
 		expect(responseErrorCode(frame)).toBe("cyber_policy");
 		expect(verdict(frame)).toEqual([true, false, false]);
 	});
 
 	it("reads a refusal in response.error beside a status-details error object", () => {
-		const frame = { message: UPSTREAM.message, response: { error: SENTENCE, status_details: { error: UPSTREAM } } };
+		const frame = {
+			message: UPSTREAM.message,
+			response: { error: SENTENCE, status_details: { error: { message: UPSTREAM.message } } },
+		};
 		expect(responseErrorCode(frame)).toBe("cyber_policy");
 		expect(isRetryableCodexFailureEvent(frame)).toBe(false);
 	});
@@ -449,9 +460,18 @@ describe("a quoted phrase in a structured server error's diagnostic", () => {
 		expect(readings(failedFrame(message))).toEqual(["server_error", true, true, false]);
 	});
 
+	/**
+	 * The same frame where the error names no machine code, only a type: the words are all the body says about the
+	 * failure, so they decide the code. A frame that names `server_error` keeps that code whatever its diagnostic
+	 * says, quoted or not — the structured-code rows below.
+	 */
+	function wordsFrame(message: string): Record<string, unknown> {
+		return { type: "response.failed", response: { error: { type: "invalid_request_error", message } } };
+	}
+
 	// Control: the provider's own refusal, with the advice it sends after the sentence, is terminal for all four.
 	it("ends the frame when the diagnostic is the provider's own refusal (control)", () => {
-		const frame = failedFrame(`${REFUSAL} If this seems wrong, try rephrasing your request.`);
+		const frame = wordsFrame(`${REFUSAL} If this seems wrong, try rephrasing your request.`);
 		expect(readings(frame)).toEqual(["cyber_policy", false, false, true]);
 	});
 
@@ -464,9 +484,9 @@ describe("a quoted phrase in a structured server error's diagnostic", () => {
 		expect(readings(frame)).toEqual(["CYBER_POLICY", false, false, true]);
 	});
 
-	// An apostrophe inside a word quotes nothing, so the refusal keeps its own words.
+	// An apostrophe between two letters opens and closes nothing, so the refusal keeps its own words.
 	it("keeps a refusal whose own words carry an apostrophe", () => {
-		const frame = failedFrame("OpenAI's reviewer says it's flagged for possible cybersecurity risk.");
+		const frame = wordsFrame("OpenAI's reviewer says it's flagged for possible cybersecurity risk.");
 		expect(readings(frame)).toEqual(["cyber_policy", false, false, true]);
 	});
 
@@ -486,5 +506,112 @@ describe("a quoted phrase in a structured server error's diagnostic", () => {
 		],
 	])("names the live access-programs refusal terminal, in %s", (_case, frame) => {
 		expect(readings(frame)).toEqual(["cyber_policy", false, false, true]);
+	});
+});
+
+// Two rules decide a refusal in a failed frame, and each is read on its own here. A quotation marks what the
+// message reports rather than says, so a span opens at a quote that starts a word and closes at one that ends a
+// word, runs across a line break, and holds the apostrophes inside it; an apostrophe between two letters opens
+// and closes nothing. And the machine code a body names is the provider's verdict on the failure, so a frame
+// that names one keeps it whatever its diagnostic talks about: the words decide only where no code stands.
+describe("a quoted span and a structured code in a failed frame", () => {
+	const REFUSAL = "This content was flagged for possible cybersecurity risk.";
+
+	/** A frame whose error names a machine code. */
+	function codedFrame(code: string, message: string): Record<string, unknown> {
+		return { type: "response.failed", response: { error: { code, message } } };
+	}
+
+	/** The same frame with a type and no code at all, so the body's words are all it says about the failure. */
+	function wordsFrame(message: string): Record<string, unknown> {
+		return { type: "response.failed", response: { error: { type: "invalid_request_error", message } } };
+	}
+
+	/** The body reader's code, the retry classifier, the stream error's retry flag, and the refusal check. */
+	function readings(frame: Record<string, unknown>): [string | undefined, boolean, boolean, boolean] {
+		const streamError = createCodexProviderStreamError(frame);
+		return [
+			responseErrorCode(frame),
+			isRetryableCodexFailureEvent(frame),
+			streamError.retryable,
+			isCyberPolicyRefusal(streamError),
+		];
+	}
+
+	// A diagnostic that quotes the refusal phrase says nothing of its own, whatever stands inside the span: a
+	// possessive apostrophe belongs to the word it follows, and a provider wraps a long span where it likes.
+	it.each([
+		[
+			"a double-quoted span (control)",
+			'Server error while loading the "flagged for possible cybersecurity risk" diagnostic.',
+		],
+		[
+			"a single-quoted span (control)",
+			"Server error while loading the 'flagged for possible cybersecurity risk' diagnostic.",
+		],
+		[
+			"a single-quoted span holding a possessive",
+			"Server error while reading 'the user's flagged for possible cybersecurity risk event'.",
+		],
+		[
+			"a single-quoted span broken over two lines",
+			"Server error while reading 'failed rule:\nflagged for possible cybersecurity risk' from cache.",
+		],
+	])("reports, and does not refuse, a codeless failure that quotes the phrase in %s", (_case, message) => {
+		expect(readings(wordsFrame(message))).toEqual([undefined, true, true, false]);
+	});
+
+	// Controls: an apostrophe between two letters opens no span, and a span after the refusal's own words leaves
+	// those words standing.
+	it.each([
+		[
+			"an apostrophe in a possessive",
+			"OpenAI's reviewer says the request was flagged for possible cybersecurity risk.",
+		],
+		[
+			"an apostrophe in a contraction",
+			"We don't allow it: this content was flagged for possible cybersecurity risk.",
+		],
+		["a quoted policy name after the refusal", `${REFUSAL} See our 'cyber' policy.`],
+	])("ends a codeless frame whose own words refuse, with %s (control)", (_case, message) => {
+		expect(readings(wordsFrame(message))).toEqual(["cyber_policy", false, false, true]);
+	});
+
+	// The code the body names stands: no diagnostic about a refusal turns a retryable server error into one.
+	it.each([
+		["the refusal in its own words", `${REFUSAL} If this seems wrong, try rephrasing your request.`],
+		[
+			"a diagnostic about the refusal check",
+			"The flagged for possible cybersecurity risk check failed to load. Retry shortly.",
+		],
+		[
+			"a quoted copy of the phrase",
+			'Server error while loading the "flagged for possible cybersecurity risk" diagnostic.',
+		],
+	])("keeps a structured server_error retryable, with %s", (_case, message) => {
+		expect(readings(codedFrame("server_error", message))).toEqual(["server_error", true, true, false]);
+	});
+
+	// A code that is no refusal and no retry keeps both verdicts too.
+	it("keeps a structured bad_request, with the refusal in its message", () => {
+		expect(readings(codedFrame("bad_request", REFUSAL))).toEqual(["bad_request", false, false, false]);
+	});
+
+	// Controls: the provider's structured refusal ends the frame, and so do the same words where no code stands.
+	it("ends a frame whose structured code is the refusal (control)", () => {
+		expect(readings(codedFrame("cyber_policy", "Request rejected."))).toEqual(["cyber_policy", false, false, true]);
+	});
+
+	it("ends a frame with no structured code whose words refuse (control)", () => {
+		expect(readings(wordsFrame(REFUSAL))).toEqual(["cyber_policy", false, false, true]);
+	});
+
+	// A bare `error` string beside an error object: the object's code is the body's verdict, and the string
+	// decides only where the object names none.
+	it("keeps the nested error's code beside a bare refusal string, and the refusal where it names none", () => {
+		expect(responseErrorCode({ error: REFUSAL, response: { error: { code: "server_error" } } })).toBe("server_error");
+		expect(responseErrorCode({ error: REFUSAL, response: { error: { message: "nested boom" } } })).toBe(
+			"cyber_policy",
+		);
 	});
 });

@@ -4354,8 +4354,10 @@ async function openCodexSseEventStream(
 			defaultDelayMs: attempt => CODEX_RETRY_DELAY_MS * (attempt + 1),
 			maxDelayMs: CODEX_RATE_LIMIT_BUDGET_MS,
 			// An OpenAI `cyber_policy` refusal, even one a gateway relays as a 5xx, is never
-			// sent again: each copy adds a refusal to the organization's record.
-			shouldRetryResponse: (_response, bodyText) => !AIError.isCyberPolicyRefusal(bodyText),
+			// sent again: each copy adds a refusal to the organization's record. The body is read
+			// through the shared reader, so a refusal the gateway relays in the error's `message`
+			// alone counts as one, where the raw JSON text reads as a phrase the body quotes.
+			shouldRetryResponse: (_response, bodyText) => !AIError.bodyNamesCyberPolicyRefusal(bodyText),
 			fetch: fetchAttempt,
 			timeout: false,
 		});
