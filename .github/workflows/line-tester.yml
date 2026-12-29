@@ -30,32 +30,9 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: typing, variant: new-early, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "early" }
-          - { probe: typing, variant: new-blanks, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "blanks" }
-          - { probe: typing, variant: new-switch, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "switch" }
-          - { probe: typing, variant: new-behind, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "behind" }
-          - { probe: typing, variant: new-keys, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "keys" }
-          - { probe: typing, variant: new-noend, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "noend" }
-          - { probe: typing, variant: new-typed, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "typed" }
-          - { probe: typing, variant: new-edges, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "edges" }
-          - { probe: typing, variant: new-asked, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "asked" }
-          - { probe: typing, variant: new-asked2, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "asked2" }
-          - { probe: typing, variant: new-pasted, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "pasted" }
-          - { probe: typing, variant: old-early, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "early" }
-          - { probe: typing, variant: old-blanks, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "blanks" }
-          - { probe: typing, variant: old-switch, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "switch" }
-          - { probe: typing, variant: old-behind, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "behind" }
-          - { probe: typing, variant: old-keys, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "keys" }
-          - { probe: typing, variant: old-noend, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "noend" }
-          - { probe: typing, variant: published-early, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "early" }
-          - { probe: typing, variant: published-blanks, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "blanks" }
-          - { probe: typing, variant: published-switch, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "switch" }
-          - { probe: typing, variant: published-behind, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "behind" }
-          - { probe: typing, variant: published-keys, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "keys" }
-          - { probe: typing, variant: published-noend, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "noend" }
-          - { probe: pick, variant: repaired, commit: be65d8aca4c53f1bfb049448657792e7edd5f079, plan: "", cases: "terminal" }
-          - { probe: pick, variant: before, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "terminal" }
-          - { probe: pick, variant: published, commit: be65d8aca4c53f1bfb049448657792e7edd5f079, plan: "", cases: "terminal" }
+          - { probe: jobs, variant: repaired, commit: 995fd7e97f8ae2cb659fed17900372bd07fc47e4, plan: "", cases: "" }
+          - { probe: jobs, variant: before, commit: ca57de5f8a70bd6f04c86707c259fd848a1b0e7f, plan: "", cases: "" }
+          - { probe: jobs, variant: published, commit: 995fd7e97f8ae2cb659fed17900372bd07fc47e4, plan: "", cases: "" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
