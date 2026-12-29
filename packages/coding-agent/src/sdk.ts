@@ -717,6 +717,13 @@ export interface CreateAgentSessionOptions {
 	/** Validated inherited retry chain for a deferred singleton pattern; empty explicitly disables fallbacks. */
 	modelPatternDefaultFallbackChain?: string[];
 	/**
+	 * A spawn's own `retry.fallbackChains` role (`subagent:<id>`), installed for an explicit {@link model}. When the
+	 * session starts on that model, its history records the model under this role too, before the session's commit
+	 * point claims the selection records, so a parent `default` sharing the model cannot take its fallback routing.
+	 * The spawn leaves it unset where the history it resumes already records a role.
+	 */
+	retryFallbackRole?: string;
+	/**
 	 * Called with the model of every main-loop request before it is sent; throw to
 	 * refuse it. Per-call `model` subagents use it so no switch reaches a model the
 	 * operator did not approve.
@@ -5708,6 +5715,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
 				);
 			}
+		}
+		// A spawn's chain role goes on record with the spawn's own model, after the entries above and before the
+		// session claims its selection records; a session that started on another model keeps the records above.
+		if (
+			options.retryFallbackRole &&
+			model &&
+			options.model &&
+			formatModelStringWithRouting(model) === formatModelStringWithRouting(options.model)
+		) {
+			sessionManager.appendModelChange(formatModelStringWithRouting(model), options.retryFallbackRole);
 		}
 
 		// Advisors share this session's extension runner (for the approval gate

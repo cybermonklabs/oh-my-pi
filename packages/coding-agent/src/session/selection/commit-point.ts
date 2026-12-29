@@ -57,9 +57,35 @@ export interface CommitPointHost {
 	derivedView(): ViewSync;
 	/**
 	 * Counts one committed transition: the session's transition generation moves, so a request ticket issued before it
-	 * is refused at its send. Every {@link TransitionSteps} the commit point builds calls it once, at its commit.
+	 * is refused at its send. A transition hold calls it when it publishes (before its install) and when it rolls back
+	 * a conversation it had published. A selection commit does not call it: a selection keeps the conversation (its
+	 * journal, leaf and branch), so a request built before it, a run's model call among them, is still sent.
 	 */
 	countTransitionCommit(): void;
+	/**
+	 * The session's own part of a transition hold that opens now ({@link HoldSession}), asked before the hold takes its
+	 * checkpoint.
+	 */
+	openHoldSession(): HoldSession;
+}
+
+/**
+ * What a session keeps, publishes and puts back beside the conversation a transition hold keeps for it: its binding
+ * (the journal it publishes with its messages), its stale-context mark and its provider session id. Each member runs
+ * in the hold's own synchronous step.
+ */
+export interface HoldSession {
+	/**
+	 * The session's part of a rollback, after the checkpoint's manager state came back (`managerRestored`) or stayed
+	 * (an exclusive stop's refusal). False when the session was disposed meanwhile: the agent then takes nothing back.
+	 */
+	putBack(managerRestored: boolean): boolean;
+	/** In the publish step, after its install: the session publishes its binding. Returns what its observers threw. */
+	published(kind: "conversation" | "path" | "found"): readonly unknown[];
+	/** After a rollback; `republished` when the hold had published: the conversation found is published again. */
+	restored(republished: boolean): void;
+	/** The hold ended, released by its transition: a journal move it held is published now. */
+	ended(): void;
 }
 
 /**
@@ -191,6 +217,11 @@ export class RouteReports {
 /** A transition's hold on the conversation its session publishes ({@link SessionCommitPoint.openHold}). */
 export interface TransitionHold extends Disposable {
 	readonly identity: object;
+	/**
+	 * `held` from the checkpoint until the transition publishes (`published`) or rolls back (`restored`): while it is
+	 * held, readers are given {@link found} and the selection as last published, and no request is built.
+	 */
+	readonly state: "held" | "published" | "restored";
 	/** The conversation readers are given until the transition publishes: found, or rebuilt by a selection since. */
 	readonly found: readonly AgentMessage[];
 	readonly steps: TransitionSteps;
@@ -199,18 +230,19 @@ export interface TransitionHold extends Disposable {
 	/** Adds to the records the transition owes the journal it moves to, written once it publishes. */
 	owe(records: OwedSwitchRecords): void;
 	/**
-	 * Commit, at the transition's rollback boundary: run `install`, then `steps.commit()`, then the owed records as
-	 * steps after the commit (the transition's, then each selection committed during the hold in generation order),
-	 * then the published selection moves to the one the agent holds. `found` puts the conversation found back in the
-	 * agent first. Returns what the session's observers threw once told: failures after the commit. Only `install`
-	 * can make it throw.
+	 * Commit, at the transition's rollback boundary: count the commit, run `install`, publish the session's binding
+	 * ({@link HoldSession.published}), then `steps.commit()`, then the owed records as steps after the commit (the
+	 * transition's, then each selection committed during the hold in generation order), then the published selection
+	 * moves to the one the agent holds; an adoption the hold staged is announced (`model_changed`) only here. `found`
+	 * puts the conversation found back in the agent first. Returns what the session's observers threw once told:
+	 * failures after the commit. Only `install` can make it throw.
 	 */
 	publish(kind: "conversation" | "path" | "found", install?: () => void): readonly unknown[];
 	/**
 	 * Roll back, without awaiting: the checkpoint's manager state (unless `manager: false`, for a switch an exclusive
-	 * stop refused) and the conversation found as last published, on the route the last selection committed; the
-	 * selections committed during the hold keep their records, written to the restored journal. The adoption and its
-	 * records are dropped.
+	 * stop refused) and the conversation found as last published; the route and effort a selection committed during
+	 * the hold, when one did; the selections committed during the hold keep their records, written to the restored
+	 * journal. The adoption and its records are dropped. A rollback of a published conversation counts as a commit.
 	 */
 	restore(options?: { manager?: boolean }): void;
 }
@@ -255,9 +287,36 @@ export class SessionCommitPoint {
 		return this.#conversationGeneration;
 	}
 
-	/** The selection as last committed: what the session's model and effort getters read while a hold is open. */
+	/**
+	 * The selection the session's readers are given: while a transition holds the conversation (its hold is `held`),
+	 * the selection as last published, which only a selection commit moves (design section 3, "A hold open"); else the
+	 * selection the session holds now.
+	 */
 	get published(): PublishedSelection {
-		return this.#published.value;
+		return this.#heldHold() ? this.#published.value : this.#liveSelection();
+	}
+
+	/** The transition hold that is open, from its checkpoint until its transition releases it. */
+	get hold(): TransitionHold | undefined {
+		return this.#hold;
+	}
+
+	/**
+	 * A selection the session committed and announced outside {@link select} (its ModelControls and
+	 * `#commitModelSelection` paths, a switch's adoption among them, until phases P4a and P5 move them here) while a
+	 * hold is held: the published selection moves to the one the session holds now, as a selection commit moves it, so
+	 * the announcement's readers read the selection it announces. Nothing while no hold is held.
+	 */
+	publishSessionSelection(): void {
+		if (this.#heldHold()) this.#published.set(this.#liveSelection());
+	}
+
+	/**
+	 * The open hold while it still holds the conversation found. A selection prepares and commits against it only then:
+	 * once its transition published or rolled back, the conversation the session holds is its live one again.
+	 */
+	#heldHold(): Hold | undefined {
+		return this.#hold?.state === "held" ? this.#hold : undefined;
 	}
 
 	/** The one path for a conversation edit that keeps the selection (plan section 4). */
@@ -286,6 +345,7 @@ export class SessionCommitPoint {
 			if (this.#disposed) return { kind: "failed", error: new Error("This session's commit point was disposed") };
 			if (cause) logger.debug("A selection prepares again", { cause: cause.kind });
 			let prepared: PreparedSelection;
+			const hold = this.#heldHold();
 			try {
 				prepared = await prepareSelection(
 					{
@@ -293,7 +353,7 @@ export class SessionCommitPoint {
 						selectionGeneration: this.#selectionGeneration,
 						explicitGeneration: this.#explicitGeneration,
 						conversationGeneration: this.#conversationGeneration,
-						hold: this.#hold && { identity: this.#hold.identity, foundRevision: this.#hold.foundRevision },
+						hold: hold && { identity: hold.identity, foundRevision: hold.foundRevision },
 					},
 					intent,
 				);
@@ -302,7 +362,7 @@ export class SessionCommitPoint {
 				return this.#writeSettingsFirst(intent, error);
 			}
 			if (this.#disposed) return { kind: "failed", error: new Error("This session's commit point was disposed") };
-			const steps = new TransitionSteps(() => this.#host.countTransitionCommit());
+			const steps = new TransitionSteps(uncounted);
 			const result = commitSelection(this.#commitTarget(), prepared, steps);
 			if (result.kind === "changed") {
 				cause = result.change;
@@ -347,7 +407,7 @@ export class SessionCommitPoint {
 			host: this.#host,
 			writers: this.#writers,
 			reports: this.#reports,
-			hold: this.#hold,
+			hold: this.#heldHold(),
 			current: prepared => this.#currentDependencies(prepared),
 			basisHolds: ticket => ticketMatches(ticket, this, this.#selectionGeneration),
 			advance: explicit => {
@@ -364,7 +424,7 @@ export class SessionCommitPoint {
 	/** The values `prepared`'s key holds, read now. */
 	#currentDependencies(prepared: PreparedSelection): SelectionDependencies {
 		const host = this.#host;
-		const hold = this.#hold;
+		const hold = this.#heldHold();
 		return captureDependencies({
 			selectionGeneration: this.#selectionGeneration,
 			explicitGeneration: this.#explicitGeneration,
@@ -396,26 +456,26 @@ export class SessionCommitPoint {
 	/**
 	 * Hold the conversation this session publishes, for a transition that moves the session to another one: the
 	 * checkpoint (`manager`, a switch's captured state, or the manager's state now, and the agent's messages), which
-	 * readers keep being given until the transition publishes. Throws when a transition holds it already.
+	 * readers keep being given until the transition publishes, with the selection the session holds now as the one
+	 * published. The session's own part ({@link CommitPointHost.openHoldSession}) is taken first. Throws when a
+	 * transition holds it already.
 	 */
 	openHold(manager?: SessionManagerStateSnapshot): TransitionHold {
 		if (this.#hold) throw new Error("A session transition already holds this session's conversation");
 		const host = this.#host;
+		const session = host.openHoldSession();
 		const checkpoint: Checkpoint = {
 			manager: manager ?? host.sessionManager.captureRestorableState(),
 			// The live list can grow while a hook runs. Readers and rollback take the same snapshot.
 			messages: [...host.agent.state.messages],
 			revision: host.sessionManager.journalRevision(),
-			route: {
-				model: host.agent.state.model,
-				effort: host.agent.state.thinkingLevel,
-				disableReasoning: host.agent.state.disableReasoning === true,
-			},
 		};
+		this.#published.set(this.#liveSelection());
 		// The hold reaches this point only through these, and only while it is the open one.
 		const access: HoldAccess = {
 			host,
 			writers: this.#writers,
+			session,
 			holds: () => this.#hold === hold,
 			release: () => {
 				if (this.#hold === hold) this.#hold = undefined;
@@ -469,16 +529,22 @@ interface Checkpoint {
 	readonly manager: SessionManagerStateSnapshot;
 	readonly messages: readonly AgentMessage[];
 	readonly revision: JournalRevision;
-	readonly route: KeptRoute;
 }
 
 class Hold implements TransitionHold, HeldForCommit {
 	readonly identity: object = {};
-	readonly steps: TransitionSteps;
+	/**
+	 * The transition's steps after its commit. Its commit counts nothing itself: the hold counts where the
+	 * conversation moves ({@link publish}, the rollback of a published one in {@link restore}).
+	 */
+	readonly steps = new TransitionSteps(uncounted);
 	readonly #access: HoldAccess;
 	readonly #checkpoint: Checkpoint;
 	#found: readonly AgentMessage[];
-	#kept: KeptRoute;
+	/** The route and effort the last selection committed during the hold; a rollback puts them back. */
+	#kept: KeptRoute | undefined;
+	/** The transition staged its adoption: the publish announces the route it installed. */
+	#staged = false;
 	#state: "held" | "published" | "restored" = "held";
 	#owedSwitch: OwedSwitchRecords = {};
 	readonly #owedSelections: { readonly generation: number; readonly records: SelectionRecordDraft }[] = [];
@@ -487,8 +553,10 @@ class Hold implements TransitionHold, HeldForCommit {
 		this.#access = access;
 		this.#checkpoint = checkpoint;
 		this.#found = checkpoint.messages;
-		this.#kept = checkpoint.route;
-		this.steps = new TransitionSteps(() => access.host.countTransitionCommit());
+	}
+
+	get state(): "held" | "published" | "restored" {
+		return this.#state;
 	}
 
 	get found(): readonly AgentMessage[] {
@@ -531,6 +599,7 @@ class Hold implements TransitionHold, HeldForCommit {
 	stageAdoption(prepared: PreparedSelection): void {
 		if (this.#state !== "held") throw new Error("A session transition staged an adoption it no longer holds");
 		const { writers } = this.#held();
+		this.#staged = true;
 		if (prepared.route) writers.installPrepared(prepared.route);
 		if (prepared.contexts.staged) writers.installContext(prepared.contexts.staged);
 		if (prepared.requested) writers.requested.set(prepared.requested.model, prepared.requested.apiChosen);
@@ -546,12 +615,13 @@ class Hold implements TransitionHold, HeldForCommit {
 		if (!access || this.#state !== "held") {
 			throw new Error("A session transition published a conversation it no longer holds");
 		}
-		const { host, writers } = access;
+		const { host, writers, session } = access;
 		if (kind === "found") host.agent.replaceMessages([...this.#found]);
 		// The conversation the transition staged is the session's from here: a request built before it is refused.
 		host.countTransitionCommit();
 		install?.();
 		this.#state = "published";
+		const observerFailures = [...session.published(kind)];
 		this.steps.commit();
 		const { modelChange, interruptedTurnAbort, evalStateTail } = this.#owedSwitch;
 		if (modelChange !== undefined) {
@@ -569,8 +639,8 @@ class Hold implements TransitionHold, HeldForCommit {
 		this.#writeOwedSelections(writers);
 		const before = access.published().route;
 		access.publishLive();
-		const observerFailures: unknown[] = [];
-		if (before !== host.agent.state.model) {
+		// Only an adoption staged here is announced here: a transition that installed its route itself announced it.
+		if (this.#staged && before !== host.agent.state.model) {
 			try {
 				host.emit({ type: "model_changed" });
 			} catch (error) {
@@ -593,17 +663,24 @@ class Hold implements TransitionHold, HeldForCommit {
 		this.#putBack(access, options?.manager !== false);
 		// The rollback of a published conversation moves it again: a request built on it is refused.
 		if (republish) access.host.countTransitionCommit();
+		access.session.restored(republish);
 	}
 
 	#putBack(access: HoldAccess, restoreManager: boolean): void {
-		const { host, writers } = access;
+		const { host, writers, session } = access;
+		// Also for a session disposed meanwhile: its closed manager then names the journal the session ended on.
 		if (restoreManager) host.sessionManager.restoreState(this.#checkpoint.manager);
-		const kept = this.#kept;
-		if (kept.model && host.agent.state.model !== kept.model) {
-			writers.installPrepared(host.agent.prepareModel(kept.model, { resolved: true }));
+		// The agent of a disposed session takes nothing back.
+		if (session.putBack(restoreManager)) {
+			const kept = this.#kept;
+			if (kept) {
+				if (kept.model && host.agent.state.model !== kept.model) {
+					writers.installPrepared(host.agent.prepareModel(kept.model, { resolved: true }));
+				}
+				writers.setRouteEffort(kept.effort, kept.disableReasoning);
+			}
+			if (host.agent.state.messages !== this.#found) host.agent.replaceMessages([...this.#found]);
 		}
-		writers.setRouteEffort(kept.effort, kept.disableReasoning);
-		if (host.agent.state.messages !== this.#found) host.agent.replaceMessages([...this.#found]);
 		this.#state = "restored";
 		this.steps.commit();
 		this.#writeOwedSelections(writers);
@@ -617,6 +694,7 @@ class Hold implements TransitionHold, HeldForCommit {
 			this.#putBack(access, moved);
 		}
 		access.release();
+		access.session.ended();
 	}
 }
 
@@ -624,6 +702,8 @@ class Hold implements TransitionHold, HeldForCommit {
 interface HoldAccess {
 	readonly host: CommitPointHost;
 	readonly writers: SelectionWriters;
+	/** The session's own part of the hold ({@link CommitPointHost.openHoldSession}). */
+	readonly session: HoldSession;
 	/** Whether the hold is still the point's open one. */
 	holds(): boolean;
 	/** Ends the hold: the point holds no conversation from here on. */
@@ -633,3 +713,9 @@ interface HoldAccess {
 	/** Publishes the selection the agent holds now. */
 	publishLive(): void;
 }
+
+/**
+ * The `onCommit` of a selection's steps and of a hold's own steps: neither counts a transition commit
+ * ({@link CommitPointHost.countTransitionCommit}).
+ */
+function uncounted(): void {}

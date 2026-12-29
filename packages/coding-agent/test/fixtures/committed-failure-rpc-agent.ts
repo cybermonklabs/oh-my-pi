@@ -43,10 +43,17 @@ if (fault === "bash") {
 		if (success) throw new Error(cause);
 	};
 } else if (fault === "model-record") {
-	const append = SessionManager.prototype.appendModelChange;
-	SessionManager.prototype.appendModelChange = function (this: SessionManager, model, ...rest): string {
-		if (model !== `${startupModel.provider}/${startupModel.id}`) throw new Error(cause);
-		return append.call(this, model, ...rest);
+	// A served session writes its model records through the records its commit point claimed.
+	const claim = SessionManager.prototype.claimSelectionRecords;
+	SessionManager.prototype.claimSelectionRecords = function (this: SessionManager) {
+		const records = claim.call(this);
+		return {
+			...records,
+			appendModelChange: (model, ...rest) => {
+				if (model !== `${startupModel.provider}/${startupModel.id}`) throw new Error(cause);
+				return records.appendModelChange(model, ...rest);
+			},
+		};
 	};
 } else if (fault === "handoff-install") {
 	let armed = false;

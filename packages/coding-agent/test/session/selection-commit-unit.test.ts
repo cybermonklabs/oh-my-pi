@@ -128,6 +128,7 @@ async function fixture(options: { manager?: (dir: TempDir) => SessionManager } =
 		countTransitionCommit: () => {
 			fx.transitions++;
 		},
+		openHoldSession: () => ({ putBack: () => true, published: () => [], restored() {}, ended() {} }),
 	};
 	const point = new SessionCommitPoint(host, writers);
 	const fx: Fixture = {

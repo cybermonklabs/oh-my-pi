@@ -328,13 +328,14 @@ describe("AgentSession prewalk", () => {
 	});
 
 	it("resumes on the handoff target while retry-role lookup keeps the assigned role", async () => {
-		const created = createLifecycleSession([
-			toolCall("todo", "todo"),
-			toolCall("write", "write"),
-			{ content: ["done"] },
-		]);
-		const manager = created.session.sessionManager;
-		manager.appendModelChange(`${created.primary.provider}/${created.primary.id}`, "slow");
+		// The history records the assigned role before the session serves it: a served session's records are its own.
+		const primary = modelOrThrow("claude-sonnet-4-5");
+		const manager = SessionManager.inMemory(tempDir.path());
+		manager.appendModelChange(`${primary.provider}/${primary.id}`, "slow");
+		const created = createLifecycleSession(
+			[toolCall("todo", "todo"), toolCall("write", "write"), { content: ["done"] }],
+			{ sessionManager: manager },
+		);
 		await created.session.prompt("task");
 		expect(created.session.model?.id).toBe(created.target.id);
 

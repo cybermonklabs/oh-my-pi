@@ -952,6 +952,8 @@ describe("AgentSession checkpoint rewind branch context", () => {
 
 		await harness.session.prompt("investigate with a checkpoint");
 
+		// A resume serves its own manager over the session's journal: a manager's selection records are claimed once.
+		const resumedManager = harness.session.sessionManager.cloneCurrentSession();
 		const reloadedMock = createMockModel({ responses: [] });
 		const reloadedSettings = Settings.isolated({
 			"compaction.enabled": false,
@@ -968,14 +970,14 @@ describe("AgentSession checkpoint rewind branch context", () => {
 				model: reloadedMock,
 				systemPrompt: ["Test"],
 				tools: reloadedTools,
-				messages: harness.session.sessionManager.buildSessionContext().messages,
+				messages: resumedManager.buildSessionContext().messages,
 			},
 			convertToLlm,
 			streamFn: reloadedMock.stream,
 		});
 		const reloadedSession = new AgentSession({
 			agent: reloadedAgent,
-			sessionManager: harness.session.sessionManager,
+			sessionManager: resumedManager,
 			settings: reloadedSettings,
 			modelRegistry: new ModelRegistry(
 				harness.authStorage,
@@ -1100,6 +1102,8 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		if (!checkpointEntry) throw new Error("Expected checkpoint tool result entry");
 		harness.session.sessionManager.branch(checkpointEntry.id);
 
+		// A resume serves its own manager over the session's journal: a manager's selection records are claimed once.
+		const resumedManager = harness.session.sessionManager.cloneCurrentSession();
 		const reloadedMock = createMockModel({ responses: [] });
 		const reloadedSettings = Settings.isolated({
 			"compaction.enabled": false,
@@ -1116,14 +1120,14 @@ describe("AgentSession checkpoint rewind branch context", () => {
 				model: reloadedMock,
 				systemPrompt: ["Test"],
 				tools: reloadedTools,
-				messages: harness.session.sessionManager.buildSessionContext().messages,
+				messages: resumedManager.buildSessionContext().messages,
 			},
 			convertToLlm,
 			streamFn: reloadedMock.stream,
 		});
 		const reloadedSession = new AgentSession({
 			agent: reloadedAgent,
-			sessionManager: harness.session.sessionManager,
+			sessionManager: resumedManager,
 			settings: reloadedSettings,
 			modelRegistry: new ModelRegistry(
 				harness.authStorage,
@@ -1234,6 +1238,8 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		if (!checkpointEntry) throw new Error("Expected xdev checkpoint tool result entry");
 		harness.session.sessionManager.branch(checkpointEntry.id);
 
+		// A resume serves its own manager over the session's journal: a manager's selection records are claimed once.
+		const resumedManager = harness.session.sessionManager.cloneCurrentSession();
 		const reloadedMock = createMockModel({ responses: [] });
 		const reloadedSettings = Settings.isolated({
 			"compaction.enabled": false,
@@ -1250,14 +1256,14 @@ describe("AgentSession checkpoint rewind branch context", () => {
 				model: reloadedMock,
 				systemPrompt: ["Test"],
 				tools: reloadedTools,
-				messages: harness.session.sessionManager.buildSessionContext().messages,
+				messages: resumedManager.buildSessionContext().messages,
 			},
 			convertToLlm,
 			streamFn: reloadedMock.stream,
 		});
 		const reloadedSession = new AgentSession({
 			agent: reloadedAgent,
-			sessionManager: harness.session.sessionManager,
+			sessionManager: resumedManager,
 			settings: reloadedSettings,
 			modelRegistry: new ModelRegistry(
 				harness.authStorage,

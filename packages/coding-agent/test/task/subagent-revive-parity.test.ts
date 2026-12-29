@@ -230,6 +230,7 @@ const OPTION_COMPARES = {
 	// Passed by the spawn's first build only.
 	resolveServiceTierByFamily: "data",
 	onFirstChatDispatch: "data",
+	retryFallbackRole: "data",
 	awaitingAssignment: "flag",
 	// The launch's own session-instance id: a revive takes its parked record's instead.
 	instanceId: "data",

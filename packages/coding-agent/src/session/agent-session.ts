@@ -646,6 +646,23 @@ import {
 	type SessionMaintenanceHost,
 	type StagedReleaseMessage,
 } from "./session-maintenance";
+import {
+	type CommitPointHost,
+	type HoldSession,
+	type OwedSwitchRecords,
+	SessionCommitPoint,
+	type TransitionHold,
+	TransitionSteps,
+} from "./selection/commit-point";
+import { readRouteContext } from "./selection/prepare";
+import type { PublishedSelection, SelectionIntent, SelectionOutcome, Ticket } from "./selection/types";
+import { ViewSync } from "./selection/view-sync";
+import {
+	claimSelectionWriters,
+	type EffortStateFields,
+	EffortStateWriter,
+	type SelectionWriters,
+} from "./selection/writers";
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
 	cleanupEmptyMoveSession,
@@ -911,38 +928,6 @@ function refuseSessionTransition(error: SessionTransitionReentryError): Promise<
 	refused.catch(() => logger.warn("Session transition refused", { error: error.message }));
 	return refused;
 }
-/**
- * What a session transition found when it took its checkpoint, right before it moved the session manager to another
- * journal ({@link AgentSession} `#holdConversation`): what its rollback puts back, and the conversation readers keep
- * being given until the transition publishes the one it moves to.
- */
-interface ConversationCheckpoint {
-	/** The manager's state, in memory: a rollback never reads the journal again by its path. */
-	readonly manager: SessionManagerStateSnapshot;
-	/** A copy of the agent's message list: the agent goes on appending to its own while the transition runs. */
-	readonly messages: AgentMessage[];
-}
-/** A transition's hold on the conversation its session publishes; see {@link AgentSession} `#holdConversation`. */
-interface ConversationHold extends Disposable {
-	/** The messages readers were given when the hold was taken, which they keep being given until it publishes. */
-	readonly found: readonly AgentMessage[];
-	/**
-	 * Commit, at the transition's rollback boundary: run `install` and publish the manager's journal with the agent's
-	 * messages in one synchronous step. `conversation` for a journal that holds another conversation than the one
-	 * published (its readers on another thread need all its messages); `path` for a copy that carries the agent's
-	 * messages over (a branch an extension asked to keep its conversation); `found` for a reload that found the
-	 * conversation readers have (the agent takes {@link found} back, so the same message objects stay published).
-	 * Returns what the binding's observers threw once told of the published journal: failures after the commit, which
-	 * the transition reports with its own. Only `install` can make it throw.
-	 */
-	publish(kind: "conversation" | "path" | "found", install?: () => void): readonly unknown[];
-	/**
-	 * Roll back: put the checkpoint's manager state and messages back in one synchronous step, and publish them
-	 * again if this transition had published. `manager: false` keeps the manager as it is, for a switch an exclusive
-	 * stop refused, which moved nothing and may hold entries appended since the checkpoint.
-	 */
-	restore(options?: { manager?: boolean }): void;
-}
 /** A transition's pause of the session's agent subscription; see {@link AgentSession} `#pauseAgentEvents`. */
 interface AgentEventPause extends AsyncDisposable {
 	/** Handle the events kept so far now, into the journal the manager holds: the outgoing one, before it moves. */
@@ -1183,70 +1168,77 @@ function callSteerSender(callback: () => void, label: string): void {
 }
 
 /**
- * The steps of a session transition around its commit ({@link commit}). Before the commit a step is a plain call: its
- * failure is the transition's, which rolls back or rejects. After it, each step runs even when one before it threw:
- * the transition committed, so a failure is kept in {@link failures} and reported beside the commit
- * ({@link AgentSession#reportFailuresAfterCommit}), never thrown, since a rejection tells the caller the session
- * stayed where it was.
+ * The session's effort state as its commit point writes it ({@link EffortStateWriter}), over the fields the session's
+ * ModelControls keeps until phase P4a moves them into the writer: each read and write goes to the model controls
+ * (to the writer's own fields while the constructor has not built them yet). A write changes the effort fields alone:
+ * the agent's effort is the commit point's to write (`setRouteEffort`), so the agent's effort and reasoning flag,
+ * which the model controls apply on a restore, are put back in the same step.
  */
-class TransitionSteps {
-	#committed = false;
-	readonly failures: unknown[] = [];
-	readonly #onCommit: () => void;
+class ModelControlsEffortState extends EffortStateWriter {
+	readonly #agent: Agent;
+	readonly #controls: () => ModelControls | undefined;
 
-	/** `onCommit` hears the commit once: the session counts it, and a request built before it is refused at its send. */
-	constructor(onCommit: () => void) {
-		this.#onCommit = onCommit;
+	constructor(agent: Agent, controls: () => ModelControls | undefined) {
+		super();
+		this.#agent = agent;
+		this.#controls = controls;
 	}
 
-	get committed(): boolean {
-		return this.#committed;
+	override get fields(): EffortStateFields {
+		const controls = this.#controls();
+		if (!controls) return super.fields;
+		const snapshot = controls.captureThinkingSnapshot();
+		return {
+			thinkingLevel: snapshot.level,
+			autoThinking: snapshot.auto,
+			autoResolvedLevel: snapshot.resolved,
+			autoBaseLevel: snapshot.baseLevel,
+			autoBaseLevelReleased: snapshot.baseLevelReleased,
+			pendingAutoBaseLevel: undefined,
+		};
 	}
 
-	commit(): void {
-		if (this.#committed) return;
-		this.#committed = true;
-		this.#onCommit();
+	override get configured(): ConfiguredThinkingLevel | undefined {
+		const controls = this.#controls();
+		return controls ? controls.configuredThinkingLevel() : super.configured;
 	}
 
-	run(step: () => void): void {
-		if (!this.#committed) return step();
-		try {
-			step();
-		} catch (error) {
-			this.failures.push(error);
-		}
+	override choose(configured: ConfiguredThinkingLevel | undefined, effective: ThinkingLevel | undefined): void {
+		this.restore({
+			level: effective,
+			auto: configured === AUTO_THINKING,
+			resolved: undefined,
+			baseLevel: undefined,
+			baseLevelReleased: false,
+		});
 	}
 
-	async wait(step: () => Promise<unknown> | undefined): Promise<void> {
-		if (!this.#committed) {
-			await step();
+	override write(patch: Partial<EffortStateFields>): void {
+		const fields = { ...this.fields, ...patch };
+		this.restore({
+			level: fields.thinkingLevel,
+			auto: fields.autoThinking,
+			resolved: fields.autoResolvedLevel,
+			baseLevel: fields.autoBaseLevel,
+			baseLevelReleased: fields.autoBaseLevelReleased,
+		});
+	}
+
+	override snapshot(): ThinkingSnapshot {
+		return this.#controls()?.captureThinkingSnapshot() ?? super.snapshot();
+	}
+
+	override restore(snapshot: ThinkingSnapshot): void {
+		const controls = this.#controls();
+		if (!controls) {
+			super.restore(snapshot);
 			return;
 		}
-		try {
-			await step();
-		} catch (error) {
-			this.failures.push(error);
-		}
+		const { thinkingLevel, disableReasoning } = this.#agent.state;
+		controls.restoreThinkingSnapshot(snapshot);
+		this.#agent.setThinkingLevel(thinkingLevel);
+		this.#agent.setDisableReasoning(disableReasoning === true);
 	}
-
-	/** Keep `error`, a failure after the commit that a step reported without throwing it ({@link run} keeps a thrown one). */
-	failed(error: unknown): void {
-		this.failures.push(error);
-	}
-}
-
-/**
- * What a switch or reload decided to record in the journal it moves to, written only once it committed: a switch
- * that rolls back leaves that journal as it found it, byte for byte.
- */
-interface OwedSwitchRecords {
-	/** The model an explicit `model` option put in place of the target's saved one (`provider/id`). */
-	modelChange?: string;
-	/** The abort of the turn a stopped process left open, which the agent already holds. */
-	interruptedTurnAbort?: AssistantMessage;
-	/** The agent's last message when the context was installed: a rebuilt eval state that no entry records yet. */
-	evalStateTail?: AgentMessage;
 }
 
 /** Result of {@link AgentSession.navigateTree}. */
@@ -2005,20 +1997,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The session's model router: the agent's route hook asks it once per run (`model-router.ts`). */
 	readonly #router: ModelRouter;
 	/**
+	 * The selection writers, claimed once in the constructor ({@link claimSelectionWriters}): the session's commit
+	 * point writes through them, and the session's own selection paths that phase P4a moves there write the
+	 * requested-model cell and the selection records through them until then.
+	 */
+	readonly #writers: SelectionWriters;
+	/** The session's one commit point for model selections and session transitions ({@link select}). */
+	readonly #commitPoint: SessionCommitPoint;
+	/**
+	 * {@link #sessionGeneration} of the conversation the open transition hold found: a write queued for that one
+	 * waits for the transition while the hold is held ({@link #persistMessageEnd}).
+	 */
+	#holdSessionGeneration: number | undefined;
+	/**
 	 * The model the session asked for: a person's, an extension's, prewalk's, a plan handoff's, startup's or a
 	 * resume's choice. The route serving a run is the agent's model, which only the router's answer writes: the
 	 * run's hook ({@link #chooseRoute}) and the re-route after the requested model changes ({@link #serveRequestedModel}).
+	 * The cell is the selection writers' (`RequestedModelWriter`).
 	 */
-	#requestedModel: Model | undefined;
+	get #requestedModel(): Model | undefined {
+		return this.#writers.requested.model;
+	}
+	set #requestedModel(model: Model | undefined) {
+		this.#writers.requested.set(model, this.#writers.requested.apiChosen);
+	}
 	/**
 	 * Whether the requested model's API is its chooser's own: a person or a host chose the model on an API the catalog
 	 * does not give for its selector, or on a selector the catalog did not list ({@link #setRequestedModel}; a session
 	 * switch's rollback restores it with the model). A catalog re-description leaves such an API as it is
 	 * ({@link #refreshRequestedModel}); an API the catalog gave follows the catalog.
 	 */
-	#requestedApiChosen = false;
+	get #requestedApiChosen(): boolean {
+		return this.#writers.requested.apiChosen ?? false;
+	}
+	set #requestedApiChosen(apiChosen: boolean) {
+		this.#writers.requested.set(this.#writers.requested.model, apiChosen);
+	}
 	/** An explicit selection made during a run that no between-run view or run boundary has followed yet. */
-	#requestedRoutePending = false;
+	get #requestedRoutePending(): boolean {
+		return this.#writers.requested.routePending;
+	}
+	set #requestedRoutePending(pending: boolean) {
+		this.#writers.requested.setRoutePending(pending);
+	}
 	/**
 	 * The model the context installed in the agent was read for, while that is not the serving route: a switch builds
 	 * the target's context for the model it adopts, then adopts it. A model selection's history check and its publish
@@ -2904,15 +2925,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * conversations it has published ({@link sessionBindingSeq}). Read through {@link #publishedBinding}.
 	 */
 	#binding: { readonly seq: number; readonly sessionFile: string | undefined } | undefined;
-	/** The running transition's hold ({@link #holdConversation}), from its checkpoint until the transition ends. */
-	#conversationHold:
-		| {
-				readonly checkpoint: ConversationCheckpoint;
-				/** {@link #sessionGeneration} of the conversation it found: a write queued for that one waits for it. */
-				readonly sessionGeneration: number;
-				state: "held" | "published" | "restored";
-		  }
-		| undefined;
 	/** Bumped by every user interrupt (abort with {@link USER_INTERRUPT_LABEL}), live run or not. */
 	#userInterruptCount = 0;
 	/** Extension asides sent with `triggerTurn` (see {@link #strandedRecordWakes}). */
@@ -4464,6 +4476,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
+		// The selection writers are the commit point's, claimed before the first selection is written: from here the
+		// manager's selection records are written only through them. The effort fields stay ModelControls' until phase
+		// P4a moves them into the writer.
+		this.#writers = {
+			...claimSelectionWriters({
+				agent: this.agent,
+				sessionManager: this.sessionManager,
+				settings: this.settings,
+				prewalk: { releaseHandoff: () => this.#prewalk.releaseHandoff() },
+			}),
+			effortState: new ModelControlsEffortState(this.agent, () => this.#models),
+		};
+		this.#commitPoint = new SessionCommitPoint(this.#commitPointHost(), this.#writers);
 		this.#setRequestedModel(this.agent.state.model);
 		this.#router = new ModelRouter({
 			registry: this.#modelRegistry,
@@ -4529,9 +4554,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
-			model: () => this.#requestedModel ?? this.model,
-			servingModel: () => this.model,
-			configuredThinkingLevel: () => this.configuredThinkingLevel(),
+			model: () => this.#requestedModel ?? this.#model,
+			servingModel: () => this.#model,
+			configuredThinkingLevel: () => this.#models.configuredThinkingLevel(),
 			restoreThinkingLevel: level => this.#models.restoreThinkingLevel(level),
 			requestedApiChosen: () => this.#requestedApiChosen,
 			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
@@ -4583,7 +4608,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			requestSettings: () => this.#tools.requestSettings,
-			model: () => this.model,
+			model: () => this.#model,
 			agentKind: () => this.#agentKind,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
@@ -4609,10 +4634,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
-			sessionManager: this.sessionManager,
+			// Its selection records go through the commit point's writers until phase P4a moves its selections there.
+			sessionManager: this.#managerForModelControls(),
 			providerSessionState: this.#providerSessionState,
 			// A person's model and effort controls act on the requested model: a route's effort is fitted per run.
-			model: () => this.#requestedModel ?? this.model,
+			model: () => this.#requestedModel ?? this.#model,
 			sessionId: () => this.sessionId,
 			promptGeneration: () => this.#promptGeneration,
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
@@ -4680,14 +4706,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			configWarnings: this.configWarnings,
-			model: () => this.model,
+			model: () => this.#model,
 			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
 			getContextUsage: () => this.getContextUsage(),
 			textOutputCommitted: () => this.#textOutputCommitted,
-			thinkingLevel: () => this.thinkingLevel,
+			thinkingLevel: () => this.#models.thinkingLevel,
 			servingThinkingLevel: () =>
 				this.agent.state.disableReasoning ? ThinkingLevel.Off : this.agent.state.thinkingLevel,
-			configuredThinkingLevel: () => this.configuredThinkingLevel(),
+			configuredThinkingLevel: () => this.#models.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
@@ -4755,7 +4781,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// model its first request's preparation leaves, unless nothing can switch that model: then its batch is
 				// checked here, before the dequeue.
 				(this.#continueNeedsWakePreparation && !this.#continuationKeepsModel()) ||
-				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
+				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.#model)
 			) {
 				return;
 			}
@@ -4792,7 +4818,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			modelRegistry: this.#modelRegistry,
-			model: () => this.model,
+			model: () => this.#model,
 			sessionId: () => this.sessionId,
 		};
 		this.#stats = new SessionStatsTracker(statsHost);
@@ -5117,14 +5143,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queuedMessageCount: () => this.queuedMessageCount,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			sessionSpawns: () => this.#spawns,
-			model: () => this.model,
+			model: () => this.#model,
 			memoryBackendSession: () => this,
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			transcriptPromptCacheLive: promptDigest => {
 				const entry = this.#inferredPromptCacheEntry(promptDigest);
 				return entry?.change === undefined && !promptCacheEntryLapsed(entry, Date.now());
 			},
-			toolDefinitionsDigest: (tools, model) => this.agent.declaredToolsFingerprint(model ?? this.model, tools),
+			toolDefinitionsDigest: (tools, model) => this.agent.declaredToolsFingerprint(model ?? this.#model, tools),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
 			adoptMemoryRecall: (recall, changes) => this.#memory.adoptRecall(recall, changes),
@@ -5249,7 +5275,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
-			model: () => this.model,
+			model: () => this.#model,
 			sessionId: () => this.sessionId,
 			costGate: () => this.#costGate,
 			localProtocolOptions: () => this.#localProtocolOptions(),
@@ -5266,7 +5292,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			settings: this.settings,
 			sessionManager: this.sessionManager,
-			model: () => this.model,
+			model: () => this.#model,
 			isDisposed: () => this.#isDisposed,
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
@@ -5479,12 +5505,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
 			// Every model a run of this session may be served by: the chain-wide compaction reads it.
 			routeReaders: () => {
-				const requested = this.#requestedModel ?? this.model;
+				const requested = this.#requestedModel ?? this.#model;
 				return requested ? this.#recovery.routeCandidates(requested).map(candidate => candidate.model) : [];
 			},
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
-			model: () => this.model,
+			model: () => this.#model,
 			// The level the main loop sends, the agent's: a compaction request that sends the main request's prefix keeps
 			// its effort. Exact for `off` and every effort; no level reads as the compaction's default, as it did.
 			thinkingLevel: () => (this.agent.state.disableReasoning ? ThinkingLevel.Off : this.agent.state.thinkingLevel),
@@ -5548,7 +5574,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			},
 			requiresVisibleCompaction: () => {
-				const model = this.model;
+				const model = this.#model;
 				return (
 					model !== undefined &&
 					isAppendOnlyModel(model) &&
@@ -5778,7 +5804,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sendFromCommitted: send => this.sendFromCommitted("handoff", send),
 			chooseSideRoute: async signal => (await this.#chooseConversationSideRoute(signal)).route,
 			obfuscator: () => this.#obfuscator,
-			model: () => this.model,
+			model: () => this.#model,
 			sessionId: () => this.sessionId,
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
 			setSkipPostTurnMaintenance: timestamp => {
@@ -5827,7 +5853,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		// Re-evaluate append-only context mode when the setting changes at runtime.
-		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
+		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.#model));
 		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
 		// Re-derive the active model's effective context window when the
 		// extended-context setting flips at runtime, or a per-model compaction
@@ -6180,7 +6206,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error(`Tool "${toolName}" is not currently active.`);
 		}
 
-		const forced = buildNamedToolChoice(toolName, this.model);
+		const forced = buildNamedToolChoice(toolName, this.#model);
 		if (!forced || typeof forced === "string") {
 			throw new Error("Current model does not support forcing a specific tool.");
 		}
@@ -6281,7 +6307,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Request preference from the live setting for the current model's API. */
 	get preferWebsockets(): boolean | undefined {
-		return resolveWebsocketPreference(this.settings, this.model);
+		return resolveWebsocketPreference(this.settings, this.#model);
 	}
 
 	getHindsightSessionState(): HindsightSessionState | undefined {
@@ -6547,9 +6573,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.routeHolds();
 	}
 
-	/** The model the session asked for; the route serving its runs is {@link model}. */
+	/**
+	 * The model the session asked for; the route serving its runs is {@link model}. While a transition holds the
+	 * conversation, the one the selection as last published asked for ({@link publishedSelection}).
+	 */
 	get requestedModel(): Model | undefined {
-		return this.#requestedModel;
+		const held = this.#heldSelection();
+		return held ? held.requestedModel : this.#requestedModel;
 	}
 
 	/**
@@ -6558,7 +6588,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * so the child can serve where this session can. A requested model no list gave is asked for alone.
 	 */
 	get requestedModelPatterns(): string[] | undefined {
-		const requested = this.#requestedModel ?? this.model;
+		const requested = this.#requestedModel ?? this.#model;
 		if (!requested) return undefined;
 		const patterns = [formatModelStringWithRouting(requested)];
 		const candidates = this.#recovery.modelCandidates;
@@ -6570,7 +6600,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The router's ordered candidates and the policy that bounds them. */
 	get requestedModelRouting(): RequestedModelRouting | undefined {
-		const requested = this.requestedModel ?? this.model;
+		const requested = this.#requestedModel ?? this.#model;
 		if (!requested) return undefined;
 		const routes = this.#recovery.routeCandidates(requested);
 		return {
@@ -6721,10 +6751,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #chooseConversationSideRoute(signal?: AbortSignal): Promise<{ route: Model; requested: Model }> {
 		for (;;) {
-			const requested = this.#requestedModel ?? this.model;
+			const requested = this.#requestedModel ?? this.#model;
 			if (!requested) throw new Error("No active model on session");
 			const route = await this.#chooseSideRoute([requested], signal);
-			if ((this.#requestedModel ?? this.model) !== requested) continue;
+			if ((this.#requestedModel ?? this.#model) !== requested) continue;
 			if (route) return { route, requested };
 			throw new Error(
 				`No model can serve this side request: ${formatModelStringWithRouting(requested)} and the models of its chain are above the effort cap or passed over (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so nothing is sent.`,
@@ -6904,7 +6934,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// no second time.
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
 				this.#usagePreflightReadyForNextModelCall = true;
-				this.#usagePreflightReadyModel = this.model;
+				this.#usagePreflightReadyModel = this.#model;
 			}
 			this.#restorePendingPrewalkCache(to);
 			return undefined;
@@ -7045,9 +7075,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		basis: number,
 		publish: () => void,
 	): Promise<number | undefined> {
-		this.#contextReadFor = installedFor === this.model ? undefined : installedFor;
+		this.#contextReadFor = installedFor === this.#model ? undefined : installedFor;
 		try {
-			const currentModel = this.model;
+			const currentModel = this.#model;
 			const adopted = await this.#commitModelSelection({
 				model: targetModel,
 				selection: "automatic",
@@ -7124,7 +7154,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * The routes are read as the agent adopts them (`Agent.resolveModel`), as {@link #serveRequestedRoute} serves them.
 	 */
 	#readServingCompactions(model: Model, withRequested: boolean): void {
-		const readFor = this.#contextReadFor ?? this.model;
+		const readFor = this.#contextReadFor ?? this.#model;
 		this.#providerBoundary.readsOtherCompaction(readFor, this.agent.resolveModel(this.#likelyRouteFor(model).model));
 		if (withRequested) this.#providerBoundary.readsOtherCompaction(readFor, this.agent.resolveModel(model));
 	}
@@ -7252,7 +7282,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const step = await this.#readHistoryToServe(
 			() => this.#requestedModel,
 			() => ({
-				previousModel: this.model,
+				previousModel: this.#model,
 				previousEditMode: this.#tools.resolveActiveEditMode(),
 				served: this.#serveRequestedRoute(),
 				requested: this.#requestedModel,
@@ -7299,9 +7329,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.state.isStreaming || this.#hasPendingModelReturn()) return undefined;
 		const candidate = this.#likelyRoute();
 		if (!candidate) return undefined;
-		const from = this.model;
+		const from = this.#model;
 		this.agent.setModel(candidate.model);
-		const served = this.model ?? candidate.model;
+		const served = this.#model ?? candidate.model;
 		this.#requestedRoutePending = false;
 		return { from, candidate, served };
 	}
@@ -7353,7 +7383,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * admitted at: the next run's hook applies it.
 	 */
 	#applyThinkingLevel(level: ThinkingLevel | undefined): void {
-		const serving = this.model;
+		const serving = this.#model;
 		const requested = this.#requestedModel;
 		if (!serving || !requested || isSameServingRoute(serving, requested)) {
 			this.#applyRouteLevel(level);
@@ -7574,7 +7604,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return resolveJudge({
 			settings: this.settings,
 			registry: this.#modelRegistry,
-			sessionModel: this.model,
+			sessionModel: this.#model,
 			sessionId: this.sessionId,
 			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "ttsr",
@@ -7594,7 +7624,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return resolveJudge({
 			settings: this.settings,
 			registry: this.#modelRegistry,
-			sessionModel: this.model,
+			sessionModel: this.#model,
 			sessionId: this.sessionId,
 			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "auto-graph",
@@ -7660,6 +7690,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Emit an event to all listeners */
 	#emit(event: AgentSessionEvent): void {
+		// A selection the session announces while a transition hold is held is the published one from here, so its
+		// listeners read the selection it announces ({@link SessionCommitPoint.publishSessionSelection}). The commit
+		// point is unset only while the constructor runs.
+		if (event.type === "model_changed" || event.type === "thinking_level_changed") {
+			this.#commitPoint?.publishSessionSelection();
+		}
 		// Listener array is copy-on-write (see `subscribe`), so iterating the
 		// current array is safe against (un)subscribes made by a listener.
 		for (const l of this.#eventListeners) {
@@ -8525,10 +8561,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (owner) return await this.#takeOwnedResult(owner, message);
 		const { promptGeneration, sessionGeneration, journal } = origin;
 		// Drained events keep their place ahead of later paused events, including when disposal takes over.
-		const held = this.#conversationHold;
 		if (
-			held?.state === "held" &&
-			held.sessionGeneration === sessionGeneration &&
+			this.#commitPoint.hold?.state === "held" &&
+			this.#holdSessionGeneration === sessionGeneration &&
 			(drained || this.#parkedWrites.length === 0) &&
 			this.#eventPause?.keepWrite(message, drained) === true
 		) {
@@ -9365,7 +9400,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (handoffSpeculation?.timestamp === msg.timestamp) {
 				this.#postTurnHandoffSpeculation = undefined;
-				const model = this.model;
+				const model = this.#model;
 				const requiresSpeculativeRecovery =
 					model !== undefined &&
 					isTurnOnRoute(msg, model, resolveKimiApiFormat(this.settings)) &&
@@ -9742,7 +9777,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
 		if (
 			compactionResult.automaticContinuationBlocked &&
-			(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
+			(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.#model?.contextWindow ?? 0))
 		) {
 			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 		}
@@ -9825,7 +9860,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#recovery.isClassifierRefusal(msg)) {
 			this.#prunedTerminalFailure = msg;
 			this.#recovery.removeAssistantMessageFromActiveContext(msg);
-		} else if (!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
+		} else if (!AIError.isContextOverflow(msg, this.#model?.contextWindow ?? 0)) {
 			// No retry, fallback, or compaction continuation fired: this errored
 			// turn ends the run. #persistSessionMessageIfMissing dropped it as an
 			// empty error turn, so record it here — otherwise the JSONL stops at
@@ -10170,7 +10205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const tail = context.messages.at(-1);
 			if (tail) {
 				const rollback: PreparationRollback = {
-					model: this.#requestedModel ?? this.model,
+					model: this.#requestedModel ?? this.#model,
 					thinking: this.#models.snapshotThinkingState(),
 					retryFallback: this.#recovery.snapshotRetryFallbackState(),
 					writes: { start: { ...this.#stateWrites }, own: {} },
@@ -10224,7 +10259,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const checkedModel = this.#usagePreflightReadyModel;
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#usagePreflightReadyModel = undefined;
-			if (checkedModel === this.model) return;
+			if (checkedModel === this.#model) return;
 		}
 		const generation = this.#promptGeneration;
 		let allowed: boolean;
@@ -11482,7 +11517,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	withdrawnResponsesToolRefusal(name: string): string | undefined {
-		const model = this.model;
+		const model = this.#model;
 		return model && isAppendOnlyModel(model) ? this.#appendOnlyResponses.refusal(model, name) : undefined;
 	}
 
@@ -11498,7 +11533,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return { kind: "history" };
 		}
 		const { shape: arm, messages: armMessages } = armed;
-		const next = this.#promptCacheShape(this.model);
+		const next = this.#promptCacheShape(this.#model);
 		if (next.model !== arm.model) return modelCacheChange(arm, next);
 		if (next.thinkingKey !== arm.thinkingKey) {
 			return { kind: "thinking", from: arm.thinkingLevel ?? "off", to: next.thinkingLevel ?? "off" };
@@ -11521,7 +11556,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The request inputs outside the transcript that are part of the cache key; rebuilt only when one of them is replaced. */
 	#promptCacheShape(model: Model | undefined): PromptCacheShape {
 		const { systemPrompt } = this.agent.state;
-		const thinkingLevel = this.thinkingLevel;
+		const thinkingLevel = this.#models.thinkingLevel;
 		const retention = cfgProvidersCacheRetention.get(this.settings);
 		const kimiApiFormat = resolveKimiApiFormat(this.settings);
 		// The definitions as the wire declares them: a refreshed MCP tool keeps its name, and a tool taken off the
@@ -11665,7 +11700,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			observedPromptCacheTier(reply.usage) ?? requestedTier ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return undefined;
 		const seconds = model.promptCache?.[tier];
-		const current = this.model;
+		const current = this.#model;
 		// The model the next request goes out as, named as a change names it, with the API its wire model goes out on.
 		const kimiApiFormat = resolveKimiApiFormat(this.settings);
 		const next = promptCacheModelLabel(current, kimiApiFormat);
@@ -12979,6 +13014,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
+		// A selection after this fails, and a pending route report settles `disposed`.
+		this.#commitPoint.dispose();
 		// Disposal may already be marked; only the captured prompt apply is allowed to finish for parked state.
 		let promptApplyError: { error: unknown } | undefined;
 		try {
@@ -13522,9 +13559,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.agent.state;
 	}
 
-	/** Current model (may be undefined if not yet selected) */
+	/**
+	 * Current model (may be undefined if not yet selected). While a transition holds the conversation, the route the
+	 * selection as last published serves ({@link publishedSelection}), though the agent may hold the next one's.
+	 */
 	get model(): Model | undefined {
+		const held = this.#heldSelection();
+		return held ? held.route : this.agent.state.model;
+	}
+
+	/**
+	 * The route the agent holds now: what the session's own steps read, a transition's among them, which work on the
+	 * conversation it stages before it publishes it ({@link model} gives readers the published one meanwhile).
+	 */
+	get #model(): Model | undefined {
 		return this.agent.state.model;
+	}
+
+	/** The selection as last published while a transition hold is held, which the selection getters read then. */
+	#heldSelection(): PublishedSelection | undefined {
+		return this.#commitPoint.hold?.state === "held" ? this.#commitPoint.published : undefined;
+	}
+
+	/**
+	 * The selection the session's readers are given: the one the session holds, or while a transition holds the
+	 * conversation, the one last published. {@link model}, {@link requestedModel}, {@link thinkingLevel} and
+	 * {@link configuredThinkingLevel} read it.
+	 */
+	get publishedSelection(): PublishedSelection {
+		return this.#commitPoint.published;
+	}
+
+	/**
+	 * Select a model, an effort or both through the session's one commit point (INFRA-3570 design section 1): the
+	 * selection is prepared without a visible write, then committed in one synchronous step that writes the requested
+	 * model, the route, the effort, the context, the records and the settings together, and announces them after.
+	 */
+	select(intent: SelectionIntent): Promise<SelectionOutcome> {
+		return this.#commitPoint.select(intent);
+	}
+
+	/** A decided choice's basis ({@link SelectionIntent.basis}): the selection generation current now. */
+	ticket(): Ticket {
+		return this.#commitPoint.ticket();
 	}
 
 	/**
@@ -13566,7 +13643,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				this.#refreshRequestedModel(refreshed);
 			}
-			const current = this.model;
+			const current = this.#model;
 			// Skip if the route moved mid-stream, or the runtime window matches what the session already holds.
 			if (
 				!current ||
@@ -13666,7 +13743,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (queue?.signal.aborted) return "no-queued-input";
 			if (holdOnly) return true;
 			this.#usagePreflightReadyForNextModelCall = allowed;
-			this.#usagePreflightReadyModel = allowed ? this.model : undefined;
+			this.#usagePreflightReadyModel = allowed ? this.#model : undefined;
 			this.#queuedMessageDrainBlocked = !allowed && this.agent.hasQueuedMessages();
 			return allowed;
 		} catch (error) {
@@ -13696,7 +13773,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#requestedRoutePending && !this.agent.state.isStreaming) await this.#serveRequestedModel();
 		const allowed = await this.#runUsageAwarePreflight(undefined, undefined, refusalEndsRun);
 		this.#usagePreflightReadyForNextModelCall = allowed;
-		this.#usagePreflightReadyModel = allowed ? this.model : undefined;
+		this.#usagePreflightReadyModel = allowed ? this.#model : undefined;
 		return allowed;
 	}
 
@@ -13724,7 +13801,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const preflightSignal = queueSignal ? AbortSignal.any([controller.signal, queueSignal]) : controller.signal;
 		try {
 			while (true) {
-				const model = this.model;
+				const model = this.#model;
 				const revision = this.#modelSelectionRevision;
 				try {
 					// A spent route is cooled, not left: the next run's route hook serves the turn on its fallback.
@@ -13735,10 +13812,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (fallbackCommitted) return true;
 					if (preflightSignal.aborted || this.#promptGeneration !== generation) return false;
 					if (queueSignal && revision !== this.#modelSelectionRevision) continue;
-					if (this.model === model || modelsAreEqual(this.model, model)) return true;
+					if (this.#model === model || modelsAreEqual(this.#model, model)) return true;
 				} catch (error) {
 					if (preflightSignal.aborted || this.#promptGeneration !== generation) return false;
-					if (this.model !== model && !modelsAreEqual(this.model, model)) continue;
+					if (this.#model !== model && !modelsAreEqual(this.#model, model)) continue;
 					if (!refusalEndsRun || !(error instanceof ModelCooldownError)) throw error;
 					this.#usageRefusal = error.stop;
 					return true;
@@ -13750,14 +13827,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Effective thinking level applied to the agent (the resolved level when `auto`). */
+	/**
+	 * Effective thinking level applied to the agent (the resolved level when `auto`). While a transition holds the
+	 * conversation, the published selection's ({@link publishedSelection}).
+	 */
 	get thinkingLevel(): ThinkingLevel | undefined {
-		return this.#models.thinkingLevel;
+		const held = this.#heldSelection();
+		if (!held) return this.#models.thinkingLevel;
+		return held.configured === AUTO_THINKING ? held.effort : held.configured;
 	}
 
-	/** The selector the user configured: `auto` when auto mode is active, else the effective level. */
+	/**
+	 * The selector the user configured: `auto` when auto mode is active, else the effective level. While a transition
+	 * holds the conversation, the published selection's ({@link publishedSelection}).
+	 */
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined {
-		return this.#models.configuredThinkingLevel();
+		const held = this.#heldSelection();
+		return held ? held.configured : this.#models.configuredThinkingLevel();
 	}
 
 	/** True when `auto` thinking mode is active. */
@@ -13797,7 +13883,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * while `/pause` holds (see `./connection-prewarm`).
 	 */
 	prewarmModelConnection(): void {
-		const model = this.model;
+		const model = this.#model;
 		if (!model || this.#isDisposed || this.isStreaming) return;
 		prewarmUnlessPaused(model);
 	}
@@ -14349,7 +14435,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const optedIn = promptOwner
 			? promptOwner.replaceSystemPromptPrefix === true
 			: this.#preparedRun?.replaceSystemPromptPrefix === true;
-		const model = this.model;
+		const model = this.#model;
 		const replacesPrefix =
 			model !== undefined &&
 			isAppendOnlyModel(model) &&
@@ -14465,7 +14551,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Restore the persisted visible prefix, interleaved with messages still owned by the current run. */
 	async #buildVisibleCompactionContext(live: readonly AgentMessage[]): Promise<SessionContext> {
 		const restored = await this.sessionManager.withHistory(() =>
-			this.#providerBoundary.buildDisplaySessionContext(this.model, {
+			this.#providerBoundary.buildDisplaySessionContext(this.#model, {
 				measureOnly: true,
 				allowOpenAiNativeCompactionReplay: false,
 			}),
@@ -14788,8 +14874,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the messages it found, though the agent may already hold the next one's ({@link state} has the agent's own).
 	 */
 	get messages(): AgentMessage[] {
-		const hold = this.#conversationHold;
-		return hold?.state === "held" ? hold.checkpoint.messages : this.agent.state.messages;
+		const hold = this.#commitPoint.hold;
+		// The hold's found list is never written: it is given out as the agent's own list is.
+		return hold?.state === "held" ? (hold.found as AgentMessage[]) : this.agent.state.messages;
 	}
 
 	/** Whether the live history includes the most recent committed transition. */
@@ -14825,7 +14912,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	} {
 		// A transition holds a conversation it staged and has not published: what the session publishes is about to
 		// move, so the builder issues nothing until the transition publishes or rolls back.
-		if (this.#conversationHold?.state === "held") {
+		if (this.#commitPoint.hold?.state === "held") {
 			throw this.#staleContextError(
 				new Error("a session transition has staged a conversation it has not published yet"),
 				path,
@@ -15020,7 +15107,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The stored context as `model` reads it; `measureOnly` for a build that does not become the agent's context. */
 	buildDisplaySessionContext(
-		model = this.model,
+		model = this.#model,
 		options?: Pick<SessionContextBuildOptions, "measureOnly">,
 	): SessionContext {
 		return this.#withEvalStateContext(this.#providerBoundary.buildDisplaySessionContext(model, options));
@@ -15163,7 +15250,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * snapcompact archive is the view that model may read, swapped in a copy,
 	 * and the images go out as that model reads them.
 	 */
-	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model = this.model): Promise<Message[]> {
+	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model = this.#model): Promise<Message[]> {
 		const readable = model ? await this.#maintenance.messagesForModel(messages, model) : messages;
 		return filterAppendOnlyMessages(
 			await this.#providerBoundary.convertMessagesToLlm(readable, signal, model),
@@ -15178,7 +15265,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	withoutReleasedSectionNotices(messages: AgentMessage[]): AgentMessage[] {
 		const filtered = this.#tools.withoutReleasedSectionNotices(messages);
-		const model = this.model;
+		const model = this.#model;
 		return model && isAppendOnlyModel(model) ? this.#appendOnlyResponses.filter(filtered, model) : filtered;
 	}
 
@@ -15246,8 +15333,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	/** The journal this session publishes with its {@link messages}: the old one while a transition is provisional. */
 	get publishedSessionFile(): string | undefined {
-		const hold = this.#conversationHold;
-		return hold?.state === "held" ? this.#publishedBinding().sessionFile : this.sessionManager.getSessionFile();
+		return this.#commitPoint.hold?.state === "held"
+			? this.#publishedBinding().sessionFile
+			: this.sessionManager.getSessionFile();
 	}
 
 	get sessionBindingSeq(): number {
@@ -15270,7 +15358,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#bindingFollow ??= this.sessionManager.onSessionFileChanged(() => {
 			// While a transition holds the conversation, the transition publishes the move. A whole fork or `/move`
 			// that moves the journal now takes what an observer throws ({@link #collectingBindingFailures}).
-			if (!this.#conversationHold) this.#publishBinding(this.#publishedBinding().seq, this.#bindingFailures);
+			if (!this.#commitPoint.hold) this.#publishBinding(this.#publishedBinding().seq, this.#bindingFailures);
 		});
 		return () => {
 			this.#bindingObservers.delete(observer);
@@ -15322,108 +15410,124 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const error of failures) logger.warn("Session binding observer failed", { error: describeThrown(error) });
 	}
 
+	/** What the session gives its commit point ({@link SessionCommitPoint}): the state a selection reads, its steps. */
+	#commitPointHost(): CommitPointHost {
+		return {
+			agent: this.agent,
+			sessionManager: this.sessionManager,
+			modelRegistry: this.#modelRegistry,
+			settings: this.settings,
+			emit: event => {
+				// Counted before the fan-out: a subscriber that withdraws a batch reads the count this write left.
+				if (event.type === "model_changed") this.#noteStateWrite("model");
+				if (event.type === "thinking_level_changed") this.#noteStateWrite("thinking");
+				this.#emit(event);
+			},
+			buildRouteContext: (route, from) => {
+				// The conversation a transition found has no build from its checkpoint until phase P5 moves the selection
+				// during a hold to the commit point: such a selection fails, and changes nothing.
+				if (from === "found") {
+					throw new Error("A selection cannot commit while a session transition holds the conversation");
+				}
+				return readRouteContext(this.sessionManager, route);
+			},
+			loadHistoryFor: models =>
+				this.sessionManager.withHistory(() => {
+					for (const model of models) this.sessionManager.buildSessionContext({ model, measureOnly: true });
+				}),
+			likelyRoute: requested => this.#likelyRouteFor(requested),
+			routeCandidates: requested => this.#recovery.routeCandidates(requested),
+			pendingModelReturn: () => this.#hasPendingModelReturn(),
+			closeProviderSessionsForSwitch: (from, to) => {
+				this.#closeProviderSessionsForModelSwitch(from, to);
+				this.#providerFallbacks.sync();
+				if (!isSameServingRoute(from, to)) this.#clearInheritedProviderPromptCacheKey();
+			},
+			persistEvalStateTail: message => this.#persistRebuiltEvalStateContext([message]),
+			derivedView: () => this.#derivedView,
+			countTransitionCommit: this.#countTransitionCommit,
+			openHoldSession: () => this.#openHoldSession(),
+		};
+	}
+
 	/**
-	 * Hold the conversation this session publishes, for a transition that moves the session to another one. Taken
-	 * right before the manager's journal moves (a switch passes the manager state it captured for its rollback), it is
-	 * the transition's one checkpoint: the manager's state, in memory, and the agent's message list. Until the
-	 * transition publishes, readers get the checkpoint's messages ({@link messages}) with the journal published
-	 * before, and a move of the manager's journal is published only by the transition: at its commit
-	 * ({@link ConversationHold.publish}), at its rollback ({@link ConversationHold.restore}), or as a path-only move
-	 * once the hold ends. A hold that ends with neither (its transition threw before its commit) rolls back there,
-	 * putting the manager back only if it left the checkpoint's journal: a move that a stop refused keeps the entries
-	 * the manager holds. Disposing the hold drops the checkpoint.
+	 * The model-dependent view a selection commit rebuilds ({@link ViewSync}): the append-only mode, archive view and
+	 * think tool of the route the agent holds, then its system prompt where the route's prompt differs.
 	 */
-	#holdConversation(manager?: SessionManagerStateSnapshot): ConversationHold {
-		if (this.#conversationHold) throw new Error("A session transition already holds this session's conversation");
+	readonly #derivedView = new ViewSync(async (_generation, isCurrent) => {
+		const model = this.#model;
+		if (model) await this.#reconcileModelDependentState(model, isCurrent);
+		if (!isCurrent()) return;
+		await this.#tools.syncAfterModelChange(this.#tools.resolveActiveEditMode(), undefined, { isCurrent });
+	});
+
+	/**
+	 * The manager as ModelControls writes it until phase P4a moves its selections to the commit point: its selection
+	 * records go through the claimed writers ({@link #writers}), since the manager's own record methods refuse once
+	 * claimed; every other member is the manager's.
+	 */
+	#managerForModelControls(): SessionManager {
+		const records = this.#writers.records;
+		return new Proxy(this.sessionManager, {
+			get: (manager, key) => {
+				if (key === "appendModelChange") return records.appendModelChange;
+				if (key === "appendThinkingLevelChange") return records.appendThinkingLevelChange;
+				const value: unknown = Reflect.get(manager, key, manager);
+				return typeof value === "function" ? value.bind(manager) : value;
+			},
+		});
+	}
+
+	/**
+	 * The session's own part of a transition hold ({@link SessionCommitPoint.openHold}), taken right before the
+	 * manager's journal moves. Until the transition publishes, readers get the hold's found messages ({@link messages})
+	 * with the journal published before, and a move of the manager's journal is published only by the transition: at
+	 * its commit ({@link TransitionHold.publish}), at its rollback ({@link TransitionHold.restore}), or as a path-only
+	 * move once the hold ends. A rollback brings back the stale-context mark the hold found.
+	 */
+	#openHoldSession(): HoldSession {
 		// With no observer following it, the binding has not followed a move made outside a transition: it is the
 		// manager's journal now.
 		if (!this.#bindingFollow) {
 			this.#binding = { seq: this.#binding?.seq ?? 0, sessionFile: this.sessionManager.getSessionFile() };
 		}
 		this.#publishedBinding();
-		let checkpoint: ConversationCheckpoint | undefined = {
-			manager: manager ?? this.sessionManager.captureRestorableState(),
-			// The live list can grow while a hook runs. Readers and rollback take the same snapshot.
-			messages: [...this.agent.state.messages],
-		};
 		const contextStale = this.#contextStale;
-		const hold: {
-			readonly checkpoint: ConversationCheckpoint;
-			readonly sessionGeneration: number;
-			state: "held" | "published" | "restored";
-			/** It published another conversation than the one it found (a sequence number of its own). */
-			publishedConversation?: boolean;
-		} = {
-			get checkpoint() {
-				if (!checkpoint) throw new Error("The conversation checkpoint was released");
-				return checkpoint;
-			},
-			// The conversation found, for a write queued for it that the transition has not decided the journal of
-			// ({@link #persistMessageEnd}). A switch bumps the generation right after this; a rollback restores it.
-			sessionGeneration: this.#sessionGeneration,
-			state: "held",
-		};
-		this.#conversationHold = hold;
-		const putBack = (restoreManager: boolean): void => {
-			if (restoreManager) {
-				// Also for a session disposed meanwhile: its closed manager then names the journal the session ended on
-				// (the one a resume hint and a reader take), not a transition's target it never committed to. It writes
-				// nothing.
-				this.sessionManager.restoreState(hold.checkpoint.manager);
-				// The agent, its session id and memory of a disposed session take nothing back.
-				if (this.#isDisposed) return;
-				this.#syncAgentSessionId(undefined, false);
-				this.#memory.rekeyForCurrentSessionId();
-			}
-			if (this.#isDisposed) return;
-			// The history found comes back, and with it the mark that it lacks a committed transition: a mark counted
-			// anew, since a request built on the conversation the transition installed meanwhile is behind it now.
-			if (contextStale) this.#markContextStale(contextStale.cause);
-			else this.#contextStale = undefined;
-			if (this.agent.state.messages !== hold.checkpoint.messages)
-				this.agent.replaceMessages(hold.checkpoint.messages);
-		};
+		// The conversation found, for a write queued for it that the transition has not decided the journal of
+		// ({@link #persistMessageEnd}). A switch bumps the generation right after this; a rollback restores it.
+		this.#holdSessionGeneration = this.#sessionGeneration;
+		// The transition published another conversation than the one it found (a sequence number of its own).
+		let publishedConversation = false;
 		return {
-			get found() {
-				return hold.checkpoint.messages;
-			},
-			publish: (kind, install) => {
-				if (this.#conversationHold !== hold || hold.state !== "held") {
-					throw new Error("A session transition published a conversation it no longer holds");
+			putBack: managerRestored => {
+				// The agent, its session id and memory of a disposed session take nothing back.
+				if (this.#isDisposed) return false;
+				if (managerRestored) {
+					this.#syncAgentSessionId(undefined, false);
+					this.#memory.rekeyForCurrentSessionId();
 				}
-				if (kind === "found") this.agent.replaceMessages(hold.checkpoint.messages);
-				// The conversation the transition staged is the session's from here: a request built before it is refused.
-				this.#countTransitionCommit();
-				install?.();
+				// The history found comes back, and with it the mark that it lacks a committed transition: a mark counted
+				// anew, since a request built on the conversation the transition installed meanwhile is behind it now.
+				if (contextStale) this.#markContextStale(contextStale.cause);
+				else this.#contextStale = undefined;
+				return true;
+			},
+			published: kind => {
 				if (kind === "conversation") this.#contextStale = undefined;
-				hold.state = "published";
-				hold.publishedConversation = kind === "conversation";
+				publishedConversation = kind === "conversation";
 				const published = this.#publishedBinding();
 				const observerFailures: unknown[] = [];
-				this.#publishBinding(hold.publishedConversation ? published.seq + 1 : published.seq, observerFailures);
+				this.#publishBinding(publishedConversation ? published.seq + 1 : published.seq, observerFailures);
 				return observerFailures;
 			},
-			restore: options => {
-				if (this.#conversationHold !== hold || hold.state === "restored") return;
-				const republish = hold.state === "published";
-				putBack(options?.manager !== false);
-				hold.state = "restored";
-				// The rollback of a published conversation moves it again: a request built on it is refused.
-				if (republish) this.#countTransitionCommit();
+			restored: republished => {
 				// The conversation found comes back: as another conversation once one was published in its place.
-				if (republish) {
-					const published = this.#publishedBinding();
-					this.#publishBinding(hold.publishedConversation ? published.seq + 1 : published.seq);
-				}
+				if (!republished) return;
+				const published = this.#publishedBinding();
+				this.#publishBinding(publishedConversation ? published.seq + 1 : published.seq);
 			},
-			[Symbol.dispose]: () => {
-				if (this.#conversationHold !== hold) return;
-				if (hold.state === "held") {
-					putBack(this.sessionManager.getSessionFile() !== hold.checkpoint.manager.sessionFile);
-					hold.state = "restored";
-				}
-				this.#conversationHold = undefined;
-				checkpoint = undefined;
+			ended: () => {
+				this.#holdSessionGeneration = undefined;
 				this.#publishBinding(this.#publishedBinding().seq);
 			},
 		};
@@ -15958,7 +16062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Normalizes image payloads for `model`, the route they go to: by default the serving route. */
 	#normalizeImagesForModel(
 		images: ImageContent[] | undefined,
-		model = this.model,
+		model = this.#model,
 	): Promise<ImageContent[] | undefined> {
 		return normalizeModelContextImages(images, { model });
 	}
@@ -17068,7 +17172,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return { commit: () => [] };
 		}
 		const rollback: PreparationRollback = {
-			model: this.#requestedModel ?? this.model,
+			model: this.#requestedModel ?? this.#model,
 			thinking: this.#models.snapshotThinkingState(),
 			retryFallback: this.#recovery.snapshotRetryFallbackState(),
 			writes: { start: { ...this.#stateWrites }, own: {} },
@@ -17159,7 +17263,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = rollback.model;
 		if (
 			model &&
-			(this.#requestedModel ?? this.model) !== model &&
+			(this.#requestedModel ?? this.#model) !== model &&
 			this.#preparationOwns(rollback, "model") &&
 			!this.#isDisposed
 		) {
@@ -17186,7 +17290,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#undoWithdrawnBatchState(rollback: PreparationRollback): void {
 		if (
 			rollback.model &&
-			(this.#requestedModel ?? this.model) !== rollback.model &&
+			(this.#requestedModel ?? this.#model) !== rollback.model &&
 			this.#preparationOwns(rollback, "model")
 		) {
 			this.#pendingWithdrawnBatchRestore ??= () => this.#rollBackPreparation(rollback);
@@ -17260,7 +17364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								delivery: {
 									history:
 										switching &&
-										this.#providerBoundary.readsOtherCompaction(switching.previousRoute, this.model)
+										this.#providerBoundary.readsOtherCompaction(switching.previousRoute, this.#model)
 											? this.agent.state.messages.slice()
 											: undefined,
 									modelState: switching && {
@@ -17307,9 +17411,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#startTaggedPrewalkSwitch(start: AutoPrewalkStart, signal: AbortSignal): TaggedPrewalkSwitch | undefined {
 		const restore = start.restore;
-		const previousModel = this.#requestedModel ?? this.model;
+		const previousModel = this.#requestedModel ?? this.#model;
 		const previousApiChosen = this.#requestedApiChosen;
-		const previousRoute = this.model;
+		const previousRoute = this.#model;
 		if (!restore || !previousModel) return undefined;
 		// Read with the model the prewalk leaves: a selection that publishes first is the later choice.
 		const basis = this.#modelSelectionRevision;
@@ -17317,7 +17421,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The whole thinking state, the auto baseline included, for the withdrawal to restore.
 		const thinking = this.#models.captureThinkingSnapshot();
 		const level = thinking.level;
-		const configured = this.configuredThinkingLevel();
+		const configured = this.#models.configuredThinkingLevel();
 		let revision: number | undefined;
 		let selected: Model | undefined;
 		let journaled = false;
@@ -17336,7 +17440,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (withdrawn || signal.aborted || generation !== this.#sessionGeneration || !start.isCurrent()) return;
 				if (this.agent.promptCacheKey === this.#inheritedProviderPromptCacheKey) {
 					inheritedCacheKey = this.#inheritedProviderPromptCacheKey;
-					inheritedCacheRoute = this.model;
+					inheritedCacheRoute = this.#model;
 				}
 				await this.#models.setPreparedTemporaryModel(
 					planningModel,
@@ -17385,8 +17489,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const result = this.#tools
 					.trackModelSwitch(async () => {
 						const editMode = this.#tools.resolveActiveEditMode();
-						const routeBeforeRestore = this.model;
-						const effortChanged = this.thinkingLevel !== level || this.configuredThinkingLevel() !== configured;
+						const routeBeforeRestore = this.#model;
+						const effortChanged =
+							this.#models.thinkingLevel !== level || this.#models.configuredThinkingLevel() !== configured;
 						// The restore is a selection like any other: its model, effort and record are one step, so a
 						// selection that publishes later also records later.
 						const restored = await this.#commitModelSelection({
@@ -17400,7 +17505,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								if (!journaled || this.#sessionGeneration !== generation || !start.selectionIsCurrent()) return;
 								this.#recordSelection(
 									() =>
-										this.sessionManager.appendModelChange(
+										this.#writers.records.appendModelChange(
 											`${previousModel.provider}/${previousModel.id}`,
 											PREWALK_MODEL_CHANGE_ROLE,
 										),
@@ -17408,7 +17513,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								);
 								if (effortChanged) {
 									this.#recordSelection(
-										() => this.sessionManager.appendThinkingLevelChange(level, configured),
+										() => this.#writers.records.appendThinkingLevelChange(level, configured),
 										"effort",
 									);
 									this.#emit({ type: "thinking_level_changed", thinkingLevel: level, configured });
@@ -17442,7 +17547,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							// only if no newer selection or key took over, and only on the route the key names
 							// ({@link #restorePendingPrewalkCache}): the route the session serves now, else the one the
 							// next run installs.
-							const served = restoredRoute ?? this.model;
+							const served = restoredRoute ?? this.#model;
 							if (served && stillRestoring()) this.#restorePendingPrewalkCache(served);
 						}
 					})
@@ -17669,9 +17774,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				publishedSystemPrompt: true,
 				replaceSystemPromptPrefix:
 					replaceSystemPromptPrefix === true &&
-					this.model !== undefined &&
-					isAppendOnlyModel(this.model) &&
-					this.#tools.appendOnlyPrompt.replaces(this.model, override ?? base, true, this.agent.state.messages),
+					this.#model !== undefined &&
+					isAppendOnlyModel(this.#model) &&
+					this.#tools.appendOnlyPrompt.replaces(this.#model, override ?? base, true, this.agent.state.messages),
 				commit: () => {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
@@ -17701,11 +17806,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		preparedDisposing: boolean,
 	): boolean {
 		return (
-			(this.model !== preparedModel &&
+			(this.#model !== preparedModel &&
 				!(
-					this.model !== undefined &&
+					this.#model !== undefined &&
 					preparedModel !== undefined &&
-					isSameServingRoute(this.model, preparedModel)
+					isSameServingRoute(this.#model, preparedModel)
 				)) ||
 			!sameItems(preparedBase, this.#tools.baseSystemPrompt) ||
 			(this.#isDisposed && !preparedDisposing)
@@ -17830,10 +17935,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return false;
 				const refusal = this.#refuseOverCostCap();
 				if (refusal) return refusal;
-				firstCheckedModel = this.model;
+				firstCheckedModel = this.#model;
 			}
 			// Validate model
-			const model = this.model;
+			const model = this.#model;
 			if (!model) {
 				throw new PromptPreflightError(
 					"No model selected.\n\n" +
@@ -17879,14 +17984,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			}
 
-			const modelBeforePreparation = this.model;
+			const modelBeforePreparation = this.#model;
 			let preparation = await logger.time("prompt:prepareAgentStart", () =>
 				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
 			);
 			if (setupAbort.signal.aborted || this.#promptGeneration !== generation) {
 				return false;
 			}
-			const preparedModel = this.model;
+			const preparedModel = this.#model;
 			const preparedBase = this.#tools.baseSystemPrompt;
 			const preparedDisposing = this.#isDisposed;
 			// A kept model is checked before commit and shared-state setup, so a refusal leaves no turn or state,
@@ -17896,10 +18001,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// does not read a checked model again: a second read would record a spent route's cooldown twice, and a stop
 			// that check stored still ends the run. The gate is asked again once the kept-model check passes, as after the
 			// first check, so a cap set while that check waited hands the prompt back before any turn.
-			const keptModel = this.model === modelBeforePreparation || modelsAreEqual(this.model, modelBeforePreparation);
+			const keptModel =
+				this.#model === modelBeforePreparation || modelsAreEqual(this.#model, modelBeforePreparation);
 			const checkedFirst =
 				firstCheckedModel !== undefined &&
-				(this.model === firstCheckedModel || modelsAreEqual(this.model, firstCheckedModel));
+				(this.#model === firstCheckedModel || modelsAreEqual(this.#model, firstCheckedModel));
 			if (keptModel && !checkedFirst) {
 				if (
 					!(await logger.time("prompt:usagePreflight", () =>
@@ -18096,7 +18202,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// stated availability in lockstep with the wire tool list even when a
 			// roster change landed during maintenance. Each later request gets the
 			// ones its context lacks from #missingContextMessages.
-			const promptModel = this.model;
+			const promptModel = this.#model;
 			const appendOnly = promptModel && isAppendOnlyModel(promptModel);
 			const replacesPrefix =
 				appendOnly &&
@@ -18126,7 +18232,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const agentPromptOptions = options?.toolChoice ? { toolChoice: options.toolChoice } : undefined;
 			const nonMessageTokens = computeNonMessageTokens(this, this.agent.tokenizer, this.settings.revision);
-			const contextWindow = this.model?.contextWindow ?? 0;
+			const contextWindow = this.#model?.contextWindow ?? 0;
 			const breakdown = this.getContextBreakdown({ contextWindow, pendingMessages: messages });
 			const promptTokens =
 				breakdown?.usedTokens ??
@@ -18267,8 +18373,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// one (carrying the real identity), so only hand-constructed sessions land here.
 			agent: TOP_LEVEL_AGENT,
 
-			model: this.model ?? undefined,
-			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined, {
+			model: this.#model ?? undefined,
+			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.#model ?? undefined, {
 				recordFailure: (model, failure) =>
 					this.#router.recordFailure(model, {
 						cause: "extension",
@@ -19608,7 +19714,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			const promptGeneration = this.#promptGeneration;
-			const modelBeforePreparation = this.model;
+			const modelBeforePreparation = this.#model;
 			const disposingBeforePreparation = this.#isDisposed;
 			let preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
 			// A send that asked for its turn was admitted before disposal (sendCustomMessage refuses one made after it). A
@@ -19625,7 +19731,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
 			}
-			const preparedModel = this.model;
+			const preparedModel = this.#model;
 			const preparedBase = this.#tools.baseSystemPrompt;
 			const preparedDisposing = this.#isDisposed;
 			// A kept model is checked before dispatch, so a refusal is the stop the turn's run's route hook ends
@@ -19636,7 +19742,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!this.#isDisposed &&
 				this.#sessionGeneration === sessionGeneration &&
 				this.#promptGeneration === promptGeneration &&
-				(this.model === modelBeforePreparation || modelsAreEqual(this.model, modelBeforePreparation))
+				(this.#model === modelBeforePreparation || modelsAreEqual(this.#model, modelBeforePreparation))
 			) {
 				let allowed: boolean;
 				try {
@@ -21097,10 +21203,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Only this input's first request may apply it. The latest valid input wins the batch.
 			pending.delete(owner);
 			// The agent's effort and prompt cache key belong to its route: another API of the request's model holds neither.
-			sameModel ??= this.model !== undefined && isSameServingRoute(this.model, model);
+			sameModel ??= this.#model !== undefined && isSameServingRoute(this.#model, model);
 			applied ||= sameModel && this.#models.applyInputThinking(candidate, model);
 		}
-		if (!sameModel || (applied && !(this.model !== undefined && isSameServingRoute(this.model, model)))) {
+		if (!sameModel || (applied && !(this.#model !== undefined && isSameServingRoute(this.#model, model)))) {
 			return undefined;
 		}
 		const { thinkingLevel, disableReasoning } = this.agent.state;
@@ -21486,7 +21592,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#titleGenerationInFlightFor === sessionId) return false;
 		input.tried = true;
 		this.#deferredTitle = { sessionId, declined: false, replied: false, words: 0 };
-		if (this.#cardsAutoTitles() && this.model !== undefined) this.#forkTitle(input);
+		if (this.#cardsAutoTitles() && this.#model !== undefined) this.#forkTitle(input);
 		else this.#titleWithTitleModel(input);
 		return true;
 	}
@@ -21745,7 +21851,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#modelRegistry,
 					this.settings,
 					sessionId,
-					this.model,
+					this.#model,
 					provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
 					customSystemPrompt ?? this.#titleSystemPrompt,
 					titleSignal,
@@ -21903,7 +22009,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const judge = resolveJudge({
 					settings: this.settings,
 					registry: this.#modelRegistry,
-					sessionModel: this.model,
+					sessionModel: this.#model,
 					sessionId: this.sessionId,
 					metadataResolver: provider => this.agent.metadataForProvider(provider),
 					purpose: "title-drift",
@@ -22212,7 +22318,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await this.sessionManager.flush();
 				}
 				// The checkpoint is the state the flush left: a new journal that fails to open puts it back.
-				using conversation = this.#holdConversation();
+				using conversation = this.#commitPoint.openHold();
 				const fileBefore = this.sessionManager.getSessionFile();
 				try {
 					await this.sessionManager.newSession({
@@ -22321,7 +22427,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Re-apply the configured selector so the new session does not inherit
 			// the previous session's auto-classified effort: auto stays auto but
 			// restarts at the provisional level; a pinned level re-resolves to itself.
-			steps.run(() => this.#models.restoreThinkingLevel(this.configuredThinkingLevel()));
+			steps.run(() => this.#models.restoreThinkingLevel(this.#models.configuredThinkingLevel()));
 			// Drop the frozen system-prompt/tool snapshot and synced message bytes
 			// (mirrors freshSession()/resetSessionContext()): without this the first
 			// post-/new turns keep sending the previous session's StablePrefix, and
@@ -22331,7 +22437,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await steps.wait(() => this.#memory.resetContextForNewTranscript());
 
 			steps.run(() =>
-				this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel()),
+				this.#writers.records.appendThinkingLevelChange(
+					this.#models.thinkingLevel,
+					this.#models.configuredThinkingLevel(),
+				),
 			);
 			steps.run(() => this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry()));
 
@@ -22821,7 +22930,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * are the only producer today.
 	 */
 	getUsageLimitState(): UsageLimitState | undefined {
-		if (this.model?.provider !== "anthropic") return undefined;
+		if (this.#model?.provider !== "anthropic") return undefined;
 		return this.getAnthropicSlowModeLane()?.status(
 			undefined,
 			cfgProvidersAnthropicSlowMode.get(this.settings) === "auto",
@@ -22835,7 +22944,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#steerAnthropicWrapUp(): void {
 		const lane = this.#anthropicSlowModeLane;
-		if (lane === undefined || this.model?.provider !== "anthropic") return;
+		if (lane === undefined || this.#model?.provider !== "anthropic") return;
 		const window = anthropicSlowModeLanes
 			.lane(lane)
 			.wrapUpHintKey(cfgProvidersAnthropicSlowMode.get(this.settings) === "auto");
@@ -22883,7 +22992,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * OpenAI/Google families, or subscription slow mode on direct Anthropic.
 	 */
 	#slowModeTarget(): { kind: "flex"; family: ServiceTierFamily } | { kind: "anthropic" } | undefined {
-		const model = this.model;
+		const model = this.#model;
 		if (!model) return undefined;
 		if (model.provider === "anthropic") return { kind: "anthropic" };
 		const family = serviceTierFamily(model);
@@ -23460,7 +23569,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #reapplyContextWindowPolicy(): Promise<void> {
 		// Refit the bound rows right away (fitContextWindow applies this session's settings to known tiers), so a
 		// prompt started before the catalog rebuild settles already runs with the new window.
-		const previousModel = this.model;
+		const previousModel = this.#model;
 		if (previousModel) this.agent.refitModel(this.#modelRegistry.fitContextWindow(previousModel, this.settings));
 		if (this.#requestedModel) {
 			this.#requestedModel = this.#modelRegistry.fitContextWindow(this.#requestedModel, this.settings);
@@ -23477,7 +23586,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#refreshRequestedModel(updatedRequested);
 				}
 			}
-			const currentModel = this.model;
+			const currentModel = this.#model;
 			if (!currentModel) return;
 			const updated = this.#refitModelMetadata(currentModel);
 			// Compare against the window bound before the refit so dependent state
@@ -23588,7 +23697,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#closeCodexProviderSessionsForHistoryRewrite(): void {
-		const currentModel = this.model;
+		const currentModel = this.#model;
 		if (currentModel?.api !== "openai-codex-responses") return;
 		this.#closeProviderSessionsForModelSwitch(currentModel, currentModel);
 	}
@@ -23602,7 +23711,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#resetCurrentResponsesProviderSession(reason: string): void {
-		const currentModel = this.model;
+		const currentModel = this.#model;
 		if (currentModel?.api === "openai-responses") {
 			// Keep the closed record: it rebuilds history from message content until
 			// the next success, while a fresh one on a host without connection
@@ -23767,7 +23876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.isStreaming) return false;
 		const restorable = this.sessionManager.readReducer(restorableTurnReducer);
 		if (!restorable.restorable) return false;
-		const model = this.model;
+		const model = this.#model;
 		if (!model) return false;
 		const abort = interruptedTurnAbortOf(
 			restorable,
@@ -24071,7 +24180,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * on. Callers whose cap is optional send one only when this holds.
 	 */
 	ephemeralMaxTokensPreservesRequest(): boolean {
-		const model = this.model;
+		const model = this.#model;
 		if (!model || ephemeralMaxTokensRejection(model)) return false;
 		const budgetThinking = model.thinking?.mode === "budget" || model.thinking?.mode === "anthropic-budget-effort";
 		// The thinking state the side turn sends, as the main loop does: the agent's.
@@ -24136,7 +24245,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Each site tests the gate before awaiting, so a running session pays no
 		// microtask for a pause nobody engaged.
 		if (agentPauseGate.paused) await agentPauseGate.waitUntilResumed(holdSignal);
-		const serving = this.model;
+		const serving = this.#model;
 		if (!serving) {
 			throw new Error("No active model on session");
 		}
@@ -24151,8 +24260,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// `modelsAreEqual` intentionally compares only provider/id, while a
 			// replacement with that same identity can still change routing and wire
 			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
-			if (this.model !== serving) throw new Error("Active model changed during ephemeral turn; retry.");
-			if (requested !== undefined && (this.#requestedModel ?? this.model) !== requested) {
+			if (this.#model !== serving) throw new Error("Active model changed during ephemeral turn; retry.");
+			if (requested !== undefined && (this.#requestedModel ?? this.#model) !== requested) {
 				throw new Error("Requested model changed during ephemeral turn; retry.");
 			}
 			if (this.#sessionGeneration !== sessionGeneration) {
@@ -24743,7 +24852,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionState = this.sessionManager.captureState();
 		// The switch's one checkpoint: until its commit, readers keep A's journal with A's messages, and a rollback puts
 		// back this state and these messages together.
-		using conversation = this.#holdConversation(previousSessionState);
+		using conversation = this.#commitPoint.openHold(previousSessionState);
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
 		// rollback edits (`#didSessionMessagesChange` below). Building it for a
@@ -24764,7 +24873,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousUsagePreflightReadyForNextModelCall = this.#usagePreflightReadyForNextModelCall;
 		const previousUsagePreflightReadyModel = this.#usagePreflightReadyModel;
 		// The serving route, the requested model and the routing inputs of this transcript go back together on a rollback.
-		const previousModel = this.model;
+		const previousModel = this.#model;
 		const previousRequestedModel = this.#requestedModel;
 		const previousRequestedApiChosen = this.#requestedApiChosen;
 		const previousRequestedRoutePending = this.#requestedRoutePending;
@@ -24937,7 +25046,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!this.#allowSessionModelFallback || !cfgRetryModelFallback.get(this.settings)) {
 						throw new Error(`Could not restore model ${targetModelStrings[0]}. Use --model to choose a model.`);
 					}
-					const currentModel = this.model;
+					const currentModel = this.#model;
 					modelFallbackWarning = currentModel
 						? `Could not restore model ${targetModelStrings[0]}. Using ${currentModel.provider}/${currentModel.id}`
 						: `Could not restore model ${targetModelStrings[0]}. Use --model to choose a model.`;
@@ -24955,7 +25064,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The context the adopted model reads can start before the cut of a target read from its newest compaction
 			// on (a model that cannot replay that compaction reads an older one): the build reads that history if so.
 			// Built for the departing model instead, it could read history the adopted model does not need.
-			const contextModel = targetModel ?? this.model;
+			const contextModel = targetModel ?? this.#model;
 			let sessionContext = await this.sessionManager.withHistory(() =>
 				this.buildDisplaySessionContext(contextModel),
 			);
@@ -25026,7 +25135,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// rebuilds it for the route it serves ({@link #contextReadFor}).
 			if (!targetModel) {
 				let builtFor = contextModel;
-				for (let route = this.model; route !== builtFor; route = this.model) {
+				for (let route = this.#model; route !== builtFor; route = this.#model) {
 					sessionContext = (await this.#contextForRoute(route, builtFor)) ?? sessionContext;
 					builtFor = route;
 				}
@@ -25041,7 +25150,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			if (targetModel) {
-				const currentModel = this.model;
+				const currentModel = this.#model;
 				const shouldResetProviderState =
 					switchingToDifferentSession ||
 					(currentModel !== undefined &&
@@ -25078,7 +25187,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The provider fallbacks the session records, now that its model's provider state is set.
 			this.#providerFallbacks.sync();
 
-			const model = this.model;
+			const model = this.#model;
 			if (model) {
 				const interruptedTurnAbort = interruptedTurnAbortOf(
 					this.sessionManager.readReducer(restorableTurnReducer),
@@ -25285,7 +25394,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let modelRolledBack = false;
 			const restoredRoute = kept?.route ?? previousModel;
 			if (restoredRoute) {
-				const rolledBackModel = this.model;
+				const rolledBackModel = this.#model;
 				this.agent.setModel(restoredRoute);
 				// The switch it undoes was taken on an API alone too ({@link #publishModelSwitch}).
 				modelRolledBack = rolledBackModel === undefined || !isSameServingRoute(rolledBackModel, restoredRoute);
@@ -25465,9 +25574,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			steps.run(() => {
 				// The requested model, not the route serving it: a fallback that serves the switch's model keeps it the
 				// session's selection.
-				const requested = this.#requestedModel ?? this.model;
+				const requested = this.#requestedModel ?? this.#model;
 				if (requested && `${requested.provider}/${requested.id}` === modelChange) {
-					this.sessionManager.appendModelChange(modelChange);
+					this.#writers.records.appendModelChange(modelChange);
 				}
 			});
 		}
@@ -25635,7 +25744,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.followTranscriptCopy(fromSessionId);
 		this.#maintenance.followJournalCopy();
 		if (imageDrops && imageDrops.size > 0) {
-			const messages = this.#providerBoundary.buildDisplaySessionContext(this.model).messages;
+			const messages = this.#providerBoundary.buildDisplaySessionContext(this.#model).messages;
 			carryImageDrops(this.sessionManager, imageDrops, convertToLlm(messages));
 		}
 	}
@@ -25649,13 +25758,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * What a branch, a fork at an entry or a `/btw` branch changes beside its conversation before its commit, taken
 	 * with its checkpoint, right before the manager moves to the copy: the provider session id and the inherited
 	 * prompt-cache key, the tool state a copy moves ({@link #followSessionCopy}), memory's conversation tracking and the
-	 * checkpoint/rewind state. The returned rollback puts back the checkpoint ({@link ConversationHold.restore}) and
+	 * checkpoint/rewind state. The returned rollback puts back the checkpoint ({@link TransitionHold.restore}) and
 	 * these with it, then rebuilds what the transcript decides (todos, model mentions, the plan reference) from the
 	 * restored manager, as a failed switch does, each step on its own ({@link #runRollbackSteps}). What only the copy
 	 * needs (Bash's shells, the background jobs of the session left, its tool-choice queue and permission decisions, the
 	 * advisor spend, the session id's observers) waits for the commit.
 	 */
-	#captureCopyRollback(conversation: ConversationHold, transition: string): () => Promise<void> {
+	#captureCopyRollback(conversation: TransitionHold, transition: string): () => Promise<void> {
 		const freshProviderSessionId = this.#freshProviderSessionId;
 		const inheritedProviderPromptCacheKey = this.#inheritedProviderPromptCacheKey;
 		const promptCacheKey = this.agent.promptCacheKey;
@@ -25763,7 +25872,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await using eventPause = this.#pauseAgentEvents();
 			// The checkpoint, right before the manager moves to the copy: until the publish below readers keep this
 			// journal with this conversation, and a failure before it rolls back to them ({@link #captureCopyRollback}).
-			using conversation = this.#holdConversation();
+			using conversation = this.#commitPoint.openHold();
 			const rollBack = this.#captureCopyRollback(conversation, reason);
 			try {
 				// A prompt admitted during the drain awaits above belongs to the history
@@ -25984,7 +26093,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The agent's events are kept from the checkpoint to the publish, as in {@link #branchIntoNewSession}.
 			await using eventPause = this.#pauseAgentEvents();
 			// The checkpoint, right before the manager moves to the copy, as in {@link #branchIntoNewSession}.
-			using conversation = this.#holdConversation();
+			using conversation = this.#commitPoint.openHold();
 			const rollBack = this.#captureCopyRollback(conversation, "branch /btw");
 			try {
 				try {
@@ -26196,7 +26305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		// Model required for summarization
-		if (options.summarize && !this.model) {
+		if (options.summarize && !this.#model) {
 			throw new Error("No model available for summarization");
 		}
 
@@ -26338,8 +26447,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const versionBefore = this.sessionManager.getBranchSelectionVersion();
 		const buildBranchContext = (): SessionContext =>
 			this.sessionManager.buildSessionContext({
-				maxFrameDataBytes: frameDataBytesBudget(this.model),
-				model: this.model,
+				maxFrameDataBytes: frameDataBytesBudget(this.#model),
+				model: this.#model,
 			});
 
 		// Shell output stops going to the branch the leaf leaves. First, before the tree changes: a refusal here changes
@@ -26606,7 +26715,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return {
 			sessionManager: this.sessionManager,
 			modelRegistry: this.#modelRegistry,
-			model: this.model,
+			model: this.#model,
 			isIdle: () => !this.isStreaming,
 			hasQueuedMessages: () => this.queuedMessageCount > 0,
 			abort: () => {
@@ -26747,7 +26856,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** List stored OAuth accounts for the current model provider and mark this session's active account. */
 	async listCurrentProviderOAuthAccounts(): Promise<SessionOAuthAccountList | undefined> {
-		const provider = this.model?.provider;
+		const provider = this.#model?.provider;
 		if (!provider) return undefined;
 		const authStorage = this.#modelRegistry.authStorage;
 		await authStorage.credentials.reload();
@@ -26762,7 +26871,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Returns false while streaming or when the credential is no longer available.
 	 */
 	pinCurrentProviderOAuthAccount(credentialId: number): boolean {
-		const provider = this.model?.provider;
+		const provider = this.#model?.provider;
 		if (!provider || this.isStreaming) return false;
 		return this.#modelRegistry.authStorage.sessions.pin(provider, this.sessionId, credentialId);
 	}
@@ -26903,7 +27012,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		activeBlockUnblockAtMs?: number,
 	): CodexResetPlan {
 		const cfg = cfgCodexResets.get(this.settings);
-		const model = this.model;
+		const model = this.#model;
 		const plan = planCodexResetRedemptions({
 			nowMs: Date.now(),
 			trigger,
@@ -26933,7 +27042,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		activeBlockUnblockAtMs?: number,
 	): ClaudeResetPlan {
 		const cfg = cfgClaudeResets.get(this.settings);
-		const model = this.model;
+		const model = this.#model;
 		const plan = planClaudeResetRedemptions({
 			nowMs: Date.now(),
 			trigger,
@@ -26973,7 +27082,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		coordinator: CodexAutoRedeemCoordinator,
 	): Promise<number | undefined> {
 		for (const status of statuses) {
-			if (status.provider !== this.model?.provider) continue;
+			if (status.provider !== this.#model?.provider) continue;
 			// A peer's reset of an account outside the session's pool cannot serve its retry.
 			if (!this.#modelRegistry.authStorage.sessions.permits(status.provider, this.sessionId, status.credentialId)) {
 				continue;
@@ -27158,7 +27267,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #maybeAutoRedeemReset(activeBlockUnblockAtMs?: number): Promise<ResetRecoveryResult> {
-		const provider = this.model?.provider;
+		const provider = this.#model?.provider;
 		if (provider !== "anthropic" && provider !== "openai-codex") return { restored: false };
 		const cfg = (provider === "anthropic" ? cfgClaudeResets : cfgCodexResets).get(this.settings);
 		if (!shouldEvaluateCodexAutoRedeem(cfg.autoRedeem)) return { restored: false };
@@ -27405,7 +27514,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			messages: this.messages,
 			systemPrompt: this.agent.state.systemPrompt,
 			model: this.agent.state.model,
-			thinkingLevel: this.thinkingLevel,
+			thinkingLevel: this.#models.thinkingLevel,
 			tools: this.agent.state.tools,
 			inlineToolDescriptors: this.agent.pruneToolDescriptions,
 		});
@@ -27532,7 +27641,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const llmMessages = await this.convertMessagesToLlm(messages);
 		const payload = {
 			model: this.agent.state.model ?? null,
-			thinkingLevel: this.thinkingLevel ?? null,
+			thinkingLevel: this.#models.thinkingLevel ?? null,
 			serviceTier: this.#models.serviceTierEntry(),
 			systemPrompt: this.agent.state.systemPrompt,
 			tools: this.agent.state.tools.map(tool => ({
@@ -27639,7 +27748,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Each later discovery landing does the same. Issue #10488.
 	 */
 	async #rebindActiveModelAfterModelDiscovery(): Promise<void> {
-		const boundAtStartup = this.model;
+		const boundAtStartup = this.#model;
 		const requestedAtStartup = this.#requestedModel;
 		if (this.#isDisposed || (!boundAtStartup && !requestedAtStartup)) return;
 		if (typeof this.#modelRegistry.awaitInitialBackgroundRefresh !== "function") return;
@@ -27660,7 +27769,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#refreshRequestedModel(refreshedRequested);
 			}
 		}
-		const current = this.model;
+		const current = this.#model;
 		if (
 			!boundAtStartup ||
 			!current ||
@@ -27683,7 +27792,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * ({@link #refreshRequestedModel}).
 	 */
 	async #refreshActiveModelDescription(): Promise<void> {
-		const current = this.model;
+		const current = this.#model;
 		if (this.#isDisposed || !current) return;
 		const requested = this.#requestedModel;
 		if (requested) {

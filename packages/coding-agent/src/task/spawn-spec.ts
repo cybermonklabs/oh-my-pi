@@ -253,6 +253,8 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	// stored model at the thinking level the session settled on.
 	modelPatternChainFallback: "R",
 	taskEffort: "R",
+	// The spawn's own chain role, recorded with its model in the new history; a revive's history holds the record.
+	retryFallbackRole: "launch",
 	// The per-call approval closure: the spawn's at a warm revive, one over the live grants at a cold revive.
 	assertDispatchModel: "L",
 	// A per-call model derives the flag. A child that inherits it stores the flag.
