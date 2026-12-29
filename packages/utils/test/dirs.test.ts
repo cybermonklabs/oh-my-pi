@@ -7,6 +7,7 @@ import {
 	__resetProjectDirCacheForTests,
 	directoryExists,
 	directoryIsMissing,
+	getLogsDir,
 	getProjectDir,
 	getTestTempDir,
 	relativePathWithinNormalizedRoot,
@@ -112,6 +113,25 @@ describe("dated log path", () => {
 		});
 		if (proc.exitCode === 2) return; // TZ not honored on this platform
 		expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+	});
+
+	// A callable getuid without an account ID must not produce `omp-test-logs-undefined`.
+	it("names a test process's logs directory for the user where getuid gives no account id", () => {
+		const originalGetuid = Object.getOwnPropertyDescriptor(process, "getuid");
+		const uid = process.getuid?.();
+		try {
+			Object.defineProperty(process, "getuid", { value: () => undefined, configurable: true, writable: true });
+			expect(path.basename(getLogsDir())).toBe(`omp-test-logs-${os.userInfo().username}`);
+		} finally {
+			if (originalGetuid) {
+				Object.defineProperty(process, "getuid", originalGetuid);
+			} else {
+				Reflect.deleteProperty(process, "getuid");
+			}
+		}
+		if (uid !== undefined) {
+			expect(path.basename(getLogsDir())).toBe(`omp-test-logs-${uid}`);
+		}
 	});
 });
 

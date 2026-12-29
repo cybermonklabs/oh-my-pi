@@ -819,9 +819,10 @@ export function getPrivateTempDir(prefix: string, uid: number | string): string 
 /**
  * Return a per-user directory (`<tmpdir>/<prefix>-<uid>`) under the OS temp dir
  * so `bun test` state never collides across accounts sharing `/tmp`.
+ * Use the username when `process.getuid` supplies no numeric ID.
  */
 export function getTestTempDir(prefix: string): string {
-	const uid = typeof process.getuid === "function" ? process.getuid() : os.userInfo().username;
+	const uid = process.getuid?.() ?? os.userInfo().username;
 	return getPrivateTempDir(prefix, uid);
 }
 
