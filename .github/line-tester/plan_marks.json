@@ -63,5 +63,19 @@
   "expect": [
    "equals its definition after every step of generated sessions, also indexed out of file order"
   ]
+ },
+ {
+  "name": "5 fork marks: control C, a new fork beside the branch is not taken",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/session-manager.ts",
+    "\t\t\tif (parted !== undefined && memo?.fork !== undefined && parted > memo.fork) {\n",
+    "\t\t\tif (parted !== undefined && memo?.fork !== undefined && parted > memo.fork && !place) {\n"
+   ]
+  ],
+  "file": "test/session-manager/tree-position.test.ts",
+  "expect": [
+   "equals its definition after every step of generated sessions, also indexed out of file order"
+  ]
  }
 ]

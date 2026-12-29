@@ -34,11 +34,14 @@ TREE = Path(os.environ["SC_TREE"])
 FILE = "packages/coding-agent/src/session/session-manager.ts"
 REPAIR, BASE = "a6bebbd0e72a0491235abda51dbcacc0f3d1039b", "bbdaacd58cdbd310b17137ad3f20cbcf48556da0"
 FIRST = "84e6630aa6e00992f54e90bf46eccfd854778338"
-# The two controls OmpRepairs measured at this head: `note` finds no new fork beside the branch (4 of 14 tests fail),
-# `climb` stops the note at the line of the new entry (1 of 14 fails). Each text stands once in the file.
+# `note` notes no user turn at all, `climb` stops the note at the line of the new entry (both by the author, at this
+# head), `beside` notes it but does not take the new fork that a user message beside the active branch can make: that is
+# the code the second commit changed. Each text stands once in the file.
 CONTROLS = {"note": ("\t\t\tconst parted = this.#noteUserTurn(place, extended ? undefined : memo);\n",
                      "\t\t\tconst parted: number | undefined = undefined;\n"),
-            "climb": ("\t\t\tcursor = this.#placeOf(line.first.parentId);\n", "\t\t\treturn parted;\n")}
+            "climb": ("\t\t\tcursor = this.#placeOf(line.first.parentId);\n", "\t\t\treturn parted;\n"),
+            "beside": ("\t\t\tif (parted !== undefined && memo?.fork !== undefined && parted > memo.fork) {\n",
+                       "\t\t\tif (parted !== undefined && memo?.fork !== undefined && parted > memo.fork && !place) {\n")}
 EXT = TREE / "packages/coding-agent/lt-marks-ext.ts"
 BIG, SMALL, MIXED = int(os.environ.get("LT_N", "330000")), 3000, 4000
 CONFIG = {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False},
@@ -54,7 +57,7 @@ def keep(row=None, show=1500):
 
 
 def build(name):
-    text = subprocess.run(["git", "-C", str(TREE), "show", f"{BASE if name == 'base' else REPAIR}:{FILE}"],
+    text = subprocess.run(["git", "-C", str(TREE), "show", f"{ {'base': BASE, 'first': FIRST}.get(name, REPAIR)}:{FILE}"],
                           capture_output=True, text=True, check=True).stdout
     if name in CONTROLS:
         old, new = CONTROLS[name]
@@ -213,6 +216,12 @@ def shapes(kind, n):
             rows.append(("record", line))
             line = len(rows) - 2
         return rows + [("user", 0), ("reply", len(rows))]
+    if kind == "stairs":  # the branch takes the second child at each step, so each of its entries begins a line
+        rows, line = [("user", None)], 0
+        while len(rows) < n - 1:
+            rows += [("record", line), ("record", line)]
+            line = len(rows) - 1
+        return rows
     r = random.Random(8499)  # mixed, unordered: many forks, most of them without a user turn, some new roots
     rows = [("user", None)]
     for i in range(1, n):
@@ -343,14 +352,14 @@ def compare(what, got):
     return {"case": what, "steps": len(base), "different places on the base": len(places), "of them at a fork": len(fork),
             "examples": sorted(places)[:4], "repair differs": len(differ["repair"]), "first": differ["repair"][:3],
             "controls differ": {k: len(differ[k]) for k in CONTROLS},
-            "verdict": "FAIL" if differ["repair"] else "PASS" if len(fork) > 1 and len(fires) == len(CONTROLS) else f"UNKNOWN: controls that fire: {fires}, places at a fork: {len(fork)}"}
+            "verdict": "FAIL" if differ["repair"] else "PASS" if len(fork) > 1 and fires else f"UNKNOWN: controls that fire: {fires}, places at a fork: {len(fork)}"}
 
 
 def positions(model, seen):
     mixed = shapes("mixed", MIXED)
     cases = [("alone", SMALL, fixed("alone", SMALL), 1), ("siblings", SMALL, fixed("siblings", SMALL), 1),
              ("mixed", MIXED, drawn(mixed, 1), 1), ("mixed", MIXED, drawn(mixed, 2), 1), ("mixed", MIXED, drawn(mixed, 3), 3),
-             ("unordered", MIXED, drawn(mixed, 4), 1)]
+             ("unordered", MIXED, drawn(mixed, 4), 1), ("stairs", SMALL, drawn(shapes("stairs", SMALL), 5), 1)]
     got = [{} for _ in cases]
     for name in ("base", "repair", *CONTROLS):
         build(name)
@@ -360,6 +369,10 @@ def positions(model, seen):
     build("repair")
     for k, (kind, n, steps, every) in enumerate(cases):
         keep(compare(f"{k} {kind}, read after every {every}. step", got[k]))
+    said = [x for x in ROWS if "verdict" in x]
+    fired = {c: [x["case"] for x in said if x.get("controls differ", {}).get(c)] for c in CONTROLS}
+    keep({"case": "all", "controls fire in": fired, "verdict": "FAIL" if any(x["verdict"] == "FAIL" for x in said)
+          else "PASS" if all(x["verdict"] == "PASS" for x in said) and all(fired.values()) else "UNKNOWN"})
 
 
 def times(model, seen):
@@ -372,6 +385,12 @@ def times(model, seen):
                 for order, steps in (("the end first", [("nav", last), ("prompt",), ("prompt",), ("nav", early), ("prompt",), ("nav", last), ("prompt",)]),
                                      ("the return first", [("nav", early), ("prompt",), ("nav", last), ("prompt",), ("nav", early + 20), ("prompt",)])):
                     keep({"turn": turn, "order": order, **walk(model, seen, name, kind, BIG, steps)}, 2600)
+        # A user message beside a branch of 165,000 lines: `first` is the commit whose cost grew with their number.
+        end = len(shapes("stairs", BIG)) - 1
+        for name in ("base", "first", "repair"):
+            build(name)
+            steps = [("nav", end), ("beside", 0), ("beside", 0), ("beside", end // 4 * 2), ("beside", end - 3), ("prompt",), ("beside", 0)]
+            keep({"turn": turn, "order": "beside", **walk(model, seen, name, "stairs", BIG, steps)}, 2600)
     build("repair")
 
 
