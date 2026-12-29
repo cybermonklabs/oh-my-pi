@@ -1628,6 +1628,16 @@ describe("release readers after a partial resume", () => {
 						queueMicrotask(() => {
 							manager.appendMessage(user("a request written while the recovery waits"));
 							laterId = manager.appendMessage(reply);
+							// A card kept out of context belongs to the transcript, not to the discarded turn.
+							manager.appendCustomMessageEntry(
+								"test.card",
+								"a late card",
+								true,
+								undefined,
+								"agent",
+								undefined,
+								true,
+							);
 							if (interleaving.rereads) readCut();
 						});
 					};
@@ -1683,6 +1693,10 @@ describe("release readers after a partial resume", () => {
 					// The empty reply the recovery was asked about left the branch, with the request and reply after it.
 					expect(active.some(entry => entry.id === originalId)).toBe(false);
 					expect(active.some(entry => entry.id === laterId)).toBe(false);
+					// The card that landed in the wait stays, once.
+					expect(
+						active.filter(entry => entry.type === "custom_message" && entry.customType === "test.card"),
+					).toHaveLength(1);
 				} finally {
 					await opened.close();
 				}
