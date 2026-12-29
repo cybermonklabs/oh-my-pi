@@ -122,4 +122,5 @@ jobs:
             ${{ github.workspace }}/runs/h147/change.diff
             ${{ github.workspace }}/runs/h147/model.jsonl
             ${{ github.workspace }}/runs/h147/heap.jsonl
+            ${{ github.workspace }}/runs/h147/init-*.json
           retention-days: 14

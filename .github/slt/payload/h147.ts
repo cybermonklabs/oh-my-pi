@@ -69,6 +69,8 @@ interface InitCheck {
 	promptSchemaSame: boolean;
 	wakeSchemaSame: boolean;
 	topSchemaSame: boolean;
+	/** How many times the schema text occurs in the line. */
+	schemaCopiesInLine: number;
 	processLocal?: unknown;
 }
 interface RunResult {
@@ -118,7 +120,9 @@ interface StoredSpec {
 	processLocal?: unknown;
 }
 
-function readInits(home: string): InitCheck[] {
+/** The subagents' session_init records under `home`; each is also written to `<dumpPrefix>-<i>.json` with every copy of
+ * the schema text replaced by "<SCHEMA>", so two trees' records can be compared field by field. */
+function readInits(home: string, dumpPrefix: string): InitCheck[] {
 	const found: InitCheck[] = [];
 	for (const file of walkJsonl(home)) {
 		for (const line of readFileSync(file, "utf8").split("\n")) {
@@ -126,6 +130,8 @@ function readInits(home: string): InitCheck[] {
 			const init = JSON.parse(line) as { outputSchema?: unknown; spawnSpec?: StoredSpec };
 			const spec = init.spawnSpec ?? {};
 			const same = (v: unknown) => v !== undefined && JSON.stringify(v) === schemaText;
+			const pieces = line.split(schemaText);
+			writeFileSync(`${dumpPrefix}-${found.length}.json`, pieces.join('"<SCHEMA>"'));
 			found.push({
 				file: path.relative(home, file),
 				lineBytes: Buffer.byteLength(line),
@@ -133,6 +139,7 @@ function readInits(home: string): InitCheck[] {
 				promptSchemaSame: same(spec.prompt?.outputSchema),
 				wakeSchemaSame: same(spec.wake?.outputSchema),
 				topSchemaSame: same(init.outputSchema),
+				schemaCopiesInLine: pieces.length - 1,
 				processLocal: spec.processLocal,
 			});
 		}
@@ -156,7 +163,7 @@ async function one(variant: Variant, round: number): Promise<RunResult> {
 	const h = freshHome(
 		base,
 		`providers:\n  stub:\n    baseUrl: http://127.0.0.1:${port}\n    auth: none\n    api: anthropic-messages\n    models:\n      - id: a\n        name: a\n        contextWindow: 200000000\n        maxTokens: 1000\n        reasoning: false\n`,
-		"task:\n  workerThreads: 0\n",
+		"task:\n  workerThreads: 0\n  structured: true\n",
 	);
 	const heapLog = path.join(dir, "heap.jsonl");
 	writeFileSync(heapLog, "");
@@ -211,7 +218,7 @@ async function one(variant: Variant, round: number): Promise<RunResult> {
 		stub.kill();
 		await stub.exited;
 	}
-	const inits = readInits(h.home);
+	const inits = readInits(h.home, path.join(dir, `init-${variant}-r${round}`));
 	res.inits = inits.length;
 	res.init = inits[0];
 	res.stderrTail = (await stderrText).slice(-600);
