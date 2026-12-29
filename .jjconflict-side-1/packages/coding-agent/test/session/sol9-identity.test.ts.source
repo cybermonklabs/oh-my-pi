@@ -1,0 +1,67 @@
+import { expect,it } from 'bun:test';
+import * as path from 'node:path';
+import * as Loader from '@oh-my-pi/pi-coding-agent/session/session-loader';
+import { AcpAgent } from '@oh-my-pi/pi-coding-agent/modes/acp/acp-agent';
+import { SessionManager } from '@oh-my-pi/pi-coding-agent/session/session-manager';
+import { probeSessionFile } from '@oh-my-pi/pi-coding-agent/session/session-loader';
+import { listSessions,listAllSessions,listAllSessionsForPicker,listRecentSessions,getRecentSessions,findSessionContinuation,findRecentSessionContinuation } from '@oh-my-pi/pi-coding-agent/session/session-listing';
+import { defaultSessionStorage,setDefaultSessionStorage } from '@oh-my-pi/pi-coding-agent/session/session-storage';
+import { serializeTitleSlot } from '@oh-my-pi/pi-coding-agent/session/session-title-slot';
+import type { AgentSideConnection } from '@oh-my-pi/pi-utils/acp';
+import { configs,fixture,hidden,header,turn,X,Y } from './sol8-fixture';
+const title=JSON.stringify({type:'title',v:1,title:'short',updatedAt:'t0',pad:''})+'\n';
+const Z='08c8fd00-8888-7000-8000-000000000008';
+function shape(name:string,cwd:string){
+ if(name==='hidden')return hidden(cwd);
+ if(name==='BOM-before-slot')return '\uFEFF'+hidden(cwd);
+ if(name.startsWith('streamed-')){const body=shape(name.slice('streamed-'.length),cwd);return body+' '.repeat(8*1024*1024-Buffer.byteLength(body))+'\n';}
+ if(name==='split-slot')return title+header(Y,cwd,'p'.repeat(300))+turn('split slot turn');
+ if(name==='past-1MiB')return serializeTitleSlot({title:'ordinary',updatedAt:'t0'})+header(Y,cwd,'p'.repeat(1024*1024+100))+turn('huge header turn');
+ if(name==='BOM-after-slot')return serializeTitleSlot({title:'ordinary',updatedAt:'t0'})+'\uFEFF'+header(Y,cwd)+turn('BOM after slot');
+ if(name==='damaged-first')return '{damaged}\n'+header(Y,cwd)+turn('recovered turn');
+ if(name==='pretty-boundary')return serializeTitleSlot({title:'ordinary',updatedAt:'t0'})+'{\n"type":"session",\n"id":"'+Y+'",\n"pad":"'+'p'.repeat(5000)+'",\n"cwd":'+JSON.stringify(cwd)+'\n}\n'+turn('pretty boundary');
+ if(name==='invalid-first')return title+turn('first entry is not a header')+header(Y,cwd)+turn('later turn');
+ throw Error(name);
+}
+for(const [kind,url]of configs){
+ for(const name of ['hidden','split-slot','past-1MiB','BOM-before-slot','BOM-after-slot','damaged-first','pretty-boundary','invalid-first','streamed-BOM-before-slot','streamed-BOM-after-slot','streamed-past-1MiB','streamed-damaged-first']){
+  it.skipIf(!url)(`SOL9 LIST ${kind} ${name}: every listing names the session the load adopts`,async()=>{
+   await using scope=new AsyncDisposableStack();const{tmp,storage}=await fixture(scope,kind,url!);
+   const prev=defaultSessionStorage();setDefaultSessionStorage(storage);scope.defer(()=>setDefaultSessionStorage(prev));
+   const cwd=tmp.join('a'),dir=SessionManager.getDefaultSessionDir(cwd,undefined,storage),file=path.join(dir,'edge.jsonl');
+   await storage.writeText(file,shape(name,cwd));await storage.updateSessionTitle(file,{title:'shown title',source:'user',updatedAt:'t1'});await storage.drain();
+   const probe=await probeSessionFile(file,storage);const actual=probe.header?.id;
+   if(name==='split-slot'&&actual){const opened=await SessionManager.open(file,dir,storage,{suppressBreadcrumb:true});scope.defer(()=>opened.close());console.log('SOL9_OPEN',JSON.stringify({kind,name,id:opened.getSessionId()}));expect(opened.getSessionId()).toBe(actual);}
+   const [head]=storage.readStoredSlices?await storage.readStoredSlices(file,4096,0):[''];
+   const hasHelper=!!storage.readStoredSlices&&typeof Loader.adoptedSessionHeader==='function';
+   const adopted=hasHelper?(await Loader.adoptedSessionHeader(file,storage,storage.statSync(file).size,head,4096))?.id:actual;
+   const direct=await listSessions(dir,storage),manager=await SessionManager.list(cwd,dir,storage),all=await listAllSessions(storage),pick=await listAllSessionsForPicker(storage,new Set());
+   const recent=await listRecentSessions({sessionDir:dir,limit:5}),welcome=await getRecentSessions(dir,5,storage);
+   const acp=new AcpAgent({}as AgentSideConnection,async()=>{throw Error('UNEXPECTED_FACTORY');});
+   const rpc=await acp.listSessions({cwd});
+   const rpcAll=await acp.extMethod('_omp/sessions/listAll',{});
+   const ids={direct:direct.find(s=>s.path===file)?.id,manager:manager.find(s=>s.path===file)?.id,all:all.find(s=>s.path===file)?.id,pick:(await pick.complete).find(s=>s.path===file)?.id,recent:recent.find(s=>s.path===file)?.id,rpc:rpc.sessions.find(s=>s.sessionId===actual)?.sessionId,rpcAll:(rpcAll.sessions as Array<{sessionId:string}>).find(s=>s.sessionId===actual)?.sessionId};
+   console.log('SOL9_LIST',JSON.stringify({kind,name,actual,hasHelper,adopted,ids,welcome:welcome.map(s=>({path:s.path,name:s.name}))}));
+   expect(adopted).toBe(actual);
+   for(const id of Object.values(ids))expect(id).toBe(actual);
+   if(actual){
+    expect(welcome.some(s=>s.path===file)).toBe(true);
+    const listed=direct.find(s=>s.path===file)!;
+    const fork=await SessionManager.forkFrom(listed.path,cwd,dir,storage,{copyArtifacts:false,suppressBreadcrumb:true});
+    try{expect(fork.getHeader()?.parentSession).toBe(actual);}finally{await fork.close();}
+   }
+  },120000);
+ }
+ it.skipIf(!url)(`SOL9 CONTINUE ${kind}: both walks follow stored parent of a listed root`,async()=>{
+  await using scope=new AsyncDisposableStack();const{tmp,storage}=await fixture(scope,kind,url!);
+  const dir=tmp.join('sessions'),root=path.join(dir,`2026-12-06T00-00-00-000Z_${Y}.jsonl`),child=path.join(dir,`2026-12-07T00-00-00-000Z_${Z}.jsonl`);
+  await storage.writeText(root,hidden('/'));
+  const h=JSON.parse(header(Z,'/'));h.continuationOf=Y;h.timestamp='2026-12-07T00:00:00.000Z';
+  const t=JSON.parse(turn('later'));t.id='u2';t.parentId='u1';t.timestamp='2026-12-07T00:00:01.000Z';
+  await storage.writeText(child,JSON.stringify(h)+'\n'+turn('physical turn')+JSON.stringify(t)+'\n');await storage.drain();
+  const listed=(await listSessions(dir,storage)).find(s=>s.path===root);
+  const direct=await findSessionContinuation(root,storage),recent=await findRecentSessionContinuation(root,storage);
+  console.log('SOL9_CONTINUE',JSON.stringify({kind,listed:listed?.id,direct:direct?.session.path,recent:recent?.session.path,child}));
+  expect(listed?.id).toBe(Y);expect(direct?.session.path).toBe(child);expect(recent?.session.path).toBe(child);
+ },60000);
+}

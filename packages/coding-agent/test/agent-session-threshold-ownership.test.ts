@@ -347,10 +347,16 @@ describe("post-turn threshold ownership", () => {
 			});
 			const write = Bun.write;
 			let optionalWrite: Promise<number> | undefined;
+			let writtenText: string | undefined;
 			vi.spyOn(Bun, "write").mockImplementation((...args) => {
-				if (typeof args[0] === "string" && /\/handoff-[^/]+\.md$/.test(args[0])) {
-					optionalWrite = releaseWrite.promise.then(() => Reflect.apply(write, Bun, args));
-					writing.resolve(args[0]);
+				const [target] = args;
+				if (typeof target === "string" && /\/handoff-[^/]+\.md\.[^/]+\.tmp$/.test(target)) {
+					optionalWrite = releaseWrite.promise.then(async () => {
+						const size = await Reflect.apply(write, Bun, args);
+						writtenText = await Bun.file(target).text();
+						return size;
+					});
+					writing.resolve(target);
 					return optionalWrite;
 				}
 				return Reflect.apply(write, Bun, args);
@@ -384,7 +390,8 @@ describe("post-turn threshold ownership", () => {
 				releaseWrite.resolve();
 				await Promise.all([turn, cancellation, optionalWrite]);
 				await manager.flush();
-				expect(await Bun.file(target).text()).toBe(`${summary}\n`);
+				expect(writtenText).toBe(`${summary}\n`);
+				expect(await Bun.file(target.slice(0, target.lastIndexOf(".md.") + 3)).exists()).toBe(false);
 				const journal = await Bun.file(file).text();
 				outcomes.push({
 					action,

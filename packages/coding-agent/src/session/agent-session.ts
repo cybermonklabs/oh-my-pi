@@ -4607,6 +4607,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#buildVisibleCompactionContext(includeUnpersisted ? this.agent.state.messages : []),
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
+			prepareHandoffContext: (entries, leaf) => {
+				const model = this.model;
+				const context = deobfuscateSessionContext(
+					buildSessionContext(entries, leaf, undefined, { model, maxFrameDataBytes: frameDataBytesBudget(model) }),
+					this.#obfuscator,
+				);
+				const evalSnapshot = this.#buildEvalStateContextMessage(context.messages);
+				const messages = evalSnapshot ? [...context.messages, evalSnapshot] : context.messages;
+				return { evalSnapshot, install: () => this.agent.replaceMessages(messages) };
+			},
 			appendEvalStateContext: () => this.#appendLiveEvalStateContext(),
 			persistEvalStateContext: () => {
 				// The rewritten history carries no snapshot yet, so always build one.
@@ -18315,7 +18325,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						logger.error("Failed to delete session during /delete", { err });
 					}
 				} else {
-					await this.sessionManager.flush();
+					await this.sessionManager.flushForSessionReplacement();
 				}
 				await this.sessionManager.newSession({
 					...options,
@@ -19002,7 +19012,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// One signal for this pass, registered before its first await, so Esc and a session abort reach it while
 			// it applies a stored prompt and while SessionMaintenance reads the history, before the generation it
 			// would otherwise wait for. The generation takes the pass's signal as its source signal.
-			const pass = this.#handoff.beginPass(options?.signal);
+			const closeSignal = this.sessionManager.closeSignal;
+			const pass = this.#handoff.beginPass(
+				options?.signal ? AbortSignal.any([closeSignal, options.signal]) : closeSignal,
+			);
 			try {
 				// Avoid a yield when there is no stored prompt to apply. Maintenance claims the session on entry,
 				// before cancelling speculation or reading history, so a prompt submitted next waits for that claim.
@@ -19016,7 +19029,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return await this.#maintenance.handoff(customInstructions, {
 					...options,
 					signal: pass.signal,
-					onCommitted: () => pass.markCommitted(),
+					onCommitted: () => {
+						pass.markCommitted();
+						options?.onCommitted?.();
+					},
 				});
 			} catch (error) {
 				// The pass signal supplies the caller's reason for a cancelled wait. Once the entry exists,
@@ -20464,7 +20480,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		await this.#bash.flushPending();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
-		await this.sessionManager.flush();
+		await (switchingToDifferentSession
+			? this.sessionManager.flushForSessionReplacement()
+			: this.sessionManager.flush());
 		if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
 		const previousSessionState = this.sessionManager.captureState();
 		const bashTransition = this.#bash.beginSessionTransition();

@@ -1,0 +1,41 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/default/banks/alpha/memories",
+    "body": {
+      "async": true,
+      "items": [
+        {
+          "document_id": "acme-doc-2",
+          "content": "The Acme widget runner retries transient network timeouts up to three times in src/b.ts.",
+          "update_mode": "replace",
+          "metadata": {
+            "issue": "ACME-1",
+            "repository": "acme/demo",
+            "commit": "2222222222222222222222222222222222222222"
+          },
+          "entities": [
+            {
+              "text": "ACME-1",
+              "type": "issue"
+            },
+            {
+              "text": "src/b.ts",
+              "type": "file"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "status": 200,
+  "response": {
+    "success": true,
+    "bank_id": "alpha",
+    "items_count": 1,
+    "async": true,
+    "operation_id": "1384cec9-c4b0-4bfc-9ccf-ac88ef074dd5",
+    "operation_ids": null,
+    "usage": null
+  }
+}

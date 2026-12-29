@@ -10,6 +10,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
@@ -147,6 +149,10 @@ describe("async speculative compaction", () => {
 			drainStrandedQueuedMessages: () => {},
 			buildDisplaySessionContext: () => sessionManager.buildSessionContext(),
 			replaceMessagesFromSessionContext: (messages: AgentMessage[]) => agent.replaceMessages(messages),
+			prepareHandoffContext: (entries: readonly SessionEntry[], leaf: string) => {
+				const { messages } = buildSessionContext(entries, leaf, undefined, { model });
+				return { install: () => agent.replaceMessages(messages) };
+			},
 			persistEvalStateContext: () => {},
 			convertToLlmForSideRequest:
 				options.convertToLlmForSideRequest ?? ((messages: AgentMessage[]) => messages as never),
@@ -1203,6 +1209,25 @@ describe("async speculative compaction", () => {
 		expect(entry?.type === "compaction" ? entry.tokensAfter : undefined).toBe(
 			agent.tokenizer.countMessages(convertToLlm(agent.state.messages), { excludeEncryptedReasoning: true }),
 		);
+
+		sessionManager = SessionManager.inMemory();
+		appendSummarizableConversation();
+		maintenance = createMaintenance({ methodOrder: ["handoff", "soft"], generateHandoffDocument });
+		const fallback = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "unexpected fallback summary",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		const publish = vi
+			.spyOn(sessionManager, "appendConfirmedCompaction")
+			.mockRejectedValueOnce(new Error("publication refused"));
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		await waitForState("armed");
+		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(fallback).not.toHaveBeenCalled();
+		expect(sessionManager.getEntries().some(item => item.type === "compaction")).toBe(false);
 	});
 
 	it("appends nothing when the handoff is cancelled between its document and the append", async () => {
@@ -1217,9 +1242,9 @@ describe("async speculative compaction", () => {
 			},
 		});
 		appendSummarizableConversation();
-		const append = vi.spyOn(sessionManager, "appendCompaction");
+		const append = vi.spyOn(sessionManager, "appendConfirmedCompaction");
 
-		await expect(maintenance.handoff(undefined, { signal: cancelled.signal })).rejects.toThrow();
+		await expect(maintenance.handoff(undefined, { signal: cancelled.signal })).rejects.toThrow("Handoff cancelled");
 		expect(append).not.toHaveBeenCalled();
 		expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
 	});
