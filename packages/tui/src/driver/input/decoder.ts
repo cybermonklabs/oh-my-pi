@@ -14,6 +14,8 @@ import { isWin32Record, Win32RecordDecoder } from "./win32";
 export interface DecoderSink {
 	input(event: InputEvent): void;
 	reply(reply: TerminalReply): void;
+	/** See {@link TokenSink.marker}. */
+	marker?(): void;
 }
 
 export interface InputDecoderOptions extends TokenizerOptions {
@@ -22,9 +24,6 @@ export interface InputDecoderOptions extends TokenizerOptions {
 }
 
 export class InputDecoder {
-	/** A cursor position request is outstanding: `CSI r ; c R` is its answer, not Ctrl/Shift+F3. */
-	cprPending = false;
-
 	readonly #sink: DecoderSink;
 	readonly #main: InputTokenizer;
 	readonly #relay: InputTokenizer;
@@ -51,10 +50,15 @@ export class InputDecoder {
 				this.#flushRecords();
 				paste(text);
 			},
+			marker: () => {
+				this.#flushRecords();
+				this.#sink.marker?.();
+			},
 		};
 		const relayed: TokenSink = {
 			sequence: seq => this.#classify(seq, false),
 			paste,
+			marker: () => this.#sink.marker?.(),
 		};
 		this.#main = new InputTokenizer(tokens, options);
 		this.#relay = new InputTokenizer(relayed, options);
@@ -77,6 +81,16 @@ export class InputDecoder {
 
 	set win32(active: boolean) {
 		this.#main.win32 = active;
+	}
+
+	/** A cursor position request is outstanding: `CSI r ; c R` is its answer, not Ctrl/Shift+F3. */
+	get cprPending(): boolean {
+		return this.#main.cprPending;
+	}
+
+	set cprPending(pending: boolean) {
+		this.#main.cprPending = pending;
+		this.#relay.cprPending = pending;
 	}
 
 	set isStalled(probe: (() => boolean) | undefined) {

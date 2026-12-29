@@ -137,7 +137,18 @@ function restoreHeldEnter(chunk: Buffer | string): Buffer | null {
 	return bytes;
 }
 
+/** A read with one key in it, as a person types; a console reports the press and the release of one. */
+const ONE_KEY = /^(?:(?:\x1b[^\x1b\r\n]*){1,2}|.)$/su;
+/** No key takes more bytes than two console records. */
+const ONE_KEY_MAX_BYTES = 80;
+
 type KeyInput = Extract<InputEvent, { type: "key" }>;
+
+interface InputRead {
+	readonly at: number;
+	/** It held one key ({@link ONE_KEY}), and no input before it was still held for more. */
+	readonly oneKey: boolean;
+}
 
 /** What {@link ProcessTerminalInput} knows of the input that came before the terminal could mark a paste. */
 interface UnmarkedInput {
@@ -151,6 +162,10 @@ interface UnmarkedInput {
 	restored: boolean;
 	/** The last key was a CR: an LF behind it belongs to the same line end. */
 	afterCr: boolean;
+	/** The read that the last of it came in; undefined: none came. */
+	last: InputRead | undefined;
+	/** The terminal answered: an Enter that a person pressed submits again. */
+	answered: boolean;
 }
 
 const nativeConsoleMode: ConsoleMode = {
@@ -333,8 +348,10 @@ export class ProcessTerminalInput implements TerminalInput {
 	#wasRaw = false;
 	/** Raw mode was just entered on a cooked tty: the next read starts with what the kernel held ({@link restoreHeldEnter}). */
 	#heldTyping = false;
-	/** Until the terminal answers the first probe of a start; see {@link #takeUnmarked}. */
+	/** From a start until it is clear that no unmarked paste is on its way; see {@link #takeUnmarked}. */
 	#unmarked: UnmarkedInput | undefined;
+	/** The last read; known while {@link #unmarked} is set. */
+	#read: InputRead | undefined;
 	readonly #isLoopStalled: (() => boolean) | undefined;
 	/** The `hello` went out with this start's mode probes. */
 	#helloSent = false;
@@ -459,7 +476,11 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#size = this.#osSize();
 
 		this.#decoder = new InputDecoder(
-			{ input: event => this.#onInput(event), reply: reply => this.#onReply(reply) },
+			{
+				input: event => this.#onInput(event),
+				reply: reply => this.#onReply(reply),
+				marker: () => this.#onPasteMarker(),
+			},
 			{ ...options.decoder, clock: this.#clock, backspaceIsCtrl: rawBackspaceIsCtrl(env) },
 		);
 		this.#isLoopStalled = options.isLoopStalled;
@@ -569,7 +590,15 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#started = true;
 		this.#lastIdempotentRestore = "";
 		this.#lastPopRestore = "";
-		this.#unmarked = { enter: undefined, cancel: undefined, several: false, restored: false, afterCr: false };
+		this.#unmarked = {
+			enter: undefined,
+			cancel: undefined,
+			several: false,
+			restored: false,
+			afterCr: false,
+			last: undefined,
+			answered: false,
+		};
 		// A blocked loop batches typed keys into one read only where a paste would be marked: see `onModeReport`.
 		this.#decoder.isStalled = undefined;
 		this.#decoder.unmarkedRest = this.#probeTimeoutMs;
@@ -606,8 +635,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		// Unicode 14 widths advance U+FE0F two cells.
 		if (unicode) this.#setVs16Wide(true);
 		const keyboard = this.#probe("\x1b[?u", () => {
-			// Answered in order: the terminal marks every paste from here on.
-			this.#endUnmarked();
+			this.#answerUnmarked();
 			if (this.#kittyFlags === null) this.#enableKeyboardFallback();
 		});
 		const background = this.#queryBackground();
@@ -956,6 +984,10 @@ export class ProcessTerminalInput implements TerminalInput {
 				if (this.#unmarked) this.#unmarked.restored = true;
 			}
 		}
+		if (this.#unmarked && chunk.length > 0) {
+			const oneKey = !this.#decoder.waiting && chunk.length <= ONE_KEY_MAX_BYTES && ONE_KEY.test(chunk.toString());
+			this.#read = { at: this.#clock.now(), oneKey };
+		}
 		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
 		if (this.#drain) this.#drain.activity();
 		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
@@ -1056,13 +1088,22 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	/**
 	 * Until the terminal has read our request to mark pastes, the lines of a paste end like typed ones, in
-	 * whatever reads they come. So only one line with one Enter behind it, and nothing more, submits: that Enter
-	 * waits for the terminal's first answer, which comes behind all unmarked input. Every other line end is a
-	 * line break of the draft. Returns whether the event was taken.
+	 * whatever reads they come. So only one line with one Enter behind it, and nothing more, submits, after a
+	 * short wait. Every other line end is a line break of the draft.
+	 *
+	 * The terminal's answer can land in the middle of such a paste, and the rest of it comes unmarked too, after
+	 * any pause. So once input came before the answer, this goes on behind it, until an Enter comes that a person
+	 * pressed (alone in its read, and not right behind a piece of text) or the terminal marks a paste. Returns
+	 * whether the event was taken.
 	 */
 	#takeUnmarked(input: UnmarkedInput, event: InputEvent): boolean {
 		if (event.type !== "paste" && (event.type !== "key" || event.key.kind === "release")) return false;
 		const raw = event.type === "key" ? event.key.raw : undefined;
+		const read = this.#read;
+		const last = input.last;
+		input.last = read;
+		const pressed =
+			read?.oneKey === true && (!last || read.at - last.at >= (last.oneKey ? LATE_READ_MS : this.#probeTimeoutMs));
 		const sameBreak = input.afterCr && raw === "\n";
 		input.afterCr = raw === "\r" && !input.restored;
 		if (sameBreak) return true;
@@ -1072,6 +1113,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			input.enter = undefined;
 			input.several = true;
 			this.#deliver({ type: "key", key: { ...enter.key, raw: "\n" } });
+		}
+		if (raw === "\r" && input.answered && pressed) {
+			this.#closeUnmarked();
+			return false;
 		}
 		if (raw === "\n" || (event.type === "paste" && /[\r\n]/.test(event.paste.text))) input.several = true;
 		if (event.type === "paste" && input.restored) {
@@ -1101,12 +1146,26 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#deliver(enter);
 	}
 
-	#endUnmarked(): void {
+	/** The terminal read our request, or never will: it marks a paste that begins now, not one that is on its way. */
+	#answerUnmarked(): void {
 		const input = this.#unmarked;
 		if (!input) return;
+		if (!input.last && !this.#decoder.waiting) this.#closeUnmarked();
+		else input.answered = true;
+	}
+
+	/** The terminal marked a paste: the unmarked one is over, and a line end that waited was its last. */
+	#onPasteMarker(): void {
+		const input = this.#unmarked;
+		if (!input) return;
+		this.#closeUnmarked();
+		input.cancel?.();
+		if (input.enter) this.#deliver({ type: "key", key: { ...input.enter.key, raw: "\n" } });
+	}
+
+	#closeUnmarked(): void {
 		this.#unmarked = undefined;
 		this.#decoder.unmarkedRest = undefined;
-		this.#submitUnmarked(input);
 	}
 
 	#deliver(event: InputEvent): void {

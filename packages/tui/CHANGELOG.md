@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Text pasted while a program starts, before the terminal marks pastes, stays one text and sends nothing when the terminal's answers arrive in the middle of it. A first line that rests for more than 250 ms behind its line end is still sent, like a typed prompt; so is the text when a line end arrives alone, more than 250 ms behind the text before it, like a pressed Enter.
 - A background-colour query still gives up after five seconds without an answer and runs the refresh queued behind it, but its late answer is now dropped instead of switching light/dark detection to a stale colour or being taken as a later query's answer. Ten seconds after the query gave up, at most two such queries still hold a claim; each claim drops the next colour answer, so when a late answer never comes, a later query's own answer is dropped in its place ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
 - The event-loop watchdog logs a block of a second or more that follows another block with no on-time tick between them; it logged only the first block of such a run
 - Fixed `startHost` leaving the event-loop watchdog and JSC's sampling profiler running for the rest of the process when it throws after the driver starts ([#24057](https://github.com/can1357/oh-my-pi/pull/24057) by [@sjawhar](https://github.com/sjawhar)).

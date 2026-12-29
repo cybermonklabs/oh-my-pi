@@ -16,7 +16,8 @@
  * - unbracketed multi-line bursts (two line breaks with text after them,
  *   gathered for `burstTimeout` from the first break) coalesced into one
  *   paste unless the event loop was stalled (then they are typed keys);
- *   before the terminal can mark a paste, gathered to their end;
+ *   before the terminal can mark a paste, gathered to their end, also across
+ *   what the terminal sends by itself in the middle of one;
  * - terminals that double-report a kitty printable as CSI u plus the bare
  *   character;
  * - string replies that stall mid-payload: held, abandoned when a key read
@@ -25,13 +26,16 @@
  *   tail still arrives within `stringDormantMs`.
  */
 import { type Clock, LATE_READ_MS, systemClock } from "./clock";
-import { TSP_OPENERS } from "./tsp";
+import { parseReply } from "./replies";
+import { parseTspMessage, TSP_OPENERS } from "./tsp";
 import { isWin32RecordHead, readWin32PasteRecord } from "./win32";
 
 export interface TokenSink {
 	/** One complete sequence: a single character, an escape sequence, or an unterminated head flushed on timeout. */
 	sequence(seq: string): void;
 	paste(text: string): void;
+	/** The terminal marked an end of a paste while {@link InputTokenizer.unmarkedRest} was set: it marks every later paste. */
+	marker?(): void;
 }
 
 export interface TokenizerOptions {
@@ -118,6 +122,15 @@ function replyLike(head: string): "yes" | "maybe" | "no" {
 	return "no";
 }
 
+/** Shift, Alt or Ctrl with F3, or a cursor in the first row. */
+const F3_OR_CURSOR = /^\x1b\[1;\d+R$/;
+
+/** What a terminal sends by itself, also in the middle of a paste: an answer, a message, a change of focus. */
+function isReport(seq: string, cprPending: boolean): boolean {
+	if (seq === "\x1b[I" || seq === "\x1b[O") return true;
+	return parseReply(seq, cprPending || !F3_OR_CURSOR.test(seq)) !== null || parseTspMessage(seq) !== null;
+}
+
 /** A late TSP tail can contain spaces and end in the same read as real typing. */
 function closesTspString(data: string, head: string): boolean {
 	if (!TSP_OPENERS.some(opener => head.startsWith(opener))) return false;
@@ -192,12 +205,15 @@ export class InputTokenizer {
 	kitty = false;
 	/** The raw stream can carry win32-input-mode CSI key records; those in a paste body are decoded here. */
 	win32 = false;
+	/** See {@link InputDecoder.cprPending}. */
+	cprPending = false;
 	/** Whether the event loop was stalled (a multi-line burst is then batched typing, not a paste). */
 	isStalled: (() => boolean) | undefined;
 	/**
 	 * Set while the terminal cannot mark a paste yet: several lines are then a paste also on a blocked loop, and are
-	 * gathered until an escape sequence (the terminal's answer) or until no more came for this many ms, so that one
-	 * paste is one however many reads it takes. Undefined: a burst is delivered as soon as it has several lines.
+	 * gathered until a key or a paste marker, or until no more came for this many ms, so that one paste is one however
+	 * many reads it takes and whatever the terminal answers meanwhile. Undefined: a burst is delivered as soon as it has
+	 * several lines.
 	 */
 	unmarkedRest: number | undefined;
 
@@ -461,13 +477,18 @@ export class InputTokenizer {
 
 	// ── Scanning ──────────────────────────────────────────────────────────
 
-	/** Consume complete sequences from the head of the buffer; `force` flushes a trailing partial too. */
-	#scan(force: boolean): void {
+	/**
+	 * Consume complete sequences from the head of the buffer; `force` flushes a trailing partial too. `behindText`: the
+	 * buffer goes on behind text of the same read.
+	 */
+	#scan(force: boolean, behindText = false): void {
 		const buf = this.#buf;
 		const n = buf.length;
 		let i = 0;
 		/** An Enter was delivered in this pass: the next key waits a turn (see {@link #pause}). */
 		let entered = false;
+		/** What the terminal sent by itself was delivered just now: an unmarked paste can go on behind it. */
+		let report = false;
 		while (i < n) {
 			// The terminal's own messages (frame acks) are no keys: they pass, the wait starts at the next key.
 			if (entered && !TSP_OPENERS.some(opener => buf.startsWith(opener, i))) {
@@ -475,7 +496,14 @@ export class InputTokenizer {
 				entered = false;
 			}
 			const code = buf.charCodeAt(i);
+			const behindReport = report;
+			report = false;
 			if (code !== 0x1b) {
+				const gathered = behindReport ? this.#gatherText(buf, i) : i;
+				if (gathered > i) {
+					i = gathered;
+					continue;
+				}
 				let end = i + 1;
 				if (code >= 0xd800 && code <= 0xdbff) {
 					if (end >= n && !force) break;
@@ -489,6 +517,10 @@ export class InputTokenizer {
 			const match = this.#match(buf, i);
 			if (match.kind === "complete") {
 				const seq = buf.slice(i, match.end);
+				if (this.unmarkedRest !== undefined && (seq === PASTE_START || seq === PASTE_END)) {
+					if (this.#gathering) this.#releaseBurst();
+					this.#sink.marker?.();
+				}
 				if (seq === PASTE_START) {
 					this.#consumed();
 					this.#buf = "";
@@ -496,7 +528,8 @@ export class InputTokenizer {
 					this.#startPaste(buf.slice(match.end));
 					return;
 				}
-				this.#emitSequence(seq);
+				report = this.unmarkedRest !== undefined && isReport(seq, this.cprPending);
+				this.#emitSequence(seq, report);
 				i = match.end;
 				if (KITTY_ENTER.test(seq)) entered = true;
 				continue;
@@ -525,7 +558,8 @@ export class InputTokenizer {
 		}
 		if (this.#buf === "") this.#hint = 0;
 		// What waits behind an Enter is scanned when its turn comes: no partial timer runs on it.
-		if (!this.#waiting) this.#armPartial();
+		if (!this.#waiting) this.#armPartial(behindText || i > 0 || this.#gathering);
+		if (this.#gathering) this.#holdPaste();
 	}
 
 	/**
@@ -551,7 +585,7 @@ export class InputTokenizer {
 		const reads = this.#waiting;
 		if (!reads) return;
 		this.#waiting = null;
-		this.#scan(false);
+		this.#scan(false, true);
 		for (let i = 0; i < reads.length; i++) {
 			// Another Enter in the rest: the remaining reads wait behind it in turn.
 			if (this.#waiting) {
@@ -596,7 +630,8 @@ export class InputTokenizer {
 		this.#cancelAbandon = null;
 	}
 
-	#armPartial(): void {
+	/** `cut`: it stands right behind text, so a read cut it, and before the terminal marks pastes its rest gets more time. */
+	#armPartial(cut: boolean): void {
 		this.#cancelPartial?.();
 		this.#cancelPartial = null;
 		const head = this.#buf;
@@ -621,6 +656,7 @@ export class InputTokenizer {
 		} else {
 			timeout = this.#keyTimeout;
 		}
+		if (cut) timeout = Math.max(timeout, this.unmarkedRest ?? 0);
 		this.#cancelPartial = this.#clock.schedule(
 			timeout,
 			this.win32 && (head === ESC || head[1] === "[")
@@ -699,7 +735,9 @@ export class InputTokenizer {
 
 	// ── Emission ──────────────────────────────────────────────────────────
 
-	#emitSequence(seq: string): void {
+	/** `report`: the terminal sent it by itself ({@link isReport}), so it does not end a gathered paste. */
+	#emitSequence(seq: string, report = false): void {
+		if (this.#gathering && !report) this.#releaseBurst();
 		this.#inBandTail = 0;
 		if (IN_BAND_BODY.test(seq)) {
 			seq += "t";
@@ -717,6 +755,7 @@ export class InputTokenizer {
 	}
 
 	#emitText(ch: string): void {
+		if (this.#gathering) this.#releaseBurst();
 		const tail = this.#inBandTail;
 		this.#inBandTail = 0;
 		if (ch === "t" && tail !== 0 && this.#clock.now() - tail <= IN_BAND_TERMINATOR_GRACE_MS) return;
@@ -732,12 +771,12 @@ export class InputTokenizer {
 	/** Returns whether the read was taken by burst handling. */
 	#feedBurst(data: string): boolean {
 		const escape = data.indexOf(ESC);
-		// An escape sequence ends an unmarked paste, and so does a key such as Ctrl+C right behind it.
+		// A key ends an unmarked paste, also one such as Ctrl+C right behind it.
 		let end = escape < 0 ? data.length : escape;
 		while (end > 0 && CONTROL_KEY.test(data[end - 1]!)) end--;
 		if (end < data.length && this.#gathers(this.#burst + data.slice(0, end))) {
 			this.#burst += data.slice(0, end);
-			this.#releaseBurst();
+			// The scan delivers the paste ahead of the first key, and gathers on behind an answer.
 			this.#append(data.slice(end));
 			return true;
 		}
@@ -754,9 +793,7 @@ export class InputTokenizer {
 		if (this.#burst === "" && !/[\r\n]/.test(data)) return false;
 		this.#burst += data;
 		if (this.#gathers(this.#burst)) {
-			// An endless stream never rests.
-			if (this.#burst.length < this.#pasteByteLimit) this.#awaitRest(this.unmarkedRest ?? this.#burstTimeout);
-			else this.#releaseBurst();
+			this.#holdPaste();
 			return true;
 		}
 		// A blocked loop batches typed keys into one read: those are keys, and are not held further.
@@ -781,6 +818,25 @@ export class InputTokenizer {
 	#gathers(burst: string): boolean {
 		this.#gathering ||= this.unmarkedRest !== undefined && isMultilineBurst(burst);
 		return this.#gathering;
+	}
+
+	/** Takes the text at `from`, up to the next sequence or key, when an unmarked paste goes on there; returns its end. */
+	#gatherText(buf: string, from: number): number {
+		if (this.unmarkedRest === undefined || this.#draining) return from;
+		const escape = buf.indexOf(ESC, from);
+		let end = escape < 0 ? buf.length : escape;
+		while (end > from && CONTROL_KEY.test(buf[end - 1]!)) end--;
+		const text = buf.slice(from, end);
+		if (!this.#gathers(text)) return from;
+		this.#burst += text;
+		return end;
+	}
+
+	/** Wait for the rest of the gathered paste. */
+	#holdPaste(): void {
+		// An endless stream never rests.
+		if (this.#burst.length < this.#pasteByteLimit) this.#awaitRest(this.unmarkedRest ?? this.#burstTimeout);
+		else this.#releaseBurst();
 	}
 
 	/** Deliver the gathered paste once no read came for `ms`. */

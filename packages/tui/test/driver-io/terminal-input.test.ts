@@ -26,6 +26,7 @@ class FakeStdin extends EventEmitter {
 }
 
 const DA1 = "\x1b[?62;22c";
+const ack = (s: number) => `\x1b_tsp;e;{"ev":"ack","sf":"s:1","s":${s}}\x1b\\`;
 const KITTY = { KITTY_WINDOW_ID: "1" };
 const TMUX = { TMUX: "/tmp/t,1,0" };
 const WIN32 = { conpty: true, nativeWindowsConsole: true, platform: "win32" } as const;
@@ -127,6 +128,8 @@ describe("ProcessTerminalInput lifecycle", () => {
 		/** Runs what waits behind an Enter or for the rest of a paste. */
 		const turn = (h: ReturnType<typeof setup>): void => {
 			for (let i = 0; i < 12; i++) h.clock.advance(2);
+			// A line end waits this long for more, also when the terminal has answered.
+			h.clock.advance(300);
 		};
 		/** Everything `reads` deliver once the terminal answered the probes. */
 		const start = (reads: readonly string[], options: Partial<ProcessInputOptions> = {}, raw = false): string => {
@@ -276,6 +279,240 @@ describe("ProcessTerminalInput lifecycle", () => {
 				const h = begin({ decoder: { pasteByteLimit: 8192 } });
 				for (let at = 0; at < 9; at++) h.feed("endless\r".repeat(512));
 				expect(h.ids()).toEqual(["paste", "paste", "paste", "paste"]);
+			});
+		});
+
+		describe("when the terminal answers in the middle of a paste", () => {
+			const PASTE = "one\ntwo\nthree\nfour\n";
+			const ANSWERS = [
+				DA1,
+				"\x1b[?0u",
+				"\x1b[?2004;1$y",
+				// Cut before a space, such an answer ends there: the space counts as typed.
+				"\x1bP>|kitty(0.39.1)\x1b\\",
+				"\x1b]11;rgb:0000/0000/0000\x1b\\",
+				ack(3),
+				`\x1b[?0u${DA1}`,
+				`${DA1}\x1b[I${DA1}`,
+			];
+			/** What `reads` deliver, `gap` ms apart. */
+			const spaced = (reads: readonly string[], gap: number, options: Partial<ProcessInputOptions> = {}): string => {
+				const h = begin(options);
+				for (const read of reads) {
+					h.feed(read);
+					h.clock.advance(gap);
+				}
+				turn(h);
+				return typed(h).replace(/<(?:tsp|focus)>/g, "");
+			};
+
+			it.each(ANSWERS)("keeps the text whole around %j, wherever the reads cut both", answer => {
+				const wrong: string[] = [];
+				const sent = PASTE.replaceAll("\n", "\r");
+				for (const isLoopStalled of [() => false, () => true]) {
+					for (let at = 1; at < sent.length; at++) {
+						const [head, tail] = [sent.slice(0, at), sent.slice(at)];
+						const reads = [
+							[head + answer + tail],
+							[head, answer, tail],
+							[head + answer, tail],
+							[head, answer + tail],
+						];
+						for (let cut = 1; cut < answer.length; cut++)
+							reads.push([head + answer.slice(0, cut), answer.slice(cut) + tail]);
+						for (const gap of [0, 5, 15, 30, 100]) {
+							for (const cut of reads) {
+								const got = spaced(cut, gap, { isLoopStalled });
+								if (got !== PASTE) wrong.push(JSON.stringify({ reads: cut, gap, got }));
+							}
+						}
+					}
+				}
+				expect(wrong.slice(0, 5)).toEqual([]);
+			});
+
+			it("keeps text that rests longer behind the answer than a paste does", () => {
+				const wrong: string[] = [];
+				const sent = PASTE.replaceAll("\n", "\r");
+				// The first line with its line end alone is a prompt, and a line end alone is an Enter.
+				for (let first = 5; first < sent.length - 2; first++) {
+					for (let second = first + 1; second < sent.length - 1; second++) {
+						const reads = [sent.slice(0, first) + DA1, sent.slice(first, second), sent.slice(second)];
+						const got = spaced(reads, 1000);
+						if (sent.slice(first, second) !== "\r" && got !== PASTE) wrong.push(JSON.stringify({ reads, got }));
+					}
+				}
+				expect(wrong.slice(0, 5)).toEqual([]);
+			});
+
+			it("does not take a line end of the text for a pressed Enter", () => {
+				// What came and how many ms later the next read did.
+				const pieces: [string, number][][] = [
+					[
+						["ree", 30],
+						["\r", 30],
+						["four", 0],
+					], // a line end alone, right behind a piece of text
+					[
+						["ree", 0],
+						["\r", 300],
+						["four", 0],
+					],
+					[
+						["ree", 300],
+						["\rfour", 5],
+						[DA1, 0],
+					], // the answer is read while the line end is still held
+				];
+				for (const reads of pieces) {
+					const h = begin();
+					h.feed(`one\rtwo\rth${DA1}`);
+					h.clock.advance(300);
+					for (const [read, gap] of reads) {
+						h.feed(read);
+						h.clock.advance(gap);
+					}
+					turn(h);
+					expect(typed(h)).toBe("one\ntwo\nthree\nfour");
+				}
+			});
+
+			// Recorded with tmux 3.4: a client pasted 300 lines, 1,400 bytes at a time, 0.2 s after the launch. tmux
+			// left the start marker out, answered inside line 98, and marked the end.
+			it("keeps the lines of a real tmux client whole", () => {
+				const text = Array.from(
+					{ length: 300 },
+					(_, n) => `pasted line ${String(n).padStart(4, "0")} of a text that nobody wants to send yet\r`,
+				).join("");
+				const answers: [string, number][] = [
+					["\x1b[?1;2;4c", 0],
+					["\x1b[?1;2;4c", 0],
+					["\x1bP>|tmux 3.4\x1b\\\x1b[6;32;16t\x1b[?2;3;0S\x1b[?1;2;4c", 3],
+					["\x1b[40;49R\x1b[40;51R\x1b[?1;2;4c", 2],
+				];
+				const writes: [string, number][] = [[text.slice(0, 1394), 11]];
+				for (let at = 1394; at < text.length; at += 1400) {
+					if (at === 5594) writes.push(...answers);
+					writes.push([text.slice(at, at + 1400) + (at === 5594 ? "\x1b[40;49R" : ""), at === 4194 ? 5 : 10]);
+				}
+				writes.push(["\x1b[201~", 0]);
+				const all = writes.map(([bytes]) => bytes).join("");
+				expect(all).toContain(`yet\rpasted l${answers.map(([bytes]) => bytes).join("")}ine 0098 of`);
+				expect(all).toContain("0122 of a text that nobody w\x1b[40;49Rants to");
+
+				const spaced = begin({ env: TMUX });
+				for (const [bytes, gap] of writes) {
+					spaced.feed(bytes);
+					spaced.clock.advance(gap);
+				}
+				// The start blocks the loop: everything is there when it reads.
+				const blocked = begin({ env: TMUX });
+				blocked.clock.block(400);
+				blocked.clock.advance(0);
+				for (let at = 0; at < all.length; at += 4095) blocked.feed(all.slice(at, at + 4095));
+				for (const h of [spaced, blocked]) {
+					h.clock.advance(5);
+					expect(typed(h)).toBe(text.replaceAll("\r", "\n"));
+					expect(h.ids()).toEqual(["paste"]);
+					h.feed("\r");
+					h.clock.advance(10);
+					expect(h.ids()).toEqual(["paste", "enter"]);
+				}
+			});
+
+			it("stays one paste of 5,000 lines", () => {
+				const text = Array.from({ length: 5000 }, (_, n) => `pasted line ${n} of a text that nobody sent\r`).join(
+					"",
+				);
+				for (const held of [1, 40, 4095, 100_000, text.length - 40]) {
+					const h = begin();
+					h.feed(text.slice(0, held));
+					h.clock.advance(5);
+					h.feed(DA1);
+					h.clock.advance(5);
+					h.feed(`\x1b[?2004;1$y${DA1}${text.slice(held, held + 4095)}`);
+					for (let at = held + 4095; at < text.length; at += 4095) {
+						h.clock.advance(30);
+						h.feed(text.slice(at, at + 4095));
+					}
+					turn(h);
+					expect(typed(h) === text.replaceAll("\r", "\n")).toBe(true);
+					expect(h.ids().filter(id => id === "paste")).toEqual(["paste"]);
+				}
+			});
+
+			it("ends before a key behind the text that followed the answer", () => {
+				for (const [id, key] of [
+					["ctrl+c", "\x03"],
+					["up", "\x1b[A"],
+					["ctrl+f3", "\x1b[1;5R"], // also the answer to a question for the cursor
+				] as const) {
+					for (const last of [[`ee${key}`], ["ee", key]]) {
+						const h = begin();
+						h.feed(`one\rtwo\rth${DA1}r`, ...last);
+						turn(h);
+						expect(typed(h)).toBe(`one\ntwo\nthree${key}`);
+						expect(h.ids()).toEqual(["paste", id]);
+					}
+				}
+			});
+
+			it("sends with an Enter that a person presses behind it, and then with every Enter", () => {
+				for (const typing of [[], [..." and"]]) {
+					const h = begin();
+					h.feed(`one\rtwo\rth${DA1}ree`);
+					h.clock.advance(300);
+					for (const key of typing) {
+						h.feed(key);
+						h.clock.advance(50);
+					}
+					h.feed("\r");
+					h.clock.advance(20);
+					expect(typed(h)).toBe(`one\ntwo\nthree${typing.join("")}<send>`);
+					h.feed("next\r");
+					h.clock.advance(20);
+					expect(typed(h)).toBe(`one\ntwo\nthree${typing.join("")}<send>next<send>`);
+				}
+			});
+
+			it("sends with an Enter that a Windows console reports", () => {
+				const h = begin(WIN32);
+				h.feed(`one\rtwo\rth${DA1}ree`);
+				h.clock.advance(300);
+				h.feed("\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_");
+				h.clock.advance(20);
+				expect(typed(h)).toBe("one\ntwo\nthree<send>");
+			});
+
+			it("sends at once with an Enter that a person presses behind one typed line", () => {
+				const h = begin();
+				for (const read of ["h", DA1, "i", "\r"]) {
+					h.feed(read);
+					h.clock.advance(30);
+				}
+				expect(typed(h)).toBe("hi<send>");
+			});
+
+			// tmux marks the end of a paste whose start it handed on before it read our request.
+			it("is over once the terminal marks its end, and none of its line ends sends", () => {
+				for (const text of ["one\r", "one\rtwo\r", "one\rtwo\rthree"]) {
+					for (let at = 1; at <= text.length; at++) {
+						const h = begin();
+						h.feed(text.slice(0, at), `${DA1}${text.slice(at)}\x1b[201~`);
+						h.clock.advance(5);
+						h.feed("x\r");
+						h.clock.advance(20);
+						expect(typed(h)).toBe(`${text.replaceAll("\r", "\n")}x<send>`);
+					}
+				}
+			});
+
+			it("is over once the terminal marks a new one", () => {
+				const h = begin();
+				h.feed(`one\rtwo\rth${DA1}ree\x1b[200~four\rfive\x1b[201~`, "x\r");
+				h.clock.advance(20);
+				expect(h.ids()).toEqual(["paste", "paste", "x", "enter"]);
+				expect(typed(h)).toBe("one\ntwo\nthreefour\nfivex<send>");
 			});
 		});
 
