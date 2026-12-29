@@ -48,3 +48,24 @@ it.each([false, true])("cloud transcription meets the model's cooldown at the wi
 		drop();
 	}
 });
+
+// `fetch` sends a lowercase `post` as a POST, so the send point reads the model's guards for it as for `POST`: a
+// cooling model holds both with nothing sent. The upper-case case is the control.
+it.each(["POST", "post"])("a %s to a cooling model is held at the wire", async method => {
+	const seen: string[] = [];
+	const fetcher = async (input: string | URL | Request) => {
+		seen.push(input instanceof Request ? input.url : String(input));
+		return Response.json({ text: "spoken words" });
+	};
+	const drop = addModelCallGuard({ refuse: requested => (requested.id === model.id ? reason : undefined) });
+	try {
+		const send = ticketedFetch(ticket, fetcher, model);
+		const outcome = await send(url, { method }).then(
+			() => "sent",
+			error => String(error),
+		);
+		expect({ seen, held: outcome.includes(reason) }).toEqual({ seen: [], held: true });
+	} finally {
+		drop();
+	}
+});

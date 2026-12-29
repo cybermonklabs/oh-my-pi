@@ -20,7 +20,8 @@ import { activeSendFetch } from "./runtime-options";
 export function fetchBehindHold(fetchImpl: FetchImpl, hold: DispatchHold | undefined, model: Model<Api>): FetchImpl {
 	const held: FetchImpl = hold
 		? (input, init) => {
-				const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+				// `fetch` reads the method without case: a lowercase `post` is a POST and reads the guards as one.
+				const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
 				return dispatchWhenOpen(hold, init?.signal, () => {
 					if (method === "POST") assertModelCallAllowed(model);
 					return fetchImpl(input, init);

@@ -707,7 +707,8 @@ export function carriedSendTicket(options: object | undefined): SendTicket | und
 export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl = fetch, model?: Model<Api>): FetchImpl {
 	return (input, init) => {
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+		// `fetch` reads the method without case: a lowercase `post` is a POST, and must meet the guards as one.
+		const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
 		const gates = gatesOf(ticket);
 		const send = (called: Model<Api> | undefined): Promise<Response> =>
 			dispatchWhenOpen(ticketHold(ticket, signal, undefined, undefined, gates), signal, () => {
@@ -735,7 +736,8 @@ export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl = fetch, 
  */
 export function cappedFetch(model: Model<Api>, fetchImpl: FetchImpl, gates: SendGates | undefined): FetchImpl {
 	return (input, init) => {
-		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+		// `fetch` reads the method without case ({@link ticketedFetch}).
+		const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
 		if (method !== "POST") return fetchImpl(input, init);
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		return (async () => {
