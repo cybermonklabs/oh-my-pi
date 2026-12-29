@@ -1227,7 +1227,7 @@ export class UiHelpers {
 			});
 			this.#lastStatus = undefined;
 			committed = true;
-			options.onCommit?.(context);
+			options.onCommit?.(context, replayEntryCount);
 		} finally {
 			if (!committed) {
 				// A transcript reset drops the off-screen build together with the maps it replaced; only a

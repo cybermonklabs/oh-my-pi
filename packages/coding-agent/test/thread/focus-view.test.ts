@@ -123,6 +123,7 @@ function focusHarness(): FocusHarness {
 		subscribe: () => () => {},
 		settleInFlightMessagePersistence: async () => {},
 		activeToolExecutionUpdates: () => [],
+		sessionManager: { getLeafId: () => null },
 	};
 	const focus: { controller?: SessionFocusController } = {};
 	const ctx = {

@@ -114,6 +114,41 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect(h.received).toEqual([]);
 	});
 
+	describe("typing the tty held before raw mode", () => {
+		/** What one read delivers: a key's bytes, or a paste's text. */
+		const read = (h: ReturnType<typeof setup>, text: string) => {
+			h.received.length = 0;
+			h.feed(text);
+			h.clock.advance(20); // past the window that holds a line break for the rest of a paste
+			return h.received.map(event =>
+				event.type === "key" ? event.key.raw : event.type === "paste" ? { paste: event.paste.text } : event.type,
+			);
+		};
+
+		// ICRNL turned the typed Enter into LF, which the composer reads as a line break.
+		it("ends with the Enter that was typed, also when a probe reply shares the read", () => {
+			const h = begin();
+			expect(read(h, "hi\nyo\n\x1b[?2004;1$y")).toEqual(["h", "i", "\n", "y", "o", "\r"]);
+			// Later reads are raw-mode input: a lone LF is Ctrl+J again.
+			expect(read(h, "x\n")).toEqual(["x", "\n"]);
+		});
+
+		it("is one paste and an Enter when it holds several lines", () => {
+			expect(read(begin(), "line1\nline2\n\n- bullet a\n- bullet b\n")).toEqual([
+				{ paste: "line1\nline2\n\n- bullet a\n- bullet b" },
+				"\r",
+			]);
+		});
+
+		it("is left alone when the tty was in raw mode already, or when its line ends in CRLF", () => {
+			const raw = setup();
+			raw.stdin.isRaw = true;
+			void raw.input.start();
+			expect(read(raw, "hi\n")).toEqual(["h", "i", "\n"]);
+			expect(read(begin(), "hi\r\n")).toEqual(["h", "i", "\r", "\n"]);
+		});
+	});
+
 	it("resolves start after the bounded wait when the terminal never answers", async () => {
 		const h = setup({ probeTimeoutMs: 250 });
 		let done = false;

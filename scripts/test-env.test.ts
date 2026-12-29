@@ -352,6 +352,8 @@ describe("test environment", () => {
 			"GIT_EDITOR",
 			"JJ_CONFIG",
 			"EMAIL",
+			"COLUMNS",
+			"LINES",
 		]) {
 			expect({ name, removed: isMachineEnvName(name) }).toEqual({ name, removed: true });
 		}

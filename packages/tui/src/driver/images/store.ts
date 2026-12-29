@@ -378,6 +378,14 @@ export class TerminalImages {
 		this.#queued.main += out;
 	}
 
+	/** {@link cleared} for an erase no frame follows: the deletes alone, without the data of images still drawn. */
+	takeCleared(): string {
+		this.cleared();
+		const out = this.#queued.main;
+		this.#queued.main = "";
+		return out;
+	}
+
 	/**
 	 * The terminal display was reset (history and screen cleared): free every
 	 * kitty image now; the next sequences transmit the drawn ones again.

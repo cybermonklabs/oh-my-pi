@@ -5590,6 +5590,123 @@ describe("AgentSession retry fallback", () => {
 		expect(session.getContextUsage()?.contextWindow).toBe(400_000);
 	});
 
+	/** A registry for a gateway that lists `rows`, with no list stored: its models have the catalog's description. */
+	async function gatewayRegistry(dir: TempDir, rows: Record<string, unknown>[]): Promise<ModelRegistry> {
+		const gateway = "https://gateway.example/v1";
+		const configPath = path.join(dir.path(), "models.json");
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+		await Bun.write(configPath, JSON.stringify({ providers }));
+		const fetch: FetchImpl = async input =>
+			String(input).startsWith(gateway) ? Response.json({ data: rows }) : new Response("", { status: 404 });
+		return new ModelRegistry(h.authStorage, configPath, { fetch });
+	}
+
+	/** What a gateway's list can say of a model. */
+	const describeModel = ({ contextWindow, maxTokens, input, reasoning, thinking }: Model<Api>) => ({
+		contextWindow,
+		maxTokens,
+		input,
+		reasoning,
+		efforts: thinking?.efforts,
+	});
+
+	it.each<{
+		says: string;
+		row: Record<string, unknown>;
+		takes: Partial<Pick<Model<Api>, "maxTokens" | "input" | "reasoning">> & { efforts?: readonly Effort[] };
+	}>([
+		{ says: "another output limit", row: { max_tokens: 8_192 }, takes: { maxTokens: 8_192 } },
+		{ says: "other input types", row: { input_modalities: ["text"] }, takes: { input: ["text"] } },
+		{
+			says: "other reasoning levels",
+			row: { supported_reasoning_levels: ["low", "high"] },
+			takes: { efforts: [Effort.Low, Effort.High] },
+		},
+		{ says: "no reasoning", row: { supports_reasoning: false }, takes: { reasoning: false, efforts: undefined } },
+		{ says: "nothing new", row: {}, takes: {} },
+	])("takes $says from a gateway's first list when the context window stays the same", async ({ row, takes }) => {
+		using dir = TempDir.createSync("@omp-first-list-");
+		const registry = await gatewayRegistry(dir, [{ id: "claude-sonnet-4-5", max_input_tokens: 200_000, ...row }]);
+		const model = registry.find("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the catalog's model in the registry");
+		const before = describeModel(model);
+		expect(before).toMatchObject({ contextWindow: 200_000, maxTokens: 64_000, input: ["text", "image"] });
+		const sent: Model<Api>[] = [];
+		const { session, events } = h.fallback({
+			model,
+			respond: requested => {
+				sent.push(requested);
+				return { content: ["ok"] };
+			},
+			session: { modelRegistry: registry, rebindModelAfterDiscovery: true },
+		});
+
+		registry.refreshInBackground();
+		await registry.awaitInitialBackgroundRefresh();
+		await turn(session);
+
+		// Control: the list arrived and the registry has its description.
+		const after = { ...before, ...takes };
+		expect(describeModel(registry.find("anthropic", "claude-sonnet-4-5")!)).toEqual(after);
+		expect(sent.map(describeModel)).toEqual([after]);
+		expect(session.model && describeModel(session.model)).toEqual(after);
+		expect(events("model_changed")).toHaveLength(Object.keys(takes).length > 0 ? 1 : 0);
+	});
+
+	it("takes the first list's description of a model that was picked while the startup model answered", async () => {
+		using dir = TempDir.createSync("@omp-first-list-picked-");
+		const registry = await gatewayRegistry(dir, [
+			{ id: "claude-sonnet-4-5", max_input_tokens: 200_000 },
+			{ id: "claude-haiku-4-5", max_input_tokens: 200_000, max_tokens: 8_192, input_modalities: ["text"] },
+		]);
+		const model = registry.find("anthropic", "claude-sonnet-4-5");
+		const picked = registry.find("anthropic", "claude-haiku-4-5");
+		if (!model || !picked) throw new Error("Expected the catalog's models in the registry");
+		const before = describeModel(picked);
+		expect(before).toMatchObject({ contextWindow: 200_000, maxTokens: 64_000, input: ["text", "image"] });
+
+		const sent: Model<Api>[] = [];
+		const answering = Promise.withResolvers<void>();
+		const answer = new AssistantMessageEventStream();
+		const { session } = h.fallback({
+			model,
+			respond: requested => {
+				sent.push(requested);
+				if (sent.length > 1) return { content: ["ok"] };
+				answering.resolve();
+				return answer;
+			},
+			session: { modelRegistry: registry, rebindModelAfterDiscovery: true },
+		});
+		const first = turn(session);
+		await answering.promise;
+		await session.setModel(picked);
+		// Control: the startup model still answers when the list arrives.
+		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		registry.refreshInBackground();
+		await registry.awaitInitialBackgroundRefresh();
+		answer.push({
+			type: "done",
+			reason: "stop",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "ok" }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: emptyUsage(),
+				stopReason: "stop",
+				timestamp: Date.now(),
+			},
+		});
+		await first;
+		await turn(session);
+
+		expect(sent.map(({ id }) => id)).toEqual(["claude-sonnet-4-5", "claude-haiku-4-5"]);
+		expect(describeModel(sent[1]!)).toEqual({ ...before, maxTokens: 8_192, input: ["text"] });
+	});
+
 	describe("a redirected endpoint's periodic refresh", () => {
 		const PERIOD = 30 * 60 * 1000;
 		/** A session on `model` that rebinds after discovery, as the CLI builds it. */

@@ -58,6 +58,23 @@ test("submission expands pastes and chips, applies the transform (undefined keep
 	expect(composer.text()).toBe(`see ${PASTE_LABEL} `);
 });
 
+test("a pasted file path is set apart from the word before it, and nothing else is", () => {
+	const pasted = (draft: string, text: string) => {
+		const { composer } = make({ text: draft });
+		sendPaste(composer.node, composer.field, text);
+		return composer.text();
+	};
+	for (const path of ["/tmp/a.txt", "~/a.txt", "./a.txt"]) expect(pasted("see", path)).toBe(`see ${path}`);
+	expect(pasted("see", "saw")).toBe("seesaw");
+	for (const draft of ["", "see ", "see\n", "("]) expect(pasted(draft, "/tmp/a.txt")).toBe(`${draft}/tmp/a.txt`);
+
+	const { composer } = make({ text: "see now" });
+	composer.setCursor(3);
+	sendPaste(composer.node, composer.field, "/tmp/a.txt");
+	expect(composer.text()).toBe("see /tmp/a.txt now");
+	expect(composer.cursor()).toBe("see /tmp/a.txt".length);
+});
+
 describe("editing chords", () => {
 	test("character jumps skip the current character, cross lines, and consume the target rather than typing it", () => {
 		const { composer, type } = make({ text: "a b\nab" });

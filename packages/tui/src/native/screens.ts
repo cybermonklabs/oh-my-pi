@@ -246,5 +246,7 @@ export class NativeSurfaces {
 		});
 		this.#screen = { backend, role };
 		backend.start(connection);
+		// Sends nothing while the page is open; it ends a wait for a frame that has not gone out.
+		this.#inline.flush();
 	}
 }
