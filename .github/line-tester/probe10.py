@@ -74,7 +74,9 @@ def term(name, model, config=None, stored=False, repository=False):
     f.write_text(json.dumps(m))
     if stored:
         t.stored()
-    if repository:
+    if callable(repository):
+        repository(t)
+    elif repository:
         (t.work / "a.txt").write_text("a\n")
         for c in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one"]):
             subprocess.run(["git", *c], cwd=t.work, check=True, capture_output=True)
@@ -122,9 +124,9 @@ def shown(t, n=9):
     return [x.rstrip() for x in t.screen().splitlines() if x.strip()][-n:]
 
 
-def settle(t, model, n, seconds, whole=None, question=None):
+def settle(t, model, n, seconds, whole=None, question=None, close="Escape"):
     """What was sent without a further key, then what one more Enter sends. `question`: what a screen shows that waits
-    on the user before the first prompt; it is closed with Escape first."""
+    on the user before the first prompt; it is closed with the key `close` first."""
     rested = rest(t, model, seconds)
     alone, screen, extra = model.seen[n:], shown(t), {}
     if question:
@@ -132,8 +134,8 @@ def settle(t, model, n, seconds, whole=None, question=None):
         for _ in range(14):
             if not re.search(question, t.screen()):
                 break
-            t.keys("Escape")
-            rest(t, model, 1, 20, 1.5)
+            t.keys(close)
+            rest(t, model, 1, 30, 1.5)
         extra.update({"question closed": not re.search(question, t.screen()), "sent when it closed": model.seen[n + len(alone):], "screen then": shown(t)})
     m = len(model.seen)
     t.keys("Enter")
@@ -153,7 +155,7 @@ def settle(t, model, n, seconds, whole=None, question=None):
             "as pasted": any(x.strip() == whole.strip() for x in more), "lines": len(lines), "lines in no message": sum(x not in got for x in lines), "screen": screen, **extra}
 
 
-def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None, whole=None, repository=False, question=None, busy=0):
+def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None, whole=None, repository=False, question=None, busy=0, close="Escape"):
     tries = []
     load = [subprocess.Popen(["python3", "-c", "while True: pass"]) for _ in range(busy)]
     for offset in offsets:
@@ -165,7 +167,7 @@ def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS
             began = launch(t, *args)
             after(began, offset)
             act(t)
-            tries.append({"offset": offset, **settle(t, model, n, seconds, whole, question)})
+            tries.append({"offset": offset, **settle(t, model, n, seconds, whole, question, close)})
         except Exception as e:
             tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500]})
         finally:
@@ -296,6 +298,16 @@ def main():
         starts("a prompt and Enter, a start that asks about a worktree", model, typed, config=ask, repository=True, wanted=nothing, question="Create a worktree for this session")
         starts("only Enter, --resume with its list of sessions", model, lambda t: t.keys("Enter"), args=("--resume",), stored=True)
         with_draft(model)
+    if group in ("all", "asked2"):
+        ask = {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False}, "worktree": {"onStart": "ask"}}
+        starts("a prompt and Enter, a start that would ask about a worktree, outside a repository", model, typed, config=ask)
+        starts("a prompt and Enter, a start that asks about a worktree, answered with yes", model, typed, config=ask, repository=True, wanted=nothing, question="Create a worktree for this session", close="Enter")
+
+        def inherited(t):
+            (t.home / ".claude").mkdir(parents=True)
+            (t.home / ".claude" / "CLAUDE.md").write_text("Be kind.\n")
+        starts("a prompt and Enter, a start that offers the inherited config", model, typed, repository=inherited, wanted=nothing, question="You were inheriting",
+               config={"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False}, "enabledProviders": ["claude"]})
     if group in ("all", "pasted"):
         starts("a paste of two lines that ends with a line feed", model, paste(two), wanted=nothing, whole=two)
         starts("a paste of two lines that ends with a line feed, busy machine", model, paste(two), wanted=nothing, whole=two, busy=8, offsets=few)

@@ -30,20 +30,9 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: typing, variant: before-typed, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "typed" }
-          - { probe: typing, variant: before-asked, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "asked" }
-          - { probe: typing, variant: before-pasted, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "pasted" }
-          - { probe: typing, variant: before-huge, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "huge" }
-          - { probe: typing, variant: pastes-pasted, commit: 144c9ead822b47897eda547e27c1624bde5a1707, plan: "", cases: "pasted" }
-          - { probe: typing, variant: pastes-huge, commit: 144c9ead822b47897eda547e27c1624bde5a1707, plan: "", cases: "huge" }
-          - { probe: typing, variant: repaired-typed, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "typed" }
-          - { probe: typing, variant: repaired-asked, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "asked" }
-          - { probe: typing, variant: repaired-pasted, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "pasted" }
-          - { probe: typing, variant: repaired-huge, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "huge" }
-          - { probe: typing, variant: published-typed, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "typed" }
-          - { probe: typing, variant: published-asked, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "asked" }
-          - { probe: typing, variant: published-pasted, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "pasted" }
-          - { probe: typing, variant: published-huge, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "huge" }
+          - { probe: typing, variant: before-asked2, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "asked2" }
+          - { probe: typing, variant: repaired-asked2, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "asked2" }
+          - { probe: typing, variant: published-asked2, commit: 63652ab4f81754845723f7a6bc0c4542fd357969, plan: "", cases: "asked2" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
