@@ -69,6 +69,9 @@ def wait_log(path, pick, seconds):
     return None
 
 
+CARDS = ("card", "precard", "othercard")
+
+
 def facts(by_id, path, made, extlog):
     """What the active `path` of the stored session holds."""
     on = set(path)
@@ -80,7 +83,7 @@ def facts(by_id, path, made, extlog):
     landed = {}
     for e in extlog:
         if e.get("ev") == "landed":
-            landed = {k: v for k, v in e.items() if k in ("laterRequest", "laterReply", "card")}
+            landed = {k: v for k, v in e.items() if k in ("laterRequest", "laterReply", "card", "movedTo")}
     firsts = [e for e in by_id.values() if e.get("type") == "message" and "B1-FIRST" in lib.text_of_entry(e)]
     first_q = firsts[-1] if firsts else None
     first_a = next((e for e in by_id.values() if first_q and e.get("parentId") == first_q["id"]), None)
@@ -95,8 +98,10 @@ def facts(by_id, path, made, extlog):
         "markersStored": sum(1 for e in by_id.values() if e.get("customType") == "accepted-terminal-empty-stop"),
         "laterRequestOnPath": landed["laterRequest"] in on if "laterRequest" in landed else None,
         "laterReplyOnPath": landed["laterReply"] in on if "laterReply" in landed else None,
-        "cardsOnPath": sum(1 for i in path if by_id[i].get("customType") == "b1.card"),
-        "cardsStored": sum(1 for e in by_id.values() if e.get("customType") == "b1.card"),
+        **{f"{k}OnPath": sum(1 for i in path if by_id[i].get("customType") == f"b1.{k}") for k in CARDS},
+        **{f"{k}Stored": sum(1 for e in by_id.values() if e.get("customType") == f"b1.{k}") for k in CARDS},
+        "laterReplyStored": landed.get("laterReply") in by_id if "laterReply" in landed else None,
+        "movedToOnPath": landed["movedTo"] in on if "movedTo" in landed else None,
         "firstAnswerOnPath": bool(first_a and first_a["id"] in on),
         "beforeNoteKept": f"{sum(1 for i in before_note if i in on)}/{len(before_note)}",
         "lastTurnAnswerOnPath": (made["lastA"] in on) if made else None,
@@ -205,8 +210,10 @@ def case(form, mode, op=None):
 
 CASES = [
     ("full", "none"), ("full", "reply"), ("full", "card"), ("full", "precard"),
-    ("cut", "none"), ("cut", "reply"), ("cut", "card"),
-    ("load", "reply"), ("load", "card"),
+    ("cut", "none"), ("cut", "reply"), ("cut", "card"), ("cut", "precard"),
+    ("load", "reply"), ("load", "card"), ("load", "precard"),
+    ("full", "promptbranch"), ("cut", "promptbranch"), ("load", "promptbranch"),
+    ("full", "otherbranch"), ("load", "otherbranch"),
     ("load", "hold", "navigate"), ("load", "hold", "branch"), ("load", "hold", "switch"),
 ]
 only = [c for c in os.environ.get("B1_CASES", "").split(",") if c]

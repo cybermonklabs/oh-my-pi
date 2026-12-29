@@ -6,12 +6,15 @@
 // (`#discardAcceptedTerminalEmptyStop`). That recovery reads the stored branch (`storedBranchFor`) and searches it only
 // after an await. The extension sees that read through the session manager the host hands it (`ctx.sessionManager`,
 // typed read-only, at run time the real manager) and acts in the wait, by B1_MODE:
-//   none      nothing (the plain case)
-//   reply     a request and a reply equal to the empty one (a structured copy: no entry id of its own) land
-//   card      a row kept out of the model's context (excludeFromContext) lands
-//   precard   that row lands just before the recovery reads the branch (so it is in what the recovery reads)
-//   hold      the wait on the history load is held open until the probe writes B1_RELEASE (at most 25 s), so the
-//             probe can change the branch through RPC (navigate_tree, switch_session) while the recovery waits
+//   none          nothing (the plain case)
+//   reply         a request and a reply equal to the empty one (a structured copy: no entry id of its own) land
+//   card          a row kept out of the model's context (excludeFromContext, `b1.card`) lands on the same branch
+//   precard       such a row (`b1.precard`) lands just before the recovery reads the branch (so it is in its read)
+//   promptbranch  the leaf moves back to the empty answer's prompt (another branch of the same prompt), and a
+//                 request, a reply equal to the empty one and a hidden row (`b1.othercard`) land there
+//   otherbranch   the leaf moves back to the entry before that prompt, and a hidden row (`b1.othercard`) lands there
+//   hold          the wait on the history load is held open until the probe writes B1_RELEASE (at most 25 s), so the
+//                 probe can change the branch through RPC (navigate_tree, branch, switch_session) while it waits
 // B1_FORM says which read the recovery makes: full (a session read whole: getBranchView), cut (a session read from
 // its newest compaction on: getBranchFromCut), load (as cut, and a compaction appended at that read puts the cut
 // past the reply, so the recovery loads the history first: loadHistory). Everything is written to B1_LOG.
@@ -21,6 +24,7 @@ import * as fs from "node:fs";
 interface Entry {
 	id: string;
 	type: string;
+	parentId?: string | null;
 	customType?: string;
 	message?: { role?: string; content?: unknown };
 	content?: unknown;
@@ -31,6 +35,7 @@ interface Manager {
 	isHistoryLoaded?(): boolean;
 	getSessionFile?(): string | undefined;
 	getLeafId(): string | null;
+	branch(branchFromId: string): void;
 	getBranchView(): readonly Entry[];
 	getBranchFromCut(): readonly Entry[];
 	loadHistory(): Promise<void>;
@@ -62,6 +67,8 @@ const MODE = process.env.B1_MODE ?? "none";
 const FORM = process.env.B1_FORM ?? "full";
 const TRIGGER = process.env.B1_TRIGGER ?? "";
 const RELEASE = process.env.B1_RELEASE ?? "";
+/** Modes whose rows land in the recovery's wait, after its read. */
+const LATE = ["reply", "card", "promptbranch", "otherbranch"].includes(MODE);
 
 function log(o: Record<string, unknown>): void {
 	fs.appendFileSync(LOG, `${JSON.stringify({ t: Date.now(), ...o })}\n`);
@@ -76,10 +83,33 @@ export default function b1(pi: Api): void {
 	let stacksLogged = 0;
 	const landed: Record<string, string> = {};
 
+	function hiddenRow(manager: Manager, customType: string): string {
+		return manager.appendCustomMessageEntry(customType, `${customType} a row the model never sees`, true, undefined, "agent", Date.now(), true);
+	}
+
 	function land(manager: Manager, via: string, branch: readonly Entry[]): void {
 		const original = branch.findLast(e => e.type === "message" && e.message?.role === "assistant");
-		log({ ev: "original", via, id: original?.id, content: original?.message?.content, branchLength: branch.length });
-		if (MODE === "reply") {
+		const prompt = branch.find(e => e.id === original?.parentId);
+		log({
+			ev: "original",
+			via,
+			id: original?.id,
+			promptId: prompt?.id,
+			promptType: prompt?.type,
+			content: original?.message?.content,
+			branchLength: branch.length,
+		});
+		if (MODE === "promptbranch" || MODE === "otherbranch") {
+			// Another branch: from the prompt itself, or from the entry before it.
+			const to = MODE === "promptbranch" ? prompt?.id : prompt?.parentId;
+			if (!to) {
+				log({ ev: "no-original", why: "no prompt to branch from" });
+				return;
+			}
+			manager.branch(to);
+			landed.movedTo = to;
+		}
+		if (MODE === "reply" || MODE === "promptbranch") {
 			if (!original?.message) {
 				log({ ev: "no-original" });
 				return;
@@ -91,17 +121,10 @@ export default function b1(pi: Api): void {
 			});
 			// A structured copy: the stored reply knows its entry id under a symbol, which the copy does not keep.
 			landed.laterReply = manager.appendMessage(structuredClone(original.message));
-		} else if (MODE === "card" || MODE === "precard") {
-			landed.card = manager.appendCustomMessageEntry(
-				"b1.card",
-				"B1-CARD a row the model never sees",
-				true,
-				undefined,
-				"agent",
-				Date.now(),
-				true,
-			);
 		}
+		if (MODE === "card") landed.card = hiddenRow(manager, "b1.card");
+		if (MODE === "precard") landed.card = hiddenRow(manager, "b1.precard");
+		if (MODE === "promptbranch" || MODE === "otherbranch") landed.card = hiddenRow(manager, "b1.othercard");
 		log({ ev: "landed", via, ...landed, leaf: manager.getLeafId() });
 	}
 
@@ -139,7 +162,7 @@ export default function b1(pi: Api): void {
 			log({ ev: "read", via: "getBranchView", loaded: manager.isHistoryLoaded?.() });
 			if (MODE === "precard") land(manager, "getBranchView", view());
 			const branch = view();
-			if (MODE === "reply" || MODE === "card") queueMicrotask(() => land(manager, "getBranchView", branch));
+			if (LATE) queueMicrotask(() => land(manager, "getBranchView", branch));
 			return branch;
 		};
 		const cut = manager.getBranchFromCut.bind(manager);
@@ -150,6 +173,7 @@ export default function b1(pi: Api): void {
 			fired = true;
 			log({ ev: "read", via: "getBranchFromCut", loaded: manager.isHistoryLoaded?.() });
 			if (FORM === "load") {
+				if (MODE === "precard") land(manager, "getBranchFromCut", cut());
 				// A compaction appended as the turn ends puts the cut past the reply: the recovery reads the history.
 				const kept = manager.appendCustomEntry("b1.cut", { note: "after the turn" });
 				const compaction = manager.appendCompaction("B1 summary written while the turn runs", undefined, kept, 1000);
@@ -159,7 +183,7 @@ export default function b1(pi: Api): void {
 			}
 			if (MODE === "precard") land(manager, "getBranchFromCut", cut());
 			const branch = cut();
-			if (MODE === "reply" || MODE === "card") queueMicrotask(() => land(manager, "getBranchFromCut", branch));
+			if (LATE) queueMicrotask(() => land(manager, "getBranchFromCut", branch));
 			return branch;
 		};
 		const load = manager.loadHistory.bind(manager);
@@ -171,7 +195,7 @@ export default function b1(pi: Api): void {
 			await load();
 			if (!asked) return;
 			log({ ev: "loaded", loaded: manager.isHistoryLoaded?.() });
-			if (MODE === "reply" || MODE === "card") land(manager, "loadHistory", manager.getBranchView());
+			if (LATE) land(manager, "loadHistory", manager.getBranchView());
 			if (MODE === "hold") await hold(manager);
 		};
 	}

@@ -1,9 +1,10 @@
 name: two-ports tester B1 B2
 
 # Scratch branch infra-8609/two-ports-tester only (INFRA-8609): independent runs of two commits with a real omp and
-# scripted model servers. B1: an empty answer the session takes back (eb16fc38edd5) while the stored branch changes.
-# B2: which snapcompact archive a compaction summary is sent with (e91793a5319a). At the commits, the parent, the head
-# of the line and the published release. No row here gates anything.
+# scripted model servers. B1: an empty answer the session takes back (eb16fc38edd5) while the stored branch changes,
+# also at the head of the line with two later commits for the hidden rows (8788a5c9b8a2). B2: which snapcompact
+# archive a compaction summary is sent with (e91793a5319a). At the commits, the parent, the head of the line and the
+# published release; and the author's tests of B1 with the source change taken out. No row here gates anything.
 on:
   push:
     branches: [infra-8609/two-ports-tester]
@@ -34,11 +35,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { variant: line, commit: 78336002de121fc411670a514fe871a7a4fe900c, natives: "52408205399" }
-          - { variant: b1, commit: eb16fc38edd5c2de05196239140a578fa1812b72, natives: "52408205399" }
-          - { variant: b2, commit: e91793a5319aed76feb721d5caad5b5e7efe562e, natives: "52408205399" }
-          - { variant: head, commit: edecad122cd8b8014ab0ba16dc0e7811ca0dc2dc, natives: "52422372517" }
-          - { variant: published, commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f, natives: "52408205399" }
+          - { variant: head, commit: edecad122cd8b8014ab0ba16dc0e7811ca0dc2dc, natives: "52422372517", b2: false }
+          - { variant: sixth, commit: 8788a5c9b8a2040915861474ef1ddf68e1edbee6, natives: "52422372517", b2: false }
+          - { variant: published, commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f, natives: "52408205399", b2: false }
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     env:
@@ -70,12 +69,77 @@ jobs:
           mkdir -p "$TP_RES"
           python3 -I tool/.github/two-ports-tester/b12/probe_b1.py
       - name: B2
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.b2 }}
         run: |
           sudo install -d -o "$(id -un)" /srv/tp
           export PATH="$HOME/.bun/bin:$PATH"
           mkdir -p "$TP_RES"
           python3 -I tool/.github/two-ports-tester/b12/probe_b2.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: tp-b12-${{ matrix.variant }}
+          path: ${{ github.workspace }}/res/
+          retention-days: 30
+
+  # The author's tests of the empty answer taken back, with the source change they come with taken out.
+  mutation:
+    name: B1 author's tests (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # eb16fc38: the parent's tree with the commit's test file, then with all its source files (the commit itself).
+          - variant: mut-b1
+            commit: 78336002de121fc411670a514fe871a7a4fe900c
+            natives: "52408205399"
+            cases: >-
+              [{"label": "parent-with-test", "swaps": {"packages/coding-agent/test/session/resume-tail-release-readers.test.ts": "eb16fc38edd5c2de05196239140a578fa1812b72"}},
+               {"label": "commit", "swaps": {"packages/coding-agent/test/session/resume-tail-release-readers.test.ts": "eb16fc38edd5c2de05196239140a578fa1812b72",
+                 "packages/coding-agent/src/session/turn-recovery.ts": "eb16fc38edd5c2de05196239140a578fa1812b72",
+                 "packages/coding-agent/src/session/session-manager.ts": "eb16fc38edd5c2de05196239140a578fa1812b72",
+                 "packages/coding-agent/src/session/session-context.ts": "eb16fc38edd5c2de05196239140a578fa1812b72",
+                 "packages/coding-agent/src/session/session-maintenance.ts": "eb16fc38edd5c2de05196239140a578fa1812b72",
+                 "packages/coding-agent/src/session/session-stats.ts": "eb16fc38edd5c2de05196239140a578fa1812b72"}}]
+          # 8788a5c9: as is; without the sixth commit's source change; without the fifth's and the sixth's.
+          - variant: mut-sixth
+            commit: 8788a5c9b8a2040915861474ef1ddf68e1edbee6
+            natives: "52422372517"
+            cases: >-
+              [{"label": "as-is", "swaps": {}},
+               {"label": "without-sixth", "swaps": {"packages/coding-agent/src/session/turn-recovery.ts": "622c5c7fbff62d0fd79d44b658cea71052e0631b"}},
+               {"label": "without-fifth-and-sixth", "swaps": {"packages/coding-agent/src/session/turn-recovery.ts": "edecad122cd8b8014ab0ba16dc0e7811ca0dc2dc"}}]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TP_VARIANT: ${{ matrix.variant }}
+      MUT_FILE: test/session/resume-tail-release-readers.test.ts
+      MUT_FILTER: discards the accepted empty stop it was asked about
+      MUT_CASES: ${{ matrix.cases }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ matrix.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: ${{ matrix.natives }}
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun, packages
+        run: bash tool/.github/two-ports-tester/setup.sh
+      - name: Tests with the change taken out
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          mkdir -p "$TP_RES"
+          python3 -I tool/.github/two-ports-tester/b12/mutate.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
