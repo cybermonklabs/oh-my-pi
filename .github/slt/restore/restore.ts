@@ -2,33 +2,39 @@
 // relaunched subagent before the first one starts"). Scratch branch of tester SmallLossesTester (INFRA-8609).
 //   run 1: a new session ("PARENT-RS"); the scripted model answers with a `task` call that starts N subagents
 //          ("SUBTASK:S1".."SUBTASK:SN") and holds each subagent's request open; once all N asked, SIGKILL.
-//   run 2: `omp --restore <id>`; SIGKILL at the arrival of the first request of a relaunched subagent.
+//   run 2: `omp --restore <id>`; SIGKILL at the arrival of the first request of a relaunched subagent (pg-cut: at the
+//          moment the second relaunch record leaves omp for the database).
 //   run 3: `omp --restore <id>` again; which subagents ask the model (relaunched), by marker.
 // mode: file      sessions in JSONL files
 //       pg-none   sessions in PostgreSQL (OMP_SESSION_STORAGE=sql) through a TCP proxy that passes everything
 //       pg-all    the same, the proxy holds every answer of the database DELAY_ALL_MS during run 2 (a slow database)
 //       pg-rec    the same, the proxy holds DELAY_REC_MS, during run 2, each write that carries a
 //                 `subagent_reactivation` entry (a slow write of the relaunch records)
+//       pg-cut    as pg-rec, and run 2 is killed when the second relaunch record reaches the proxy (held, so it never
+//                 reaches the database): the window between the first record and the later ones
+//       a suffix -n<k> sets the number of subagents to k
+// The proxy logs, in every pg mode, each write that carries a relaunch record (time, connection, how many records).
 // env: OMP_CMD (JSON argv prefix of omp), RUNS, ROUNDS (3), N (3), PG_URL (pg modes), DELAY_ALL_MS (250), DELAY_REC_MS (4000)
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { SQL } from "bun";
 
-const [label, mode] = process.argv.slice(2);
-if (!label || !["file", "pg-none", "pg-all", "pg-rec"].includes(mode)) throw new Error("usage: restore.ts <label> <file|pg-none|pg-all|pg-rec>");
+const [label, modeArg] = process.argv.slice(2);
+const mode = (modeArg ?? "").replace(/-n\d+$/, "");
+if (!label || !["file", "pg-none", "pg-all", "pg-rec", "pg-cut"].includes(mode)) throw new Error("usage: restore.ts <label> <file|pg-none|pg-all|pg-rec|pg-cut>[-n<k>]");
 const CMD: string[] = JSON.parse(process.env.OMP_CMD ?? "[]");
 if (CMD.length === 0) throw new Error("OMP_CMD not set");
 const RUNS = process.env.RUNS ?? "runs";
 const ROUNDS = Number(process.env.ROUNDS ?? 3);
-const N = Number(process.env.N ?? 3);
+const N = Number(/-n(\d+)$/.exec(modeArg ?? "")?.[1] ?? process.env.N ?? 3);
 const PG_URL = process.env.PG_URL ?? "";
 const DELAY_ALL = Number(process.env.DELAY_ALL_MS ?? 250);
 const DELAY_REC = Number(process.env.DELAY_REC_MS ?? 4000);
 const pg = mode.startsWith("pg");
 if (pg && !PG_URL) throw new Error("PG_URL not set");
 mkdirSync(RUNS, { recursive: true });
-const base = mkdtempSync(path.join(RUNS, `restore-${label}-${mode}-`));
+const base = mkdtempSync(path.join(RUNS, `restore-${label}-${modeArg}-`));
 const sleep = (ms: number) => Bun.sleep(ms);
 const now = () => Date.now();
 const say = (s: string) => console.log(`[${new Date().toISOString()}] ${s}`);
@@ -205,6 +211,9 @@ say(`model on 127.0.0.1:${server.port}; mode ${mode}; ${ROUNDS} rounds of ${N} s
 // ---- the database proxy (pg modes) ----
 type ProxyMode = "pass" | "all" | "rec";
 let proxyMode: ProxyMode = "pass";
+/** Relaunch records seen leaving omp in the current phase, and the hook pg-cut kills run 2 from. */
+let recordsSeen = 0;
+let onRecord: ((total: number) => void) | undefined;
 const proxyLog = path.join(base, "proxy.jsonl");
 writeFileSync(proxyLog, "");
 let proxyPort = 0;
@@ -224,9 +233,12 @@ if (pg) {
 			if (dir === "up") {
 				const s = tail + chunk.toString("latin1");
 				tail = s.slice(-48);
-				if (proxyMode === "rec" && s.includes("subagent_reactivation")) {
-					wait = DELAY_REC;
-					appendFileSync(proxyLog, `${JSON.stringify({ at: now(), phase, rel: now() - phaseStart, conn: id, held: wait, bytes: chunk.length, records: (s.match(/subagent_reactivation/g) ?? []).length })}\n`);
+				const count = chunk.toString("latin1").match(/subagent_reactivation/g)?.length ?? (s.includes("subagent_reactivation") ? 1 : 0);
+				if (count > 0) {
+					if (proxyMode === "rec") wait = DELAY_REC;
+					recordsSeen += count;
+					appendFileSync(proxyLog, `${JSON.stringify({ at: now(), phase, rel: now() - phaseStart, conn: id, held: wait, bytes: chunk.length, records: count, total: recordsSeen })}\n`);
+					onRecord?.(recordsSeen);
 				}
 			}
 			chains[dir] = chains[dir].then(async () => {
@@ -470,29 +482,38 @@ for (let round = 1; round <= ROUNDS; round++) {
 		// run 2
 		phase = `r${round}-run2`;
 		phaseStart = now();
-		proxyMode = mode === "pg-all" ? "all" : mode === "pg-rec" ? "rec" : "pass";
+		proxyMode = mode === "pg-all" ? "all" : mode === "pg-rec" || mode === "pg-cut" ? "rec" : "pass";
+		recordsSeen = 0;
 		let b: Omp | undefined;
 		let killedAt: number | undefined;
-		onSub = r => {
-			if (r.phase !== phase || killedAt !== undefined) return;
+		const cut = () => {
+			if (killedAt !== undefined) return;
 			killedAt = now();
 			b?.killNow("SIGKILL");
 		};
+		if (mode === "pg-cut") onRecord = total => total >= 2 && cut();
+		else onSub = r => r.phase === phase && cut();
 		b = new Omp(["--restore", uuid, ...COMMON], env, ws, path.join(dir, "run2.pty.log"));
 		const got2 = await until(() => killedAt !== undefined || b!.proc.exitCode !== null || b!.proc.signalCode !== null, 240_000);
 		onSub = undefined;
+		onRecord = undefined;
 		await b.killed();
 		proxyMode = "pass";
+		row.run2.killedBy = mode === "pg-cut" ? "the second relaunch record reaching the proxy" : "the first request of a relaunched subagent";
 		row.run2.killedAtRel = killedAt === undefined ? undefined : killedAt - phaseStart;
 		row.run2.subsBeforeKill = subsIn(phase).map(r => ({ marker: r.marker, rel: r.rel }));
 		row.run2.parentRequests = reqs.filter(r => r.phase === phase && r.kind === "parent").map(r => r.rel);
 		row.run2.exit = b.proc.signalCode ?? b.proc.exitCode;
-		row.run2.heldRecordWrites = readFileSync(proxyLog, "utf8")
+		row.run2.recordWrites = readFileSync(proxyLog, "utf8")
 			.split("\n")
 			.filter(Boolean)
 			.map(l => JSON.parse(l))
 			.filter(e => e.phase === phase);
-		if (!got2 || killedAt === undefined) throw new Error("run 2: no relaunched subagent asked the model");
+		const lastWrite = row.run2.recordWrites.filter((e: { records?: number }) => e.records).at(-1);
+		const firstSub = subsIn(phase)[0];
+		// Positive: the first relaunched subagent asked the model after the last record write was passed to the database.
+		if (lastWrite && firstSub) row.run2.firstSubAfterLastRecordPassedMs = firstSub.rel - (lastWrite.rel + lastWrite.held);
+		if (!got2 || killedAt === undefined) throw new Error(`run 2: never killed (${row.run2.killedBy} did not happen)`);
 		await sleep(500);
 		const after2 = await storedSession(home, uuid);
 		if (after2) {
@@ -531,11 +552,11 @@ for (let round = 1; round <= ROUNDS; round++) {
 	rows.push(row);
 	writeFileSync(path.join(base, "rows.json"), JSON.stringify(rows, null, 1));
 	say(
-		`ROUND ${round}: ${row.verdict} relaunched in run 3 ${JSON.stringify(row.run3.relaunched ?? [])}; run 1 subagents ${JSON.stringify(row.run1.subs ?? [])}; run 2 killed at ${row.run2.killedAtRel ?? "-"} ms after start on ${JSON.stringify(row.run2.subsBeforeKill ?? [])}, its records ${JSON.stringify(row.run2.recordsOfRun2 ?? "?")}; run 3 records ${JSON.stringify(row.run3.recordsOfRun3 ?? "?")}${row.error ? `; ERROR ${row.error}` : ""}`,
+		`ROUND ${round}: ${row.verdict} relaunched in run 3 ${JSON.stringify(row.run3.relaunched ?? [])}; run 1 subagents ${JSON.stringify(row.run1.subs ?? [])}; run 2 killed at ${row.run2.killedAtRel ?? "-"} ms after start (${row.run2.killedBy ?? "-"}), subagent requests before the kill ${JSON.stringify(row.run2.subsBeforeKill ?? [])}, record writes seen ${JSON.stringify((row.run2.recordWrites ?? []).map((e: { rel: number; records: number; held: number }) => `${e.rel}ms:${e.records}rec${e.held ? `/held${e.held}` : ""}`))}, first subagent request ${row.run2.firstSubAfterLastRecordPassedMs ?? "-"} ms after the last record write passed, records stored ${JSON.stringify(row.run2.recordsOfRun2 ?? "?")}; run 3 records ${JSON.stringify(row.run3.recordsOfRun3 ?? "?")}${row.error ? `; ERROR ${row.error}` : ""}`,
 	);
 	console.log(`     detail ${JSON.stringify(row).slice(0, 6000)}`);
 }
 const verdicts = rows.map(r => r.verdict);
-say(`SUMMARY ${label} ${mode}: run 3 relaunched per round: ${verdicts.join(", ")}; run 2 records per round: ${rows.map(r => (Array.isArray(r.run2.recordsOfRun2) ? r.run2.recordsOfRun2.length : "?")).join(", ")}${verdicts.every(v => v === "UNKNOWN") ? " (UNKNOWN: no round completed)" : ""}`);
+say(`SUMMARY ${label} ${modeArg}: run 3 relaunched per round: ${verdicts.join(", ")}; run 2 records stored per round: ${rows.map(r => (Array.isArray(r.run2.recordsOfRun2) ? r.run2.recordsOfRun2.length : "?")).join(", ")}${verdicts.every(v => v === "UNKNOWN") ? " (UNKNOWN: no round completed)" : ""}`);
 server.stop(true);
 process.exit(0);

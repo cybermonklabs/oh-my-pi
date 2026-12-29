@@ -2,11 +2,12 @@ name: small losses tester, restore
 
 # Scratch branch infra-8609/small-losses-tester only (INFRA-8609, tester SmallLossesTester, lane restore). Judges
 # 5ea95175e208 ("record every relaunched subagent before the first one starts") with the real omp in a terminal and a
-# scripted model: run 1 starts three subagents and is killed, run 2 (`omp --restore`) is killed when the first
-# relaunched subagent asks the model, run 3 (`omp --restore`) shows which subagents are relaunched. Trees: green
-# (e02821018319), red (the same with the commit's change to restore.ts taken out), published (the release binary).
-# Sessions in files, or in a PostgreSQL of this job through a proxy (none, all answers slow, relaunch records slow).
-# Gates nothing.
+# scripted model: run 1 starts subagents and is killed, run 2 (`omp --restore`) is killed when the first relaunched
+# subagent asks the model (pg-cut: when the second relaunch record leaves omp), run 3 (`omp --restore`) shows which
+# subagents are relaunched. Trees: green (e02821018319), red (the same with the commit's change to restore.ts taken
+# out), published (the release binary). Sessions in files, or in a PostgreSQL of this job through a proxy. Run
+# 52439773238 ran the modes file, pg-none, pg-all, pg-rec with three subagents; this matrix adds the cut in the record
+# window (pg-cut) and six subagents (-n6). Gates nothing.
 on:
   push:
     branches: [infra-8609/small-losses-tester]
@@ -35,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         tree: [green, red, published]
-        mode: [file, pg-none, pg-all, pg-rec]
+        mode: [pg-cut, pg-all-n6, file-n6]
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     services:
@@ -73,3 +74,4 @@ jobs:
           name: slt-restore-${{ matrix.tree }}-${{ matrix.mode }}
           path: ${{ github.workspace }}/runs/
           retention-days: 14
+          include-hidden-files: true
