@@ -126,9 +126,16 @@ fn an_asynchronous_commands_ignored_signals_survive_a_snapshot() {
 /// its status, and the next job takes the number after them (read through
 /// a command substitution's copy of the list: a `jobs >/dev/null` that
 /// takes in a background job's end loses its redirection across a snapshot,
-/// at the base too). Goldens: bash 5.3.20.
+/// at the base too). Goldens: bash 5.3.20, whose killed job's status is the
+/// C library's `strsignal` text (glibc's `Terminated`, Darwin's
+/// `Terminated: 15`; Windows has none, and obash prints glibc's there).
 #[test]
 fn a_frozen_foreground_job_survives_a_snapshot() {
+	#[cfg(unix)]
+	let terminated = super::strsignal(libc::SIGTERM);
+	#[cfg(not(unix))]
+	let terminated = "Terminated";
+	let killed = format!("[1]   {terminated:<27}( kill -TERM $BASHPID )\n");
 	let rows: [(&[u8], &[u8]); 3] = [
 		(
 			b"y=${ ( exit 3 ); ( exit 4 ); jobs; jobs %2; echo \"st=$?\"; wait %1; echo \"w=$?\"; wait %2; \
@@ -139,7 +146,7 @@ fn a_frozen_foreground_job_survives_a_snapshot() {
 			b"( y=${ ( exit 3 ); jobs; wait %1; echo \"w=$?\"; ( exit 5 ); jobs %2; echo \"st=$?\"; }; echo \"$y\" )",
 			b"w=3\nst=0\n",
 		),
-		(b"y=${ ( kill -TERM $BASHPID ); jobs; }; echo \"$y\"", b"[1]   Terminated                 ( kill -TERM $BASHPID )\n"),
+		(b"y=${ ( kill -TERM $BASHPID ); jobs; }; echo \"$y\"", killed.as_bytes()),
 	];
 	for (src, want) in rows {
 		let (out, err) = same_under_snapshots(src);

@@ -436,23 +436,46 @@ fn a_jump_after_the_fork_runs_trap_reports_nothing() {
 	]);
 }
 
+/// The C library's `strsignal` text for `sig`, which bash 5.3 prints in a
+/// job notice (`j_strsignal`): glibc's `Killed` and `Terminated`, Darwin's
+/// `Killed: 9` and `Terminated: 15`.
+fn strsignal(sig: libc::c_int) -> String {
+	static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	let _held = LOCK
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	// SAFETY: strsignal returns null or a NUL-terminated string, which the
+	// next call may overwrite (Darwin formats into a buffer): it is copied
+	// out under the lock, and nothing else in this process calls it.
+	let text = unsafe { libc::strsignal(sig) };
+	assert!(!text.is_null(), "strsignal({sig}) returned null");
+	// SAFETY: a NUL-terminated string, read before the lock is released.
+	unsafe { std::ffi::CStr::from_ptr(text) }
+		.to_string_lossy()
+		.into_owned()
+}
+
 /// The `case` pattern of bash's notice of a fork's death, by the name the
-/// shell writes it under: by `KILL`, `NAME: line N: PID Killed …`, where
-/// `NAME` is `$0` (a `-c` string's, or the script's); by `TERM`,
-/// `Terminated`, alone in bash 5.2 and with the command after it in bash
-/// 5.3.
-const DEATH_NOTICE: &str = "\"$0: line \"*\" Killed \"* | Terminated | \"Terminated \"*";
+/// shell writes it under and the platform's description of the signal
+/// ([`strsignal`]): by `KILL`, `NAME: line N: PID Killed …`, where `NAME`
+/// is `$0` (a `-c` string's, or the script's); by `TERM`, `Terminated`,
+/// alone in bash 5.2 and with the command after it in bash 5.3.
+fn death_notice() -> String {
+	let (killed, terminated) = (strsignal(libc::SIGKILL), strsignal(libc::SIGTERM));
+	format!("\"$0: line \"*\" {killed} \"* | \"{terminated}\" | \"{terminated} \"*")
+}
 
 /// A row that times `( body )` and prints each line of its stderr but the
-/// shell's notice of the fork's death ([`DEATH_NOTICE`]), then `end`: a
+/// shell's notice of the fork's death ([`death_notice`]), then `end`: a
 /// report that is left fails the row however it is spelled, also one joined
 /// to the notice. The notice is found by the name it starts with, not by a
 /// word it holds: `$0` is a path, which may hold any word (a Bazel test's
 /// runfiles path holds this file's name).
 fn left_by(body: &str) -> String {
 	format!(
-		"{{ time ( {body} ); }} 2>&1 | while IFS= read -r l || [ -n \"$l\" ]; do case $l in \
-		 {DEATH_NOTICE}) ;; *) printf '%s\\n' \"$l\" ;; esac; done; echo end"
+		"{{ time ( {body} ); }} 2>&1 | while IFS= read -r l || [ -n \"$l\" ]; do case $l in {}) ;; \
+		 *) printf '%s\\n' \"$l\" ;; esac; done; echo end",
+		death_notice()
 	)
 }
 
@@ -464,8 +487,8 @@ fn left_by(body: &str) -> String {
 #[test]
 fn exec_a_killed_fork_and_a_closed_stderr_report_nothing() {
 	assert_rows(&[
-		("exec", "time ( exec /bin/true ); echo \"s=$?\"", "s=0\n", 0),
-		("exec later", "time ( : ; exec /bin/true ); echo \"s=$?\"", "s=0\n", 0),
+		("exec", "time ( exec /usr/bin/true ); echo \"s=$?\"", "s=0\n", 0),
+		("exec later", "time ( : ; exec /usr/bin/true ); echo \"s=$?\"", "s=0\n", 0),
 		(
 			"exec fails",
 			"time ( exec /no/such/cmd ); echo \"s=$?\"",
@@ -610,9 +633,9 @@ fn the_guards_around_the_move_hold() {
 			0,
 		),
 		(
-			"full device",
-			"time ( echo in ) > /dev/full; echo \"s=$?\"",
-			"SH: echo: write error: No space left on device\nreport\ns=1\n",
+			"write error",
+			": > f; time ( echo in ) 3< f >&3; echo \"s=$?\"",
+			"SH: echo: write error: Bad file descriptor\nreport\ns=1\n",
 			0,
 		),
 		("dev null", "time ( echo in ) < /dev/null; echo \"s=$?\"", "in\nreport\ns=0\n", 0),
@@ -722,4 +745,14 @@ fn the_guards_around_the_move_hold() {
 			0,
 		),
 	]);
+	// Linux has a device every write to fails (`ENOSPC`), where macOS has
+	// none: the row above fails the write with `EBADF` on both.
+	if cfg!(target_os = "linux") {
+		assert_rows(&[(
+			"full device",
+			"time ( echo in ) > /dev/full; echo \"s=$?\"",
+			"SH: echo: write error: No space left on device\nreport\ns=1\n",
+			0,
+		)]);
+	}
 }
