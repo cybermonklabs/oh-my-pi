@@ -31,7 +31,8 @@ import { addKeyAliases, canonicalKeyId, type KeyId, type Keybinding } from "@oh-
 import { KEYBINDINGS, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "@oh-my-pi/pi-tui/keybinding-matchers";
 import { jsonDeepEquals, logger, structuredCloneDeep } from "@oh-my-pi/pi-utils";
-import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
+import { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
+import { extensionEnvironment } from "./loader";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
 import { Settings, withActiveSettings } from "../../config/settings";
@@ -882,6 +883,17 @@ export class ExtensionRunner {
 			options?.onUpdate as never,
 			options?.callerContext ?? resolved.makeContext(),
 		)) as AgentToolResult<TDetails>;
+	}
+
+	#shellEnvironment?: { sessionId: string; env: SessionEnvironment };
+
+	/** Keep callbacks that entered before a switch bound to the environment they started with. */
+	get shellEnvironment(): SessionEnvironment {
+		const sessionId = this.sessionManager.getSessionId();
+		if (this.#shellEnvironment?.sessionId !== sessionId) {
+			this.#shellEnvironment = { sessionId, env: new SessionEnvironment(extensionEnvironment(this.runtime)) };
+		}
+		return this.#shellEnvironment.env;
 	}
 
 	constructor(
@@ -1875,8 +1887,8 @@ export class ExtensionRunner {
 	 * scope via {@link #runHandlerWithTimeout}; slash commands and shortcuts are
 	 * invoked directly by their controllers and route through here instead.
 	 */
-	runScoped<T>(fn: () => T): T {
-		return withActiveSettings(this.settings, fn);
+	runScoped<T>(fn: () => T, environment = this.shellEnvironment): T {
+		return environment.run(() => withActiveSettings(this.settings, fn));
 	}
 
 	/**
@@ -2115,6 +2127,7 @@ export class ExtensionRunner {
 		timeoutMs: number,
 		onFailure?: (kind: "timeout" | "error", message: string) => R,
 		outerSignal?: AbortSignal,
+		environment = this.shellEnvironment,
 	): Promise<R | undefined> {
 		// `session_stop` carries its own signal on the event; `tool_call` receives
 		// the outer dispatch signal (loop request or wrapper execute) so an abort
@@ -2133,36 +2146,38 @@ export class ExtensionRunner {
 		let handlerResult: R | typeof EXTENSION_HANDLER_TIMEOUT | typeof EXTENSION_HANDLER_ABORTED | undefined;
 		let handlerFailure: { error: unknown } | undefined;
 		try {
-			handlerResult = await withActiveSettings(this.settings, () =>
-				raceHandlerWithTimeout(
-					async (handlerSignal, budget, deadlineSignal) => {
-						registrationScope.signal = handlerSignal;
-						registrationScope.registrationSignal = deadlineSignal;
-						let result: R | undefined;
-						try {
-							const handlerContext = createHandlerContext(
-								ctx,
-								handlerSignal,
-								event.type === "tool_call" ? budget : undefined,
-							);
-							result = await this.#toolRegistrationScope.run(registrationScope, () =>
-								handler(event, handlerContext),
-							);
-						} catch (error) {
-							handlerFailure = { error };
-						} finally {
-							registrationScope.closed = true;
-						}
-						try {
-							await this.#flushToolRegistrations(registrationScope.pending);
-						} catch (error) {
-							handlerFailure ??= { error };
-						}
-						return result;
-					},
-					timeoutMs,
-					signal,
-				),
+			handlerResult = await this.runScoped(
+				() =>
+					raceHandlerWithTimeout(
+						async (handlerSignal, budget, deadlineSignal) => {
+							registrationScope.signal = handlerSignal;
+							registrationScope.registrationSignal = deadlineSignal;
+							let result: R | undefined;
+							try {
+								const handlerContext = createHandlerContext(
+									ctx,
+									handlerSignal,
+									event.type === "tool_call" ? budget : undefined,
+								);
+								result = await this.#toolRegistrationScope.run(registrationScope, () =>
+									handler(event, handlerContext),
+								);
+							} catch (error) {
+								handlerFailure = { error };
+							} finally {
+								registrationScope.closed = true;
+							}
+							try {
+								await this.#flushToolRegistrations(registrationScope.pending);
+							} catch (error) {
+								handlerFailure ??= { error };
+							}
+							return result;
+						},
+						timeoutMs,
+						signal,
+					),
+				environment,
 			);
 		} catch (error) {
 			handlerFailure = { error };
@@ -2212,6 +2227,7 @@ export class ExtensionRunner {
 		event: TEvent,
 		runEveryHandler = false,
 	): Promise<RunnerEmitResult<TEvent>> {
+		const environment = this.shellEnvironment;
 		if (SESSION_IDENTITY_EVENTS[event.type]) await this.sessionManager.admitHistory?.();
 		// Hooks can claim resources or accept messages. Load first; never replay a hook after a fence.
 		if (
@@ -2240,7 +2256,9 @@ export class ExtensionRunner {
 				if (!handlers || handlers.length === 0) continue;
 				ctx ??= this.createContext();
 				for (const handler of handlers) {
-					promises.push(this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs));
+					promises.push(
+						this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs, undefined, undefined, environment),
+					);
 				}
 			}
 			if (promises.length > 0) await Promise.all(promises);
@@ -2264,7 +2282,16 @@ export class ExtensionRunner {
 				ctx ??= this.createContext();
 
 				for (const handler of handlers) {
-					const handlerResult = await this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs);
+					const handlerResult = await this.#runHandlerWithTimeout(
+						handler,
+						event,
+						ctx,
+						ext,
+						timeoutMs,
+						undefined,
+						undefined,
+						environment,
+					);
 
 					if (this.#isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;
@@ -2300,18 +2327,6 @@ export class ExtensionRunner {
 			}
 		} finally {
 			if (turns) for (const turn of turns.values()) turn.release();
-		}
-
-		// Handlers for these events export session-scoped environment (a session
-		// id, per-session tool config). The shell spawn environment is a cached
-		// copy that may predate them or belong to the previous session, so capture
-		// process.env for it as soon as they have run. Only the main agent's events
-		// do this: in-process subagents share process.env, and a subagent's session
-		// start must not hand its values to the parent's commands. A process that
-		// hosts several top-level sessions (ACP) still has one spawn environment,
-		// which follows the latest of their events.
-		if (ctx !== undefined && this.agent.kind === "main" && SESSION_IDENTITY_EVENTS[event.type] === true) {
-			refreshShellConfigCache();
 		}
 
 		return result as RunnerEmitResult<TEvent>;

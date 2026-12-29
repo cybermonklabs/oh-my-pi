@@ -53,7 +53,10 @@ describe("session-owned supervised services", () => {
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		await fs.mkdir(projectDir);
-		const client = await brokerClients.createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await brokerClients.createDaemonBrokerClientAtRuntime(projectDir, {
+			runtimeDir,
+			idleGraceMs: 5_000,
+		});
 		const previousTitle = process.title;
 		const broker = await startBroker(projectDir, runtimeDir);
 		const settings = Settings.isolated();
@@ -108,7 +111,10 @@ describe("session-owned supervised services", () => {
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		await fs.mkdir(projectDir);
-		const client = await brokerClients.createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await brokerClients.createDaemonBrokerClientAtRuntime(projectDir, {
+			runtimeDir,
+			idleGraceMs: 5_000,
+		});
 		const previousTitle = process.title;
 		const broker = await startBroker(projectDir, runtimeDir);
 		let sessionId = "old-session";
@@ -175,7 +181,10 @@ describe("session-owned supervised services", () => {
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		await fs.mkdir(projectDir);
-		let client = await brokerClients.createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		let client = await brokerClients.createDaemonBrokerClientAtRuntime(projectDir, {
+			runtimeDir,
+			idleGraceMs: 5_000,
+		});
 		const previousTitle = process.title;
 		let broker = await startBroker(projectDir, runtimeDir);
 		let daemonPid: number | undefined;
@@ -228,7 +237,7 @@ describe("session-owned supervised services", () => {
 			client.close();
 			await broker.finished;
 
-			client = await brokerClients.createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+			client = await brokerClients.createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 			broker = await startBroker(projectDir, runtimeDir);
 			const running = await listServices(makeSession("later-session", laterCompletions));
 			expect(running.find(daemon => daemon.name === "detached-service")?.pid).toBe(daemonPid);
@@ -275,7 +284,10 @@ describe("session-owned supervised services", () => {
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		await fs.mkdir(projectDir);
-		const client = await brokerClients.createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await brokerClients.createDaemonBrokerClientAtRuntime(projectDir, {
+			runtimeDir,
+			idleGraceMs: 5_000,
+		});
 		const previousTitle = process.title;
 		const broker = await startBroker(projectDir, runtimeDir);
 		const sessionFile = path.join(projectDir, "svc.jsonl");

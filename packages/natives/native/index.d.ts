@@ -3376,6 +3376,8 @@ export interface PtyArgvStartOptions {
   cwd?: string
   /** Environment variables for this command. */
   env?: Record<string, string>
+  /** Use only `env` for the child, as in `PtyStartOptions::exact_env`. */
+  exactEnv?: boolean
   /** Timeout in milliseconds before cancelling. */
   timeoutMs?: number
   /** Abort signal for cancelling the operation. */
@@ -3410,6 +3412,11 @@ export interface PtyStartOptions {
   cwd?: string
   /** Environment variables for this command. */
   env?: Record<string, string>
+  /**
+   * Use only `env` for the child. A shared broker uses this to prevent
+   * variables it filtered out from reappearing from its OS environment.
+   */
+  exactEnv?: boolean
   /** Timeout in milliseconds before cancelling. */
   timeoutMs?: number
   /** Abort signal for cancelling the operation. */

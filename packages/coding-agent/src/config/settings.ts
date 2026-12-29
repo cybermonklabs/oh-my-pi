@@ -31,6 +31,7 @@ import {
 	procmgr,
 } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import { isLightTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { JSONC, YAML } from "bun";
 import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
@@ -1975,8 +1976,11 @@ export class Settings {
 	/**
 	 * Get shell configuration based on settings.
 	 */
-	getShellConfig() {
-		return procmgr.getShellConfig(cfgShellPath.get(this), { configSource: this.#shellPathSource() });
+	getShellConfig(sessionEnvironment?: SessionEnvironment) {
+		return procmgr.getShellConfig(cfgShellPath.get(this), {
+			configSource: this.#shellPathSource(),
+			sessionEnvironment,
+		});
 	}
 
 	/** Where the effective `shellPath` comes from, for error messages; an overlay defers to its parent. */

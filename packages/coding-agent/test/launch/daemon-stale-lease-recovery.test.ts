@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../../src/launch/client";
 
 const TEST_TIMEOUT_MS = 30_000;
 
@@ -23,7 +23,7 @@ async function withScope(
 ): Promise<void> {
 	await fs.mkdir(projectDir, { recursive: true });
 	await fs.mkdir(runtimeDir, { recursive: true });
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 1_000 });
+	const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 1_000 });
 	try {
 		await body(client);
 	} finally {

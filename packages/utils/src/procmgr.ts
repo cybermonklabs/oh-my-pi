@@ -3,8 +3,9 @@ import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import type { Subprocess } from "bun";
 import { getAgentDir, getProjectDir, MAIN_CONFIG_FILENAMES } from "./dirs";
-import { $env, filterChildShellEnv } from "./env";
+import { $env, filterChildShellEnv, SESSION_ENV_NAMES_ENV, sessionEnvNamesValue, stripGitRepoLocationEnv } from "./env";
 import { isExecutable } from "./executable";
+import { SessionEnvironment } from "./session-environment";
 import { $which } from "./which";
 
 export { isExecutable };
@@ -19,6 +20,8 @@ export interface ShellConfig {
 export interface ShellConfigOptions {
 	/** File path or runtime layer that supplied the active shell setting. */
 	configSource?: string;
+	/** Supplied by session-owned spawns, since Settings objects can be shared across sessions. */
+	sessionEnvironment?: SessionEnvironment;
 }
 /** Auto-resolved shell (no custom path); kept until {@link refreshShellConfigCache}. */
 let cachedDefaultShellConfig: ShellConfig | null = null;
@@ -37,21 +40,28 @@ let capturedChildShellEnv: Record<string, string> | undefined;
  */
 let spawnEnvProjectDir: string | undefined;
 
-/**
- * Build the spawn environment (cached).
- */
-function buildSpawnEnv(shell: string): Record<string, string> {
-	const noCI = $env.PI_BASH_NO_CI || $env.CLAUDE_BASH_NO_CI;
-	spawnEnvProjectDir ??= getProjectDir();
+function buildSpawnEnv(shell: string, env: Record<string, string>): Record<string, string> {
+	const noCI = env.PI_BASH_NO_CI || env.CLAUDE_BASH_NO_CI;
 	return {
-		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, spawnEnvProjectDir)),
+		...env,
 		SHELL: shell,
 		GIT_EDITOR: "true",
 		GPG_TTY: "not a tty",
 		OMPCODE: "1",
 		CLAUDECODE: "1",
 		...(noCI ? {} : { CI: "true" }),
-	} as Record<string, string>;
+	};
+}
+
+/** Publish the session's export names even when no lifecycle handler has run. */
+function childShellEnv(session: SessionEnvironment | undefined): Record<string, string> {
+	spawnEnvProjectDir ??= getProjectDir();
+	const env = session
+		? session.apply(filterChildShellEnv(Bun.env, spawnEnvProjectDir))
+		: { ...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, spawnEnvProjectDir)) };
+	stripGitRepoLocationEnv(env);
+	env[SESSION_ENV_NAMES_ENV] = sessionEnvNamesValue(session?.names);
+	return env;
 }
 
 /**
@@ -96,21 +106,14 @@ export function isPosixShell(shell: string): boolean {
 }
 
 /**
- * Get shell prefix for wrapping commands (profilers, strace, etc.).
- */
-function getShellPrefix(): string | undefined {
-	return $env.PI_SHELL_PREFIX || $env.CLAUDE_CODE_SHELL_PREFIX;
-}
-
-/**
  * Build full shell config from a shell path.
  */
-function buildConfig(shell: string): ShellConfig {
+function buildConfig(shell: string, env: Record<string, string>): ShellConfig {
 	return {
 		shell,
-		args: getShellArgs(shell),
-		env: buildSpawnEnv(shell),
-		prefix: getShellPrefix(),
+		args: getShellArgs(shell, env),
+		env: buildSpawnEnv(shell, env),
+		prefix: env.PI_SHELL_PREFIX || env.CLAUDE_CODE_SHELL_PREFIX,
 	};
 }
 
@@ -198,6 +201,7 @@ export function resolveWindowsShell(env: Record<string, string | undefined> = Bu
  * `shellPath` mid-process immediately falls back to the platform default.
  */
 export function getShellConfig(customShellPath?: string, options: ShellConfigOptions = {}): ShellConfig {
+	const session = options.sessionEnvironment ?? SessionEnvironment.current();
 	const configSource = options.configSource ?? path.join(getAgentDir(), MAIN_CONFIG_FILENAMES[0]);
 	// 1. Check user-specified shell path. Validated even on the cached path so a
 	// broken shellPath surfaces its guidance error instead of being masked by an
@@ -206,21 +210,28 @@ export function getShellConfig(customShellPath?: string, options: ShellConfigOpt
 		if (!fs.existsSync(customShellPath)) {
 			throw new Error(`Custom shell path not found: ${customShellPath}\nPlease update shellPath in ${configSource}`);
 		}
+		if (session) return buildConfig(customShellPath, childShellEnv(session));
 		if (cachedCustomShellConfig?.shell !== customShellPath) {
-			cachedCustomShellConfig = buildConfig(customShellPath);
+			cachedCustomShellConfig = buildConfig(customShellPath, childShellEnv(undefined));
 		}
 		return cachedCustomShellConfig;
 	}
-	cachedDefaultShellConfig ??= buildConfig(resolveDefaultShell());
+	if (session) {
+		const env = childShellEnv(session);
+		return buildConfig(resolveDefaultShell(env), env);
+	}
+	if (!cachedDefaultShellConfig) {
+		const env = childShellEnv(undefined);
+		cachedDefaultShellConfig = buildConfig(resolveDefaultShell(env), env);
+	}
 	return cachedDefaultShellConfig;
 }
 
 /**
  * Capture the current process environment for child shells and drop both cached
  * shell configs, so the next {@link getShellConfig} builds the spawn environment
- * from that capture. Call right after code that changed `process.env` in a way
- * child shells must see, such as extension session lifecycle handlers exporting
- * session-scoped variables; later writes reach child shells only at the next call.
+ * from that capture for commands outside a session. Session owners apply their
+ * own exports at the point of use.
  */
 export function refreshShellConfigCache(): void {
 	spawnEnvProjectDir ??= getProjectDir();
@@ -242,13 +253,13 @@ export function __resetShellConfigCacheForTests(): void {
 }
 
 /** Platform shell discovery used when no custom `shellPath` is configured. */
-function resolveDefaultShell(): string {
+function resolveDefaultShell(env: Record<string, string>): string {
 	if (process.platform === "win32") {
-		return resolveWindowsShell();
+		return resolveWindowsShell(env);
 	}
 
 	// Unix: prefer user's shell from $SHELL if it's bash/zsh and executable
-	const userShell = Bun.env.SHELL;
+	const userShell = env.SHELL;
 	const isValidShell = userShell && (userShell.includes("bash") || userShell.includes("zsh"));
 	if (isValidShell && isExecutable(userShell)) {
 		return userShell;

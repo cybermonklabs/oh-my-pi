@@ -107,7 +107,7 @@ describe("XDG-aware runtime paths", () => {
 		const xdgState = path.join(tempRoot, "state");
 		await fs.mkdir(path.join(xdgState, "omp"), { recursive: true });
 		process.env.XDG_STATE_HOME = xdgState;
-		const shared = path.join(xdgState, "omp", "run", "daemons", "global", "text-predict");
+		const shared = path.join(xdgState, "omp", "run", "clean-env-v1", "daemons", "global", "text-predict");
 
 		setAgentDir(defaultAgentDir);
 		expect(getGlobalDaemonRuntimeDir("text-predict")).toBe(shared);

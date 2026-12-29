@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -132,8 +133,9 @@ describe("BashTool ACP terminal routing", () => {
 		let sessionId = "session-a";
 		const fileA = path.join(os.tmpdir(), "sessions", "a.jsonl");
 		let sessionFile: string | null = fileA;
+		const session = makeSession(bridge);
 		const tool = new BashTool({
-			...makeSession(bridge),
+			...session,
 			getSessionFile: () => sessionFile,
 			// Advisors key tool state as `<id>-advisor`; the env must carry the owning session.
 			getSessionId: () => `${sessionId}-advisor`,
@@ -146,10 +148,24 @@ describe("BashTool ACP terminal routing", () => {
 					.map(({ name, value }) => [name, value]),
 			);
 
-		await tool.execute("call-env-a", { command: "true" });
-		sessionId = "session-b";
-		sessionFile = null;
-		await tool.execute("call-env-b", { command: "true" });
+		const key = "FIXTURE_ACP_HOST_CREDENTIAL";
+		const previous = process.env[key];
+		process.env[key] = "host-only";
+		refreshShellConfigCache();
+		try {
+			expect(session.settings.getShellConfig().env[key]).toBe("host-only");
+			await tool.execute("call-env-a", { command: "true" });
+			sessionId = "session-b";
+			sessionFile = null;
+			await tool.execute("call-env-b", { command: "true" });
+		} finally {
+			if (previous === undefined) delete process.env[key];
+			else process.env[key] = previous;
+			refreshShellConfigCache();
+		}
+		for (const [params] of createSpy.mock.calls) {
+			expect(params.env?.some(({ name }) => name === key)).toBe(false);
+		}
 
 		expect(sessionEnvOf(0)).toEqual({
 			PI_SESSION_ID: "session-a",

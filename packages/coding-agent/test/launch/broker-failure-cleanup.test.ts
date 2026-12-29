@@ -11,7 +11,7 @@ import * as path from "node:path";
 import { FileLock, IpcServer, Process } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type DaemonBrokerStartOptions, startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
-import { createDaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime } from "../../src/launch/client";
 import { daemonBrokerEndpoint } from "../../src/launch/paths";
 import { DAEMON_IDLE_GRACE_ENV, DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV } from "../../src/launch/protocol";
 
@@ -101,7 +101,7 @@ describe.skipIf(process.platform === "win32")("daemon broker cleanup after a fai
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		await fs.mkdir(projectDir);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 60_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 60_000 });
 		leaked = captureBinds();
 		try {
 			const failure = new Error("embedding host failed to connect its clients");
@@ -128,7 +128,7 @@ describe.skipIf(process.platform === "win32")("daemon broker cleanup after a fai
 		const endpoint = daemonBrokerEndpoint(runtimeDir);
 		expect(endpoint.startsWith(runtimeDir)).toBe(false);
 		await fs.mkdir(projectDir);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 60_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 60_000 });
 		leaked = captureBinds(() => fs.rm(runtimeDir, { recursive: true, force: true }));
 		try {
 			// The dir's identity is taken before the bind, so this loss is the steady-state kind: the
@@ -165,7 +165,7 @@ describe.skipIf(process.platform === "win32")("daemon broker cleanup after a fai
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		await fs.mkdir(projectDir);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 60_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 60_000 });
 		leaked = captureBinds();
 		const leasePath = recordLeasePath(runtimeDir);
 		const listening = Promise.withResolvers<void>();

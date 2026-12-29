@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../../src/launch/client";
 import { DAEMON_IDLE_GRACE_ENV, DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV } from "../../src/launch/protocol";
 import { holdAsAnOlderLinuxBuild } from "../helpers/older-build-lock";
 
@@ -57,7 +57,7 @@ async function stop(client: DaemonBrokerClient, broker: { run: Promise<void> }):
 
 /** Start a broker with a client for its scope, and report whether it took the scope; one that did is stopped. */
 async function attempt(projectDir: string, runtimeDir: string): Promise<"listening" | "returned"> {
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
+	const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
 	const listening = Promise.withResolvers<"listening">();
 	const run = startBroker(projectDir, runtimeDir, () => listening.resolve("listening"));
 	const outcome = await Promise.race([listening.promise, run.then(() => "returned" as const)]);
@@ -73,13 +73,13 @@ describe.skipIf(process.platform === "win32")("daemon broker scope lock", () => 
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		await fs.mkdir(projectDir);
 		const previousTitle = process.title;
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
 		const first = await serve(client, projectDir, runtimeDir);
 		try {
 			// A sweep or cleaner removes the scope while the first broker runs, and a client that cannot
 			// reach it recreates the dir and its token and starts another broker (client.ts).
 			await fs.rm(runtimeDir, { recursive: true, force: true });
-			const late = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
+			const late = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
 			const lateListening = Promise.withResolvers<"listening">();
 			const second = startBroker(projectDir, runtimeDir, () => lateListening.resolve("listening"));
 			const outcome = await Promise.race([second.then(() => "returned" as const), lateListening.promise]);
@@ -106,14 +106,14 @@ describe.skipIf(process.platform === "win32")("daemon broker scope lock", () => 
 		const successor = Bun.spawn(["sleep", "600"], { stdio: ["ignore", "ignore", "ignore"] });
 		try {
 			// Control: a broker that still owns broker.pid removes it.
-			const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
+			const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
 			const own = await serve(client, projectDir, runtimeDir);
 			expect(JSON.parse(await fs.readFile(pidPath, "utf8")).pid).toBe(process.pid);
 			await stop(client, own);
 			expect(await Bun.file(pidPath).exists()).toBe(false);
 
 			// The case: broker.pid records another broker by the time this one gives the scope up.
-			const again = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
+			const again = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
 			const lost = await serve(again, projectDir, runtimeDir);
 			await fs.writeFile(pidPath, JSON.stringify({ pid: successor.pid }));
 			await stop(again, lost);

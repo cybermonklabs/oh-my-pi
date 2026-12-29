@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { IpcConnection, IpcServer, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import type { DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../../src/launch/client";
 import { daemonBrokerEndpoint } from "../../src/launch/paths";
 import {
 	DAEMON_RESUME_LEASE_GRACE_MS,
@@ -80,8 +80,8 @@ async function withBroker(
 	const project = path.join(dir.path(), "project");
 	const runtime = path.join(dir.path(), "runtime");
 	await fs.mkdir(project);
-	const client = await createDaemonBrokerClient(project, { runtimeDir: runtime });
-	const other = await createDaemonBrokerClient(project, { runtimeDir: runtime });
+	const client = await createDaemonBrokerClientAtRuntime(project, { runtimeDir: runtime });
+	const other = await createDaemonBrokerClientAtRuntime(project, { runtimeDir: runtime });
 	const previousTitle = process.title;
 	const broker = await startBroker(client, project, runtime);
 	try {
@@ -167,7 +167,7 @@ async function withProxy(
 	body: (proxy: DaemonBrokerClient) => Promise<void>,
 ): Promise<void> {
 	const proxyDir = path.join(runtime, "proxy");
-	const proxy = await createDaemonBrokerClient(project, { runtimeDir: proxyDir });
+	const proxy = await createDaemonBrokerClientAtRuntime(project, { runtimeDir: proxyDir });
 	const token = (await fs.readFile(path.join(proxyDir, "broker.token"), "utf8")).trim();
 	const sockets = new Set<IpcConnection>();
 	const server = await IpcServer.listen(daemonBrokerEndpoint(proxyDir), { framing: "lines" }, socket => {
@@ -326,7 +326,9 @@ describe("connection-owned browser leases on the Sami broker", () => {
 
 	it("cancels a pending connection attempt when its last reconnect subscriber is removed", async () => {
 		using dir = TempDir.createSync("@omp-browser-reconnect-cancel-");
-		const client = await createDaemonBrokerClient(dir.path(), { runtimeDir: path.join(dir.path(), "runtime") });
+		const client = await createDaemonBrokerClientAtRuntime(dir.path(), {
+			runtimeDir: path.join(dir.path(), "runtime"),
+		});
 		const requests = spyOn(client, "request").mockRejectedValue(new Error("Unexpected connection attempt"));
 		// No IPC listener or child runs here; only the pending reconnect timer is under test.
 		vi.useFakeTimers();

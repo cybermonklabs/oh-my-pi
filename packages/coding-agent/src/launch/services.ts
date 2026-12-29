@@ -243,12 +243,17 @@ export async function startService(
 			throw new ToolError(`Invalid readiness regex: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
-	const shell = session.settings.getShellConfig();
+	const shell = session.settings.getShellConfig(session.shellEnvironment);
 	const spec: DaemonSpec = {
 		name: params.name,
 		application: shell.shell,
 		args: [...shell.args, `${shell.prefix ? `${shell.prefix} ` : ""}${params.command}`],
-		env: { ...shell.env, ...params.env },
+		env: {
+			...shell.env,
+			PI_SESSION_ID: session.getSessionId?.() ?? "",
+			PI_SESSION_FILE: session.getSessionFile() ?? "",
+			...params.env,
+		},
 		cwd: serviceDirectory(params.cwd, session.cwd),
 		pty: params.pty ?? true,
 		ready: ready

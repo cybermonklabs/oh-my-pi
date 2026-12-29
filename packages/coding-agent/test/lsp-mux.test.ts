@@ -260,7 +260,7 @@ describe("LspMuxServer", () => {
 	it("answers muxPing before a link is bound", async () => {
 		const client = await MuxTestClient.connect(endpoint);
 		clients.push(client);
-		expect(await client.request<string>(MUX_PING_METHOD)).toBe("pong");
+		expect(await client.request<string>(MUX_PING_METHOD)).toBe("pong:clean-env-v1");
 	}, 10_000);
 
 	it("restarts only the calling session's server", async () => {

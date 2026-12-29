@@ -16,6 +16,8 @@
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
+import type { Settings } from "../config/settings";
 import type { LoopConditionConfig } from "@oh-my-pi/pi-tui/status-line/loop";
 import type { BashResult } from "../exec/bash-executor";
 import { executeBash } from "../exec/bash-executor";
@@ -34,6 +36,8 @@ export type LoopConditionVerdict =
 
 export interface LoopConditionOptions {
 	cwd?: string;
+	settings?: Settings;
+	shellEnvironment?: SessionEnvironment;
 	/** Deadline for one evaluation; `0` disables it (`loop.conditionTimeoutMs`). */
 	timeoutMs: number;
 	signal?: AbortSignal;
@@ -99,6 +103,8 @@ export async function evaluateLoopCondition(
 	try {
 		result = await executeBash(condition.command, {
 			cwd: options.cwd,
+			settings: options.settings,
+			shellEnvironment: options.shellEnvironment,
 			timeout: options.timeoutMs,
 			signal: options.signal,
 			sessionKey: `${LOOP_CONDITION_SESSION_KEY}:${options.sessionId}`,

@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
 import { type DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../../src/launch/client";
 import { startBroker } from "./helpers";
 
 const NAME = "unpinnable";
@@ -92,7 +92,7 @@ async function withRecoveredDetachedDaemon(
 	const previousTitle = process.title;
 	let pid: number | undefined;
 
-	const firstClient = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+	const firstClient = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 	const { finished: firstBroker } = await startBroker(firstClient, projectDir, runtimeDir);
 	try {
 		const started = await firstClient.request({
@@ -121,7 +121,7 @@ async function withRecoveredDetachedDaemon(
 	const daemonPid = pid;
 	const { pinnable, spy } = spyOnPin(() => daemonPid);
 	pinnable.now = unpinnableFrom !== "recovery";
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+	const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 	const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
 	try {
 		const recovered = await snapshotOf(client);
@@ -229,7 +229,7 @@ async function withMarklessDaemon(
 	const spy = spyOn(Process, "fromPid").mockImplementation(candidate =>
 		failing.now && candidate !== process.pid ? null : realFromPid(candidate),
 	);
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+	const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 	const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
 	const dir = path.join(runtimeDir, "daemons", NAME);
 	try {
@@ -368,7 +368,7 @@ async function withRecoveredOrphan(
 	);
 	const { pinnable, spy } = spyOnPin(() => orphan.pid);
 	pinnable.now = pinnableAtRecovery;
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+	const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 	const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
 	try {
 		await body({ client, pinnable }, orphan);

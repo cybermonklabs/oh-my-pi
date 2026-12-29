@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { MessageChannel, type MessagePort, receiveMessageOnPort } from "node:worker_threads";
 import { isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { filterProcessEnv, SESSION_ENV_NAMES_ENV, sessionEnvNamesValue } from "@oh-my-pi/pi-utils/env";
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
@@ -72,8 +73,8 @@ export interface JsEvalWorkerHandle {
 
 /** Startup dependencies overridden by tests to exercise process-to-Worker recovery. */
 export interface JsEvalWorkerFactories {
-	spawnProcess(): JsEvalWorkerHandle;
-	spawnWorker(): JsEvalWorkerHandle;
+	spawnProcess(env?: Record<string, string>): JsEvalWorkerHandle;
+	spawnWorker(env?: Record<string, string>): JsEvalWorkerHandle;
 }
 
 interface PendingRun {
@@ -739,7 +740,15 @@ async function acquireSession(
 	const startup = (async (): Promise<JsSession> => {
 		// Attach the message listener before sending init. Both Bun Worker messages
 		// and subprocess IPC can arrive immediately after the evaluator loads.
-		const worker = spawnJsWorker();
+		const environment = toolSession.shellEnvironment;
+		const env = workerEnvFromParent(undefined, environment);
+		const threadEnv = environment
+			? {
+					...environment.apply(filterProcessEnv(Bun.env)),
+					[SESSION_ENV_NAMES_ENV]: sessionEnvNamesValue(environment.names),
+				}
+			: undefined;
+		const worker = spawnJsWorker(env, threadEnv);
 		const session: JsSession = {
 			sessionKey,
 			sessionId: snapshot.sessionId,
@@ -784,7 +793,7 @@ async function acquireSession(
 				logger.warn("JS eval subprocess init failed; retrying with a Bun Worker", {
 					error: error instanceof Error ? error.message : String(error),
 				});
-				session.worker = workerFactories.spawnWorker();
+				session.worker = workerFactories.spawnWorker(threadEnv);
 				session.state = "alive";
 			}
 		}
@@ -1110,9 +1119,9 @@ async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, reason
 	}
 }
 
-function spawnJsWorker(): JsEvalWorkerHandle {
+function spawnJsWorker(env = workerEnvFromParent(), threadEnv?: Record<string, string>): JsEvalWorkerHandle {
 	try {
-		return workerFactories.spawnProcess();
+		return workerFactories.spawnProcess(env);
 	} catch (error) {
 		// A worker thread remains isolated and can interrupt synchronous user code
 		// via terminate(), so it is the only safe recovery from subprocess spawn.
@@ -1120,15 +1129,15 @@ function spawnJsWorker(): JsEvalWorkerHandle {
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
-	return workerFactories.spawnWorker();
+	return workerFactories.spawnWorker(threadEnv);
 }
 
-function spawnBunWorker(): JsEvalWorkerHandle {
+function spawnBunWorker(env?: Record<string, string>): JsEvalWorkerHandle {
 	try {
 		const hostEntry = workerHostEntry();
 		const worker = hostEntry
-			? new Worker(hostEntry, { type: "module", argv: ["__omp_worker_js_eval"] })
-			: new Worker(new URL("./worker-entry.ts", import.meta.url).href, { type: "module" });
+			? new Worker(hostEntry, { type: "module", argv: ["__omp_worker_js_eval"], env })
+			: new Worker(new URL("./worker-entry.ts", import.meta.url).href, { type: "module", env });
 		const channel = new MessageChannel();
 		const outbox: WorkerOutboxMessage = { type: "outbox", port: channel.port2 };
 		worker.postMessage(outbox, [channel.port2]);
@@ -1141,12 +1150,12 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 	}
 }
 
-function spawnJsProcess(): JsEvalWorkerHandle {
+function spawnJsProcess(env = workerEnvFromParent()): JsEvalWorkerHandle {
 	const spawned = createWorkerSubprocess<WorkerOutbound>({
 		// A tool process, as the Python kernel is: its entry (`cli.ts`) sets its OOM adjustment first,
 		// and every process its cells start inherits it.
 		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG),
-		env: workerEnvFromParent(),
+		env,
 		exitLabel: "JS eval worker",
 		detached: shouldDetachKernel(process.platform),
 		reportCleanExit: true,

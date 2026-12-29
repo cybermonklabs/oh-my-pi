@@ -11,7 +11,7 @@ import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { SessionManager } from "../../src/session/session-manager";
 import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../../src/launch/client";
 import * as daemonClient from "../../src/launch/client";
 import {
 	DAEMON_IDLE_GRACE_ENV,
@@ -723,7 +723,7 @@ describe("bash services via proc://", () => {
 		const cwd = path.join(temp.path(), "project");
 		const runtimeDir = path.join(temp.path(), "runtime");
 		await fs.mkdir(cwd);
-		const client = await createDaemonBrokerClient(cwd, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(cwd, { runtimeDir, idleGraceMs: 5_000 });
 		const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
 		const oldTitle = process.title;
 		const broker = startBroker(cwd, runtimeDir);
@@ -875,7 +875,7 @@ describe("bash services via proc://", () => {
 		const cwd = path.join(temp.path(), "project");
 		const runtimeDir = path.join(temp.path(), "runtime");
 		await fs.mkdir(cwd);
-		const client = await createDaemonBrokerClient(cwd, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(cwd, { runtimeDir, idleGraceMs: 5_000 });
 		const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
 		const oldTitle = process.title;
 		const broker = startBroker(cwd, runtimeDir);
@@ -918,7 +918,7 @@ describe("bash services via proc://", () => {
 		const cwd = path.join(temp.path(), "project");
 		const runtimeDir = path.join(temp.path(), "runtime");
 		await fs.mkdir(cwd);
-		const client = await createDaemonBrokerClient(cwd, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(cwd, { runtimeDir, idleGraceMs: 5_000 });
 		const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
 		const oldTitle = process.title;
 		const broker = startBroker(cwd, runtimeDir);

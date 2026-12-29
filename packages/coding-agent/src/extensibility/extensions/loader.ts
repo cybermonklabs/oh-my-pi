@@ -18,6 +18,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { isBuiltinComposerStyle, type KeyId } from "@oh-my-pi/pi-tui";
 import { hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import { type ExtensionModule, extensionModuleCapability } from "../../capability/extension-module";
 import { type Hook, hookCapability } from "../../capability/hook";
 import { isServiceTierFamily, isServiceTierForFamily } from "../../config/service-tier";
@@ -131,6 +132,20 @@ export class ExtensionRuntimeNotInitializedError extends Error {
 		super("Extension runtime not initialized. Action methods cannot be called during extension loading.");
 	}
 }
+
+const runtimeEnvironments = new WeakMap<IExtensionRuntime, SessionEnvironment>();
+
+/** One environment per bound extension runtime, including deferred and inline factories. */
+export function extensionEnvironment(runtime: IExtensionRuntime): SessionEnvironment {
+	let env = runtimeEnvironments.get(runtime);
+	if (!env) {
+		env = new SessionEnvironment();
+		runtimeEnvironments.set(runtime, env);
+	}
+	return env;
+}
+
+const importedEnvironments = new WeakMap<ExtensionFactory, SessionEnvironment>();
 
 /**
  * Extension runtime with throwing stubs for action methods.
@@ -610,9 +625,11 @@ export async function importExtensionModule(
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
 		const moduleHash = await extensionModuleHash(resolvedPath);
-		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
+		const env = new SessionEnvironment();
+		const module = (await env.run(() =>
+			withHostGuard(() => loadLegacyPiModule(resolvedPath)),
+		)) as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
-
 		if (typeof factory !== "function") {
 			return {
 				path: extensionPath,
@@ -623,6 +640,7 @@ export async function importExtensionModule(
 			};
 		}
 
+		if (!importedEnvironments.has(factory)) importedEnvironments.set(factory, env);
 		return { path: extensionPath, scope, factory, resolvedPath, moduleHash, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -651,10 +669,17 @@ async function bindExtension(
 		const extension = createExtension(extensionPath, imported.resolvedPath);
 		extension.moduleHash = imported.moduleHash;
 		// A host's inline factory has no module path: a child session rebinds it at `inline` scope, under the owner
-		// that factory already has.
 		const owner = imported.scope === "inline" ? inlineReducerOwner(factory, extensionPath) : imported.resolvedPath;
 		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, owner);
-		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
+		const env = extensionEnvironment(runtime);
+		const importedEnv = importedEnvironments.get(factory);
+		if (importedEnv) {
+			// Module evaluation happens once. A prepared factory can be rebound to another
+			// session, but only the first binding owns the exports from that evaluation.
+			importedEnvironments.delete(factory);
+			env.inherit(importedEnv);
+		}
+		await env.run(() => withHostGuard(() => runExtensionFactory(factory, api, runtime)));
 
 		return { extension, error: null };
 	} catch (err) {
@@ -692,7 +717,7 @@ export async function loadExtensionFromFactory(
 ): Promise<Extension> {
 	const extension = createExtension(name, name);
 	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, inlineReducerOwner(factory, name));
-	await runExtensionFactory(factory, api, runtime);
+	await extensionEnvironment(runtime).run(() => runExtensionFactory(factory, api, runtime));
 	return extension;
 }
 

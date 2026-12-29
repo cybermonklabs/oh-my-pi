@@ -2,9 +2,17 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { getGlobalDaemonRuntimeDir, isEexist, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import {
+	getGlobalDaemonRuntimeDir,
+	isEexist,
+	isEnoent,
+	logger,
+	postmortem,
+	SHARED_DAEMON_ENV_VERSION,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { brokerEnvFromParent, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
-import { canonicalProjectDir, daemonBrokerEndpoint, daemonRuntimeDir } from "./paths";
+import { canonicalProjectDir, daemonBrokerEndpoint, daemonRuntimeDir, explicitDaemonRuntimeDir } from "./paths";
 import {
 	DAEMON_BROKER_WORKER_ARG,
 	DAEMON_IDLE_GRACE_ENV,
@@ -16,10 +24,12 @@ import {
 	type DaemonWireMessage,
 	parseDaemonRpcResult,
 	parseDaemonWireMessage,
+	parseDaemonWireResponse,
 } from "./protocol";
 
 const CONNECT_TIMEOUT_MS = 10_000;
 const CONNECT_RETRY_MS = 50;
+const CAPABILITY_TIMEOUT_MS = 1_000;
 const TOKEN_FILE = "broker.token";
 /** Delay before replaying a completion its sink failed to handle, without dropping browser leases. */
 const COMPLETION_RETRY_MS = 2_000;
@@ -42,7 +52,7 @@ interface PendingRequest {
 
 /** Broker location and lifecycle overrides used by smoke tests and isolated consumers. */
 export interface DaemonBrokerClientOptions {
-	/** Runtime directory override; defaults to the project-scoped config path. */
+	/** Parent directory for an explicit broker scope; defaults to the project-scoped config path. */
 	runtimeDir?: string;
 	/** Last-client shutdown grace override in milliseconds. */
 	idleGraceMs?: number;
@@ -69,6 +79,8 @@ export interface DaemonBrokerClient {
 
 /** A request reached the broker and the broker rejected the operation. */
 export class DaemonBrokerRejectedError extends Error {}
+
+class IncompatibleDaemonBrokerError extends Error {}
 
 async function readOrCreateToken(runtimeDir: string): Promise<string> {
 	await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
@@ -327,9 +339,10 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		// runtime dir may need a fresh one before any broker can start.
 		this.#token = await readOrCreateToken(this.#runtimeDir);
 		try {
-			this.#bindSocket(await IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }));
+			await this.#bindSocket(await IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }));
 			return;
-		} catch {
+		} catch (error) {
+			if (error instanceof IncompatibleDaemonBrokerError) throw error;
 			// No live broker. Multiple clients may race to spawn; the broker's
 			// process-owned lease selects one winner before any candidate touches
 			// the socket.
@@ -341,9 +354,10 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		let lastError: Error | undefined;
 		while (performance.now() < deadline) {
 			try {
-				this.#bindSocket(await IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }));
+				await this.#bindSocket(await IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }));
 				return;
 			} catch (error) {
+				if (error instanceof IncompatibleDaemonBrokerError) throw error;
 				lastError = toError(error);
 				await Bun.sleep(CONNECT_RETRY_MS);
 			}
@@ -373,18 +387,54 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		child.unref();
 	}
 
-	#bindSocket(socket: IpcConnection): void {
-		this.#socket = socket;
-		socket.start(
-			line => this.#onLine(line),
-			() => {
-				if (this.#socket !== socket) return;
-				this.#socket = undefined;
-				this.#abandonedOpens.clear();
-				this.#rejectPending(new Error("Daemon broker connection closed"));
-				this.#scheduleReconnect();
-			},
+	async #bindSocket(socket: IpcConnection): Promise<void> {
+		const operation = { op: "ping" } as const;
+		const id = crypto.randomUUID();
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const timeout = setTimeout(
+			() => reject(new IncompatibleDaemonBrokerError("Daemon broker capability probe timed out")),
+			CAPABILITY_TIMEOUT_MS,
 		);
+		try {
+			socket.start(
+				line => {
+					if (this.#socket === socket) {
+						this.#onLine(line);
+						return;
+					}
+					try {
+						const reply = parseDaemonWireResponse(JSON.parse(line));
+						if (reply.id !== id) return;
+						const result = reply.ok ? parseDaemonRpcResult(operation, reply.result) : undefined;
+						if (result?.op !== "ping" || result.environmentContract !== SHARED_DAEMON_ENV_VERSION) {
+							throw new Error("Daemon broker does not advertise the clean environment contract for this scope");
+						}
+						resolve();
+					} catch (error) {
+						reject(new IncompatibleDaemonBrokerError(toError(error).message));
+					}
+				},
+				() => {
+					if (this.#socket !== socket) {
+						reject(new Error("Daemon broker connection closed during capability probe"));
+						return;
+					}
+					this.#socket = undefined;
+					this.#abandonedOpens.clear();
+					this.#rejectPending(new Error("Daemon broker connection closed"));
+					this.#scheduleReconnect();
+				},
+			);
+			socket.send(JSON.stringify({ id, token: this.#token, operation }));
+			await promise;
+			if (this.#closed || socket.closed) throw new Error("Daemon broker socket closed during capability probe");
+			this.#socket = socket;
+		} catch (error) {
+			socket.destroy();
+			throw error;
+		} finally {
+			clearTimeout(timeout);
+		}
 		const reconnected = this.#connectedOnce;
 		this.#connectedOnce = true;
 		if (reconnected) {
@@ -542,9 +592,19 @@ export async function createDaemonBrokerClient(
 	options: DaemonBrokerClientOptions = {},
 ): Promise<DaemonBrokerClient> {
 	const canonical = await canonicalProjectDir(projectDir);
-	const runtimeDir = options.runtimeDir ?? daemonRuntimeDir(canonical);
-	const token = await readOrCreateToken(runtimeDir);
-	return new SocketDaemonClient(canonical, runtimeDir, token, options);
+	const runtimeDir =
+		options.runtimeDir === undefined ? daemonRuntimeDir(canonical) : explicitDaemonRuntimeDir(options.runtimeDir);
+	return createDaemonBrokerClientAtRuntime(canonical, { ...options, runtimeDir });
+}
+
+/** Connect to a resolved runtime directory, as enumerated by `omp ps` or selected for a global service. */
+export async function createDaemonBrokerClientAtRuntime(
+	projectDir: string,
+	options: DaemonBrokerClientOptions & { runtimeDir: string },
+): Promise<DaemonBrokerClient> {
+	const canonical = await canonicalProjectDir(projectDir);
+	const token = await readOrCreateToken(options.runtimeDir);
+	return new SocketDaemonClient(canonical, options.runtimeDir, token, options);
 }
 
 /** Get the process-shared daemon broker client for one canonical project directory. */
@@ -561,7 +621,7 @@ export async function daemonClientForGlobal(service: string): Promise<DaemonBrok
 	await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
 	const canonical = await fs.realpath(runtimeDir);
 	return sharedDaemonClient(`global:${canonical}`, () =>
-		createDaemonBrokerClient(canonical, {
+		createDaemonBrokerClientAtRuntime(canonical, {
 			runtimeDir: canonical,
 		}),
 	);

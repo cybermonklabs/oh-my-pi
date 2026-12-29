@@ -276,7 +276,7 @@ describe("shared browser acquisition ownership", () => {
 			if (owned.op !== "open" || !owned.lease) throw new Error("Owner acquired no lease");
 			await owner.lease.release();
 			const proxyDir = path.join(root, "old-broker");
-			const newer = await brokerClients.createDaemonBrokerClient(project, { runtimeDir: proxyDir });
+			const newer = await brokerClients.createDaemonBrokerClientAtRuntime(project, { runtimeDir: proxyDir });
 			const token = (await fs.readFile(path.join(proxyDir, "broker.token"), "utf8")).trim();
 			const sockets = new Set<IpcConnection>();
 			const server = await IpcServer.listen(daemonBrokerEndpoint(proxyDir), { framing: "lines" }, socket => {

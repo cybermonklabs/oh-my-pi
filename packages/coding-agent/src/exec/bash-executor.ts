@@ -16,9 +16,10 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
-import { $env } from "@oh-my-pi/pi-utils/env";
+import { $env, SESSION_ENV_NAMES_ENV, sessionEnvNamesValue } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import { toolShellScript } from "@oh-my-pi/pi-utils/oom-score";
+import { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { OutputSink, type OutputSummary } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -44,6 +45,8 @@ import {
 
 export interface BashExecutorOptions {
 	cwd?: string;
+	settings?: Settings;
+	shellEnvironment?: SessionEnvironment;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
 	timeout?: number;
 	onChunk?: (chunk: string) => void;
@@ -600,9 +603,13 @@ function buildUserShellCommand(shell: string, args: string[], command: string): 
 	return quotePosixArgv([shell, ...ensureInteractiveShellArgs(shell, args), command]);
 }
 
-function resolveUserShellConfig(settings: Settings, baseConfig: ShellConfig): ShellConfig {
+function resolveUserShellConfig(
+	settings: Settings,
+	baseConfig: ShellConfig,
+	shellEnvironment?: SessionEnvironment,
+): ShellConfig {
 	const customShellPath = cfgShellPath.get(settings);
-	const envShell = Bun.env.SHELL;
+	const envShell = shellEnvironment ? shellEnvironment.get("SHELL") : Bun.env.SHELL;
 	if (customShellPath || process.platform === "win32" || !envShell || envShell === baseConfig.shell) {
 		return baseConfig;
 	}
@@ -716,10 +723,12 @@ async function executeUserShellPty(run: {
 }
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
-	const settings = await Settings.init();
-	const baseShellConfig = settings.getShellConfig();
+	const settings = options?.settings ?? (await Settings.init());
+	const baseShellConfig = settings.getShellConfig(options?.shellEnvironment);
 	const shellConfig =
-		options?.useUserShell === true ? resolveUserShellConfig(settings, baseShellConfig) : baseShellConfig;
+		options?.useUserShell === true
+			? resolveUserShellConfig(settings, baseShellConfig, options.shellEnvironment)
+			: baseShellConfig;
 	const { shell, args, env: shellEnv, prefix } = shellConfig;
 	const bashShell = isBashShell(shell);
 	// `!` hotkey commands on zsh/fish run in a real PTY: interactive shell
@@ -760,6 +769,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}),
 	]);
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	commandEnv[SESSION_ENV_NAMES_ENV] = sessionEnvNamesValue([
+		...((options?.shellEnvironment ?? SessionEnvironment.current())?.names ?? []),
+		...Object.keys(preflight.env ?? {}),
+	]);
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.

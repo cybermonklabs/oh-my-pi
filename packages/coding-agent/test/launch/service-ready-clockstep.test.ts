@@ -59,7 +59,7 @@ async function withBroker(
 	const projectDir = path.join(tempDir.path(), "project");
 	const runtimeDir = path.join(tempDir.path(), "runtime");
 	await fs.mkdir(projectDir);
-	const client = await brokerClients.createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+	const client = await brokerClients.createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 	const previousTitle = process.title;
 	const broker = await startBroker(projectDir, runtimeDir);
 	let brokerFinished = false;

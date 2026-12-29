@@ -15,8 +15,16 @@ import {
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
 import { NATIVES_DIR_HANDOFF_ENV_KEY, nativesDirHandoff, nativesDirHandoffDir } from "@oh-my-pi/pi-natives/natives-dir";
-import { filterChildShellEnv, setLaunchNativesDir, stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
+import {
+	SESSION_ENV_NAMES_ENV,
+	sessionEnvNamesValue,
+	setLaunchNativesDir,
+	sharedProgramEnv,
+	stripGitRepoLocationEnv,
+} from "@oh-my-pi/pi-utils/env";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import type { Subprocess } from "bun";
+import { DAEMON_IDLE_GRACE_ENV, DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV } from "../launch/protocol";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -216,12 +224,19 @@ function withNativesDirHandoff(env: Record<string, string>, dir?: string): Recor
  * resolved it. `PI_NATIVES_DIR` is as omp was started with it, so the programs
  * a worker starts (the JS eval kernel's, say) resolve their own.
  */
-export function workerEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
+export function workerEnvFromParent(
+	overlay?: Record<string, string>,
+	sessionEnvironment?: SessionEnvironment,
+): Record<string, string> {
 	const base = $env as Record<string, string | undefined>;
 	const merged: Record<string, string> = {};
 	for (const key in base) {
 		const value = base[key];
 		if (typeof value === "string") merged[key] = value;
+	}
+	if (sessionEnvironment) {
+		sessionEnvironment.apply(merged);
+		merged[SESSION_ENV_NAMES_ENV] = sessionEnvNamesValue(sessionEnvironment.names);
 	}
 	// Inherited repo-location overrides must not reach a worker or the PTY
 	// daemons it hosts (issue #11082); an explicit overlay still wins below.
@@ -234,14 +249,11 @@ export function workerEnvFromParent(overlay?: Record<string, string>): Record<st
 }
 
 /**
- * The environment of the launch broker. The broker runs the agent's services and
- * commands as well as omp's daemons, so its environment is a command's
- * (`filterChildShellEnv`: no value a project `.env` file set, `PI_NATIVES_DIR` as
- * omp was started with it), with `overlay` over it; being omp, it takes this
- * process's natives directory from a handoff.
+ * Start the project broker with the launch environment, since every session in the project
+ * can ask it to start programs. The handoff keeps the broker on this process's natives directory.
  */
 export function brokerEnvFromParent(overlay: Record<string, string>): Record<string, string> {
-	return withNativesDirHandoff(Object.assign(filterChildShellEnv($env), overlay));
+	return withNativesDirHandoff(Object.assign(sharedProgramEnv(), overlay));
 }
 
 /**
@@ -255,17 +267,16 @@ export function ompDaemonSpecEnv(env: Record<string, string>): Record<string, st
 }
 
 /**
- * The environment the launch broker gives a program it manages: the broker's own
- * environment as a command's (`filterChildShellEnv`: no value a project `.env`
- * file set, `PI_NATIVES_DIR` as the broker was started with it, no natives
- * handoff), with `specEnv` over it. A service's spec is the shell environment of
- * the session that asked for it, so the service gets what the bash tool's command
- * would. An omp daemon's spec carries a handoff of the asking session's natives
- * directory ({@link ompDaemonSpecEnv}); the broker re-issues it for the daemon's
- * environment, with itself as the parent.
+ * The clean environment of this broker, with the request's explicit environment over it.
+ * A session-owned service carries its own shell environment in the request. An omp daemon
+ * carries a natives handoff that the broker reissues for the new child.
  */
 export function managedDaemonEnv(specEnv: Record<string, string>): Record<string, string> {
-	const env = Object.assign(filterChildShellEnv($env), specEnv);
+	const env = sharedProgramEnv();
+	delete env[DAEMON_IDLE_GRACE_ENV];
+	delete env[DAEMON_PROJECT_DIR_ENV];
+	delete env[DAEMON_RUNTIME_DIR_ENV];
+	Object.assign(env, specEnv);
 	const handedOver = nativesDirHandoffDir(specEnv[NATIVES_DIR_HANDOFF_ENV_KEY]);
 	return handedOver ? withNativesDirHandoff(env, handedOver) : env;
 }

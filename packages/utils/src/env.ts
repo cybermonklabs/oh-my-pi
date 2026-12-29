@@ -7,7 +7,7 @@ import {
 	NATIVES_DIR_HANDOFF_ENV_KEY,
 	startedWithNativesDirHandoff,
 } from "@oh-my-pi/pi-natives/natives-dir";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { applyCoreDirectoryEnv, getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -346,6 +346,17 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
+/**
+ * Shared programs start from this module's launch snapshot. Where Bun already loaded dotenv,
+ * use the operating system's launch values when available. A test preload's scrub takes
+ * precedence over the operating system snapshot.
+ */
+const programLaunchEnv =
+	launchEnvValues && !testPreloadRanHere
+		? filterProcessEnv(Object.fromEntries(launchEnvValues))
+		: filterChildShellEnv(Bun.env);
+const coreDotenv: Record<string, string> = {};
+
 // Eagerly parse the user's $HOME/.env, the config root's .env, the agent dir's .env and the
 // current project's .env (from cwd). A test process reads neither of the first two: they are
 // the developer's own (an auth broker and its token, provider keys, a telemetry collector) and
@@ -456,6 +467,7 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
 			if (file === projectEnv) projectEnvNamesLoadedByOmp.add(key);
+			else coreDotenv[key] = file[key];
 		}
 	}
 }
@@ -466,6 +478,68 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 // it now from the updated env. `getAgentDir()` already located the `.env` from
 // the profile name + home, so this re-reads only the directory vars.
 refreshDirsFromEnv();
+
+/**
+ * The name under which an omp session publishes, to every program it starts, the names of the
+ * environment variables that carry its own identity. An omp started by such a program reads the
+ * list: those values are the outer session's, not its own, so it keeps them out of the
+ * environment of anything shared ({@link sharedProgramEnv}).
+ */
+export const SESSION_ENV_NAMES_ENV = "OMP_SESSION_ENV_NAMES";
+
+/** omp's own per-session names: what a session gives the programs it runs, never a shared daemon. */
+const OWN_SESSION_ENV_NAMES = [
+	"PI_SESSION_ID",
+	"PI_SESSION_FILE",
+	"PI_ARTIFACTS_DIR",
+	"PI_TOOL_CALL_ID",
+	"PI_TOOL_BRIDGE_URL",
+	"PI_TOOL_BRIDGE_TOKEN",
+	"PI_TOOL_BRIDGE_SESSION",
+	"PI_EVAL_LOCAL_ROOTS",
+] as const;
+
+/** Launch environment plus settings owned by omp, before filtering session names. */
+function programBaseEnv(): Record<string, string> {
+	const env = { ...programLaunchEnv, ...coreDotenv };
+	applyCoreDirectoryEnv(env);
+	return env;
+}
+
+function publishedSessionEnvNames(env: Record<string, string | undefined>): string[] {
+	return (env[SESSION_ENV_NAMES_ENV] ?? "")
+		.split(",")
+		.map(name => name.trim())
+		.filter(name => name.length > 0);
+}
+
+/**
+ * Shared daemons serve more than one session. Read the launch snapshot so a later extension
+ * write cannot overwrite a launch value such as PATH. Honor the outer session's published
+ * names even when their values were already present when this process started.
+ */
+export function sharedProgramEnv(): Record<string, string> {
+	const env = programBaseEnv();
+	setLaunchNativesDir(env);
+	const fold = (name: string): string => (process.platform === "win32" ? name.toUpperCase() : name);
+	const names = new Set(
+		[...OWN_SESSION_ENV_NAMES, SESSION_ENV_NAMES_ENV, ...publishedSessionEnvNames(programLaunchEnv)].map(fold),
+	);
+	for (const key of Object.keys(env)) {
+		if (names.has(fold(key))) delete env[key];
+	}
+	stripGitRepoLocationEnv(env);
+	// A handoff is valid only for the omp child it names. Callers that launch an omp worker reissue it.
+	delete env[NATIVES_DIR_HANDOFF_ENV_KEY];
+	return env;
+}
+
+/** Publish own and inherited session keys to downstream omp processes. */
+export function sessionEnvNamesValue(names: Iterable<string> = []): string {
+	return [...new Set([...OWN_SESSION_ENV_NAMES, ...publishedSessionEnvNames(programLaunchEnv), ...names])]
+		.sort()
+		.join(",");
+}
 
 /**
  * Intentional re-export of Bun.env.

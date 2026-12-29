@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../../src/launch/client";
 import { DAEMON_IDLE_GRACE_ENV, DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV } from "../../src/launch/protocol";
 
 const NAME = "stop-refused";
@@ -49,7 +49,7 @@ async function withRefusingDaemon(
 	const projectDir = path.join(tempDir.path(), "project");
 	const runtimeDir = path.join(tempDir.path(), "runtime");
 	await fs.mkdir(projectDir);
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 60_000 });
+	const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 60_000 });
 	const previousTitle = process.title;
 	const broker = await startBroker(projectDir, runtimeDir);
 	let daemonPid: number | undefined;

@@ -8,6 +8,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
@@ -538,6 +539,7 @@ export class MCPManager implements MCPManagerApi {
 	readonly #id = Bun.randomUUIDv7();
 	/** Bumped whenever any session's view of the tools may have changed; starts above a worker's empty cache (0). */
 	#toolViewsRevision = 1;
+	#getSessionEnvironment?: () => SessionEnvironment | undefined;
 
 	constructor(
 		private cwd: string,
@@ -545,6 +547,10 @@ export class MCPManager implements MCPManagerApi {
 		private loadConfigs: MCPConfigLoader = loadAllMCPConfigs,
 		private reconnectPolicy: MCPReconnectPolicy = DEFAULT_RECONNECT_POLICY,
 	) {}
+
+	setSessionEnvironment(getEnvironment: () => SessionEnvironment | undefined): void {
+		this.#getSessionEnvironment = getEnvironment;
+	}
 
 	/**
 	 * Register a listener for MCP connection lifecycle events
@@ -1073,6 +1079,7 @@ export class MCPManager implements MCPManagerApi {
 			this.#serverConfigs.set(name, config);
 			const connectionEpoch = this.#epoch;
 			const connectSignal = this.#connectAbort.signal;
+			const sessionEnvironment = this.#getSessionEnvironment?.();
 
 			// Resolve auth config before connecting, but do so per-server in parallel.
 			let headerCommandFailed = false;
@@ -1085,6 +1092,7 @@ export class MCPManager implements MCPManagerApi {
 				});
 				return connectToServer(name, resolvedConfig, {
 					signal: connectSignal,
+					sessionEnvironment,
 					onNotification: (method, params) => {
 						this.#handleServerNotification(name, method, params);
 					},
@@ -2136,9 +2144,11 @@ export class MCPManager implements MCPManagerApi {
 	): Promise<MCPServerConnection> {
 		// Capture before resolving credentials: a disconnectAll during that wait must abort this handshake too.
 		const connectSignal = this.#connectAbort.signal;
+		const sessionEnvironment = this.#getSessionEnvironment?.();
 		const resolvedConfig = await this.#resolveAuthConfig(config, { signal: connectSignal });
 		const connection = await connectToServer(name, resolvedConfig, {
 			signal: connectSignal,
+			sessionEnvironment,
 			onNotification: (method, params) => {
 				this.#handleServerNotification(name, method, params);
 			},

@@ -26,7 +26,6 @@ import {
 	resolveAutoBackgroundWaitMs,
 	ToolCallBackgrounder,
 } from "../async";
-import type { Settings } from "../config/settings";
 import { applyDirenvPreflight, type BashResult, executeBash } from "../exec/bash-executor";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
@@ -189,8 +188,8 @@ export function wrapShellLineForClientTerminal(
  * session shell env first, then process env; truthy = present and not "", "0",
  * or "false". Controls whether the prompt advertises the in-process builtins.
  */
-function shellBuiltinsDisabled(settings: Settings): boolean {
-	const raw = settings.getShellConfig().env?.PI_DISABLE_UUTILS_BUILTINS ?? Bun.env.PI_DISABLE_UUTILS_BUILTINS;
+function shellBuiltinsDisabled(session: ToolSession): boolean {
+	const raw = session.settings.getShellConfig(session.shellEnvironment).env.PI_DISABLE_UUTILS_BUILTINS;
 	return !!raw && raw !== "0" && raw.toLowerCase() !== "false";
 }
 
@@ -639,7 +638,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const rawPatterns = cfgBashPatterns.get(this.session.settings);
 		const patternRules = getBashApprovalPatternRules(rawPatterns);
 		const shell = cfgBashAllowCompoundCommands.get(this.session.settings)
-			? this.session.settings.getShellConfig().shell
+			? this.session.settings.getShellConfig(this.session.shellEnvironment).shell
 			: undefined;
 		const compoundSegments = shell && isPosixShell(shell) ? extractLiteralAndChainSegments(command) : null;
 		const decision = resolveBashPatternDecision(command, compoundSegments, patternRules);
@@ -716,7 +715,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					(cfgSkillful.get(this.session.settings) && (this.session.skills?.length ?? 0) > 0)) === true,
 			hasLaunch: this.#launchEnabled,
 			hasEval: isToolActive("eval", evalBackends.python || evalBackends.js),
-			hasShellBuiltins: !shellBuiltinsDisabled(this.session.settings),
+			hasShellBuiltins: !shellBuiltinsDisabled(this.session),
 			isWindows: process.platform === "win32",
 		};
 		// Every render input is read above; the template renders again only when one of them changed.
@@ -1108,6 +1107,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				const wallTimeStart = performance.now();
 				try {
 					const result = await executeBash(options.command, {
+						settings: this.session.settings,
+						shellEnvironment: this.session.shellEnvironment,
 						cwd: options.commandCwd,
 						env: options.sessionEnv,
 						minimize: !nativeShapingOff(this.session),
@@ -1662,15 +1663,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// direnv-transformed command (carries any `unset -v` prefix) + direnv
 				// env; falls back to the raw command when direnv is off/absent.
 				const bridgeCommand = backendPreflight?.command ?? command;
+				const config = this.session.settings.getShellConfig(this.session.shellEnvironment);
 				const bridgeEnv = backendPreflight?.env;
-				const shellSpawn = wrapShellLineForClientTerminal(bridgeCommand, this.session.settings.getShellConfig());
+				const shellSpawn = wrapShellLineForClientTerminal(bridgeCommand, config);
 				const createP = clientBridge.createTerminal({
 					command: shellSpawn.command,
 					args: shellSpawn.args,
 					cwd: commandCwd,
-					env: bridgeEnv
-						? Object.entries(bridgeEnv).map(([name, value]) => ({ name, value: value as string }))
-						: undefined,
+					env: bridgeEnv && Object.entries(bridgeEnv).map(([name, value]) => ({ name, value })),
 					outputByteLimit: DEFAULT_MAX_BYTES,
 				});
 				const createRaced = await Promise.race([
@@ -1904,6 +1904,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			: undefined;
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await runInteractiveBashPty(interactiveUi, {
+					settings: this.session.settings,
+					shellEnvironment: this.session.shellEnvironment,
 					// PTY bypasses executeBash, so feed it the direnv-transformed
 					// command + direnv env (backendPreflight is defined whenever this
 					// branch runs, since both gate on canUseInteractiveBashPty).
@@ -1918,6 +1920,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
 				// command here so the unset prefix is not applied twice.
 				await executeBash(command, {
+					settings: this.session.settings,
+					shellEnvironment: this.session.shellEnvironment,
 					cwd: commandCwd,
 					env: sessionEnv,
 					sessionKey: sessionId,

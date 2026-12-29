@@ -10,6 +10,7 @@
  */
 import * as path from "node:path";
 import { $env, $flag, isBunTestRuntime, logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import type { Subprocess } from "bun";
 import { Settings } from "../../config/settings";
 import { withTimeoutSignal } from "../../utils/fetch-timeout";
@@ -117,6 +118,12 @@ interface PythonKernelExecuteOptions extends KernelExecuteOptions {
 	expectedShadowDigest?: string;
 }
 
+interface PythonProbeOptions extends BackendProbeOptions {
+	forceProbe?: boolean;
+	settings?: Settings;
+	shellEnvironment?: SessionEnvironment;
+}
+
 // Retain definitive results for synchronous capability advertisement. Execution
 // reuses only successes: failed probes are retried on an explicit invocation, so
 // installing Python mid-session remains discoverable without restarting.
@@ -124,16 +131,16 @@ interface PythonKernelExecuteOptions extends KernelExecuteOptions {
 // environment, so a shell-config refresh (a session switch) reaches new kernels.
 const availabilityCache = new Map<string, PythonKernelAvailability>();
 
-function availabilityKey(cwd: string, interpreter?: string): string {
+function availabilityKey(cwd: string, interpreter?: string, env: NodeJS.ProcessEnv = $env): string {
 	return [
 		path.resolve(cwd),
 		interpreter ?? "",
-		$env.PATH,
-		$env.VIRTUAL_ENV,
-		$env.CONDA_PREFIX,
-		$env.HOME,
-		$env.PYTHONPATH,
-		$env.LD_LIBRARY_PATH,
+		env.PATH,
+		env.VIRTUAL_ENV,
+		env.CONDA_PREFIX,
+		env.HOME,
+		env.PYTHONPATH,
+		env.LD_LIBRARY_PATH,
 	].join("\0");
 }
 
@@ -148,7 +155,7 @@ export function getCachedPythonKernelAvailability(
 export async function checkPythonKernelAvailability(
 	cwd: string,
 	interpreter?: string,
-	options?: { forceProbe?: boolean } & BackendProbeOptions,
+	options?: PythonProbeOptions,
 ): Promise<PythonKernelAvailability> {
 	if (!options?.forceProbe && (isBunTestRuntime() || $flag("PI_PYTHON_SKIP_CHECK"))) {
 		return { ok: true };
@@ -160,15 +167,17 @@ export async function checkPythonKernelAvailability(
 async function probePythonKernelAvailabilityCached(
 	cwd: string,
 	interpreter?: string,
-	options?: { forceProbe?: boolean } & BackendProbeOptions,
+	options?: PythonProbeOptions,
 ): Promise<PythonKernelAvailability> {
 	const resolvedCwd = path.resolve(cwd);
-	const key = availabilityKey(resolvedCwd, interpreter);
+	const settings = options?.settings ?? (await Settings.init());
+	const baseEnv = resolvePythonBaseEnv(settings, options?.shellEnvironment);
+	const key = availabilityKey(resolvedCwd, interpreter, baseEnv);
 	const cached = availabilityCache.get(key);
 	if (!options?.forceProbe && cached?.ok) return cached;
 	// Probe controls belong to one caller. Do not share an in-flight promise:
 	// aborting one eval must not cancel a concurrent session's availability check.
-	const result = await probePythonKernelAvailability(resolvedCwd, interpreter, options);
+	const result = await probePythonKernelAvailability(resolvedCwd, baseEnv, interpreter, options);
 	if (!result.transient && !options?.signal?.aborted) availabilityCache.set(key, result);
 	return result;
 }
@@ -181,12 +190,11 @@ function startAbortSignal(options: KernelStartOptions): AbortSignal | undefined 
 
 async function probePythonKernelAvailability(
 	cwd: string,
+	baseEnv: Record<string, string | undefined>,
 	interpreter?: string,
 	probeOpts?: BackendProbeOptions,
 ): Promise<PythonKernelAvailability> {
 	try {
-		const settings = await Settings.init();
-		const baseEnv = resolvePythonBaseEnv(settings);
 		const runtimes = interpreter
 			? [resolveExplicitPythonRuntime(interpreter, cwd, baseEnv)]
 			: enumeratePythonRuntimes(cwd, baseEnv);
@@ -334,20 +342,21 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		}
 	}
 
-	static async start(options: KernelStartOptions): Promise<PythonKernel> {
+	static async start(options: KernelStartOptions & PythonProbeOptions): Promise<PythonKernel> {
 		const availability = await logger.time(
 			"PythonKernel.start:availabilityCheck",
 			checkPythonKernelAvailability,
 			options.cwd,
 			options.interpreter,
+			{ settings: options.settings, shellEnvironment: options.shellEnvironment },
 		);
 		if (!availability.ok) {
 			throw new Error(availability.reason ?? "Python kernel unavailable");
 		}
 
-		// The probe may be cached from before a shell-config refresh (a session switch, an
-		// extension exporting session-scoped variables): start from the current environment.
-		const baseEnv = resolvePythonBaseEnv(await Settings.init());
+		// Only reuse the selected interpreter from the probe. Build the actual
+		// spawn environment from the session starting the kernel.
+		const baseEnv = resolvePythonBaseEnv(options.settings ?? (await Settings.init()), options.shellEnvironment);
 		let runtime: PythonRuntime;
 		if (availability.runtime) {
 			runtime = rebasePythonRuntime(availability.runtime, baseEnv);
@@ -365,7 +374,7 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 				// version-manager shim with no version selected must not shadow a working interpreter.
 				// The probe stops at the caller's signal or deadline, as the rest of the start does.
 				const signal = startAbortSignal(options);
-				const probed = await probePythonKernelAvailabilityCached(options.cwd, undefined, { signal });
+				const probed = await probePythonKernelAvailabilityCached(options.cwd, undefined, { ...options, signal });
 				throwIfAborted(signal, "Python kernel start");
 				if (!probed.ok || !probed.runtime) throw new Error(probed.reason ?? "Python kernel unavailable");
 				runtime = rebasePythonRuntime(probed.runtime, baseEnv);

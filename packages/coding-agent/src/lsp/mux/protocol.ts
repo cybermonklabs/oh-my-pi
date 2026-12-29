@@ -9,7 +9,7 @@
  * ({@link MUX_CONNECT_METHOD}); everything below is shared by the worker
  * entry (`server.ts`), the client connector (`daemon.ts`), and tests.
  */
-import { stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { SHARED_DAEMON_ENV_VERSION, stableStringifyJson } from "@oh-my-pi/pi-utils";
 
 export { LSP_MUX_WORKER_ARG } from "../../cli/worker-selectors";
 
@@ -47,7 +47,8 @@ export const MUX_CONNECT_METHOD = "omp/muxConnect";
  * link to a server. Used by the smoke probe and the ensure loop.
  */
 export const MUX_PING_METHOD = "omp/muxPing";
-export const MUX_PING_RESULT = "pong";
+/** The client accepts only a mux that announces the clean environment contract. */
+export const MUX_PING_RESULT = `pong:${SHARED_DAEMON_ENV_VERSION}`;
 
 /**
  * Notification on a bound link: kill that link's server process. Sent by

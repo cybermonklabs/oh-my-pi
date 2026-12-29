@@ -5,7 +5,7 @@ import type { PsScope } from "@oh-my-pi/pi-tui/apps/ps-data";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { collectScope } from "../../src/cli/ps-data";
 import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
-import { createDaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime } from "../../src/launch/client";
 import { DAEMON_IDLE_GRACE_ENV, DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV } from "../../src/launch/protocol";
 
 function startBroker(projectDir: string, runtimeDir: string): { listening: Promise<boolean>; finished: Promise<void> } {
@@ -62,7 +62,7 @@ describe("daemon metadata writes", () => {
 				},
 			}),
 		);
-		const initialClient = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const initialClient = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const initialBroker = startBroker(projectDir, runtimeDir);
 		try {
 			await initialBroker.listening;
@@ -80,8 +80,8 @@ describe("daemon metadata writes", () => {
 		expect(await Bun.file(specPath).json()).toMatchObject({ cwd: projectDir });
 		const inode = (await fs.stat(metadataPath)).ino;
 		const specInode = (await fs.stat(specPath)).ino;
-		const first = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-		const second = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const first = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const second = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const broker = startBroker(projectDir, runtimeDir);
 		try {
 			await broker.listening;
@@ -104,7 +104,7 @@ describe("daemon metadata writes", () => {
 		expect((await fs.stat(metadataPath)).ino).toBe(inode);
 		expect((await fs.stat(specPath)).ino).toBe(specInode);
 
-		const restartClient = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const restartClient = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const restarted = startBroker(projectDir, runtimeDir);
 		try {
 			await restarted.listening;
@@ -117,7 +117,7 @@ describe("daemon metadata writes", () => {
 			await restarted.finished;
 		}
 
-		const relaunchClient = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const relaunchClient = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const relaunchBroker = startBroker(projectDir, runtimeDir);
 		try {
 			await relaunchBroker.listening;
@@ -141,7 +141,7 @@ describe("daemon metadata writes", () => {
 		const metadataPath = path.join(daemonDir, "meta.json");
 		await fs.mkdir(projectDir);
 		const marker = "SPEC_ONLY_MARKER_".repeat(64);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const broker = startBroker(projectDir, runtimeDir);
 		let specStat: { ino: number; mtimeMs: number } | undefined;
 		try {
@@ -185,7 +185,7 @@ describe("daemon metadata writes", () => {
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		const metadataPath = path.join(runtimeDir, "daemons", "rename", "meta.json");
 		await fs.mkdir(projectDir);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const broker = startBroker(projectDir, runtimeDir);
 		const rename = fs.rename;
 		const platform = Object.getOwnPropertyDescriptor(process, "platform");
@@ -293,7 +293,7 @@ describe("daemon metadata writes", () => {
 
 		expect(await rows(undefined)).toEqual(expected(false));
 
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const broker = startBroker(projectDir, runtimeDir);
 		try {
 			await broker.listening;

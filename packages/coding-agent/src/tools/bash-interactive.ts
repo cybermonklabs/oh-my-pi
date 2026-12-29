@@ -4,6 +4,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
 import { isCmdShell, isPowerShell } from "@oh-my-pi/pi-utils/procmgr";
 import { toolShellScript } from "@oh-my-pi/pi-utils/oom-score";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import { loadXtermTerminal } from "@oh-my-pi/pi-tui/tools/terminal-output";
 import { Settings } from "../config/settings";
 import { OutputSink, type OutputSummary } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -23,6 +24,8 @@ export async function runInteractiveBashPty(
 	options: {
 		command: string;
 		cwd: string;
+		settings?: Settings;
+		shellEnvironment?: SessionEnvironment;
 		timeoutMs?: number;
 		signal?: AbortSignal;
 		env?: Record<string, string>;
@@ -30,10 +33,10 @@ export async function runInteractiveBashPty(
 		artifactId?: string;
 	},
 ): Promise<BashInteractiveResult> {
-	const settings = await Settings.init();
+	const settings = options.settings ?? (await Settings.init());
 	// Load the xterm Terminal ctor here (async boundary) — the ui.custom factory below is sync.
 	const XtermTerminal = await loadXtermTerminal();
-	const { shell: resolvedShell, env: shellEnv } = settings.getShellConfig();
+	const { shell: resolvedShell, env: shellEnv } = settings.getShellConfig(options.shellEnvironment);
 	// The native PTY starts from the process's C environ, which Bun's
 	// `process.env` writes never reach, so it is handed the spawn env. A pty call
 	// has a user at the keyboard, so it gets the spawn env minus its

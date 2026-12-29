@@ -97,6 +97,8 @@ function parseExtensionSource(source: string, importerPath: string): ParseResult
 const REQUIRE_BINDING = 1 << 0;
 const EXPORTS_BINDING = 1 << 1;
 const MODULE_BINDING = 1 << 2;
+const BUN_BINDING = 1 << 3;
+const GLOBAL_THIS_BINDING = 1 << 4;
 
 interface StructuralAstNode {
 	readonly type: string;
@@ -151,6 +153,10 @@ function trackedBinding(name: unknown): number {
 			return EXPORTS_BINDING;
 		case "module":
 			return MODULE_BINDING;
+		case "Bun":
+			return BUN_BINDING;
+		case "globalThis":
+			return GLOBAL_THIS_BINDING;
 		default:
 			return 0;
 	}
@@ -460,6 +466,31 @@ function staticMemberPropertyName(node: StructuralAstNode): string | null {
 		return property.value;
 	}
 	return null;
+}
+
+/** Bun's ambient env reference is immutable. Route extension source accesses to the scoped reference. */
+function rewriteScopedBunEnv(source: string, importerPath: string): string {
+	if (!source.includes("Bun") || !source.includes("env")) return source;
+	const references = collectScopedAstNodes(
+		parseExtensionSource(source, importerPath),
+		node =>
+			(node.type === "MemberExpression" || node.type === "OptionalMemberExpression") &&
+			staticMemberPropertyName(node) === "env",
+	);
+	let result = source;
+	for (const { node, scope } of references.reverse()) {
+		const object = asAstNode(node.object);
+		const ambient =
+			(isIdentifier(object, "Bun") && !scopeHasBinding(scope, BUN_BINDING)) ||
+			(object?.type === "MemberExpression" &&
+				staticMemberPropertyName(object) === "Bun" &&
+				isIdentifier(asAstNode(object.object), "globalThis") &&
+				!scopeHasBinding(scope, GLOBAL_THIS_BINDING));
+		if (ambient && typeof node.start === "number" && typeof node.end === "number") {
+			result = `${result.slice(0, node.start)}globalThis.process.env${result.slice(node.end)}`;
+		}
+	}
+	return result;
 }
 
 function collectExtensionSpecifierReferences(
@@ -1197,7 +1228,7 @@ async function rewriteLegacyExtensionSource(
 	// would give every load a fresh parse-cache key and force a Babel reparse.
 	// Import and require references never overlap, so one pass applies both.
 	replacements.push(...(await collectExtensionSpecifierReplacements(source, importerPath)));
-	return applySpecifierReplacements(source, replacements);
+	return rewriteScopedBunEnv(applySpecifierReplacements(source, replacements), importerPath);
 }
 
 /** Test seam for compiled-binary legacy extension source rewriting. */
@@ -2488,7 +2519,7 @@ export async function __collectLegacyPiExtensionSourcesForTests(
  * cycle-aware cache.
  */
 function prepareGraphCommonJsDefinition(modulePath: string, source: string, targetPath = modulePath): void {
-	let commonJsSource = source;
+	let commonJsSource = rewriteScopedBunEnv(source, targetPath);
 	if (commonJsSource.startsWith("#!")) {
 		const firstLineEnd = commonJsSource.indexOf("\n");
 		commonJsSource = firstLineEnd === -1 ? "" : commonJsSource.slice(firstLineEnd + 1);
@@ -2665,7 +2696,7 @@ async function ensureExtensionGraphHook(entryRealPath: string): Promise<{ clear(
 			await prepareGraphCommonJsModule(modulePath, source);
 		}
 		if (synchronousSourcePaths.has(modulePath)) {
-			synchronousModuleSources.set(modulePath, source);
+			synchronousModuleSources.set(modulePath, rewriteScopedBunEnv(source, modulePath));
 		} else if (synchronousModuleSources.has(modulePath)) {
 			// The path lost its require() edges on this walk, but the permanent
 			// hooks installed while it was synchronous still serve it from this

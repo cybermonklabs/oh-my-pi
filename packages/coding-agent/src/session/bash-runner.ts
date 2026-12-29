@@ -93,8 +93,10 @@ export class BashRunner {
 		let targetTransferred = false;
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
+		const sessionFile = this.#host.sessionManager.getSessionFile() ?? "";
 		try {
 			const extensionRunner = this.#host.extensionRunner();
+			const shellEnvironment = extensionRunner?.shellEnvironment;
 			if (extensionRunner?.hasHandlers("user_bash")) {
 				const hookResult = await extensionRunner.emitUserBash({
 					type: "user_bash",
@@ -109,20 +111,19 @@ export class BashRunner {
 				}
 			}
 
-			// The hook's adapter forwards only entries that differ from the baseline
-			// it is handed, and the child shell starts from the (cached, filtered)
-			// spawn env — NOT from live process.env. Diffing against process.env
-			// cancels out any variable an extension both mirrors into process.env
-			// and injects via its hook (e.g. the secretsd session token file), so
-			// hand the hook the env the child will actually receive. Pass a copy:
-			// this.#host.settings.getShellConfig().env is a cached, shared object,
-			// and a legacy hook that mutates its context.env in place (a supported
-			// pattern) would otherwise poison that cache for every later command.
+			// The hook compares against this command's spawn environment. Pass a copy
+			// because a legacy hook can mutate the object it receives.
 			const shellEnv =
 				options?.useUserShell === true
-					? extensionRunner
-							?.getRegisteredTool("bash")
-							?.definition.shellEnv?.({ command, cwd, env: { ...this.#host.settings.getShellConfig().env } })
+					? extensionRunner?.runScoped(
+							() =>
+								extensionRunner.getRegisteredTool("bash")?.definition.shellEnv?.({
+									command,
+									cwd,
+									env: { ...this.#host.settings.getShellConfig(shellEnvironment).env },
+								}),
+							shellEnvironment,
+						)
 					: undefined;
 
 			const abortController = new AbortController();
@@ -130,6 +131,8 @@ export class BashRunner {
 			let result: BashResult;
 			try {
 				result = await executeBashCommand(command, {
+					settings: this.#host.settings,
+					shellEnvironment,
 					onChunk,
 					signal: abortController.signal,
 					sessionKey: target.sessionId,
@@ -139,7 +142,12 @@ export class BashRunner {
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
-					env: shellEnv,
+					env: {
+						PI_SESSION_ID: target.sessionId,
+						PI_SESSION_FILE: sessionFile,
+						PI_TOOL_CALL_ID: "",
+						...shellEnv,
+					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
 				});
