@@ -1883,8 +1883,16 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 	{
 		super::nameddir::scalar_assigned(ex, &pm.name, s)?;
 	}
-	// zsh `arrfixenv`: a new `PATH` empties the command hash table.
-	if pm.name == "PATH" {
+	search_var_changed(ex, pm.name.as_bytes())
+}
+
+/// zsh `arrfixenv`: a new `PATH` empties the command hash table. On
+/// Windows a new `PATHEXT` changes which file a bare name runs, so it
+/// empties it too. Both stores of a scalar call this: the general one
+/// ([`store_param_assignment`]) and [`store_direct`].
+fn search_var_changed(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
+	if name == b"PATH" || (ex.k.engine.config().platform == Platform::Windows && name == b"PATHEXT")
+	{
 		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 	}
 	Ok(())
@@ -2800,7 +2808,7 @@ fn store_direct(ex: &mut Expander<'_, '_>, name: &[u8], ty: PmFlags, value: &[u8
 	if ty == PmFlags::SCALAR {
 		super::nameddir::scalar_assigned(ex, name, value)?;
 	}
-	Ok(())
+	search_var_changed(ex, name)
 }
 
 /// zsh `assignaparam` of `name+=(val)` (metafied elements) when `name` is

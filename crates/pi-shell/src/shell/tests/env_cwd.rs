@@ -341,6 +341,42 @@ async fn a_session_env_path_spelled_path_finds_programs() {
 	assert_eq!(run(format!("{};{host_path}", bin.display())).await, "7 7");
 }
 
+/// On Windows an assignment to `PATHEXT`, and its `unset`, empty the
+/// command hash table, as for `PATH` (bash's `sv_path`): a program found
+/// and hashed with `PATHEXT` `.EXE` is not found once it is `.COM`, and
+/// after `unset PATHEXT` nothing is hashed. The controls: with `.EXE` it
+/// runs, before and after.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pathext_change_empties_the_command_hash_table() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), dir.path().join("hash-probe.exe"))
+		.expect("copy cmd.exe");
+	let mut vars: HashMap<String, String> = std::env::vars()
+		.filter(|(key, _)| !key.eq_ignore_ascii_case("PATH") && !key.eq_ignore_ascii_case("PATHEXT"))
+		.collect();
+	vars.insert("PATH".into(), dir.path().to_string_lossy().into_owned());
+	vars.insert("PATHEXT".into(), ".EXE".into());
+	let out = dir.path().join("codes");
+	let command = format!(
+		"hash-probe /c exit 7; a=$?; PATHEXT=.COM; hash-probe /c exit 7; b=$?; PATHEXT=.EXE; \
+		 hash-probe /c exit 7; c=$?; unset PATHEXT; hash -t hash-probe > /dev/null 2>&1; printf '%s \
+		 %s %s %s' \"$a\" \"$b\" \"$c\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let mut session = session_with(vars, dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 127 7 1",
+		"`.EXE`, `.COM`, `.EXE` again, then `hash -t` after `unset PATHEXT`"
+	);
+}
+
 /// With `PI_GIT_GUARD` on, `git` is pi's tool, which runs the git binary on
 /// the command's `PATH` by absolute path. On Windows that binary is
 /// `git.exe`, and the tool runs that file: `exec` adds no extension to a
