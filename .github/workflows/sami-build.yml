@@ -306,7 +306,6 @@ jobs:
     # syntax, "Using Job Outputs in a Matrix Job").
     outputs:
       mise-linux-x64-artifact-id: ${{ matrix.target == 'linux-x64' && steps.upload-mise.outputs.artifact-id || '' }}
-      mise-darwin-arm64-artifact-id: ${{ matrix.target == 'darwin-arm64' && steps.upload-mise.outputs.artifact-id || '' }}
     env:
       # The release build cache. The restore and save steps must name the
       # same paths. The bounds keep one entry per target small next to
@@ -337,12 +336,7 @@ jobs:
           - runner: ubuntu-22.04
             target: linux-x64
             native_targets: linux-x64-baseline linux-x64-modern
-          # GitHub retired the macOS 14 image on 2026-11-02, and refuses
-          # macos-14 since. macos-15 is the host upstream's CI builds
-          # darwin-arm64 on; a newer host can raise the binary's minimum macOS.
-          - runner: macos-15
-            target: darwin-arm64
-            native_targets: darwin-arm64
+          # No macOS leg in this release: GitHub had no macOS machine for it.
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -576,7 +570,7 @@ jobs:
       - name: Download the archives and the release notes
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.carry.outputs.notes-artifact-id }},${{ needs.release_binary.outputs.mise-linux-x64-artifact-id }},${{ needs.release_binary.outputs.mise-darwin-arm64-artifact-id }}
+          artifact-ids: ${{ needs.carry.outputs.notes-artifact-id }},${{ needs.release_binary.outputs.mise-linux-x64-artifact-id }}
           path: ${{ runner.temp }}/attest
       # One step per file: a subject-path that matches no file fails its
       # step ("Could not find subject at path", actions/attest's
@@ -590,14 +584,6 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/attest/mise-linux-x64/*.tar.gz.sha256
-      - name: Attest the darwin-arm64 archive
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ runner.temp }}/attest/mise-darwin-arm64/*.tar.gz
-      - name: Attest the darwin-arm64 sidecar
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ runner.temp }}/attest/mise-darwin-arm64/*.tar.gz.sha256
       - name: Attest the release notes
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -708,7 +694,7 @@ jobs:
     env:
       CANDIDATE_BRANCH: release-candidate
       # release_binary's matrix targets: one archive of each is published.
-      RELEASE_TARGETS: linux-x64 darwin-arm64
+      RELEASE_TARGETS: linux-x64
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -754,6 +740,8 @@ jobs:
           files: ${{ steps.verify.outputs.files }}
           body: |
             Automated build from the sami branch.
+
+            This release has no macOS archive. On macOS, stay on v18.18.6-sami.20261226-233647 until the next release, which has one again.
 
             Commit: ${{ github.sha }}
 
