@@ -25,6 +25,7 @@ BASE = Path("/srv/lt4")
 TURNS, ROWS = int(os.environ.get("LT_TURNS", "400")), 25
 SLOW = int(os.environ.get("LT_RATE", "40000"))
 rows = []
+MORE_CONFIG = {}
 
 
 def say(*a):
@@ -56,7 +57,7 @@ class Term:
             "models": [{"id": "m", "name": "M", "reasoning": False, "input": ["text", "image"], "contextWindow": 10000000, "maxTokens": 1024}]}}}))
         (agent / "config.yml").write_text(json.dumps({
             "modelRoles": {"default": "fake/m"}, "retry": {"enabled": False}, "compaction": {"enabled": False},
-            "startup": {"quiet": True}}))
+            "startup": {"quiet": True}, **MORE_CONFIG}))
         editor = self.dir / "editor"
         editor.write_text(f"#!/bin/bash\necho \"start $(date +%s.%N) $$ $(wc -c < \"$1\")\" >> {self.log}\nvim -u NONE -N -n \"$1\"\nrc=$?\n"
                           f"echo \"end $(date +%s.%N) $$ $rc\" >> {self.log}\nexit $rc\n")
@@ -379,6 +380,48 @@ def case_start_drag():
         over_3_s=sum(h > 3 for h in held), each=tries)
 
 
+def case_resize_rebuild():
+    """`tui.resizeScrollback: rebuild`, a session at rest: a new width, which redraws the whole history, and Ctrl+G so soon
+    after it that the frame is still held back; at 40 KB/s and at 2,000 bytes a second"""
+    MORE_CONFIG["tui"] = {"resizeScrollback": "rebuild"}
+    try:
+        for rate in (SLOW, 2000):
+            t, tries = at_rest(f"rebuild{rate}"), []
+            try:
+                for k, after in enumerate((0, 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0)):
+                    n = len(t.editors())
+                    t.rate.write_text(str(rate))
+                    before = t.passed()
+                    t.tmux("resize-window", "-x", str(100 + k), "-y", "32")
+                    time.sleep(after)
+                    pressed = t.keys("C-g")
+                    one = {"after": after, "read_when_pressed": t.passed() - before}
+                    try:
+                        t.wait("an editor", lambda: len(t.editors()) > n, 60, 0.02)
+                        one["held"] = round(float(t.editors()[-1][1]) - pressed, 2)
+                    except RuntimeError as e:
+                        one["held"] = "no editor in 60 s"
+                    one["read_while_held"] = t.passed() - before
+                    t.rate.write_text("0")
+                    if len(t.editors()) <= n:
+                        t.wait("the late editor", lambda: len(t.editors()) > n, 60, 0.02)
+                    edit(t, f"TYPED-{k}")
+                    t.quiet()
+                    one["redrawn"] = t.passed() - before
+                    one["edited_text_back"] = f"TYPED-{k}" in t.everything()
+                    one["rows"] = t.counted()
+                    tries.append(one)
+            except RuntimeError as e:
+                tries.append({"error": str(e)[:400]})
+            finally:
+                t.stop()
+            held = [x["held"] for x in tries if isinstance(x.get("held"), float)]
+            row(f"resizeScrollback rebuild, a new width, then Ctrl+G, {rate} bytes a second", tries=len(tries), with_an_editor=len(held),
+                longest=max(held, default="UNKNOWN"), over_3_s=sum(h > 3 for h in held), each=tries)
+    finally:
+        MORE_CONFIG.clear()
+
+
 def case_resize():
     """a resize followed at once by Ctrl+G, at a slow and at an unlimited terminal"""
     for label, rate in (("slow terminal", SLOW), ("terminal at full speed", 0)):
@@ -475,7 +518,7 @@ def case_xterm():
 def main():
     (RES / "logs").mkdir(parents=True, exist_ok=True)
     only = os.environ.get("LT_CASES")
-    for fn in (case_history_redraw, case_start, case_start_suspend, case_start_resize, case_start_drag, case_resize, case_image_paste, case_xterm):
+    for fn in (case_history_redraw, case_start, case_start_suspend, case_start_resize, case_start_drag, case_resize_rebuild, case_resize, case_image_paste, case_xterm):
         if only and fn.__name__ not in only.split(","):
             continue
         say(f"\n== {fn.__name__}: {fn.__doc__}")
