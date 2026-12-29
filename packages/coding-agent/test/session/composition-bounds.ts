@@ -35,13 +35,13 @@ import {
 import { IRC_ROSTER_ENTRY } from "@oh-my-pi/pi-coding-agent/task/irc-roster-records";
 import { VIBE_LIFECYCLE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { cardEventKey, cardTimesRows, KEPT_TODO_BYTES } from "./plugin-states";
 import type { ReplayDoubtOracle } from "./resume-replay/doubt-oracle";
 import type { ReplayPositionOracle } from "./resume-replay/position-oracle";
 
 /**
- * The ten reducers that check `c-resume-same` names: the list of
- * dispatch://INFRA-7923/comment/e1498f12-752d-4e1f-af1f-28ef749992ea less `pi-envoy.answers`, which the plugins no
- * longer register. For each, a key it dropped must be touched again in the generated sessions.
+ * The reducers whose keys leave their state one by one, and come back: for each, a key it dropped must be touched again
+ * in the generated sessions.
  */
 export const TOUCHED_AGAIN_REDUCERS = [
 	"core.date-cwd-placements",
@@ -61,11 +61,21 @@ export const MEMORY_REDUCERS: readonly string[] = ["core.memory-transcript", "co
 
 /**
  * The most bytes of JSON the record's state of a reducer without a `bound` may hold, for one whose code keeps a state
- * of fixed size: no bound trims such a state, so a fold that keeps more than its newest key shows only here.
- * `pi-legion.vendor-base-record` keeps one SHA-256 in hex, or null.
+ * within a fixed size: no bound trims such a state, so a fold that keeps more shows only here.
+ * `pi-envoy.todo-plan` keeps {@link KEPT_TODO_BYTES} of a to-do list's tasks and three facts of it,
+ * `pi-legion.vendor-base-record` one SHA-256 in hex, or null, and `pi-legion.first-task` one flag.
  */
 export const FIXED_STATE_MAX_BYTES: Readonly<Record<string, number>> = {
+	"pi-envoy.todo-plan":
+		KEPT_TODO_BYTES +
+		Buffer.byteLength(
+			JSON.stringify({
+				plan: { entries: [], omitted: Number.MAX_SAFE_INTEGER, finished: false },
+				followed: false,
+			}),
+		),
 	"pi-legion.vendor-base-record": Buffer.byteLength(JSON.stringify({ key: "0".repeat(64) })),
+	"pi-legion.first-task": Buffer.byteLength(JSON.stringify({ given: false })),
 };
 
 const stringsOf = (value: unknown): string[] =>
@@ -175,12 +185,10 @@ export function droppedKeys(reducer: string, full: unknown, entries: readonly Se
 			);
 		}
 		case "pi-envoy.card-times": {
-			const rows = new Set(
-				(Array.isArray(full.rows) ? full.rows : []).flatMap(row => (Array.isArray(row) ? [String(row[0])] : [])),
-			);
+			const rows = cardTimesRows(full.rows)!;
 			const whole = isRecord(full.whole) ? full.whole : {};
 			const named = new Set([...keysOf(whole.deliveries), ...keysOf(whole.ledger), ...keysOf(whole.positions)]);
-			return [...named].filter(event => !rows.has(event));
+			return [...named].filter(event => !rows.has(cardEventKey(event)));
 		}
 		case "pi-envoy.held-notices": {
 			const handed = new Set(stringsOf(full.handed));
@@ -361,16 +369,14 @@ export function classifyFence(read: FencedRead): DroppedOrMaybe | undefined {
 		case "pi-envoy.card-times": {
 			const event = named(/card event (\S+), displaced/);
 			if (event === undefined) return undefined;
-			const row = (Array.isArray(bounded.rows) ? bounded.rows : []).find(
-				item => Array.isArray(item) && item[0] === event,
-			);
+			const key = cardEventKey(event);
 			// A row the state started again after a slice held its event: the entries before it are dropped.
-			if (Array.isArray(row) && row[5] === true) return "dropped";
+			if (cardTimesRows(bounded.rows)?.get(key) === true) return "dropped";
 			const whole = isRecord(full.whole) ? full.whole : {};
 			if ([whole.deliveries, whole.ledger, whole.positions].some(map => map instanceof Map && map.has(event))) {
 				return "dropped";
 			}
-			return slicesHold(bounded.slices, event) ? "maybe dropped" : undefined;
+			return slicesHold(bounded.slices, key) ? "maybe dropped" : undefined;
 		}
 		case "pi-envoy.card-reads": {
 			const card = named(/card (\S+) before its retained ids/);

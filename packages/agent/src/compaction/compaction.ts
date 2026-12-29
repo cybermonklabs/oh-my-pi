@@ -1507,24 +1507,14 @@ export function canReplayRemoteCompaction(
 }
 
 /**
- * Whether the provider-native compaction `compactor` would write binds the models
- * that can replay it. Only the OpenAI Responses lanes (the model's own API or its
- * `remoteCompaction.api` override) store a provider-bound payload; the Anthropic
- * lane and local methods leave a summary any model reads. When this is false,
- * {@link canReplayRemoteCompactionFrom} holds for every reader, so a caller need
- * not enumerate its readers.
- */
-export function remoteCompactionBindsReaders(compactor: Model): boolean {
-	return isOpenAiRemoteCompactionApi(compactor.remoteCompaction?.api ?? compactor.api);
-}
-
-/**
  * Whether `reader` can replay the provider-native compaction `compactor` would
- * write ({@link remoteCompactionBindsReaders}).
+ * write. Only the OpenAI Responses lanes (the model's own API or its
+ * `remoteCompaction.api` override) store a provider-bound payload; the
+ * Anthropic lane and local methods leave a summary any model reads.
  */
 export function canReplayRemoteCompactionFrom(compactor: Model, reader: Model): boolean {
 	return (
-		!remoteCompactionBindsReaders(compactor) ||
+		!isOpenAiRemoteCompactionApi(compactor.remoteCompaction?.api ?? compactor.api) ||
 		(compactor.provider === reader.provider && isOpenAiRemoteCompactionApi(reader.api))
 	);
 }

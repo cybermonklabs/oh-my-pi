@@ -18,6 +18,7 @@ import {
 	sessionReducerIdentities,
 	sessionReducersDigest,
 } from "../../../src/session/session-reducers";
+import { keptTodoTasks } from "../plugin-states";
 import type { ReplayGeneratedSizeReceipt, ReplayTreeIdentity } from "./contracts";
 import {
 	isReplayControl,
@@ -57,10 +58,12 @@ export const PLUGIN_REDUCERS: readonly string[] = [
 	"pi-envoy.card-reads",
 	"pi-envoy.user-turn-origins",
 	"pi-envoy.stale-asks",
+	"pi-envoy.todo-plan",
 	"pi-legion.phase-stall",
 	"pi-legion.workspace-notices",
 	"pi-legion.trial-journal",
 	"pi-legion.vendor-base-record",
+	"pi-legion.first-task",
 ];
 
 /**
@@ -105,6 +108,26 @@ interface VendorExposures {
 	arm?: unknown;
 }
 
+/** What `pi-envoy.todo-plan` answers: the branch's newest to-do list, and whether a turn started after it. */
+interface TodoPlan {
+	plan: { entries: { content: string; status: string; phase: string }[]; omitted: number; finished: boolean };
+	followed: boolean;
+}
+
+/**
+ * The tasks of the to-do list written in `hour`, each 200 characters that compression at most halves, and far more of
+ * them than `pi-envoy.todo-plan` keeps: a record is measured with a full state. An open list is open by its last task
+ * alone, which the state does not keep.
+ */
+function todoTasks(hour: number, finished: boolean): { content: string; status: string }[] {
+	const digest = (name: "sha512" | "sha256", n: number) =>
+		new Bun.CryptoHasher(name).update(`${hour}.${n}`).digest("hex");
+	return Array.from({ length: 120 }, (_, n) => ({
+		content: `task ${String(n).padStart(3, "0")}${digest("sha512", n)}${digest("sha256", n)}`,
+		status: finished || n < 119 ? "completed" : "pending",
+	}));
+}
+
 export interface PluginSizeRow {
 	hour: number;
 	record: boolean;
@@ -132,6 +155,7 @@ export interface PluginSizeFixtureResult {
 	followChanges: number;
 	phaseReminders: number;
 	vendorExposures: number;
+	todoLists: number;
 	reducers: string[];
 	/**
 	 * The digests of every registered reducer and of the carry rules, which stay the same while the session is written;
@@ -313,6 +337,7 @@ function measure(
 		notice: string;
 		phaseAt: number;
 		exposures: VendorExposures;
+		todo?: TodoPlan;
 	},
 ): PluginSizeRow {
 	const session = manager.getSessionId();
@@ -439,6 +464,8 @@ function measure(
 	check("pi-legion.vendor-base-record", expected.exposures.newest, true);
 	check("pi-legion.vendor-base-record", expected.exposures.older, false);
 	check("pi-legion.vendor-base-record", expected.exposures.arm, false);
+	check("pi-envoy.todo-plan", undefined, expected.todo);
+	check("pi-legion.first-task", undefined, true);
 	const phase = branch.findLast(entry => entry.type === "custom" && entry.customType === "legion-phase-stall");
 	if (!phase || Date.parse(phase.timestamp) !== expected.phaseAt) row.differ.push("phase-cadence");
 	return row;
@@ -473,6 +500,7 @@ async function generate(
 		followChanges: 0,
 		phaseReminders: 0,
 		vendorExposures: 0,
+		todoLists: 0,
 		reducers: [...reducers.keys()].sort(),
 		declarations: {
 			reducers: sessionReducersDigest(),
@@ -499,8 +527,12 @@ async function generate(
 		let follows: Record<string, number> = {};
 		let notice = "";
 		let exposures: VendorExposures = {};
+		let todo: TodoPlan | undefined;
 		for (let hour = 0; hour < hours; hour++) {
 			let keep = "";
+			// The list of each compaction's hour, in turn: before a turn before the cut, which the stored state then knows;
+			// right before the turn at the cut, which only the entries after the record tell; and after the last turn.
+			const listAt = hour % 4 === 3 ? [36, 50, 58][result.todoLists % 3]! : undefined;
 			for (let minute = 0; minute < 60; minute++) {
 				now = START + hour * HOUR + minute * 60_000;
 				if (minute % 5 === 0) {
@@ -526,6 +558,14 @@ async function generate(
 					});
 					if (minute === 52) keep = turn;
 					manager.appendMessage(assistant(`reply ${hour}:${minute} ${WORDS.padEnd(800, "a")}`));
+					// The first task's reflection, which pi-legion records once a session.
+					if (result.turns === 0)
+						manager.appendCustomMessageEntry(
+							"legion-first-reflection",
+							JSON.stringify({ memoryReflection: WORDS }),
+							false,
+							{ status: "ok" },
+						);
 					result.turns++;
 				}
 				if (minute === 25) {
@@ -643,6 +683,32 @@ async function generate(
 					manager.appendCustomEntry("experiments", exposures.arm);
 					result.vendorExposures++;
 				}
+				if (minute === listAt) {
+					const finished = result.todoLists % 2 === 1;
+					const phase = `Work of hour ${hour}`;
+					const tasks = todoTasks(hour, finished);
+					const call = `todo-${hour}`;
+					manager.appendMessage({
+						...assistant("Update the to-do list."),
+						stopReason: "toolUse",
+						content: [{ type: "toolCall", id: call, name: "todo", arguments: { op: "init" } }],
+					});
+					manager.appendMessage({
+						role: "toolResult",
+						toolCallId: call,
+						toolName: "todo",
+						content: [{ type: "text", text: "The list is updated." }],
+						details: { op: "init", phases: [{ name: phase, tasks }] },
+						isError: false,
+						timestamp: now,
+					});
+					const kept = keptTodoTasks(tasks.map(task => ({ ...task, phase })));
+					todo = {
+						plan: { entries: kept, omitted: tasks.length - kept.length, finished },
+						followed: minute < 52,
+					};
+					result.todoLists++;
+				}
 			}
 			if (hour % 4 !== 3) continue;
 			now = START + (hour + 1) * HOUR - 500;
@@ -660,6 +726,7 @@ async function generate(
 					notice,
 					phaseAt: START + hour * HOUR + 35 * 60_000,
 					exposures,
+					todo,
 				}),
 			);
 		}
@@ -683,6 +750,7 @@ async function generate(
 			"envoy-stale-asks-prompted",
 			"legion-phase-stall",
 			"legion-phase-reminder",
+			"legion-first-reflection",
 			"advisor-gate",
 		];
 		for (const kind of roleKinds) {

@@ -222,6 +222,7 @@ import {
 	RESUME_RECORD_MAX_BYTES,
 	readResumeIdSet,
 	readResumeRecord,
+	resumeRecordRefusal,
 	refreshedResumeRecord,
 } from "./resume-record";
 import { type ResumeStateMaskChange, resumeStateMaskChange } from "./resume-state-mask";
@@ -1455,6 +1456,8 @@ interface SessionManagerStateSnapshot {
 	 * the file the manager expects still measures those bytes.
 	 */
 	durable: { count: number; size: number } | undefined;
+	/** The file the manager expected at {@link sessionFile}: a restore after it held another file expects this one again. */
+	expectedFile: ExpectedFile | undefined;
 	/**
 	 * The wanted revision the file the manager expected then carried, which only a whole write or a read changes: a
 	 * restore that still finds that file carrying it knows the file's body is the one the capture found, appends aside.
@@ -8792,6 +8795,7 @@ export class SessionManager {
 				this.#durable?.generation === this.#entriesGeneration && this.#durable.issued === this.#durable.confirmed
 					? { count: this.#durable.confirmed, size: this.#durable.confirmedSize }
 					: undefined,
+			expectedFile: this.#expected.at(this.#sessionFile),
 			heldRevision: this.#heldRevision,
 			owedNothing: !this.#rewriteRequired,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
@@ -8904,8 +8908,12 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionFile = snapshot.sessionFile;
 		// Which file is at the path is no state a restore rolls back: the expected one stays while it describes the
-		// restored path, and otherwise only a file storage measured stands for the file there.
+		// restored path, and otherwise only a file storage measured stands for the file there. That is the one expected
+		// when the path was left, with what it held then: what another writer or a clone appended since is no part of
+		// it, so the next write meets a conflict and takes it in, also on a store that knows a file by its size alone.
 		if (handed) this.#adoptMeasured(handed.file, undefined);
+		const asLeft = this.#persist && !this.#expected.at(snapshot.sessionFile) ? snapshot.expectedFile : undefined;
+		if (asLeft) this.#adoptMeasured(asLeft, snapshot.heldRevision);
 		if (snapshot.sessionFile && this.#persist && !this.#expected.at(snapshot.sessionFile)) {
 			try {
 				this.#adoptStored(snapshot.sessionFile);
@@ -8914,11 +8922,12 @@ export class SessionManager {
 			}
 		}
 		// Entries of another writer's this manager took in since the capture are in the file and not in the restored
-		// entries, so the file it expects is one it no longer holds whole: its next write reads that file back.
+		// entries, so the file it expects is one it no longer holds whole: its next write reads that file back. A
+		// manager that returns holds the entries of the session it leaves, which say nothing about this file.
 		const restored = new Set(snapshot.entries.map(entry => entry.id));
 		const kept = snapshot.sessionFile ? this.#expected.at(snapshot.sessionFile) : undefined;
-		if (kept && this.#entries.some(entry => !restored.has(entry.id) && !this.#recordedHere.has(entry))) {
-			this.#adoptMeasured(unknownExpectedFile(kept), undefined);
+		if (kept && !asLeft && this.#entries.some(entry => !restored.has(entry.id) && !this.#recordedHere.has(entry))) {
+			this.#adoptMeasured(snapshot.expectedFile ?? unknownExpectedFile(kept), undefined);
 		}
 		// The file is still the body the capture found, appends aside, when it carries the revision it carried then:
 		// only a whole write or a read changes that.
@@ -9099,15 +9108,23 @@ export class SessionManager {
 	 * {@link SessionExclusiveStopError} and records no session as left.
 	 * Entries of the session left that wait for a key-indexed store to load
 	 * its file are written to it first; when that load fails, the switch
-	 * rejects with the failure and changes nothing.
+	 * rejects with the failure and changes nothing. `leaving` runs in the step
+	 * that leaves the session, once the other file is loaded: entries recorded
+	 * until then belong to the session left, so a caller that can roll the
+	 * switch back captures its state there.
 	 */
 	async setSessionFile(
 		sessionFile: string,
-		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } },
+		options?: {
+			claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void };
+			leaving?: () => void;
+		},
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+		const key = await SessionManager.#sessionKey(sessionFile, this.#storage);
+		await SessionManager.#sendHeldTranscript(key, this.#storage);
 		const previousSessionFile = this.#sessionFile;
-		const switched: { left?: { id: string; file: string } } = {};
+		const switched: { left?: { id: string; file: string }; leaving?: () => void } = { leaving: options?.leaving };
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
@@ -9138,7 +9155,7 @@ export class SessionManager {
 	async #setSessionFileClaiming(
 		sessionFile: string,
 		claim: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } | undefined,
-		switched: { left?: { id: string; file: string } },
+		switched: { left?: { id: string; file: string }; leaving?: () => void },
 	): Promise<void> {
 		const storage = this.#storage;
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
@@ -9212,9 +9229,9 @@ export class SessionManager {
 			/**
 			 * Set to the session the switch leaves, read once the drain and the claim release are over (see
 			 * {@link setSessionFile}): a write the drain runs, or a lease loss while the claim waited, can move the
-			 * session to a sibling, and that sibling is the session left.
+			 * session to a sibling, and that sibling is the session left. `leaving` runs right before it is left.
 			 */
-			switched?: { left?: { id: string; file: string } };
+			switched?: { left?: { id: string; file: string }; leaving?: () => void };
 			/**
 			 * {@link open}'s choice of workspace: the cwd of the header it probed, and the session dir
 			 * and launch cwd it chose from. A transcript replaced since records its own, which then chooses.
@@ -9415,6 +9432,7 @@ export class SessionManager {
 			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 			// A writer a write opened since then is the session left's too: its appends go there.
 			if (this.#writer) this.#closeWriterEventually();
+			options?.switched?.leaving?.();
 			if (reprobed) {
 				const workspace = SessionManager.#openWorkspace(
 					recordedCwd,
@@ -9673,9 +9691,16 @@ export class SessionManager {
 				: compaction?.type !== "compaction" || !readResumeRecord(compaction, history.sessionId)
 					? "resume declarations or states changed"
 					: undefined;
-		if (reason) {
-			await this.loadHistory(reason);
-		}
+		if (!reason) return;
+		const cause = reason === "clock before record" ? reason : resumeRecordRefusal(history.record);
+		const started = performance.now();
+		await this.loadHistory(reason);
+		logger.info("Session read whole: its newest compaction's resume record was refused", {
+			compactionId: history.compactionId,
+			cause,
+			bytes: history.cutOffset,
+			ms: Math.round(performance.now() - started),
+		});
 	}
 
 	/**
@@ -11936,6 +11961,24 @@ export class SessionManager {
 	}
 
 	/**
+	 * Send the transcript a close of this process left held under `key` on `storage` ({@link #hold}), for an open of or
+	 * a switch to that key: the held manager is the session's one writer in this process, so the manager opened now
+	 * would take its claim for another process's. `key` is the store's own ({@link #sessionKey}): another spelling of
+	 * the path can be another session. Rejects with what the store refused while the transcript stays held. A send that
+	 * finds another process's claim or writes ends the hold and writes nothing, and the caller's own claim meets them.
+	 */
+	static async #sendHeldTranscript(key: string, storage: SessionStorage): Promise<void> {
+		const queue = SessionManager.#refusedSessions.get(SessionManager.#storeKey(storage));
+		for (const manager of Array.from(queue ?? [])) {
+			if (!manager.#heldBasis || manager.#sessionFile !== key) continue;
+			await manager.#waitedFor(() => manager.#sendOnce());
+			if (manager.#heldBasis)
+				throw manager.#diskFailure ?? new Error(`${key} still lacks entries of its last close`);
+			await storage.drain(key).catch(() => undefined);
+		}
+	}
+
+	/**
 	 * One send of this session, started after the caller returns; a send already running is joined. A copy that the
 	 * joined send left held is sent once more, for all who joined it: the last writes of the host that waits here can
 	 * have crossed that send, and none can cross the next, which starts after them.
@@ -12156,7 +12199,7 @@ export class SessionManager {
 					!this.#storedAsLeft(left, now.state, now.first) &&
 					!(unread && now.file.size !== null && (await this.#storedOnlyOwn(sessionFile)))
 				)
-					return this.#dropHeld(sessionFile, "another writer changed the file");
+					return this.#dropHeld("another writer changed the file");
 				// The send replaces the file the read found, and only that one: a read that raced a rename found
 				// none, and the send is refused.
 				this.#adoptMeasured(now.file, undefined);
@@ -12181,7 +12224,7 @@ export class SessionManager {
 						published = true;
 						return;
 					}
-					return this.#dropHeld(sessionFile, "another writer changed the file");
+					return this.#dropHeld("another writer changed the file");
 				}
 				this.#heldSent(body, writeToken, write.landed());
 				published = true;
@@ -12192,7 +12235,8 @@ export class SessionManager {
 		} catch (error) {
 			this.#noteUnanswered(sessionFile, error);
 			this.#noteDiskFailure(error);
-			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
+			if (isSessionStoreOutage(error)) return;
+			this.#dropHeld(toError(error).message);
 		}
 	}
 
@@ -12228,9 +12272,27 @@ export class SessionManager {
 		this.#unhold();
 	}
 
-	#dropHeld(sessionFile: string, reason: string): void {
-		logger.warn("Dropped a held session transcript", { sessionFile, reason });
+	/**
+	 * End the hold with entries the store does not have, which nothing sends any more, and log how many, never what.
+	 * Their number is known only while the durable frontier is of the present entries, not once a change no append
+	 * carries owes the whole body. The line follows the drop, with the process that holds the session where the store
+	 * names it within {@link EXCLUSIVE_STOP_HOLDER_LOOKUP_MS}.
+	 */
+	#dropHeld(reason: string): void {
+		const durable = this.#durable;
+		const dropped = {
+			sessionFile: this.#sessionFile,
+			reason,
+			...(durable?.generation === this.#entriesGeneration
+				? { entries: this.#entries.length - durable.confirmed }
+				: { entriesUncounted: true }),
+		};
+		const lookup = this.#storage.sessionClaimHolder?.(this.#leaseId()).catch(() => undefined);
 		this.#unhold();
+		void (async () => {
+			const holder = await Promise.race([lookup, Bun.sleep(EXCLUSIVE_STOP_HOLDER_LOOKUP_MS).then(() => undefined)]);
+			logger.warn("Dropped a held session transcript", { ...dropped, holder });
+		})();
 	}
 
 	/** Drop this manager's move-offs from `sessionMoveOffs`, and from its own record of files it moved off. */
@@ -16123,6 +16185,7 @@ export class SessionManager {
 		if (internal.awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
 		// The probe, the freshness check and the load all read the key the load adopts (#sessionKey).
 		const key = await SessionManager.#sessionKey(filePath, storage, options?.parentSession);
+		await SessionManager.#sendHeldTranscript(key, storage);
 		// Redis reads the header, transcript and point metadata together at #setSessionFile's fresh-read stage.
 		// The constructor below only records the provisional workspace and makes its flat directory; loading uses
 		// the global blob store, not cwd. `opened` then selects the final workspace from the header actually loaded.

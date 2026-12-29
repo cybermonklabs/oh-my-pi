@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { encodeReducerState, type AnySessionReducer } from "../../../src/session/session-reducers";
 import { serializeTitleSlot } from "../../../src/session/session-title-slot";
+import { cardEventKey } from "../plugin-states";
 import { SESSION_REDUCER_READS } from "../session-read-methods";
 import type {
 	ByteRange,
@@ -2712,22 +2713,38 @@ describe("independent captured dropped-key evidence", () => {
 		).toBe("dropped");
 	});
 
-	it("requires a live dropped slice and gives kept card rows precedence", () => {
-		const filter = Buffer.alloc(2048, 255).toString("base64");
-		const state = { rows: [], clock: 300_000_000, slices: [[300_000_000, 1, filter]] };
-		expect(droppedKeyEvidence("pi-envoy.card-times", state, ["old"])).toBe("slice");
-		expect(
-			droppedKeyEvidence("pi-envoy.card-times", { ...state, rows: [["old", "position", 1, null, false, false]] }, [
-				"old",
-			]),
-		).toBeNull();
-		expect(droppedKeyEvidence("pi-envoy.card-times", { ...state, slices: [[1, 1, filter]] }, ["old"])).toBeNull();
+	it("requires a live dropped slice that holds the event's key and gives kept card rows precedence", () => {
+		const key = cardEventKey("old");
+		const hashed = new Bun.CryptoHasher("sha256").update(key).digest();
+		const bytes = Buffer.alloc(2048);
+		for (let hash = 0; hash < 7; hash++) {
+			const bit = hashed.readUInt32BE(hash * 4) % (bytes.length * 8);
+			bytes[bit >>> 3]! |= 1 << (bit & 7);
+		}
+		const filter = bytes.toString("base64");
+		const state = { rows: [] as unknown, clock: 300_000_000, slices: [[300_000_000, 1, filter]] };
+		const evidence = (change: Partial<typeof state> = {}, event = "old") =>
+			droppedKeyEvidence("pi-envoy.card-times", { ...state, ...change }, [event]);
+		expect(evidence()).toBe("slice");
+		expect(evidence({}, "never dropped")).toBeNull();
+		expect(evidence({ slices: [[1, 1, filter]] })).toBeNull();
+		// The event's row, as a fold holds it and as a record stores it, whole and then begun again after a slice held it.
+		const row = (returned: boolean) => [[key, "ledger", 1, null, false, returned, null]];
+		const columns = (marks: string) => ({
+			keys: Buffer.from(key, "base64url").toString("base64"),
+			marks,
+			at: [1],
+			clockOffset: [null],
+			touched: [null],
+		});
+		for (const rows of [row(false), columns("4")]) expect(evidence({ rows })).toBeNull();
+		for (const rows of [row(true), columns("5")]) expect(evidence({ rows })).toBe("dropped");
 	});
 
 	it("decides a dropped key from the stop's record state folded over the tail, never from the state the product captured", async () => {
 		const seen = Buffer.alloc(512, 255).toString("base64");
 		const recall = (texts: Record<string, string>) => ({ at: 0, scopes: {}, texts, seen });
-		const keptRow = ["old", "position", 1, null, false, false];
+		const keptRow = [cardEventKey("old"), "ledger", 1, null, false, false, null];
 		const cards = (rows: unknown[]) => ({
 			rows,
 			clock: 300_000_000,

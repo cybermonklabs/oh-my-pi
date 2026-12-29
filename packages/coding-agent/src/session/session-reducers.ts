@@ -330,7 +330,7 @@ export function isSessionReducerOfAnotherOwner(reducer: object & { readonly id: 
 
 /**
  * Each registered reducer's identity, in id order: its id, owner, version, scope, retention, module hash and settings
- * (a settings function is read now). The digest a record stores is taken over these.
+ * (a settings function is read now). The digest a record stores is taken over these ({@link sessionReducersDigest}).
  */
 export function sessionReducerIdentities(): {
 	id: string;
@@ -358,10 +358,16 @@ export function sessionReducerIdentities(): {
 
 /**
  * A digest of every registered reducer's identity ({@link sessionReducerIdentities}): a record stores the digest it
- * was built under, and its states are read, and built on, only under the same.
+ * was built under, and its states are read, and built on, only under the same. The owner of a reducer that a module
+ * declares is that module's path, and is left out, since a host can install the same extension at another path for each
+ * start. The module's hash covers the extension's entry file alone: a change in a file it imports shows only in the
+ * reducer's `version`.
  */
 export function sessionReducersDigest(): string {
-	return new Bun.CryptoHasher("sha256").update(canonical(sessionReducerIdentities())).digest("hex");
+	const identities = sessionReducerIdentities().map(({ owner, ...identity }) =>
+		identity.moduleHash === undefined ? { ...identity, owner } : identity,
+	);
+	return new Bun.CryptoHasher("sha256").update(canonical(identities)).digest("hex");
 }
 
 export function encodeReducerState(state: unknown): string {
@@ -416,6 +422,31 @@ export function validReducerSnapshot(value: unknown, validateStates = false): va
 		return false;
 	}
 	return true;
+}
+
+/**
+ * Why {@link validReducerSnapshot} refuses `snapshot`, for a log; undefined where it takes it. It names reducers by id
+ * where the snapshot tells: a snapshot stores no version, module hash or setting, only a digest over them.
+ */
+export function reducerSnapshotRefusal(snapshot: SessionReducerSnapshot): string | undefined {
+	const reducers = registered();
+	const changed = [
+		...[...reducers.keys()].flatMap(id => (Object.hasOwn(snapshot.states, id) ? [] : `new reducer ${id}`)),
+		...Object.keys(snapshot.states).flatMap(id => (reducers.has(id) ? [] : `reducer ${id} gone`)),
+	];
+	if (changed.length > 0) return changed.join(", ");
+	if (snapshot.digest !== sessionReducersDigest()) {
+		const withSettings = [...reducers].filter(([, { settings }]) => settings !== undefined).map(([id]) => id);
+		return `the reducers' digest differs: a version, an extension's module or a setting (of ${withSettings.join(", ")})`;
+	}
+	const invalid = [...reducers].flatMap(([id, { reducer }]) => {
+		try {
+			return reducer.validate(decodeReducerState(snapshot, id)) ? [] : [id];
+		} catch {
+			return [id];
+		}
+	});
+	return invalid.length > 0 ? `states that do not validate: ${invalid.join(", ")}` : undefined;
 }
 
 function startState(reducer: AnySessionReducer, base: SessionReducerSnapshot | undefined): unknown {

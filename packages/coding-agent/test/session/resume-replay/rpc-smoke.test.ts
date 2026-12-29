@@ -127,6 +127,10 @@ async function writeSyntheticExport(
 	for (let index = 0; index < 4; index++)
 		manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
 	manager.appendCustomEntry("legion-phase-stall", { state: "working", count: 0, reported: false, lastMessage: "" });
+	// A finished list, which the live view clears once a turn starts: the next message starts one, and is the first task.
+	manager.appendCustomEntry("user_todo_edit", {
+		phases: [{ name: "Synthetic work", tasks: [{ content: "Synthetic step.", status: "completed" }] }],
+	});
 	manager.appendMessage({ role: "user", content: "Synthetic prior question.", timestamp: Date.now() });
 	const prior = manager.appendMessage(assistant("Synthetic prior answer.", model.provider, model.id));
 	const document = appendDocumentId(manager.getSessionId(), scope);

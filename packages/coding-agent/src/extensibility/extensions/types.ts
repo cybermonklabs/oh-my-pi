@@ -2336,6 +2336,15 @@ export interface ExtensionAPI {
 	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void;
 
 	/**
+	 * `1` or more where every reader of the host itself is right on a session that is read from its newest compaction
+	 * on. An extension that finds it may register session reducers, and so give up the load of the whole history that
+	 * the host makes for a `session_start` hook without one. A host that lacks it can offer
+	 * {@link registerSessionReducer} too, but without that load some of its own readers take the part that is loaded
+	 * for the whole session: there an extension declares carry rules alone.
+	 */
+	readonly sessionReducerReads: number;
+
+	/**
 	 * Register an open-time reader as a session reducer, whose bounded state each compaction's resume record stores.
 	 * Ids belong to this extension's resolved module path, or for a host's inline factory to that factory's
 	 * process-local identity; another owner cannot replace one, and its registration throws a
@@ -2343,9 +2352,9 @@ export interface ExtensionAPI {
 	 * already registered under the id joins that registration as it stands: a plugin's second copy reads its first
 	 * copy's reducers. The same prepared extension may rebind it across sessions and threads, and a child session in
 	 * the same process may rebind the same inline factory. Each binding's hooks are admitted as reading only the
-	 * reducers that binding registered or joined. The owner joins the record digest, so loading the same module from
-	 * another path, or an inline factory in a new process, refuses each earlier record whole: every reducer then reads
-	 * complete history.
+	 * reducers that binding registered or joined. The record digest names a module by its hash and not by its path, so
+	 * the same module at another path keeps the earlier records. A changed module, or an inline factory in a new
+	 * process, refuses each of them whole: every reducer then reads complete history.
 	 * Read it through `ctx.sessionManager.readReducer(reducer, query)`.
 	 */
 	registerSessionReducer<State, Answer, Query = void>(

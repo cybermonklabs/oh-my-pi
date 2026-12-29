@@ -569,6 +569,45 @@ describe("ExtensionRunner", () => {
 			expect(errors[0].error).toContain("Handler error!");
 			expect(errors[0].event).toBe("context");
 		});
+
+		it("logs each error of a handler once, however often it comes, and hands every one to the listeners", async () => {
+			const extensionPath = path.join(extensionsDir, "throws.ts");
+			fs.writeFileSync(
+				extensionPath,
+				`
+				export default function(pi) {
+					let starts = 0;
+					pi.on("session_start", () => {
+						throw new Error(++starts < 3 ? "no older entries" : "another failure");
+					});
+					pi.on("agent_start", () => {
+						throw new Error("no older entries");
+					});
+				}
+			`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const told: string[] = [];
+			runner.onError(({ event, error }) => told.push(`${event}: ${error}`));
+
+			for (let start = 0; start < 4; start++) await runner.emit({ type: "session_start" });
+			await runner.emit({ type: "agent_start" });
+
+			expect(told).toHaveLength(5);
+			expect(warnSpy.mock.calls).toEqual([
+				["Extension error", { extensionPath, event: "session_start", error: "no older entries" }],
+				["Extension error", { extensionPath, event: "session_start", error: "another failure" }],
+				["Extension error", { extensionPath, event: "agent_start", error: "no older entries" }],
+			]);
+		});
 	});
 
 	describe("message renderers", () => {

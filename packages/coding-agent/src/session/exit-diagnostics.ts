@@ -22,7 +22,7 @@ export function recordSessionActivation(manager: SessionManager): void {
 /**
  * Compact projection of tool-call arguments persisted with the start marker.
  * The assistant message already carries the full arguments; this exists only
- * so `appendArgumentSummary` can name the command/path in resume warnings
+ * so `formatPendingToolCall` can name the command/path in resume warnings
  * without duplicating whole argument payloads into the session JSONL.
  */
 export interface ToolArgumentSummary {
@@ -757,22 +757,22 @@ function withoutKeys(records: Iterable<PendingToolCallRecord>): PendingToolCallD
 	return [...records].map(({ key: _key, ...toolCall }) => toolCall);
 }
 
-function appendArgumentSummary(parts: string[], args: unknown): void {
-	if (!isObject(args)) return;
-	const command = args.command;
-	if (typeof command === "string" && command.length > 0) {
-		parts.push(`command \`${command}\``);
-		return;
-	}
-	const path = args.path;
-	if (typeof path === "string" && path.length > 0) parts.push(`path \`${path}\``);
-}
-
+/** Names the arguments in their short form, the only one a resume record keeps ({@link turnTailReducer}). */
 function formatPendingToolCall(call: PendingToolCallDiagnostic): string {
 	const parts = [call.toolName];
 	if (call.toolCallId) parts.push(call.toolCallId);
-	appendArgumentSummary(parts, call.args);
+	const args = summarizeToolArguments(call.args);
+	if (args?.command) parts.push(`command \`${args.command}\``);
+	else if (args?.path) parts.push(`path \`${args.path}\``);
 	return parts.join(" ");
+}
+
+/**
+ * Cuts the arguments of `call` to their short form in place: an empty object where they name no command or path, since
+ * a start marker fills in the arguments of a call that has none ({@link applyToolExecutionStart}).
+ */
+function shortenArguments(call: PendingToolCallDiagnostic): void {
+	if (call.args !== undefined && call.args !== null) call.args = summarizeToolArguments(call.args) ?? {};
 }
 
 /** Builds the resume warning shown when a prior branch ended mid-tool-call. */
@@ -789,9 +789,11 @@ function pendingToolCallsWarning(pending: readonly PendingToolCallDiagnostic[]):
 }
 
 /**
- * State of {@link turnTailReducer}: the newest message's role, the newest assistant reply's tool calls and stop
- * reason, the calls still pending ({@link collectPendingToolCalls}, in order), the newest exit record, and whether an
- * exit record follows the newest message.
+ * State of {@link turnTailReducer}: the newest message's role, the newest assistant reply's tool calls without their
+ * arguments and its stop reason, the calls still pending ({@link collectPendingToolCalls}, in order), the newest exit
+ * record, and whether an exit record follows the newest message. The arguments of the pending calls, the exit record's
+ * included, are in their short form ({@link summarizeToolArguments}): one call can write a file longer than a whole
+ * resume record may be.
  */
 export interface TurnTailState {
 	tailRole?: AgentMessage["role"];
@@ -803,7 +805,7 @@ export interface TurnTailState {
 
 /** What the readers of a branch's interrupted end give. */
 export interface TurnTailAnswer {
-	/** {@link collectPendingToolCalls}. */
+	/** {@link collectPendingToolCalls}, the arguments in their short form. */
 	pendingToolCalls: PendingToolCallDiagnostic[];
 	/** {@link describePendingToolCalls}. */
 	pendingWarning: string | undefined;
@@ -811,7 +813,7 @@ export interface TurnTailAnswer {
 	interruptedToolResults: ToolResultMessage[];
 	/** {@link sessionExitFollowsLastMessage}. */
 	exitFollowsLastMessage: boolean;
-	/** The newest exit record ({@link readSessionExit}). */
+	/** The newest exit record ({@link readSessionExit}), its calls' arguments in their short form. */
 	exit: SessionExitData | undefined;
 }
 
@@ -821,21 +823,28 @@ export interface TurnTailAnswer {
  */
 export const turnTailReducer: SessionReducer<TurnTailState, TurnTailAnswer, "process-exit" | "fork" | undefined> = {
 	id: "core.turn-tail",
-	version: 1,
+	version: 2,
 	scope: "path",
-	retains: "the newest assistant reply's tool calls, the calls still pending and the newest exit record",
+	retains:
+		"the ids and names of the newest assistant reply's tool calls, the calls still pending and the newest exit " +
+		"record, of a pending call's arguments the command and the path, each cut to a fixed length",
 	init: () => ({ pending: [], exitFollows: false }),
 	step(state, entry) {
 		if (entry.type === "message") {
 			state.tailRole = entry.message.role;
 			state.exitFollows = false;
 			if (entry.message.role === "assistant") {
-				const content = entry.message.content.filter(block => block.type === "toolCall");
+				const content = entry.message.content.flatMap(block =>
+					block.type === "toolCall" ? [{ type: block.type, id: block.id, name: block.name, arguments: {} }] : [],
+				);
 				state.assistant = { stopReason: entry.message.stopReason, content };
 			}
 		} else {
 			const exit = readSessionExit(entry);
 			if (exit) {
+				// Copies: the calls are the entry's own.
+				exit.pendingToolCalls = exit.pendingToolCalls?.map(call => ({ ...call }));
+				exit.pendingToolCalls?.forEach(shortenArguments);
 				state.exit = exit;
 				state.exitFollows = true;
 			}
@@ -844,6 +853,7 @@ export const turnTailReducer: SessionReducer<TurnTailState, TurnTailAnswer, "pro
 		const pending = new Map(state.pending.map(record => [record.key, record]));
 		stepPendingToolCalls(pending, entry);
 		state.pending = [...pending.values()];
+		state.pending.forEach(shortenArguments);
 	},
 	read(state, now, context) {
 		const pending = withoutKeys(state.pending);

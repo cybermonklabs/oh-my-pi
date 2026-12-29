@@ -44,6 +44,7 @@ import {
 	type SessionReducerSnapshot,
 	SessionReducerStateInexact,
 	SessionReducerStatesPastBudget,
+	reducerSnapshotRefusal,
 	sessionReducersDigest,
 } from "./session-reducers";
 import { decodeResumeIdSetBits, type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
@@ -908,13 +909,23 @@ function* selectCarriedSteps(
 	return candidates.filter(candidate => kept.has(candidate));
 }
 
+/** What keeps `record`, whose structure the open checked, from being read under this process's declarations, for a log. */
+export function resumeRecordRefusal(record: ResumeRecord): string {
+	const reducers = reducerSnapshotRefusal(record.reducers);
+	const causes = [
+		...(record.rules === carryRulesDigest() ? [] : ["the carry rules differ"]),
+		...(reducers ? [reducers] : []),
+	];
+	return causes.join("; ") || "its compaction or its structure changed";
+}
+
 /**
  * The record `compaction` holds when this build can read it, of session `sessionId` where given, built under the
  * carry rules extensions declare now (by default; `expected` gives others) and under the reducers registered now: one
  * of {@link RESUME_RECORD_VERSION}, of the shape it writes. Undefined for an entry an older build wrote, a record of
- * another version, session, rules or reducer digest (the reducers' ids, owners, versions, scopes, retention, module
- * hashes and the settings they read: a change to any reducer's identity refuses the whole record), and one that does
- * not hold that shape: a build time that is no finite number, a state its reducer does not take, a count that is not
+ * another version, session, rules or reducer digest (the reducers' ids, versions, scopes, retention, module hashes, or
+ * owners where they have none, and the settings they read: a change to any of these refuses the whole record), and one that
+ * does not hold that shape: a build time that is no finite number, a state its reducer does not take, a count that is not
  * a whole number of zero or more, an id set that is not one filter of `RESUME_ID_SET_BYTES` counting every entry (an
  * id set of the earlier layout, a list of doubling filters, among them), a copy that is no entry. A record may hold no
  * id set (one past its cap): the older entries are then loaded before an id is minted.

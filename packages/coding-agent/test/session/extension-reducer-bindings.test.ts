@@ -35,9 +35,10 @@ const PROBES = 9;
 
 /**
  * How a binding after the first treats the reducer the first one shared through the process-global map; `gated` hands
- * it only while the plugin's setting (`<key>.gate` on `globalThis`) is not off, and registers nothing otherwise.
+ * it only while the plugin's setting (`<key>.gate` on `globalThis`) is not off, and registers nothing otherwise;
+ * `hosted` hands it only to a host that says its own reads of a partly loaded session are right.
  */
-type Mode = "dedupe" | "claim" | "lookalike" | "gated";
+type Mode = "dedupe" | "claim" | "lookalike" | "gated" | "hosted";
 
 /** What every copy of one plugin shares in this process: its first copy's reducer, hook answers and refusals. */
 interface Shared {
@@ -62,7 +63,9 @@ const reducer = {
 };
 export default pi => {
 	const first = shared.reducers.get(reducer.id);
-	const declares = ${JSON.stringify(mode)} !== "gated" || globalThis[Symbol.for(${JSON.stringify(`${key}.gate`)})] !== false;
+	const declares = ${JSON.stringify(mode)} === "hosted"
+		? (pi.sessionReducerReads ?? 0) >= 1
+		: ${JSON.stringify(mode)} !== "gated" || globalThis[Symbol.for(${JSON.stringify(`${key}.gate`)})] !== false;
 	if (!first) {
 		if (declares) {
 			pi.registerSessionReducer(reducer);
@@ -178,6 +181,92 @@ async function fullAnswer(file: string, reducer: AnySessionReducer): Promise<unk
 	}
 }
 
+/** Runs `extension-restart-probe.ts` in a process of its own, as each start of a session is one. */
+async function restart(mode: "write" | "open", extension: string, target: string) {
+	const home = dir.join("restart-home");
+	const child = Bun.spawn(
+		[process.execPath, path.join(import.meta.dir, "extension-restart-probe.ts"), mode, extension, target],
+		{
+			cwd: path.join(import.meta.dir, "../../../.."),
+			env: {
+				PATH: process.env.PATH ?? "",
+				HOME: home,
+				TMPDIR: dir.path(),
+				PI_CODING_AGENT_DIR: path.join(home, "agent"),
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect(exitCode, stderr).toBe(0);
+	return JSON.parse(stdout.trim().split("\n").at(-1)!) as {
+		file: string;
+		partial?: boolean;
+		refusals?: { compactionId: string; cause: string; bytes: number; ms: number }[];
+	};
+}
+
+describe("a record that the session's next process reads", () => {
+	it("is kept where the same module lies at another path, and refused where another module lies at the same path", async () => {
+		const [written, moved] = (await pluginCopies("restart", ["dedupe", "dedupe"])).files as [string, string];
+		const { file } = await restart("write", written, dir.join("restart", "sessions"));
+		expect((await restart("open", moved, file)).partial).toBe(true);
+		await Bun.write(written, `${await Bun.file(written).text()}// another build\n`);
+		expect((await restart("open", written, file)).partial).toBe(false);
+	}, 60_000);
+
+	it("is refused with one log line that names what differs, and the size and time of the read it costs", async () => {
+		const written = await pluginCopies("refusal", ["dedupe"]);
+		const other = await pluginCopies("refusal-other", ["dedupe"]);
+		const [plugin, another] = [written.files[0]!, other.files[0]!];
+		const rule = dir.join("refusal-rule", "plugin.ts");
+		await Bun.write(rule, 'export default pi => pi.registerCarryRule("test.refusal", "none");\n');
+		const { file } = await restart("write", plugin, dir.join("refusal", "sessions"));
+		const cause = async (extension: string, session = file) => {
+			const { refusals, partial } = await restart("open", extension, session);
+			expect(partial).toBe(false);
+			expect(refusals).toEqual([
+				{
+					compactionId: expect.any(String),
+					cause: expect.any(String),
+					bytes: expect.any(Number),
+					ms: expect.any(Number),
+				},
+			]);
+			expect(refusals![0]!.bytes).toBeGreaterThan(500_000);
+			return refusals![0]!.cause;
+		};
+		expect((await restart("open", plugin, file)).refusals).toEqual([]);
+		expect(await cause("none")).toBe(`reducer ${written.id} gone`);
+		expect(await cause(another)).toBe(`new reducer ${other.id}, reducer ${written.id} gone`);
+		expect(await cause([plugin, rule].join(path.delimiter))).toBe("the carry rules differ");
+		const lines = (await Bun.file(file).text()).trimEnd().split("\n");
+		const damaged = lines.map(line => {
+			const entry = JSON.parse(line);
+			if (entry.type !== "compaction") return line;
+			entry.resume.reducers.states[written.id] = entry.resume.reducers.states["core.todo"];
+			return JSON.stringify(entry);
+		});
+		const copy = path.join(path.dirname(file), "damaged.jsonl");
+		await Bun.write(copy, `${damaged.join("\n")}\n`);
+		expect(await cause(plugin, copy)).toBe(`states that do not validate: ${written.id}`);
+		await Bun.write(plugin, `${await Bun.file(plugin).text()}// another build\n`);
+		expect(await cause(plugin)).toBe(
+			"the reducers' digest differs: a version, an extension's module or a setting (of core.memory-transcript)",
+		);
+	}, 120_000);
+
+	it("is refused where an inline factory declared the reducer, whose code nothing names", async () => {
+		const { file } = await restart("write", "inline", dir.join("restart-inline", "sessions"));
+		expect((await restart("open", "inline", file)).partial).toBe(false);
+	}, 60_000);
+});
+
 describe("a plugin's session reducers across its bindings in one process", () => {
 	it("a second binding at the same path that hands the host its first binding's reducer reads no history at session_start on a partial open", async () => {
 		const plugin = await pluginCopies("same-path", ["claim"]);
@@ -225,6 +314,18 @@ describe("a plugin's session reducers across its bindings in one process", () =>
 		expect((refusal as SessionReducerOwnershipError).owner).toBe(plugin.files[0]);
 		expect((refusal as SessionReducerOwnershipError).refused).toBe(plugin.files[1]);
 		expect(sessionReducersDigest()).toBe(digest);
+	});
+
+	it("a plugin that registers its reducer only where the host gives sessionReducerReads registers it here, and reads no history at session_start on a partial open", async () => {
+		const plugin = await pluginCopies("hosted", ["hosted"]);
+		const loaded = await bind(plugin.files[0]!);
+		expect(loaded.errors).toEqual([]);
+		expect(loaded.extensions[0]!.sessionReducerIds).toEqual(new Set([plugin.id]));
+		const started = await startOnPartialOpen(await writeProbedSession("hosted"), loaded);
+		expect(started.loads).toEqual([]);
+		expect(started.loaded).toBe(false);
+		expect(started.errors).toEqual([]);
+		expect(plugin.shared().answers).toEqual([PROBES]);
 	});
 
 	it("a second binding at the same path that registers nothing stays a hook without a reducer, and its session_start loads history", async () => {

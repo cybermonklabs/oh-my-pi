@@ -7,7 +7,7 @@ import { $ } from "bun";
 import { Settings } from "../../../src/config/settings";
 import type { ResumeRecord } from "../../../src/session/session-entries";
 import { accountReplay } from "./accounting";
-import { loadPlugins } from "./common";
+import { loadPlugins, rssMiB } from "./common";
 import { decodedCompactionRecord } from "./compaction";
 import type {
 	ReplayCompactionProof,
@@ -42,6 +42,12 @@ import {
 import { evaluateReplayStop, type ReplayStopReceipt, type ReplayVerdictRun, verdictForReceipts } from "./verdict";
 
 const manifestFile = process.env.OMP_TEST_REPLAY_MANIFEST;
+/**
+ * The resident size past which this process collects between two stops. A comparison stop leaves gigabytes of events and
+ * proofs that nothing holds once it returned, and the next stop's seed would come on top of them. Below this size
+ * nothing is collected, so a floor that climbs from stop to stop stays visible.
+ */
+const COLLECT_ABOVE_MIB = 2_500;
 
 async function savedSources(root: string, manifest: ReplayManifest): Promise<string> {
 	const sources = [
@@ -291,7 +297,7 @@ test.skipIf(!manifestFile)(
 		const receipts: ReplayStopReceipt[] = [];
 		let processIndex = 0;
 		try {
-			for (const stop of stops) {
+			const replayStop = async (stop: ReplayStop): Promise<void> => {
 				const pairRoot = path.join(root, "stops", String(stop.k));
 				// A run killed mid-stop leaves its directory (services, wire receipts); each stop starts from an empty one.
 				fs.rmSync(pairRoot, { recursive: true, force: true });
@@ -398,6 +404,13 @@ test.skipIf(!manifestFile)(
 					}
 					await fs.promises.rm(pairRoot, { recursive: true, force: true });
 				}
+			};
+			for (const stop of stops) {
+				await replayStop(stop);
+				const beforeMiB = rssMiB();
+				if (beforeMiB <= COLLECT_ABOVE_MIB) continue;
+				Bun.gc(true);
+				console.log(JSON.stringify({ mode: "collected", k: stop.k, beforeMiB, afterMiB: rssMiB() }));
 			}
 			// A control run's switch-off receipts: the saved replay-input.json of the same stops' run with no control.
 			const baselineFile = process.env.OMP_TEST_REPLAY_CONTROL_BASELINE;

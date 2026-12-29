@@ -1,11 +1,14 @@
 /**
  * `c-resume-reads`: a resume of a session whose newest compaction lies near its end reads the header and the
- * entries from that compaction's first kept entry on, in windows read back from the end, and no more of the store
- * than that tail plus one window; a session with no compaction, with a compaction an older build wrote (no record),
- * with a record too large, of an older format or unreadable, or with no usable compaction in the second half, is read
- * whole as before. Sessions of 1, 10 and 50 MB are generated through `SessionManager` as the design report's
- * generator made them, and stored in SQL storage as a long session is: the first lines in the session row, the rest
- * as appended parts of about 64 KiB. Each open counts the rows and bytes the store returned to it, and prints them.
+ * entries from that compaction's first kept entry on, in windows read back from the end, each four times the one
+ * before, until one holds that entry. Of the sessions here, whose tail from that entry on is about 400 KB, this is no
+ * more of the store than the tail plus one window and, since the store returns a part whole, what each window reads
+ * before its start in the part it starts in. A longer tail can need windows that together are more than that. A
+ * session with no compaction, with a compaction an older build wrote (no record), with a record too large, of an
+ * older format or unreadable, or with no usable compaction in the second half, is read whole as before. Sessions of 1,
+ * 10 and 50 MB are generated through `SessionManager` as the design report's generator made them, and stored in SQL
+ * storage as a long session is: the first lines in the session row, the rest as appended parts of about 64 KiB, a line
+ * over 1 MiB as a part of its own. Each open counts the rows and bytes the store returned to it, and prints them.
  *
  * Runs on SQLite always, and on PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
  */
@@ -371,6 +374,9 @@ async function store(storage: SqlSessionStorage, file: string, target: string): 
 		// Cut at a line end, as an append of whole entries does.
 		const newline = bytes.indexOf(0x0a, end - 1);
 		end = newline === -1 ? bytes.length : newline + 1;
+		// An entry longer than 1 MiB is appended alone, which stores it as one part.
+		const line = bytes.lastIndexOf(0x0a, end - 2) + 1;
+		if (line > at && end - line > MiB) end = line;
 		await writer.append(Buffer.from(bytes.subarray(at, end)).toString("utf8"));
 		at = end;
 	}
@@ -386,6 +392,8 @@ interface Case {
 	partial: boolean;
 	/** The resume masks its store. */
 	masked?: true;
+	/** The first window starts more than 1 MiB inside a part, a line appended alone. */
+	longLine?: true;
 }
 
 /** Masks what `manager` stores, and gives the secret file `file` a new value 48 minutes of session time after its last. */
@@ -412,6 +420,23 @@ function windowHolding(size: number, offset: number): number {
 	return window;
 }
 
+/**
+ * The bytes each window up to `window` reads before its start, in the part of the session at `target` it starts in: the
+ * store returns a part whole.
+ */
+async function bytesBeforeWindows(db: Db, target: string, size: number, window: number): Promise<number> {
+	const parts: { start_offset: number | string }[] = await db.client.unsafe(
+		`SELECT start_offset FROM ${db.table}_parts WHERE path = '${target}'`,
+	);
+	const starts = parts.map(part => Number(part.start_offset));
+	let bytes = 0;
+	for (let read = FIRST_WINDOW; read <= window; read *= 4) {
+		// A window's read begins at the byte before it, which says whether a line starts there.
+		bytes += size - read - Math.max(...starts.filter(start => start < size - read));
+	}
+	return bytes;
+}
+
 describe("c-resume-reads: what a resume reads of the store", () => {
 	let root: TempDir;
 	const cases: Case[] = [];
@@ -434,6 +459,19 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 				partial: true,
 			});
 		}
+		cases.push({
+			name: "1.6 MB with a line of 1.25 MB where the window starts",
+			session: await generatePromptedSession(at("long-line"), 1.6 * MiB, {
+				lastBefore: 150 * KiB,
+				attach: manager => {
+					// Several strings: persistence cuts one of over 500,000 characters.
+					manager.appendCustomEntry(READS_VARIANT_PADDING, { text: Array(4).fill("p".repeat(320 * KiB)) });
+					return async () => {};
+				},
+			}),
+			partial: true,
+			longLine: true,
+		});
 		const changing = at("changing-secret");
 		fs.mkdirSync(changing, { recursive: true });
 		process.env.READS_TEST_TOKEN_FILE = path.join(changing, "pod-token");
@@ -737,13 +775,16 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							)!;
 							const tail = size - cut.offset;
 							const window = windowHolding(size, cut.offset);
+							const beforeWindows = await bytesBeforeWindows(db, target, size, window);
+							if (item.longLine) expect(beforeWindows).toBeGreaterThan(MiB);
+							const bound = tail + window + beforeWindows;
 							const prompt = records.find(
 								({ entry }) => entry.type !== "session" && storedPromptDigestOf(entry) !== undefined,
 							)!;
 							expect(prompt.offset).toBeLessThan(cut.offset);
 							const promptBytes = Buffer.byteLength(prompt.line) + 1;
 							report.push(
-								`${adapter} | ${item.name} bound | tail ${tail} + window ${window} = ${tail + window} bytes | ${bytes} bytes read, ${bytes - openBytes} of them after the open | stored prompt's line ${promptBytes} bytes at ${prompt.offset}, cut at ${cut.offset}`,
+								`${adapter} | ${item.name} bound | tail ${tail} + window ${window} + ${beforeWindows} before the windows in their parts = ${bound} bytes | ${bytes} bytes read, ${bytes - openBytes} of them after the open | stored prompt's line ${promptBytes} bytes at ${prompt.offset}, cut at ${cut.offset}`,
 							);
 							const fromCut = entries.slice(entries.findIndex(entry => entry.id === item.session.cut));
 							const withRecord = entries.filter(
@@ -753,7 +794,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 								name: item.name,
 								took,
 								compactionsWithRecord: withRecord.map(entry => entry.id),
-								bytesWithinTailAndWindow: bytes <= tail + window,
+								bytesWithinTailAndWindow: bytes <= bound,
 								// Also the parts the window's start and the cut fall in, the header's slice and the prompt's.
 								rowsWithinTailAndWindow: rows <= Math.ceil((tail + window) / PART_BYTES) + 4,
 								bytesAfterOpen: bytes - openBytes,

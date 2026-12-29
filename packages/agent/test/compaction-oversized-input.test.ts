@@ -2,7 +2,6 @@ import { describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	canReplayRemoteCompactionFrom,
-	remoteCompactionBindsReaders,
 	DEFAULT_COMPACTION_SETTINGS,
 	findReadableCompactionIndex,
 	generateSummary,
@@ -253,17 +252,6 @@ describe("canReplayRemoteCompactionFrom", () => {
 
 	test("the Anthropic lane leaves a summary any model reads", () => {
 		expect(canReplayRemoteCompactionFrom(claude, codex)).toBe(true);
-		expect(remoteCompactionBindsReaders(claude)).toBe(false);
-	});
-
-	test("only a payload that binds its readers can refuse one", () => {
-		for (const compactor of [codex, openai, claude]) {
-			if (remoteCompactionBindsReaders(compactor)) continue;
-			for (const reader of [codex, openai, claude]) {
-				expect(canReplayRemoteCompactionFrom(compactor, reader)).toBe(true);
-			}
-		}
-		expect(remoteCompactionBindsReaders(codex)).toBe(true);
 	});
 
 	test("a Chat Completions model compacting through a Responses override writes a provider-bound payload", () => {

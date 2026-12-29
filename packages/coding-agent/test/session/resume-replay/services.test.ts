@@ -108,24 +108,24 @@ export async function startEnvoyStack(options: { work: string }) {
 }
 `,
 	);
-	await Bun.write(
-		path.join(packages, "envoy-client/node_modules/nats/package.json"),
-		JSON.stringify({ name: "nats", type: "module", main: "index.js" }),
-	);
-	await Bun.write(
-		path.join(packages, "envoy-client/node_modules/nats/index.js"),
-		`let metadata = {};
-export async function connect() {
-	return {
-		jetstreamManager: async () => ({
-			streams: {
-				info: async () => ({ config: { metadata } }),
-				update: async (_name, config) => { metadata = config.metadata; },
-			},
-		}),
-		close: async () => {},
+	const natsModule = async (name: string, source: string) => {
+		const dir = path.join(packages, "envoy-client/node_modules/@nats-io", name);
+		await Bun.write(
+			path.join(dir, "package.json"),
+			JSON.stringify({ name: `@nats-io/${name}`, type: "module", main: "index.js" }),
+		);
+		await Bun.write(path.join(dir, "index.js"), source);
 	};
-}
+	await natsModule("transport-node", "export const connect = async () => ({ close: async () => {} });\n");
+	await natsModule(
+		"jetstream",
+		`let metadata = {};
+export const jetstreamManager = async () => ({
+	streams: {
+		info: async () => ({ config: { metadata } }),
+		update: async (_name, config) => { metadata = config.metadata; },
+	},
+});
 `,
 	);
 	await Bun.write(

@@ -20899,7 +20899,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#reconcileModeAfterTransition();
 			throw error;
 		}
-		const previousSessionState = this.sessionManager.captureState();
+		// What a rollback restores: captured when the manager leaves the session, since an extension's record or a title
+		// request's usage can still be written to it while the other session loads.
+		let previousSessionState!: ReturnType<SessionManager["captureState"]>;
+		let left = false;
+		const leaving = (): void => {
+			previousSessionState = this.sessionManager.captureState();
+			left = true;
+		};
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
 		// rollback edits (`#didSessionMessagesChange` below). Building it for a
@@ -20985,6 +20992,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the session it had, and one another live omp process still holds
 			// moves to a minted id in the same step, before any hook hears of it.
 			await this.sessionManager.setSessionFile(sessionPath, {
+				leaving,
 				claim: {
 					waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
 					onWait: holder =>
@@ -21286,6 +21294,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (switchingToDifferentSession) this.#recordActivation();
 			return true;
 		} catch (error) {
+			if (!left) leaving();
 			// A switch an OMP_SESSION_EXCLUSIVE=1 stop refused changed nothing in the manager, which holds the stopped
 			// session with every entry, saved or not: putting the snapshot back would drop an entry appended since and
 			// mark the file current, so flush and close would report an unsaved turn as saved.

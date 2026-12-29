@@ -372,7 +372,7 @@ export async function startReplayServices(options: {
 	const stackHelper = path.join(packageRoot, "envoy-client/test/envoy-stack.ts");
 	const standinHelper = path.join(packageRoot, "pi-shared/test/omp-harness.ts");
 	const publishHelper = path.join(import.meta.dir, "publish.ts");
-	const natsModule = Bun.resolveSync("nats", path.join(packageRoot, "envoy-client"));
+	const natsModule = (name: string) => JSON.stringify(Bun.resolveSync(name, path.join(packageRoot, "envoy-client")));
 	const resultFile = path.join(root, "addresses.json");
 	const failureFile = path.join(root, "services-failure.txt");
 	const source = path.join(root, "services-host.ts");
@@ -398,7 +398,8 @@ export async function startReplayServices(options: {
 		source,
 		`import { startEnvoyStack } from ${JSON.stringify(stackHelper)};
 import { serveStandin } from ${JSON.stringify(standinHelper)};
-import { connect } from ${JSON.stringify(natsModule)};
+import { connect } from ${natsModule("@nats-io/transport-node")};
+import { jetstreamManager } from ${natsModule("@nats-io/jetstream")};
 import { startRefusingProxy } from ${JSON.stringify(import.meta.path)};
 import { publishReplayFile } from ${JSON.stringify(publishHelper)};
 import * as fs from "node:fs";
@@ -411,7 +412,7 @@ const stackRoot=path.join(setup.root,"envoy"); fs.mkdirSync(stackRoot);
 const env = { ...process.env, HOME:path.join(stackRoot,"home"), TMPDIR:path.join(stackRoot,"tmp") }; delete env.LEGION_ENVOY_STACK_BIN;
 fs.mkdirSync(env.HOME,{recursive:true}); fs.mkdirSync(env.TMPDIR,{recursive:true});
 const stack=await startEnvoyStack({work:stackRoot, listenerEnv:env}); cleanup.push(()=>stack.stop());
-const onStream=async use=>{const nc=await connect({servers:[stack.natsUrl],name:"replay-services"}); try{return await use(await nc.jetstreamManager());}finally{await nc.close();}};
+const onStream=async use=>{const nc=await connect({servers:[stack.natsUrl],name:"replay-services"}); try{return await use(await jetstreamManager(nc));}finally{await nc.close();}};
 const streamId=()=>onStream(async jsm=>(await jsm.streams.info("ENVOY_NOTIFICATIONS")).config.metadata?.envoy_stream_id);
 await onStream(async jsm=>{const {config}=await jsm.streams.info("ENVOY_NOTIFICATIONS"); await jsm.streams.update("ENVOY_NOTIFICATIONS",{metadata:{...config.metadata,envoy_stream_id:setup.streamId}});});
 if(await streamId()!==setup.streamId){ fs.writeFileSync(setup.failureFile,"replay-envoy-stream-id-replaced",{mode:0o600}); for(const close of cleanup.reverse()) await close(); process.exit(1); }
