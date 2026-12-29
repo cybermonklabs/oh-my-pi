@@ -201,6 +201,33 @@ describe("memories runtime", () => {
 		expect(stage1Spy).not.toHaveBeenCalled();
 	});
 
+	test("the startup's prompt rebuild drops its commit when the conversation starts while it renders", async () => {
+		const fx = await createFixture();
+		const messages: unknown[] = [];
+		fx.session.agent = { state: { messages } };
+		const rebuilt = deferred();
+		let commits: boolean | undefined;
+		fx.session.refreshBaseSystemPrompt = vi.fn(async (commitIf?: () => boolean) => {
+			// The session's first request goes out while the rebuild renders: its bytes are the ones the model
+			// answers under, so a commit after it would leave the branch's newest reply recording a prompt digest
+			// the session no longer holds.
+			messages.push({ role: "user" });
+			commits = commitIf?.() ?? true;
+			rebuilt.resolve();
+		});
+
+		startMemoryStartupTask({
+			session: fx.session,
+			settings: fx.settings,
+			modelRegistry: fx.modelRegistry,
+			agentDir: fx.agentDir,
+			taskDepth: 0,
+		});
+		await settle(rebuilt.promise, "the memory startup's prompt rebuild");
+
+		expect(commits).toBe(false);
+	});
+
 	for (const provider of ["openai", "synthetic", "kimi-code"]) {
 		test(`persistent 429 defers ${provider} stage1 after one bounded HTTP retry budget`, async () => {
 			const fx = await createFixture();
