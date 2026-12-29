@@ -63,10 +63,12 @@ test("a successful stop while user_bash is pending prevents the requested comman
 		expect(await marker.exists()).toBe(false);
 		const stop = session.stopBash();
 		releaseHook.resolve();
-		const [confirmed, result] = await Promise.all([stop, command]);
+		const [unconfirmed, result] = await Promise.all([stop, command]);
 		const wrote = await marker.exists();
-		console.error(`held hook: stop confirmed=${confirmed}; bash cancelled=${result.cancelled}; ran=${wrote}`);
-		expect(confirmed).toBe(true);
+		console.error(
+			`held hook: unconfirmed=${JSON.stringify(unconfirmed)}; bash cancelled=${result.cancelled}; ran=${wrote}`,
+		);
+		expect(unconfirmed).toEqual([]);
 		expect(wrote).toBe(false);
 	} finally {
 		releaseHook.resolve();
@@ -116,15 +118,17 @@ test("a repeated abort keeps the original wait bound and an active fork gets sto
 		timer.mockRestore();
 		expect(outcome).not.toBeNull();
 		if (outcome === null) return;
-		const [confirmed, primaryResult, forkResult] = outcome;
+		const [unconfirmed, primaryResult, forkResult] = outcome;
 		console.error(
-			`busy fork: stop confirmed=${confirmed}; primary=${JSON.stringify(primaryResult.output)}; fork=${JSON.stringify(forkResult.output)}`,
+			`busy fork: unconfirmed=${JSON.stringify(unconfirmed)}; primary=${JSON.stringify(primaryResult.output)}; fork=${JSON.stringify(forkResult.output)}`,
 		);
-		expect(confirmed).toBe(false);
+		// Only the run still going is named, and by its command: the answer tells the user what may still run.
+		expect(unconfirmed).toEqual([{ command: "printf runner-primary", reason: "running" }]);
 		expect(primaryResult.output).toContain("stop is not confirmed");
 		expect(forkResult.output).not.toContain("stop is not confirmed");
 		primaryEnd.resolve(resultAfterStop);
-		expect(await session.stopBash()).toBe(true);
+		// That run ended: its stop is confirmed now, so the next stop names nothing.
+		expect(await session.stopBash()).toEqual([]);
 	} finally {
 		primaryEnd.resolve(resultAfterStop);
 		forkEnd.resolve(resultAfterStop);

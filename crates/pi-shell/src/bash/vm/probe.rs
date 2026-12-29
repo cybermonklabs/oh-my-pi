@@ -16,13 +16,15 @@ use super::{
 	builtins::history::io::{ErrKind, HistErr, HistOp},
 	control::Ctl,
 	glob::Walk,
-	proc::{Live, PathSearch, Probe, ProbeResult, Scratch, Vproc},
+	proc::{
+		Discarded, Drain, Live, OnLimit, PathSearch, Probe, ProbeResult, ReadProgress, Scratch, Vproc,
+	},
 };
 use crate::bash::{
 	diag,
 	event::WaitKey,
-	fd::FdRef,
-	fs::{Access, FileKind, FsOp, FsPoll, OpenFlags, Stat, StatKind},
+	fd::{DrainHold, FdRef},
+	fs::{Access, File, FileKind, FsOp, FsPoll, OpenFlags, Stat, StatKind},
 	host::Deadline,
 	ids::Platform,
 };
@@ -157,6 +159,273 @@ fn squeeze_nul(held: &mut Held, from: usize) {
 		w += 1;
 	}
 	held.truncate(w);
+}
+
+/// Whether the backslashes that end `held` and then `tail` escape the byte
+/// after them: an odd run of them (a run that fills `tail` goes on in
+/// `held`).
+fn escapes_next(held: &[u8], tail: &[u8]) -> bool {
+	let run = |s: &[u8]| s.iter().rev().take_while(|&&c| c == b'\\').count();
+	let mut n = run(tail);
+	if n == tail.len() {
+		n += run(held);
+	}
+	n % 2 == 1
+}
+
+/// What [`drain`] reads: an fd object, or a file a probe opened itself.
+pub(super) trait DrainSource {
+	fn poll_read(&mut self, tcx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>>;
+	/// Give back the last `n` bytes read (best effort; a regular file's).
+	fn give_back(&mut self, n: usize);
+	/// Whether the source is a regular file, whose read-ahead can be given
+	/// back.
+	fn regular(&self) -> bool;
+	/// The drain's hold on the stream.
+	fn hold(&self) -> Option<DrainHold>;
+}
+
+impl DrainSource for FdRef {
+	fn poll_read(&mut self, tcx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+		FdRef::poll_read(self, tcx, buf)
+	}
+
+	fn give_back(&mut self, n: usize) {
+		if n > 0 {
+			let _ = self.seek(crate::bash::fs::SeekFrom::Current(-(n as i64)));
+		}
+	}
+
+	fn regular(&self) -> bool {
+		self.kind() == Some(FileKind::Regular)
+	}
+
+	fn hold(&self) -> Option<DrainHold> {
+		DrainHold::of_fd(self)
+	}
+}
+
+impl DrainSource for Box<dyn File> {
+	fn poll_read(&mut self, tcx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+		File::poll_read(&mut **self, tcx, buf)
+	}
+
+	fn give_back(&mut self, n: usize) {
+		if n > 0 {
+			let _ = self.seek(crate::bash::fs::SeekFrom::Current(-(n as i64)));
+		}
+	}
+
+	fn regular(&self) -> bool {
+		self.kind() == FileKind::Regular
+	}
+
+	fn hold(&self) -> Option<DrainHold> {
+		DrainHold::of_file(&**self)
+	}
+}
+
+/// How long a terminal's drain ([`drain`]) reads the rest of a refused line
+/// before it flushes the terminal.
+pub(super) const TERMINAL_DRAIN_NS: u64 = 5_000_000_000;
+
+/// How long a terminal's drain goes on discarding after that flush until a
+/// delimiter comes: the reader's bound, unless the read's own deadline
+/// (bash's `read -t`) ends first.
+pub(super) const TERMINAL_AFTER_FLUSH_NS: u64 = 10_000_000_000;
+
+/// Read the rest of a refused line ([`ReadProgress::drain`]) and drop it,
+/// so the next reader of the input, in the shell or not, starts where it
+/// would had the shell read the line: at the next line. A mid-line tail
+/// would put that reader in the middle of a message it never saw the start
+/// of, and when the reader is a shell it runs that text as commands.
+///
+/// `Ok(())` once the delimiter that ends the line, or the end of the input,
+/// was read, or once the read's deadline passed (`ReadProgress::expired`,
+/// bash's `read -t`: the rest of the line then stays); `Err` parks the op
+/// on `key`. A regular file is read ahead and what follows the line is
+/// given back; any other input is read a byte at a time, so the drain takes
+/// nothing past the line. It keeps none of what it reads. While it runs it
+/// holds the stream ([`DrainHold`]): a process the shell would start with a
+/// descriptor of it waits, so none reads into the middle of the line.
+/// [`pace`] runs before each read, so a cancel ends it; nothing else bounds
+/// its time, as nothing bounds bash's read of a line that never ends.
+///
+/// A terminal's drain has bounds of its own: its next reader is often the
+/// shell that started this one, and the shell's own readers, which end the
+/// shell at a refusal, must not wait for ever. It reads the rest of the
+/// line for [`TERMINAL_DRAIN_NS`]; a delimiter within that bound leaves
+/// every line queued after it whole. Past it, it discards what the terminal
+/// holds unread ([`DrainHold::flush_terminal`]), a line typed after the
+/// refused one included ([`Discarded::Flushed`]), and goes on discarding
+/// until a delimiter comes, for [`TERMINAL_AFTER_FLUSH_NS`] or until the
+/// read's deadline. If that bound ends first, or a cancel cuts the drain, it
+/// flushes again and stops ([`Discarded::Unfinished`]): what the writer
+/// sends after that reaches the next reader. The flush narrows the hole, it
+/// does not close it. The refusal names what was discarded ([`refused`]).
+pub(super) fn drain(
+	tcx: &mut Context<'_>,
+	cx: &mut Cx<'_>,
+	ctl: &Ctl,
+	sc: &mut Scratch,
+	src: &mut dyn DrainSource,
+	timeout_ns: Option<u64>,
+	key: &WaitKey,
+) -> Result<(), WaitKey> {
+	let regular = src.regular();
+	// The drain ends: at its delimiter or the end of the input (`finished`),
+	// or cut short (the read's deadline), which leaves the stream refused
+	// ([`DrainHold`]).
+	let end = |io: &mut ReadProgress, finished: bool| {
+		io.drain = None;
+		io.bound = None;
+		match io.hold.take() {
+			Some(h) if finished => h.finish(),
+			Some(h) => h.cut(),
+			None => {},
+		}
+	};
+	// The hold comes before the first chance to park: a drain cut at any
+	// point, a cancel before its first read included, leaves the stream
+	// refused.
+	{
+		let io = sc.io().read();
+		if io.drain.is_some() && io.hold.is_none() {
+			io.hold = src.hold();
+		}
+	}
+	let terminal = sc
+		.io()
+		.read()
+		.hold
+		.as_ref()
+		.is_some_and(DrainHold::is_terminal);
+	loop {
+		pace(tcx, ctl, sc, key.clone())?;
+		let io = sc.io().read();
+		let Some(mut d) = io.drain else {
+			return Ok(());
+		};
+		if terminal {
+			let ns = if d.flushed {
+				TERMINAL_AFTER_FLUSH_NS
+			} else {
+				TERMINAL_DRAIN_NS
+			};
+			let bound = io
+				.bound
+				.get_or_insert_with(|| cx.host.timer(Deadline(cx.host.now_ns().saturating_add(ns))));
+			// Polled with this op's waker: a drain parked on its read wakes at
+			// the bound.
+			let passed = bound.poll(tcx).is_ready();
+			if passed || io.expired {
+				if let Some(h) = &io.hold {
+					h.flush_terminal();
+				}
+				io.bound = None;
+				if !d.flushed && !io.expired {
+					d.flushed = true;
+					io.drain = Some(d);
+					io.discarded = Discarded::Flushed;
+					continue;
+				}
+				io.discarded = Discarded::Unfinished;
+				end(io, false);
+				return Ok(());
+			}
+		}
+		if io.expired {
+			end(io, false);
+			return Ok(());
+		}
+		let mut buf = [0u8; 8192];
+		let want = if regular { buf.len() } else { 1 };
+		let polled = src.poll_read(tcx, &mut buf[..want]);
+		io.turn_reads += 1;
+		match polled {
+			Poll::Ready(Ok(0) | Err(_)) => {
+				end(io, true);
+				return Ok(());
+			},
+			Poll::Ready(Ok(n)) => {
+				io.turn_bytes += n;
+				if let Some(at) = d.feed(&buf[..n]) {
+					src.give_back(n - at);
+					end(io, true);
+					return Ok(());
+				}
+				io.drain = Some(d);
+			},
+			Poll::Pending => {
+				if let Some(t) = timeout_ns
+					&& !matches!(sc.live, Live::Timer(_))
+				{
+					let at = Deadline(cx.host.now_ns().saturating_add(t));
+					sc.live = Live::Timer(cx.host.timer(at));
+				}
+				let paced = pace(tcx, ctl, sc, key.clone());
+				let io = sc.io().read();
+				if io.expired {
+					if terminal {
+						io.discarded = Discarded::Unfinished;
+					}
+					end(io, false);
+					return Ok(());
+				}
+				return Err(paced.err().unwrap_or_else(|| key.clone()));
+			},
+		}
+	}
+}
+
+/// The refusal of a probe whose input passed [`INPUT_MAX`], naming what a
+/// terminal's drain discarded unread ([`drain`]), so no loss is silent.
+fn refused(sc: &mut Scratch) -> BString {
+	let mut msg = too_long();
+	match std::mem::take(&mut sc.io().read().discarded) {
+		Discarded::None => {},
+		Discarded::Flushed => msg.extend_from_slice(b"; pending terminal input was discarded"),
+		Discarded::Unfinished => msg.extend_from_slice(
+			b"; pending terminal input was discarded, and the rest of the line can still reach \
+			  the next reader",
+		),
+	}
+	msg
+}
+
+/// A refusal that leaves the rest of its line in `src` on purpose (the
+/// shell's own script and prompt readers, a read bounded by a count with no
+/// delimiter): the stream is cut inside the line, and the refusal persists
+/// for it ([`DrainHold`]). Not for a terminal ([`OnLimit::Leave`]), whose
+/// refusal drains.
+fn cut(src: &dyn DrainSource) {
+	if let Some(h) = src.hold() {
+		h.cut();
+	}
+}
+
+/// The drain of the rest of a line that passed the limit: `held` is what
+/// the probe held, `fit` the bytes of its last read that fitted and `rest`
+/// those after them, up to where the read stops. `None` when the line ended
+/// in `rest` (what followed its end in `rest` is given back to `src`), else
+/// the drain to go on with.
+fn drain_after(
+	src: &mut dyn DrainSource,
+	held: &[u8],
+	fit: &[u8],
+	rest: &[u8],
+	delim: Option<u8>,
+	continued: bool,
+) -> Option<Drain> {
+	let mut d =
+		Drain { delim, continued, escaped: continued && escapes_next(held, fit), flushed: false };
+	match d.feed(rest) {
+		Some(at) => {
+			src.give_back(rest.len() - at);
+			None
+		},
+		None => Some(d),
+	}
 }
 
 /// `/dev/fd/N`, `/proc/self/fd/N`, `/proc/thread-self/fd/N`, `/dev/stdin`,
@@ -340,7 +609,26 @@ pub fn perform(
 					nonexec:       None,
 				}));
 			}
-			match path_search(&mut tcx, cx, sc, false) {
+			let from = sc
+				.io
+				.as_ref()
+				.and_then(|io| io.search.as_ref())
+				.map_or(0, |s| s.idx);
+			let searched = path_search(&mut tcx, cx, sc, false);
+			// Each candidate is a `stat` of its own: the turn counts them as reads
+			// ([`pace`]), so a part loop of searches over a long PATH (`hash` of
+			// many names; on Windows every entry times PATHEXT) still lets the
+			// scheduler run, and a cancel in, within a turn's work, not after
+			// [`READS_PER_TURN`] whole searches.
+			let to = sc
+				.io
+				.as_ref()
+				.and_then(|io| io.search.as_ref())
+				.map_or(from, |s| s.idx);
+			let probed = u32::try_from(to.saturating_sub(from).saturating_add(1)).unwrap_or(u32::MAX);
+			let io = sc.io().read();
+			io.turn_reads = io.turn_reads.saturating_add(probed);
+			match searched {
 				// Windows reports the probed path: `shown_candidate` splits PATH
 				// on `:` and its `idx` stops addressing one entry once every
 				// entry expands to a name plus its PATHEXT candidates.
@@ -365,9 +653,16 @@ pub fn perform(
 		Probe::Read { path } => {
 			if let Some(fd) = dev_fd(path) {
 				// `. /dev/stdin`: the engine's fd, not the host process's.
-				let handle = vp.fds.handle(fd);
+				let mut handle = vp.fds.handle(fd);
+				let key = WaitKey::Read { fd };
 				loop {
-					pace(&mut tcx, &k.ctl, sc, WaitKey::Read { fd })?;
+					// The rest of a line past the limit, read and dropped
+					// before the refusal ([`drain`]).
+					if sc.io().read().drain.is_some() {
+						drain(&mut tcx, cx, &k.ctl, sc, &mut handle, None, &key)?;
+						break ProbeResult::Bytes(Err(refused(sc)));
+					}
+					pace(&mut tcx, &k.ctl, sc, key.clone())?;
 					let io = sc.io().read();
 					let mut buf = [0u8; 8192];
 					// One byte past the limit tells a longer input from one
@@ -382,23 +677,40 @@ pub fn perform(
 						Poll::Ready(Ok(n)) => {
 							io.turn_bytes += n;
 							if io.input.extend_from_slice(&buf[..n]).is_err() {
-								drop(io.input.take());
-								// The rest of this object is the tail of an input the
-								// shell refused: mark it, so no later read (the script
-								// parser's included) takes those bytes for a message of
-								// its own.
-								handle.mark_input_too_long();
-								break ProbeResult::Bytes(Err(too_long()));
+								// A character device that is not a terminal
+								// (`/dev/zero`) queues nothing a later reader would
+								// take: no drain, which there might never end.
+								if handle.kind() == Some(FileKind::Device) {
+									io.input.take();
+									cut(&handle);
+									break ProbeResult::Bytes(Err(too_long()));
+								}
+								// Past the limit: the rest of the line the limit cut
+								// goes before the refusal does, so what is read next is
+								// a line.
+								let fit = io.input.room();
+								let held = io.input.take();
+								io.drain = drain_after(
+									&mut handle,
+									&held,
+									&buf[..fit],
+									&buf[fit..n],
+									Some(b'\n'),
+									false,
+								);
+								if sc.io().read().drain.is_none() {
+									break ProbeResult::Bytes(Err(too_long()));
+								}
 							}
 						},
 						Poll::Ready(Err(e)) => {
 							break ProbeResult::Bytes(Err(BString::from(diag::strerror(&e).as_bytes())));
 						},
-						Poll::Pending => return Err(WaitKey::Read { fd }),
+						Poll::Pending => return Err(key),
 					}
 				}
 			} else {
-				match read_file(&mut tcx, cx, sc, path) {
+				match read_file(&mut tcx, cx, &k.ctl, sc, path) {
 					Poll::Ready(polled) => ProbeResult::Bytes(polled),
 					Poll::Pending => return Err(WaitKey::Fs { op: FsOp::Open, path: path.clone() }),
 				}
@@ -409,7 +721,7 @@ pub fn perform(
 			let stamp = (q.mtime_ns, q.size);
 			let funcs = match k.dump_funcs(path, stamp) {
 				Some(funcs) => funcs,
-				None => match read_file(&mut tcx, cx, sc, path) {
+				None => match read_file(&mut tcx, cx, &k.ctl, sc, path) {
 					Poll::Ready(Ok(data)) => {
 						let funcs = super::zsh::zwc::DumpHeader::parse(&data).map_or_else(
 							|_| std::collections::HashSet::new(),
@@ -489,8 +801,8 @@ pub fn perform(
 			let handle = input_handle(k, vp, *fd);
 			ProbeResult::Ok(handle.is_open() && handle.poll_read(&mut tcx, &mut []).is_ready())
 		},
-		Probe::Input { fd, delim, lines, nchars, timeout_ns, bash_read, .. } => {
-			let handle = input_handle(k, vp, *fd);
+		Probe::Input { fd, delim, lines, nchars, timeout_ns, bash_read, on_limit, .. } => {
+			let mut handle = input_handle(k, vp, *fd);
 			let seekable = handle.kind() == Some(FileKind::Regular);
 			// A Windows console in line mode ends a line with `\r\n`; a Unix
 			// terminal maps the `\r` to `\n` itself (ICRNL). Pipes and files
@@ -514,7 +826,19 @@ pub fn perform(
 			let squeeze = *bash_read && *delim != Some(0);
 			let lines = (*lines).max(1) as usize;
 			let key = WaitKey::Read { fd: *fd };
+			// A backslash that escapes the delimiter continues the line.
+			let continued = matches!(on_limit, OnLimit::DrainContinued | OnLimit::DrainRest);
+			if *on_limit == OnLimit::DrainRest && sc.io().read().drain.is_none() {
+				sc.io().read().drain =
+					Some(Drain { delim: *delim, continued, escaped: false, flushed: false });
+			}
 			loop {
+				// The rest of a line past the limit, read and dropped before
+				// the refusal ([`drain`]).
+				if sc.io().read().drain.is_some() {
+					drain(&mut tcx, cx, &k.ctl, sc, &mut handle, *timeout_ns, &key)?;
+					break ProbeResult::Bytes(Err(refused(sc)));
+				}
 				pace(&mut tcx, &k.ctl, sc, key.clone())?;
 				// The bytes so far and the delimiters among them, beside
 				// `sc.live` (the timer), kept from turn to turn.
@@ -579,11 +903,60 @@ pub fn perform(
 						}
 						let start = io.input.len();
 						if io.input.extend_from_slice(&buf[..keep]).is_err() {
-							drop(io.input.take());
-							// As above: every later read of this object gives end of
-							// file.
-							handle.mark_input_too_long();
-							break ProbeResult::Bytes(Err(too_long()));
+							let fit = io.input.room();
+							let held = io.input.take();
+							// The byte that ends the line this refusal drops: the
+							// read's own delimiter, else the one its caller names for
+							// a read to the end of the input ([`OnLimit::DrainTo`]).
+							let line_end = match on_limit {
+								OnLimit::DrainTo(d) => Some(*d),
+								_ => *delim,
+							};
+							// The shell's own readers, and a read with no line to
+							// drop, refuse with the rest left. Not on a terminal,
+							// whose next reader may run that rest as commands: the
+							// shell's own readers drain there as any read does
+							// ([`drain`]), and a read with no line flushes the
+							// terminal, then discards up to a newline, within the
+							// terminal's bound.
+							let terminal = handle.kind() == Some(FileKind::Tty);
+							if terminal && line_end.is_none() {
+								let hold = DrainSource::hold(&handle);
+								if let Some(h) = &hold {
+									h.flush_terminal();
+								}
+								io.hold = hold;
+								io.discarded = Discarded::Flushed;
+								io.drain = Some(Drain {
+									delim:     Some(b'\n'),
+									continued: false,
+									escaped:   false,
+									flushed:   true,
+								});
+								continue;
+							}
+							// A character device that is not a terminal (`/dev/zero`)
+							// queues nothing a later reader would take: no drain,
+							// which there might never end.
+							let device = handle.kind() == Some(FileKind::Device);
+							if (*on_limit == OnLimit::Leave && !terminal) || line_end.is_none() || device {
+								cut(&handle);
+								break ProbeResult::Bytes(Err(too_long()));
+							}
+							// Past the limit: the rest of the line the limit cut goes
+							// before the refusal does, so what is read next is a line.
+							io.drain = drain_after(
+								&mut handle,
+								&held,
+								&buf[..fit],
+								&buf[fit..keep],
+								line_end,
+								continued,
+							);
+							if sc.io().read().drain.is_none() {
+								break ProbeResult::Bytes(Err(too_long()));
+							}
+							continue;
 						}
 						if squeeze {
 							squeeze_nul(&mut io.input, start);
@@ -683,6 +1056,10 @@ pub(super) fn begin(sc: &mut Scratch, probe: &Probe) {
 	if let Some(r) = io.read.as_deref_mut() {
 		r.input.clear();
 		r.seen = 0;
+		r.drain = None;
+		r.hold = None;
+		r.discarded = Discarded::None;
+		r.bound = None;
 	}
 	if let Some(z) = io.zsh.as_mut() {
 		z.stats.clear();
@@ -710,16 +1087,17 @@ pub(super) fn finish(sc: &mut Scratch, r: ProbeResult) -> ProbeResult {
 fn read_file(
 	tcx: &mut Context<'_>,
 	cx: &mut Cx<'_>,
+	ctl: &Ctl,
 	sc: &mut Scratch,
 	path: &BString,
 ) -> Poll<Result<BString, BString>> {
 	let err = |e: &std::io::Error| BString::from(diag::strerror(e).as_bytes());
-	// The bytes so far, beside `sc.live` (the file).
-	let input = &mut sc.io.get_or_insert_with(Box::default).read().input;
+	let key = WaitKey::Fs { op: FsOp::Open, path: path.clone() };
 	loop {
+		// The bytes so far are `sc.io`'s, beside `sc.live` (the file).
 		match &mut sc.live {
 			Live::None => {
-				input.clear();
+				sc.io().read().input.clear();
 				let opened = cx.host.fs().open(BStr::new(path), OpenFlags::READ, 0);
 				match opened {
 					FsPoll::Ready(Ok(f)) => sc.live = Live::File(f),
@@ -732,7 +1110,27 @@ fn read_file(
 				Poll::Ready(Err(e)) => return Poll::Ready(Err(err(&e))),
 				Poll::Pending => return Poll::Pending,
 			},
+			Live::File(_)
+				if sc
+					.io
+					.as_ref()
+					.and_then(|io| io.read.as_ref())
+					.is_some_and(|r| r.drain.is_some()) =>
+			{
+				// The rest of the line past the limit, read and dropped before
+				// the refusal ([`drain`]), the file out of `sc.live` meanwhile.
+				let Live::File(mut f) = std::mem::replace(&mut sc.live, Live::None) else {
+					unreachable!("matched above");
+				};
+				let drained = drain(tcx, cx, ctl, sc, &mut f, None, &key);
+				if drained.is_err() {
+					sc.live = Live::File(f);
+					return Poll::Pending;
+				}
+				return Poll::Ready(Err(refused(sc)));
+			},
 			Live::File(f) => {
+				let input = &mut sc.io.get_or_insert_with(Box::default).read().input;
 				let mut buf = [0u8; 8192];
 				// One byte past the limit tells a longer file from one that
 				// ends there.
@@ -743,8 +1141,22 @@ fn read_file(
 					},
 					Poll::Ready(Ok(n)) => {
 						if input.extend_from_slice(&buf[..n]).is_err() {
-							drop(input.take());
-							return Poll::Ready(Err(too_long()));
+							let fit = input.room();
+							let held = input.take();
+							// A file of this probe's own open: nothing else reads at
+							// its position unless it is a pipe or a socket (a FIFO by
+							// its name), whose next reader must start at a line, or a
+							// terminal, whose next reader may be the shell that
+							// started this one. A terminal's bytes past the delimiter
+							// in this last read cannot be given back: they are lost.
+							if !matches!(f.kind(), FileKind::Pipe | FileKind::Socket | FileKind::Tty) {
+								return Poll::Ready(Err(too_long()));
+							}
+							let d = drain_after(f, &held, &buf[..fit], &buf[fit..n], Some(b'\n'), false);
+							sc.io.get_or_insert_with(Box::default).read().drain = d;
+							if d.is_none() {
+								return Poll::Ready(Err(too_long()));
+							}
 						}
 					},
 					Poll::Ready(Err(e)) => return Poll::Ready(Err(err(&e))),

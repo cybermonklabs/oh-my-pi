@@ -16,9 +16,9 @@ use super::{
 	is_ident, probe,
 	proc::{
 		AssignValue, Atom, Bang, BangStage, CommandName, Coproc, DebugSkip, Depths, Frame, FrameKind,
-		InlineStage, JobProc, JobProcs, LastBg, LoopKind, LoopRec, ParseLevel, ParseSnapshot,
-		PendingBreak, PendingSub, PendingWrite, Prefix, Probe, ProbeResult, Run, Saved, Saves,
-		Scratch, ScriptKind, Slot, Target, TryEnd, Vproc,
+		InlineStage, JobProc, JobProcs, LastBg, LoopKind, LoopRec, OnLimit, ParseLevel,
+		ParseSnapshot, PendingBreak, PendingSub, PendingWrite, Prefix, Probe, ProbeResult, Run,
+		Saved, Saves, Scratch, ScriptKind, Slot, Target, TryEnd, Vproc,
 	},
 	redir,
 	state::{self, Level, Root, Scope, Var, VarMap},
@@ -2257,6 +2257,12 @@ fn read_script_line(
 		part:       0,
 		timeout_ns: None,
 		bash_read:  false,
+		// The shell's own script: a refusal ends it, and its exit does not
+		// wait on a line that may never end. On a terminal it does wait, for
+		// the drain's bound: the terminal's next reader is often the shell
+		// that started this one, which would run the rest of the refused line
+		// as commands ([`probe::drain`]).
+		on_limit:   OnLimit::Leave,
 	};
 	let answer = match probe::cached(&sc, &input).cloned() {
 		Some(answer) => answer,
@@ -2272,11 +2278,22 @@ fn read_script_line(
 		ProbeResult::Input { data, eof, .. } => (data, eof),
 		// A read error, the input limit included: report it and stop reading this
 		// input. Without the stop the parser would start again inside the refused
-		// line and run the text after it.
+		// line and run the text after it. What was read before the refused line
+		// and has not run is nothing, or a command still open (a here-document, a
+		// quote, a `\`-newline), and that does not run either: run at the end of
+		// the input, a here-document whose body the refusal cut would run on part
+		// of its body and end with its own status, a truncation nobody is told
+		// of. The input ends here, with the refusal's status 2.
 		ProbeResult::Bytes(Err(msg)) => {
 			k.diag(cx, vp, 0, Diag::Usage { msg: format!("read error: 0: {msg}").into() });
-			if let FrameKind::Script { stdin, .. } = &mut top_frame(vp).kind {
+			if let FrameKind::Script { stdin, src, pos, aux, .. } = &mut top_frame(vp).kind {
 				*stdin = false;
+				let open = &src[(pos.0 as usize).min(src.len())..];
+				let lines = open.iter().filter(|&&c| c == b'\n').count();
+				*pos = (src.len() as u32, pos.1 + lines as u32);
+				if let Some(a) = aux {
+					a.pending = None;
+				}
 			}
 			vp.status = 2;
 			return None;

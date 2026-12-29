@@ -69,12 +69,14 @@ fn assert_cancel_stops(command: &str, cwd: Option<&std::path::Path>) {
 /// deadline, an idle process.
 #[test]
 fn the_deadline_ends_yes_to_the_null_device() {
+	super::read_runaway_kit::alone!();
 	assert_deadline_stops("PATH=/definitely-missing; yes > /dev/null; echo after");
 }
 
 /// As [`the_deadline_ends_yes_to_the_null_device`], for a cancel.
 #[test]
 fn a_cancel_ends_yes_to_the_null_device() {
+	super::read_runaway_kit::alone!();
 	assert_cancel_stops("PATH=/definitely-missing; yes > /dev/null; echo after", None);
 }
 
@@ -82,6 +84,7 @@ fn a_cancel_ends_yes_to_the_null_device() {
 /// the run's deadline ends it within 1 s, and the process is idle.
 #[test]
 fn the_deadline_ends_seq_to_the_null_device() {
+	super::read_runaway_kit::alone!();
 	assert_deadline_stops(
 		"PATH=/definitely-missing; seq 1 1000000000000000 > /dev/null; echo after",
 	);
@@ -90,6 +93,7 @@ fn the_deadline_ends_seq_to_the_null_device() {
 /// As [`the_deadline_ends_seq_to_the_null_device`], for a cancel.
 #[test]
 fn a_cancel_ends_seq_to_the_null_device() {
+	super::read_runaway_kit::alone!();
 	assert_cancel_stops(
 		"PATH=/definitely-missing; seq 1 1000000000000000 > /dev/null; echo after",
 		None,
@@ -102,6 +106,7 @@ fn a_cancel_ends_seq_to_the_null_device() {
 #[cfg(unix)]
 #[test]
 fn the_deadline_ends_a_read_of_an_always_ready_fd() {
+	super::read_runaway_kit::alone!();
 	assert_deadline_stops("read x < /dev/zero; echo after");
 }
 
@@ -111,6 +116,7 @@ fn the_deadline_ends_a_read_of_an_always_ready_fd() {
 /// is what shows it.
 #[test]
 fn a_cancel_ends_a_read_of_a_pipe_that_never_writes() {
+	super::read_runaway_kit::alone!();
 	assert_cancel_stops("PATH=/definitely-missing; { sleep 1000; } | read x; echo after", None);
 }
 
@@ -118,6 +124,7 @@ fn a_cancel_ends_a_read_of_a_pipe_that_never_writes() {
 /// ends at its line, so only the cancel ends the loop, within 1 s.
 #[test]
 fn a_cancel_ends_a_loop_of_reads_of_yes() {
+	super::read_runaway_kit::alone!();
 	assert_cancel_stops(
 		"PATH=/definitely-missing; yes | while read x; do :; done; echo after",
 		None,
@@ -140,6 +147,7 @@ fn huge() -> tempfile::TempDir {
 /// too.
 #[test]
 fn a_cancel_ends_cat_and_head_of_a_huge_file() {
+	super::read_runaway_kit::alone!();
 	let dir = huge();
 	for command in [
 		"PATH=/definitely-missing cat huge > /dev/null; echo after",
@@ -155,6 +163,7 @@ fn a_cancel_ends_cat_and_head_of_a_huge_file() {
 /// platform.
 #[test]
 fn a_cancel_ends_cat_and_head_of_a_huge_stdin() {
+	super::read_runaway_kit::alone!();
 	let dir = huge();
 	for command in [
 		"PATH=/definitely-missing cat < huge > /dev/null; echo after",
@@ -170,6 +179,7 @@ fn a_cancel_ends_cat_and_head_of_a_huge_stdin() {
 /// the deadline, and the process is idle, on every platform.
 #[test]
 fn timeout_ends_cat_and_head_of_a_huge_file() {
+	super::read_runaway_kit::alone!();
 	let dir = huge();
 	for command in [
 		"PATH=/definitely-missing timeout 1 cat huge > /dev/null; echo \"status=$?\"",
@@ -201,6 +211,7 @@ fn timeout_ends_cat_and_head_of_a_huge_file() {
 #[cfg(unix)]
 #[test]
 fn a_cancel_ends_a_read_of_a_fifo_with_no_writer() {
+	super::read_runaway_kit::alone!();
 	use std::os::unix::ffi::OsStrExt as _;
 
 	let dir = tempfile::tempdir().expect("temp dir");

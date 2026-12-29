@@ -205,7 +205,7 @@ fn smoke_real_server() {
 	assert_eq!(filter, None);
 
 	match client.call(&GetEntriesCommand { since: Some("no-such-entry".into()) }) {
-		Err(Error::Command { command, error, code }) => {
+		Err(Error::Command { command, error, code, .. }) => {
 			println!("get_entries unknown since: {command} {code:?} {error}");
 			assert_eq!(code.as_deref(), Some("unknown_since"));
 		},

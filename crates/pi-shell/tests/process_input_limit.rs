@@ -12,9 +12,14 @@
 //! - `zpty -w` reported status 0 for a write it never made, so the caller
 //!   waited for the reply of a command that was never sent.
 //!
-//! Both rows take their input from a FILE of 256 MiB + 1 bytes, one byte
-//! past the limit. A pipe would park the writer as soon as the shell stops
-//! reading, which is the very behaviour under test.
+//! A here-document whose body the limit cuts is one more case of the first:
+//! once the reader stopped, the parser ran the open command with the part
+//! of its body read before the limit, a cut nobody was told of. It runs
+//! nothing now, and the shell ends with the refused read's status 2.
+//!
+//! The rows past the limit take their input from a FILE of 256 MiB + 1 bytes,
+//! one byte past the limit, and the shared-stream row from a pipe as well:
+//! its writer thread ends with a broken pipe once the shell is gone.
 #![cfg(target_os = "linux")]
 
 mod obash_support;
@@ -33,19 +38,26 @@ use crate::obash_support::{finish, obash};
 /// One byte past the input limit (`probe::INPUT_MAX`, 256 MiB).
 const PAST_LIMIT: usize = (256 << 20) + 1;
 
-/// The time after which a run is killed: a run that never ends. The rows
-/// take about 4 s each on an idle machine and this box can carry a load of
-/// thousands, so the bound is far above the work, not near it.
-const KILL_AFTER: Duration = Duration::from_secs(180);
+/// The time after which a run is killed: a run that never ends. A row fed
+/// from a file takes about 4 s. A `read` of a pipe takes a byte per read
+/// (bash's `read` does too: nothing past the line may be taken), and 256
+/// MiB that way took 337 s on the CI's ubuntu runner (`drain_cost`, run
+/// 52632721436): the bound is well above that.
+const KILL_AFTER: Duration = Duration::from_secs(900);
 
-/// A file of `lead`, then `bytes` bytes of `b'x'`, then `tail`, removed when
-/// the row ends.
-struct Big(PathBuf);
+/// A file of `lead`, then `bytes` bytes of `b'x'`, then `tail`, in a
+/// directory of its own that goes when the row ends. Every row has its own
+/// directory: the rows of one libtest process share its id, so a name made
+/// from the id is one file for all of them (the gate runs this binary so).
+struct Big {
+	_dir: tempfile::TempDir,
+	path: PathBuf,
+}
 
 impl Big {
 	fn new(name: &str, lead: &[u8], bytes: usize, tail: &[u8]) -> Self {
-		let path =
-			std::env::temp_dir().join(format!("pi-shell-input-limit-{name}-{}", std::process::id()));
+		let dir = tempfile::tempdir().expect("temp dir");
+		let path = dir.path().join(name);
 		let mut file = fs::File::create(&path).expect("create the input file");
 		file.write_all(lead).expect("write the lead");
 		let piece = vec![b'x'; 1 << 20];
@@ -57,17 +69,11 @@ impl Big {
 		}
 		file.write_all(tail).expect("write the tail");
 		file.sync_all().expect("flush the input file");
-		Self(path)
+		Self { _dir: dir, path }
 	}
 
 	fn path(&self) -> &Path {
-		&self.0
-	}
-}
-
-impl Drop for Big {
-	fn drop(&mut self) {
-		let _ = fs::remove_file(&self.0);
+		&self.path
 	}
 }
 
@@ -97,21 +103,102 @@ fn a_script_line_past_the_limit_runs_nothing_after_it() {
 		"the comment's own bytes ran as a command: stderr {stderr:?}"
 	);
 	assert!(stderr.contains("input longer than"), "the limit was not reported: stderr {stderr:?}");
+	eprintln!("refused script line: status {:?}; stderr {stderr:?}", out.status.code());
+	assert_eq!(
+		out.status.code(),
+		Some(2),
+		"a shell whose script line was refused did not report it in its status: stderr {stderr:?}"
+	);
+}
+
+/// The command that owns a here-document whose body the limit cut does NOT
+/// run, and the shell ends non-zero (2, the refused read's status) with the
+/// limit on standard error. Running `cat` on the part of the body read
+/// before the limit, and ending 0, would be a cut nobody is told of.
+///
+/// bash runs such a command: a here-document ended by the end of the input
+/// is a warning there. Here the input did not end; the shell cut it, so it
+/// reports the cut instead of acting on part of it.
+#[test]
+fn a_here_document_cut_by_the_limit_runs_nothing_and_fails() {
+	let big = Big::new(
+		"heredoc",
+		b"cat <<EOF\nbody before\n",
+		PAST_LIMIT,
+		b"\nbody after\nEOF\necho TAIL\n",
+	);
+	let input = fs::File::open(big.path()).expect("open the input file");
+	let child = obash()
+		.arg("-s")
+		.stdin(Stdio::from(input))
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.expect("spawn");
+	let out = finish(child, KILL_AFTER);
+	let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+	let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+	eprintln!(
+		"cut here-document: status {:?}; stdout {stdout:?}; stderr {stderr:?}",
+		out.status.code()
+	);
+	assert!(
+		!stdout.contains("body before"),
+		"`cat` ran on the part of its body read before the limit: stdout {stdout:?}"
+	);
+	assert!(!stdout.contains("TAIL"), "the text after the cut ran: stdout {stdout:?}");
+	assert!(stderr.contains("input longer than"), "the cut was not reported: stderr {stderr:?}");
+	assert_eq!(
+		out.status.code(),
+		Some(2),
+		"a shell that cut a here-document did not report it in its status: stderr {stderr:?}"
+	);
+}
+
+/// Control for the row above: the same shape INSIDE the limit runs the
+/// command with its whole body and the script goes on, status 0. Without
+/// this, the row above would pass against a shell that refused every
+/// here-document.
+#[test]
+fn a_here_document_inside_the_limit_still_feeds_its_command() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let path = dir.path().join("heredoc");
+	fs::write(&path, b"cat <<EOF\nbody before\nbody after\nEOF\necho TAIL\n")
+		.expect("write the script");
+	let input = fs::File::open(&path).expect("open the input file");
+	let child = obash()
+		.arg("-s")
+		.stdin(Stdio::from(input))
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.expect("spawn");
+	let out = finish(child, KILL_AFTER);
+	drop(dir);
+	let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+	let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+	assert!(
+		stdout.contains("body before"),
+		"the here-document did not reach its command: {stdout:?}"
+	);
+	assert!(stdout.contains("TAIL"), "the script stopped after the here-document: {stdout:?}");
+	assert_eq!(out.status.code(), Some(0), "stdout {stdout:?} stderr {stderr:?}");
 }
 
 /// `zpty -w` of an input longer than the limit fails and says so, instead of
-/// reporting a write it never made. A write inside the limit still succeeds
-/// in the same run, so the row cannot pass by failing everything.
+/// reporting a write it never made. A write inside the limit still reaches
+/// the command in the same run (its line comes back), so the row cannot pass
+/// by failing everything.
 #[test]
 fn a_zpty_write_past_the_limit_fails_and_a_small_one_still_works() {
 	let big = Big::new("zpty", b"", PAST_LIMIT, b"\n");
-	let script =
-		std::env::temp_dir().join(format!("pi-shell-input-limit-zpty-{}.zsh", std::process::id()));
+	let dir = tempfile::tempdir().expect("temp dir");
+	let script = dir.path().join("zpty.zsh");
 	fs::write(
 		&script,
 		format!(
-			"zmodload zsh/zpty\nzpty tag cat\nzpty -w tag hello\nprint \"small=$?\"\nzpty -w tag < \
-			 {}\nprint \"big=$?\"\n",
+			"zmodload zsh/zpty\nzpty tag cat\nzpty -w tag hello\nprint \"small=$?\"\nzpty -r tag \
+			 reply\nprint -r \"reply=${{reply%%$'\\r'*}}\"\nzpty -w tag < {}\nprint \"big=$?\"\n",
 			big.path().display()
 		),
 	)
@@ -125,13 +212,20 @@ fn a_zpty_write_past_the_limit_fails_and_a_small_one_still_works() {
 		.spawn()
 		.expect("spawn");
 	let out = finish(child, KILL_AFTER);
-	let _ = fs::remove_file(&script);
+	drop(dir);
 	let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
 	let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
 	assert!(
 		stdout.contains("small=0"),
 		"a write inside the limit failed, so this row proves nothing: stdout {stdout:?} stderr \
 		 {stderr:?}"
+	);
+	// The status alone would pass with the small write dropped: its line
+	// must come back from the command on the pty.
+	assert!(
+		stdout.contains("reply=hello"),
+		"the write inside the limit never reached the command, so this row proves nothing: stdout \
+		 {stdout:?} stderr {stderr:?}"
 	);
 	assert!(
 		stdout.contains("big=1"),
@@ -144,42 +238,63 @@ fn a_zpty_write_past_the_limit_fails_and_a_small_one_still_works() {
 }
 
 /// A builtin that reads past the limit from the SAME stream the script is
-/// read from leaves nothing for the parser to run. The limit refuses the
-/// input and marks the stream, so the script's next read sees end of file
-/// rather than the middle of a message the shell never saw whole.
+/// read from drops the rest of its line, and the parser goes on at the next
+/// line: nothing of the refused line runs (`TAIL`), the next line does
+/// (`NEXT`), and the script ends 0 with it. On a file and on a pipe: a seek
+/// to the end of a file would hide a drain that stopped short, as the next
+/// line would not run either; a pipe cannot be seeked.
 ///
-/// Measured before the stream was marked: `read -r v` of an oversized line
-/// failed with the limit diagnostic, and the shell then ran `echo TAIL` from
-/// inside the refused input. The same held for `. /dev/stdin`, `select`, the
-/// zsh prompt and a file confirmation, which is why the mark is on the
-/// stream rather than at each caller.
+/// Measured before the stream was handled at all: `read -r v` of an
+/// oversized line failed with the limit diagnostic, and the shell then ran
+/// the end of the refused line as a command.
 #[test]
-fn a_capped_read_leaves_nothing_for_the_script_to_run() {
-	let big = Big::new("shared", b"read -r v\n", PAST_LIMIT, b"\necho TAIL\n");
-	let input = fs::File::open(big.path()).expect("open the input file");
-	let child = obash()
-		.arg("-s")
-		.stdin(Stdio::from(input))
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.spawn()
-		.expect("spawn");
-	let out = finish(child, KILL_AFTER);
-	let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-	let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-	assert!(
-		!stdout.contains("TAIL"),
-		"the script ran a command out of the refused input: stdout {stdout:?}"
-	);
-	assert!(
-		stderr.contains("input longer than"),
-		"the refused read was not reported: stderr {stderr:?}"
-	);
-	assert_eq!(
-		out.status.code(),
-		Some(1),
-		"a script whose input was refused reported success: stderr {stderr:?}"
-	);
+fn a_capped_read_drops_the_rest_of_its_line_and_the_script_goes_on() {
+	let big = Big::new("shared", b"read -r v\n", PAST_LIMIT, b" ; echo TAIL\necho NEXT\n");
+	for pipe in [false, true] {
+		let mut command = obash();
+		command
+			.arg("-s")
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped());
+		if pipe {
+			command.stdin(Stdio::piped());
+		} else {
+			command.stdin(Stdio::from(fs::File::open(big.path()).expect("open the input file")));
+		}
+		let mut child = command.spawn().expect("spawn");
+		let writer = child.stdin.take().map(|mut sink| {
+			let path = big.path().to_owned();
+			std::thread::spawn(move || {
+				let mut file = fs::File::open(path).expect("open the input file");
+				// A broken pipe ends the copy: the shell stopped reading.
+				let _ = std::io::copy(&mut file, &mut sink);
+			})
+		});
+		let out = finish(child, KILL_AFTER);
+		if let Some(writer) = writer {
+			writer.join().expect("the feed thread");
+		}
+		let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+		let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+		assert!(
+			!stdout.contains("TAIL"),
+			"pipe={pipe}: the script ran the end of the refused line: stdout {stdout:?}"
+		);
+		assert!(
+			stderr.contains("input longer than"),
+			"pipe={pipe}: the refused read was not reported: stderr {stderr:?}"
+		);
+		assert!(
+			stdout.contains("NEXT"),
+			"pipe={pipe}: the script did not go on at the next line: stdout {stdout:?} stderr \
+			 {stderr:?}"
+		);
+		assert_eq!(
+			out.status.code(),
+			Some(0),
+			"pipe={pipe}: the script's last command was `echo NEXT`: stderr {stderr:?}"
+		);
+	}
 }
 
 /// Control for the row above: the same shape INSIDE the limit reads the
@@ -187,8 +302,8 @@ fn a_capped_read_leaves_nothing_for_the_script_to_run() {
 /// pass against a shell that refused every input.
 #[test]
 fn a_read_inside_the_limit_still_feeds_the_script() {
-	let path =
-		std::env::temp_dir().join(format!("pi-shell-input-limit-small-{}", std::process::id()));
+	let dir = tempfile::tempdir().expect("temp dir");
+	let path = dir.path().join("small");
 	fs::write(&path, b"read -r v\nhello\necho TAIL $v\n").expect("write the script");
 	let input = fs::File::open(&path).expect("open the input file");
 	let child = obash()
@@ -199,7 +314,7 @@ fn a_read_inside_the_limit_still_feeds_the_script() {
 		.spawn()
 		.expect("spawn");
 	let out = finish(child, KILL_AFTER);
-	let _ = fs::remove_file(&path);
+	drop(dir);
 	let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
 	assert!(
 		stdout.contains("TAIL hello"),

@@ -16,7 +16,7 @@
 
 use super::{
 	read_runaway::{INPUT_MAX, TOO_LONG, number_after, run_bounded, shown},
-	read_runaway_kit::{Fixture, Measured, PEAK_RESETS, run_measured},
+	read_runaway_kit::{Fixture, Measured, peak_resets, run_measured},
 	*,
 };
 
@@ -140,6 +140,7 @@ fn assert_xs_fails(command: &str, error: &str, status: Option<i64>) {
 /// 512 MiB).
 #[test]
 fn comsub_of_cat_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_xs_fails(
 		r#"PATH=/definitely-missing; x=$(cat xs); echo "status=$? len=${#x}""#,
 		&format!("command substitution: {TOO_LONG}"),
@@ -155,6 +156,7 @@ fn comsub_of_cat_past_the_limit_fails() {
 /// input, so only the watchdog bounds the memory here.
 #[test]
 fn comsub_of_a_builtin_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let width = INPUT_MAX + 1;
 	let command = format!(r#"x=$(printf '%0{width}d' 0); echo "status=$? len=${{#x}}""#);
 	let measured = run_measured(&command, None, 1 << 30);
@@ -206,6 +208,7 @@ fn external_cat() -> String {
 /// byte.
 #[test]
 fn comsub_of_an_external_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let command = format!(r#"x=$({}); echo "status=$? len=${{#x}}""#, external_cat());
 	// Non-zero only: the contract asks a non-zero status for `$(...)`, not a
 	// value.
@@ -216,6 +219,7 @@ fn comsub_of_an_external_past_the_limit_fails() {
 /// fails. Before, it kept all of it (538 MiB).
 #[test]
 fn tac_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_xs_fails(
 		r#"PATH=/definitely-missing; cat xs | tac > /dev/null; echo "status=$?""#,
 		TOO_LONG,
@@ -227,6 +231,7 @@ fn tac_past_the_limit_fails() {
 /// it kept the line (541 MiB).
 #[test]
 fn tail_of_a_line_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_xs_fails(
 		r#"PATH=/definitely-missing; cat xs | tail -n 1 > /dev/null; echo "status=$?""#,
 		TOO_LONG,
@@ -238,6 +243,7 @@ fn tail_of_a_line_past_the_limit_fails() {
 /// all of it (539 MiB).
 #[test]
 fn sort_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_xs_fails(
 		r#"PATH=/definitely-missing; cat xs | sort > /dev/null; echo "status=$?""#,
 		TOO_LONG,
@@ -249,6 +255,7 @@ fn sort_past_the_limit_fails() {
 /// Before, it kept the line (538 MiB).
 #[test]
 fn sed_of_a_line_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_xs_fails(
 		r#"PATH=/definitely-missing; cat xs | sed -n '$p' > /dev/null; echo "status=$?""#,
 		TOO_LONG,
@@ -260,6 +267,7 @@ fn sed_of_a_line_past_the_limit_fails() {
 /// kept the line (538 MiB).
 #[test]
 fn uniq_of_a_line_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_xs_fails(
 		r#"PATH=/definitely-missing; cat xs | uniq > /dev/null; echo "status=$?""#,
 		TOO_LONG,
@@ -271,6 +279,7 @@ fn uniq_of_a_line_past_the_limit_fails() {
 /// the limit, from a pipe, fails. Before, it kept the line.
 #[test]
 fn head_of_a_line_past_the_limit_from_a_pipe_fails() {
+	super::read_runaway_kit::alone!();
 	assert_xs_fails(
 		r#"PATH=/definitely-missing; cat xs | head -n -1 > /dev/null; echo "status=$?""#,
 		TOO_LONG,
@@ -283,6 +292,7 @@ fn head_of_a_line_past_the_limit_from_a_pipe_fails() {
 /// set by 385 MiB and `head` exited 0.
 #[test]
 fn head_of_a_line_past_the_limit_from_a_file_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = xs();
 	fs::write(dir.path().join("short"), "one\ntwo\n").expect("write short");
 	let control = run_bounded(
@@ -306,6 +316,7 @@ fn head_of_a_line_past_the_limit_from_a_file_fails() {
 /// all of stdin.
 #[test]
 fn sort_files0_from_stdin_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_xs_fails(
 		r#"PATH=/definitely-missing sort --files0-from=- < xs > /dev/null; echo "status=$?""#,
 		TOO_LONG,
@@ -317,6 +328,7 @@ fn sort_files0_from_stdin_past_the_limit_fails() {
 /// limit: a name past the limit fails.
 #[test]
 fn sort_files0_from_a_file_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	assert_xs_fails(
 		r#"PATH=/definitely-missing sort --files0-from=xs > /dev/null; echo "status=$?""#,
 		TOO_LONG,
@@ -358,6 +370,7 @@ fn assert_two_long_lines_fail(command: &str) {
 /// hold both.
 #[test]
 fn comm_of_two_lines_past_the_limit_together_fails() {
+	super::read_runaway_kit::alone!();
 	assert_two_long_lines_fail(
 		r#"PATH=/definitely-missing; comm a b > /dev/null; echo "status=$?""#,
 	);
@@ -367,6 +380,7 @@ fn comm_of_two_lines_past_the_limit_together_fails() {
 /// joins a line of each file, 300 MiB in two lines of 150 MiB.
 #[test]
 fn paste_of_two_lines_past_the_limit_together_fails() {
+	super::read_runaway_kit::alone!();
 	assert_two_long_lines_fail(
 		r#"PATH=/definitely-missing; paste a b > /dev/null; echo "status=$?""#,
 	);
@@ -379,6 +393,7 @@ fn paste_of_two_lines_past_the_limit_together_fails() {
 /// files that differ.
 #[test]
 fn diff_of_two_files_past_the_limit_together_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	let mut line = vec![b'x'; LINE - 1];
 	line.push(b'\n');
@@ -411,6 +426,7 @@ const JQ_NUMBERS: usize = 50 << 20;
 /// values grow past it.
 #[test]
 fn jq_of_an_array_whose_values_pass_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	Fixture::create(dir.path(), "j")
 		.bytes(b"[")
@@ -437,6 +453,7 @@ const SUBSTITUTED_MAX: usize = 2 * INPUT_MAX;
 /// substitution builds, it doubles until the watchdog cancels it.
 #[test]
 fn sed_of_a_doubling_pattern_space_fails() {
+	super::read_runaway_kit::alone!();
 	let measured = run_measured(
 		r#"PATH=/definitely-missing; echo x | sed ':a;s/.*/&&/;ba' > /dev/null; echo "status=$?""#,
 		None,
@@ -459,6 +476,7 @@ fn sed_of_a_doubling_pattern_space_fails() {
 #[cfg(unix)]
 #[test]
 fn head_of_an_endless_line_fails_at_the_limit() {
+	super::read_runaway_kit::alone!();
 	let measured = run_measured(
 		r#"PATH=/definitely-missing head -n -1 /dev/zero > /dev/null; echo "status=$?""#,
 		None,
@@ -475,6 +493,7 @@ fn head_of_an_endless_line_fails_at_the_limit() {
 #[cfg(unix)]
 #[test]
 fn sort_files0_from_endless_stdin_ends() {
+	super::read_runaway_kit::alone!();
 	let measured = run_measured(
 		r#"PATH=/definitely-missing sort --files0-from=- < /dev/zero > /dev/null; echo "status=$?""#,
 		None,
@@ -512,6 +531,7 @@ fn assert_streams(command: &str, want: u64) {
 /// lines.
 #[test]
 fn tail_of_short_lines_streams() {
+	super::read_runaway_kit::alone!();
 	assert_streams(
 		r#"PATH=/definitely-missing; cat lines | tail -n 2 > out; echo "status=$?""#,
 		2 * LINE as u64,
@@ -522,6 +542,7 @@ fn tail_of_short_lines_streams() {
 /// lines.
 #[test]
 fn head_of_short_lines_streams() {
+	super::read_runaway_kit::alone!();
 	assert_streams(
 		r#"PATH=/definitely-missing; cat lines | head -n -2 > out; echo "status=$?""#,
 		(PAST - 2 * LINE) as u64,
@@ -532,6 +553,7 @@ fn head_of_short_lines_streams() {
 /// line.
 #[test]
 fn uniq_of_short_lines_streams() {
+	super::read_runaway_kit::alone!();
 	assert_streams(
 		r#"PATH=/definitely-missing; cat lines | uniq > out; echo "status=$?""#,
 		LINE as u64,
@@ -542,6 +564,7 @@ fn uniq_of_short_lines_streams() {
 /// line.
 #[test]
 fn sed_of_short_lines_streams() {
+	super::read_runaway_kit::alone!();
 	assert_streams(
 		r#"PATH=/definitely-missing; cat lines | sed -n '$p' > out; echo "status=$?""#,
 		LINE as u64,
@@ -558,10 +581,11 @@ const METADATA_MARGIN: usize = 64 << 20;
 /// `read` keep 16 bytes of metadata for every character, past the limit's
 /// check: 639 MiB against 146 MiB for the plain control (Linux).
 ///
-/// Where the peak cannot be reset ([`PEAK_RESETS`]), the plain control
+/// Where the peak cannot be reset ([`peak_resets`]), the plain control
 /// runs first and the escaped line's growth is past the control's peak.
 #[test]
 fn read_of_a_line_with_one_escape_holds_no_more_than_a_plain_line() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	for (name, prefix) in [("plain", b"x".as_slice()), ("escaped", b"\\x".as_slice())] {
 		Fixture::create(dir.path(), name)
@@ -584,7 +608,7 @@ fn read_of_a_line_with_one_escape_holds_no_more_than_a_plain_line() {
 		grew.push(measured.grew);
 	}
 	let (plain, escaped) = (grew[0], grew[1]);
-	let allowed = if PEAK_RESETS {
+	let allowed = if peak_resets() {
 		plain + METADATA_MARGIN
 	} else {
 		METADATA_MARGIN
@@ -604,6 +628,7 @@ fn read_of_a_line_with_one_escape_holds_no_more_than_a_plain_line() {
 /// metadata a character, 1 GiB, not counted).
 #[test]
 fn read_of_a_line_whose_metadata_passes_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	Fixture::create(dir.path(), "esc")
 		.repeat(b"\\a", 64 << 20)
@@ -631,6 +656,7 @@ fn read_of_a_line_whose_metadata_passes_the_limit_fails() {
 /// turn (each MiB): on 256 MiB, 19.0 s against 6.5 s.
 #[test]
 fn mapfile_with_a_count_does_not_recount_its_lines() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	Fixture::create(dir.path(), "long")
 		.repeat(b"x", 160 << 20)

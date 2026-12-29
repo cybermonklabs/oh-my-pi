@@ -36,6 +36,9 @@ type CommandError struct {
 	Message string
 	// Code is the machine-readable reason (for example "unknown_since"), or "".
 	Code string
+	// Data is what the failure still hands back where its command says so
+	// (abort_and_restore_queue: the withdrawn input), or nil.
+	Data json.RawMessage
 }
 
 func (e *CommandError) Error() string {
@@ -355,7 +358,7 @@ func responseData(response RpcResponse) (json.RawMessage, error) {
 }
 
 func commandError(response RpcResponse) *CommandError {
-	failure := &CommandError{Command: response.Command}
+	failure := &CommandError{Command: response.Command, Data: response.Data}
 	if response.Error != nil {
 		failure.Message = *response.Error
 	}

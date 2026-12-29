@@ -528,7 +528,7 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 					? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
 					: { content: ["done"] },
 		});
-		let interrupted: Promise<void> | undefined;
+		let interrupted: Promise<unknown> | undefined;
 		live.agent.subscribe(event => {
 			if (event.type === "agent_end" && !interrupted) interrupted = live.abort();
 		});

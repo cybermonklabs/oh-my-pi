@@ -17,7 +17,7 @@ use crate::bash::{
 		is_ident,
 		locale::{self, Charset},
 		probe,
-		proc::{AssignValue, LoopKind, PendingWrite, Probe, ProbeResult, Vproc},
+		proc::{AssignValue, LoopKind, OnLimit, PendingWrite, Probe, ProbeResult, Vproc},
 		state::{self, Level, Var},
 	},
 };
@@ -552,7 +552,7 @@ fn split_all(ifs: &Ifs<'_>, m: &Line) -> Vec<BString> {
 }
 
 /// How a `read` ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Ended {
 	/// The delimiter or the character count was reached.
 	Complete,
@@ -561,8 +561,10 @@ enum Ended {
 	/// The timeout passed first (status 142).
 	TimedOut,
 	/// The line and its metadata grew past [`probe::INPUT_MAX`]: a read
-	/// error (status 1).
-	TooLong,
+	/// error (status 1). The text is the refusal: the probe's own, which
+	/// names terminal input it discarded ([`probe::drain`]), else
+	/// [`probe::too_long`].
+	TooLong(BString),
 }
 
 /// What [`read_line`] reads: the fd, where to stop, and how long to wait.
@@ -584,13 +586,27 @@ pub struct ReadResume {
 	pub(super) fd:   i32,
 	pub(super) part: u32,
 	st:              LineState,
+	/// The line passed the limit over its parts, and its continuation lines
+	/// are being dropped ([`OnLimit::DrainRest`]).
+	#[serde(default)]
+	refused:         bool,
+}
+
+/// Whether the backslashes ending `body` (the bytes of a part before its
+/// delimiter; `escaped`: its first byte is escaped) escape the delimiter
+/// after them: the line goes on in the next part.
+fn continues(mut escaped: bool, body: &[u8]) -> bool {
+	for &c in body {
+		escaped = !escaped && c == b'\\';
+	}
+	escaped
 }
 
 /// The line and how the read ended, once `st` is complete.
 fn close(st: LineState, ended: Ended) -> (Line, Ended) {
 	match st.finish() {
 		Ok(line) => (line, ended),
-		Err(TooLong { .. }) => (Line::default(), Ended::TooLong),
+		Err(TooLong { .. }) => (Line::default(), Ended::TooLong(probe::too_long())),
 	}
 }
 
@@ -606,17 +622,32 @@ fn read_line(
 	prompt: Option<&[u8]>,
 ) -> Result<(Line, Ended), Need> {
 	let LineSpec { fd, delim, nchars, raw, cs, timeout_ns } = spec;
-	let (mut st, mut part) = match ctx.resume.take() {
-		Some(Resume::Read(r)) if r.fd == fd => (r.st, r.part),
-		_ => (LineState::default(), 0),
+	let (mut st, mut part, mut refused) = match ctx.resume.take() {
+		Some(Resume::Read(r)) if r.fd == fd => (r.st, r.part, r.refused),
+		_ => (LineState::default(), 0, false),
 	};
 	loop {
-		if nchars.is_some_and(|n| st.full(n)) {
+		if !refused && nchars.is_some_and(|n| st.full(n)) {
 			return Ok(close(st, Ended::Complete));
 		}
-		let want = nchars.map(|n| st.want(n));
-		let probe =
-			Probe::Input { fd, delim, lines: 1, nchars: want, part, timeout_ns, bash_read: true };
+		let want = nchars.filter(|_| !refused).map(|n| st.want(n));
+		// A refused line's continuation lines are its own: they are dropped
+		// with it, before the refusal.
+		let on_limit = match () {
+			() if refused => OnLimit::DrainRest,
+			() if raw => OnLimit::Drain,
+			() => OnLimit::DrainContinued,
+		};
+		let probe = Probe::Input {
+			fd,
+			delim,
+			lines: 1,
+			nchars: want,
+			part,
+			timeout_ns,
+			bash_read: true,
+			on_limit,
+		};
 		let answer = match ctx.probe_ref(&probe) {
 			Ok(a) => a,
 			Err(need) => {
@@ -627,17 +658,35 @@ fn read_line(
 				{
 					ctx.vp.out.push_back(PendingWrite::new(2, p.into()));
 				}
-				ctx.resume = Some(Resume::Read(ReadResume { fd, part, st }));
+				ctx.resume = Some(Resume::Read(ReadResume { fd, part, st, refused }));
 				return Err(need);
 			},
 		};
+		if refused {
+			let msg = match answer {
+				ProbeResult::Bytes(Err(msg)) => msg.clone(),
+				_ => probe::too_long(),
+			};
+			return Ok((Line::default(), Ended::TooLong(msg)));
+		}
 		let (data, eof, timed_out) = match answer {
 			ProbeResult::Input { data, eof, timed_out } => (data, *eof, *timed_out),
-			ProbeResult::Bytes(Err(_)) => return Ok(close(st, Ended::TooLong)),
+			ProbeResult::Bytes(Err(msg)) => return Ok(close(st, Ended::TooLong(msg.clone()))),
 			_ => return Ok(close(st, Ended::Eof)),
 		};
+		let escaped = st.pass_next;
 		let Ok(ended) = st.feed(data, raw, delim, cs) else {
-			return Ok((Line::default(), Ended::TooLong));
+			// The line passed the limit over its parts. When this part ends in
+			// an escaped delimiter the line goes on: the next part drops the
+			// rest of it before the refusal.
+			let body = delim.and_then(|d| data.strip_suffix(&[d]));
+			if !raw && !timed_out && body.is_some_and(|b| continues(escaped, b)) {
+				refused = true;
+				st = LineState::default();
+				part += 1;
+				continue;
+			}
+			return Ok((Line::default(), Ended::TooLong(probe::too_long())));
 		};
 		if timed_out {
 			return Ok(close(st, Ended::TimedOut));
@@ -776,8 +825,8 @@ pub fn read(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			// 128 + SIGALRM, as bash reports a `read` timeout.
 			Ended::TimedOut => 142,
 			// bash's read error: the message, and no variable is set.
-			Ended::TooLong => {
-				ctx.usage(format!("read error: {fd}: {}", probe::too_long()));
+			Ended::TooLong(msg) => {
+				ctx.usage(format!("read error: {fd}: {}", msg.as_bstr()));
 				return done(1);
 			},
 		};
@@ -952,6 +1001,7 @@ pub fn select_next(
 			part: 0,
 			timeout_ns: None,
 			bash_read: true,
+			on_limit: OnLimit::Drain,
 		};
 		// zsh pages the menu: each page moves `more` on, so a replayed
 		// part computes it again.

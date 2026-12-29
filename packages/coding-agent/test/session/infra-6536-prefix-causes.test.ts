@@ -10993,7 +10993,7 @@ it("O9: the automatic thinking level is classified again after the conversation 
 // sent. The canceled prompt fixed no level: on claude-sonnet-4-5 at `auto` the next prompt must be classified for its
 // own level instead of keeping the canceled prompt's.
 it("O9: a prompt canceled before it is sent leaves the automatic thinking level for the next prompt to classify", async () => {
-	let canceled: Promise<void> | undefined;
+	let canceled: Promise<unknown> | undefined;
 	let unsubscribe: (() => void) | undefined;
 	const { requests, resolved } = await autoThinkingRequests("claude-sonnet-4-5", "claude-opus-5-5", ["low", "high"], {
 		beforePrompts: session => {

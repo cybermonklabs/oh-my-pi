@@ -52,6 +52,7 @@ import {
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import type { UnconfirmedBashRun } from "../../session/bash-runner";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type {
@@ -939,21 +940,48 @@ export function fitRemoveQueuedMessageResponse(
 }
 
 /**
+ * The message of an abort command's `stop_unconfirmed` failure: each manual bash command whose stop is not
+ * confirmed, by its first line (clipped), and why. A run the shell gave no word of an end for stays
+ * unconfirmed for the life of the session, and the message says that a restart clears it.
+ */
+export function stopUnconfirmedMessage(runs: readonly UnconfirmedBashRun[]): string {
+	const named = runs.map(({ command, reason }) => {
+		const [first = ""] = command.split("\n", 1);
+		const text = first.length > 80 || first.length < command.length ? `${first.slice(0, 80)}…` : first;
+		const why =
+			reason === "running"
+				? `still running ${ABORT_STOP_WAIT_MS / 1000} seconds after the cancel`
+				: "the shell gave no word that it ended";
+		return `\`${text}\` (${why})`;
+	});
+	const permanent = runs.some(run => run.reason === "no_word")
+		? ". Nothing can confirm the end of a command the shell gave no word for: every abort fails this way until the session restarts"
+		: "";
+	return `The stop is not confirmed, so a shell command may still run: ${named.join("; ")}${permanent}`;
+}
+
+/**
  * Build the `abort_and_restore_queue` response within `maxBytes`. The queue is already withdrawn,
  * so an oversized response must not become a transport-limit error that loses it: images go first
  * (`imagesDropped`, keeping every text), then the newest entries (`truncated`, keeping an
- * oldest-first prefix of steering then follow-ups).
+ * oldest-first prefix of steering then follow-ups). With `unconfirmed`, the abort's stop is not
+ * confirmed: the response is that `stop_unconfirmed` failure, and still carries the withdrawn input.
  */
 export function fitAbortAndRestoreQueueResponse(
 	id: string | undefined,
 	restored: RpcAbortAndRestoreQueueResult,
 	maxBytes: number,
+	unconfirmed: readonly UnconfirmedBashRun[] = [],
 ): RpcResponse {
+	const failure =
+		unconfirmed.length > 0
+			? { success: false as const, error: stopUnconfirmedMessage(unconfirmed), code: "stop_unconfirmed" }
+			: { success: true as const };
 	const response = (data: RpcAbortAndRestoreQueueResult): RpcResponse => ({
 		id,
 		type: "response",
 		command: "abort_and_restore_queue",
-		success: true,
+		...failure,
 		data,
 	});
 	const full = response(restored);
@@ -1780,6 +1808,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		return { id, type: "response", command, success: false, error: message, ...(code ? { code } : {}) };
 	};
 
+	/** An abort command's failure when a manual bash run's stop is not confirmed. */
+	const stopUnconfirmed = (id: string | undefined, command: string, runs: readonly UnconfirmedBashRun[]) =>
+		error(id, command, stopUnconfirmedMessage(runs), "stop_unconfirmed");
+
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
@@ -2467,7 +2499,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "abort": {
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
-				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				// Answered by the rule of `abort_bash`: "stopped" only once every manual bash run's end is confirmed.
+				const unconfirmed = await session.abort({ reason: USER_INTERRUPT_LABEL });
+				if (unconfirmed.length > 0) return stopUnconfirmed(id, "abort", unconfirmed);
 				return success(id, "abort");
 			}
 
@@ -2481,8 +2515,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
 					goalController.stopForHostAbort();
 					abortBuiltinCommands("RPC command aborted by host");
-					await session.abort({ reason: USER_INTERRUPT_LABEL });
-					return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxResponseBytes);
+					const unconfirmed = await session.abort({ reason: USER_INTERRUPT_LABEL });
+					// The input is withdrawn either way: a `stop_unconfirmed` failure hands it back too.
+					return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxResponseBytes, unconfirmed);
 				} finally {
 					directPasses.releaseFor(command);
 				}
@@ -2491,7 +2526,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "abort_and_prompt": {
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
-				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				const unconfirmed = await session.abort({ reason: USER_INTERRUPT_LABEL });
+				// A prompt must not start beside a command that may still run: nothing is submitted.
+				if (unconfirmed.length > 0) return stopUnconfirmed(id, "abort_and_prompt", unconfirmed);
 				const ticket = promptResults.begin(id);
 				void dispatchOrderedUserInput(command, ticket).then(
 					outcome => {
@@ -3054,14 +3091,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "abort_bash": {
 				// A client reads this answer as "the command stopped", so it comes once the runs have ended.
-				if (!(await session.stopBash())) {
-					return error(
-						id,
-						"abort_bash",
-						`The shell command had not stopped ${ABORT_STOP_WAIT_MS / 1000} seconds after the cancel: its stop is not confirmed`,
-						"stop_unconfirmed",
-					);
-				}
+				const unconfirmed = await session.stopBash();
+				if (unconfirmed.length > 0) return stopUnconfirmed(id, "abort_bash", unconfirmed);
 				return success(id, "abort_bash");
 			}
 

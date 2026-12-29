@@ -824,11 +824,12 @@ export interface SessionMaintenanceHost {
 	 * the requested model. `source` names the continuation.
 	 */
 	continueInNewRun(source: string): void;
+	/** The pass only waits for the stop; what the session answers is not read here. */
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
 		preserveCompaction?: boolean;
-	}): Promise<void>;
+	}): Promise<unknown>;
 	/**
 	 * Abort the handoff generation in flight, if any, with `reason` (none: "Handoff cancelled"). A manual handoff's
 	 * generation also ends from its record's signal.

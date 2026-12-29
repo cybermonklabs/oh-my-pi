@@ -466,6 +466,24 @@ impl MemFile {
 		}
 	}
 
+	/// A weak handle on the shared state [`MemFile::key`] names: the key
+	/// means this object while the handle upgrades (its address is reused
+	/// once the state is freed).
+	pub fn liveness(&self) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+		fn weak<T: Send + Sync + 'static>(
+			a: &Arc<T>,
+		) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+			let strong: Arc<dyn std::any::Any + Send + Sync> = a.clone();
+			Arc::downgrade(&strong)
+		}
+		match self {
+			Self::PipeRead(r) => weak(&r.0),
+			Self::PipeWrite(w) => weak(&w.0),
+			Self::Buf(b) => weak(&b.pos),
+			Self::Capture(c) => weak(&c.0),
+		}
+	}
+
 	/// Image of the shared state.
 	pub fn image(&self) -> MemImage {
 		match self {
