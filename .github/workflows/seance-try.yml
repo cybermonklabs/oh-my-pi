@@ -1,0 +1,57 @@
+name: seance, ways back
+
+# Scratch branch infra-8609/seance-try only (INFRA-8609, WaitingPorts). Research, gates nothing. The published release
+# and the line's program from source, each with a scripted model: (c) a consult from outside by --fork, and (b) a
+# throwaway extension that puts an earlier session's conversation in front of a subagent's, beside the published consult.
+on:
+  push:
+    branches: [infra-8609/seance-try]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          fetch-depth: 1
+          persist-credentials: false
+      # The addon that run 52387286669 built at 45fb4a2578b2; since then only the zcurses shell builtin changed in the native code.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52387286669"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun and packages
+        run: bash tree/.github/seance-try/setup.sh "$GITHUB_WORKSPACE/tree"
+      - name: published release
+        run: bash tree/.github/seance-try/published.sh
+      - name: the two tries
+        run: |
+          export TRY_OLD=$OMP_PUBLISHED TRY_NEW="[\"$(command -v bun)\",\"$GITHUB_WORKSPACE/tree/packages/coding-agent/src/cli.ts\"]"
+          mkdir "$RUNNER_TEMP/r"
+          for t in drive drive_b; do
+            echo "######## $t"
+            timeout 600 python3 -I "tree/.github/seance-try/$t.py" "$RUNNER_TEMP/r/$t" 2>&1 || echo "$t ended with $?"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: seance-try
+          path: |
+            ${{ runner.temp }}/r/*/log/
+            ${{ runner.temp }}/r/**/*.jsonl
+          retention-days: 14
