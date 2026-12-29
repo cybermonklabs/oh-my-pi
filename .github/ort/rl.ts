@@ -720,15 +720,20 @@ await withCase("ext-new", { total: 30000 }, async c => {
 	await messagesNote(c, "messages");
 	await cmd;
 });
-// X11: a command that sends a user message 3 s in, then never ends; a prompt 0.5 s in, and one after the sent turn.
+// X11: commands that send a user message later, then never end. (a) 3 s in, while a slow prompt (5 s, sent 0.5 s in)
+// streams: the send is a steer and must reach that turn (a model request with l1). (b) 2 s in, with nothing beside it:
+// the send gets a run of its own (agent_start/agent_end). Then a prompt.
 await withCase("ext-later", { total: 30000 }, async c => {
 	await c.turn("good", S("PID:p1 hello"));
-	const cmd = c.turn("cmd", "/ort-send-later 3 l1", { ms: 25_000 });
+	const cmd = c.turn("cmd-steer", "/ort-send-later 3 l1", { ms: 25_000 });
 	await sleep(500);
-	await c.turn("during", S("PID:p3 beside the command"), { ms: 15_000 });
+	await c.turn("during", S("PID:p3 SLOW=5000 beside the command"), { ms: 15_000 });
+	await sleep(1000);
+	const cmd2 = c.turn("cmd-idle", "/ort-send-later 2 l2", { ms: 12_000 });
 	await sleep(4000);
-	await c.turn("after", S("PID:p4 after the sent turn"), { ms: 15_000 });
+	await c.turn("after", S("PID:p5 after the sent turns"), { ms: 15_000 });
 	await cmd;
+	await cmd2;
 });
 // X12: beside a command that never ends: a background job (5 s) and, 7 s later, a child agent (refused once stating
 // 4 s); their results must still reach the model (requests in model.jsonl after the job and after the child).
@@ -768,17 +773,18 @@ if (via === "rpc")
 		await c.turn("after", S("PID:p5 after"), { ms: 15_000 });
 	});
 
-/** RPC: the session's messages, as a note row: their roles, and how often the peer message and the summary appear. */
+/** RPC: the session's messages, as a note row: their roles (custom messages with their type), how many messages hold
+ *  the peer message (PID:pm1) and the summary, and the PIDs in order (one per message that holds it). */
 async function messagesNote(c: Ctx, label: string) {
 	if (!c.client.request) return;
 	const f = await c.client.request({ type: "get_messages" }, 10_000);
 	const messages: any[] = f?.data?.messages ?? [];
-	const text = JSON.stringify(messages);
-	const count = (re: RegExp) => (text.match(re) ?? []).length;
-	const pids = [...text.matchAll(/PID:(\w+)/g)].map(m => m[1]);
+	writeFileSync(path.join(c.dir, `${label}.json`), JSON.stringify(f ?? null, null, 1));
+	const holding = (re: RegExp) => messages.filter(m => re.test(JSON.stringify(m))).length;
+	const pids = messages.flatMap(m => [...new Set([...JSON.stringify(m).matchAll(/PID:(\w+)/g)].map(x => x[1]))]);
 	c.turns.push({
 		label,
-		note: f ? `${messages.length} messages [${messages.map(m => m.role ?? m.type).join(",")}], PID:pm1 x${count(/PID:pm1\b/g)}, summary x${count(/summary of the conversation/g)}, PIDs ${pids.join(" ")}` : "NO RESPONSE to get_messages",
+		note: f ? `${messages.length} messages [${messages.map(m => (m.role === "custom" ? `custom:${m.customType}` : (m.role ?? m.type))).join(",")}], holding PID:pm1: ${holding(/PID:pm1\b/)}, holding the summary: ${holding(/summary of the conversation/)}, PIDs ${pids.join(" ")}` : "NO RESPONSE to get_messages",
 	});
 }
 // X5: the terminal (interactive mode in a pseudo-terminal, tui.py; ORT_PY names a python with pyte): the screen while a

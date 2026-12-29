@@ -6,7 +6,7 @@ name: omp repairs tester, extension commands
 # (edb9d6efb0a4): real omp in RPC, ACP and the terminal, with the extension .github/ort/ext/ort-commands.ts, and the
 # break attempts (a failing command, two commands, an abort, a compaction, a new session, a later send, a job and a
 # child beside a command, a peer message during a compaction). The commit joins the matrix once its head is named.
-# Gates nothing.
+# The case list is in the step "extension command cases"; rl.ts holds the cases (X1 to X13). Gates nothing.
 on:
   push:
     branches: [infra-8609/omp-repairs-tester]
