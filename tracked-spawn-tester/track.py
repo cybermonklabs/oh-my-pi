@@ -683,14 +683,19 @@ try:
             for g in (f"low-{r}", f"low-subs-{r}"):
                 t0 = time.monotonic()
                 try:
-                    prompt(g, 200)
+                    # A subagent that finds no descriptor free may never make its call: the turn's end counts, then what came in 15 s.
+                    prompt(g, 200, need_results=False)
+                    names = {id for id, c in cases.items() if c["group"] == g or c["group"].startswith(g + "-")}
+                    late = time.monotonic() + 15
+                    while time.monotonic() < late and not names <= set(ended_ids()):
+                        time.sleep(0.2)
                 except TimeoutError as error:
                     state(f"stuck in {g}")
                     out("error", error=f"stuck in {g}: {error!r}"[:1500])
                     raise
                 out("round", group=g, seconds=round(time.monotonic() - t0, 2))
         state("after the many", settle=10)
-        prompt("low-after")
+        prompt("low-after", 60)
     elif mode == "nice":
         prompt("see")
         if early:
