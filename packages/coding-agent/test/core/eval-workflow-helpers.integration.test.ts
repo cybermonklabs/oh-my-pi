@@ -2,7 +2,7 @@
  * End-to-end exercise of the Python eval workflow helpers: parallel, pipeline,
  * and log/phase status events.
  *
- * Gated by `PI_PYTHON_INTEGRATION=1` so CI without a real Python interpreter
+ * Gated by `PI_TEST_PYTHON_INTEGRATION=1` so CI without a real Python interpreter
  * (or sandboxes where subprocess spawning is restricted) does not fail.
  */
 
@@ -12,7 +12,7 @@ import { disposeAllKernelSessions, executePythonWithKernel } from "@oh-my-pi/pi-
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const SHOULD_RUN = Bun.env.PI_PYTHON_INTEGRATION === "1";
+const SHOULD_RUN = Bun.env.PI_TEST_PYTHON_INTEGRATION === "1";
 
 describe.skipIf(!SHOULD_RUN)("python eval workflow helpers", () => {
 	afterEach(async () => {

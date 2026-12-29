@@ -1,7 +1,7 @@
 /**
  * End-to-end exercise of the new subprocess-backed Python runner.
  *
- * Gated by `PI_PYTHON_INTEGRATION=1` so CI without a real Python interpreter
+ * Gated by `PI_TEST_PYTHON_INTEGRATION=1` so CI without a real Python interpreter
  * (or sandboxes where subprocess spawning is restricted) does not fail.
  */
 import { afterEach, describe, expect, it } from "bun:test";
@@ -18,7 +18,7 @@ import type { PythonRuntime } from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
 import { setSupersededKernelGraceMs } from "@oh-my-pi/pi-coding-agent/eval/superseded-reclaim";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const SHOULD_RUN = Bun.env.PI_PYTHON_INTEGRATION === "1";
+const SHOULD_RUN = Bun.env.PI_TEST_PYTHON_INTEGRATION === "1";
 const MATPLOTLIB_TEST_CWD = process.cwd();
 
 /** The interpreter a checked kernel start uses: the first candidate that runs, not the first found. */
