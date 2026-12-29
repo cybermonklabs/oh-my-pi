@@ -8,7 +8,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
-import { setWorktreesDir, TempDir } from "@oh-my-pi/pi-utils";
+import { logger, setWorktreesDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as client from "../../src/ovnfs/client";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import * as daemon from "../../src/ovnfs/daemon";
@@ -31,6 +31,8 @@ interface CheckoutRecord {
 	start?: string;
 	/** The `new` request the record was written for; a planted record of an older version carries none. */
 	token?: string;
+	/** Set on a record whose name no daemon judged, which no run may remove by name. */
+	unjudged?: boolean;
 }
 
 interface DaemonOp {
@@ -248,6 +250,95 @@ describe("ovnfs checkout recovery", () => {
 		expect((await readRecord(baseDir)).checkout).toBe(path.basename(second.dir));
 	});
 
+	it("keeps the name of a checkout request that lost its reply", async () => {
+		const ops: string[] = [];
+		mockDaemon(op => {
+			ops.push(`${op.op} ${op.checkout ?? op.name ?? ""}`);
+			// The daemon read the request and the connection broke: no answer says whose the name is.
+			if (op.op === "new") throw new Error("ovnfs closed the connection");
+			throw new Error(op.op);
+		});
+		const repo = path.join(root, "lostreply");
+		await fs.mkdir(repo);
+		const baseDir = taskIsolationBaseDir(repo, "LostReply");
+
+		await expect(ovnfsWorkspace(COMMAND)(repo, "LostReply")).rejects.toThrow(/closed the connection/);
+
+		expect(ops.filter(op => op.startsWith("rm"))).toEqual([]);
+		const kept = await retainedDirs(baseDir);
+		expect(kept).toHaveLength(1);
+		expect((await readRecord(kept[0] ?? "")).command).toBe(COMMAND);
+		expect(await Bun.file(path.join(baseDir, OVNFS_CHECKOUT_FILE)).exists()).toBe(false);
+	});
+
+	it("refuses the slot by name when a lost reply's record cannot be moved aside", async () => {
+		const ops: string[] = [];
+		mockDaemon(op => {
+			ops.push(op.op);
+			if (op.op === "new") throw new Error("ovnfs closed the connection");
+			throw new Error(op.op);
+		});
+		vi.spyOn(isolationRunner, "vacateIsolationSlot").mockResolvedValue(undefined);
+		const repo = path.join(root, "unjudged");
+		await fs.mkdir(repo);
+		const baseDir = taskIsolationBaseDir(repo, "Unjudged");
+		await expect(ovnfsWorkspace(COMMAND)(repo, "Unjudged")).rejects.toThrow(/closed the connection/);
+		const left = await readRecord(baseDir);
+		expect(left.unjudged).toBe(true);
+
+		await expect(ovnfsWorkspace(COMMAND)(repo, "Unjudged")).rejects.toThrow(/no run may remove it by name/);
+
+		expect(ops).not.toContain("rm");
+		expect(await readRecord(baseDir)).toEqual(left);
+	});
+
+	it("refuses a slot whose record names no owner yet", async () => {
+		const ops: string[] = [];
+		mockDaemon(op => {
+			ops.push(op.op);
+			if (op.op === "rm") return {};
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const repo = path.join(root, "unmarked");
+		await fs.mkdir(repo);
+		// A claim another process is in the middle of: its dir and record are there, its marker is not yet.
+		const baseDir = taskIsolationBaseDir(repo, "Unmarked");
+		await fs.mkdir(baseDir, { recursive: true });
+		await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify({ command: COMMAND, checkout: STALE }));
+
+		await expect(ovnfsWorkspace(COMMAND)(repo, "Unmarked")).rejects.toThrow(/records a checkout and names no owner/);
+
+		expect(ops).toEqual([]);
+		expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout: STALE });
+		expect(await retainedDirs(baseDir)).toEqual([]);
+	});
+
+	it("reports the checkout of a slot it reclaims from a run that is gone", async () => {
+		const removed: string[] = [];
+		mockDaemon(op => {
+			if (op.op === "rm") {
+				removed.push(op.checkout ?? "");
+				return {};
+			}
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const reported: unknown[] = [];
+		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: unknown) => {
+			if (message.startsWith("reclaiming an isolation slot")) reported.push(fields);
+		});
+		const repo = path.join(root, "reclaim");
+		await fs.mkdir(repo);
+		const baseDir = await plant(repo, "Reclaim", STALE, await deadPid());
+
+		const workspace = await ovnfsWorkspace(COMMAND)(repo, "Reclaim");
+
+		expect(removed).toEqual([STALE]);
+		expect(reported).toEqual([{ dir: baseDir, checkout: STALE, ownerId: "Reclaim", ownerPid: expect.any(Number) }]);
+		expect(workspace.dir).toBe(`/mnt/ovnfs/${(await readRecord(baseDir)).checkout}`);
+	});
+
 	it("keeps the checkout record when it cannot be moved out of the slot", async () => {
 		const ops: string[] = [];
 		mockDaemon(op => {
@@ -290,14 +381,18 @@ describe("ovnfs checkout recovery", () => {
 
 		await expect(ovnfsWorkspace(COMMAND)(repo, agentId)).rejects.toThrow(/socket hang up/);
 
+		// The name no answer judged leaves the slot whole, beside it, for `omp worktree clear`.
 		const baseDir = taskIsolationBaseDir(repo, agentId);
-		const record = await readRecord(baseDir);
+		const kept = await retainedDirs(baseDir);
+		expect(kept).toHaveLength(1);
+		const record = await readRecord(kept[0] ?? "");
 		expect(requested).toMatch(/^omp-lostreply-[0-9a-f]{6}$/);
 		expect(record).toEqual({ command: COMMAND, checkout: requested, token: expect.any(String) });
-		expect(await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).exists()).toBe(true);
-		expect(removed).toContain(requested);
-		await expect(releaseOvnfsCheckout(baseDir)).rejects.toThrow(/connection refused/);
-		expect(await readRecord(baseDir)).toEqual(record);
+		expect(await Bun.file(path.join(kept[0] ?? "", ISOLATION_OWNER_FILE)).exists()).toBe(true);
+		// No removal was sent for a name no answer judged; `omp worktree clear` still reads it where it stands.
+		expect(removed).toEqual([]);
+		await expect(releaseOvnfsCheckout(kept[0] ?? "")).rejects.toThrow(/connection refused/);
+		expect(await readRecord(kept[0] ?? "")).toEqual(record);
 	});
 
 	it("deletes the checkout record when creation fails and removal is confirmed", async () => {
