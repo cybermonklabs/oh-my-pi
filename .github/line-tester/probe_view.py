@@ -119,14 +119,15 @@ class Omp:
 
     def read(self, label):
         """Three looks within half a second: the sign, and the clock in seconds."""
-        looks = []
+        looks, rows = [], []
         for _ in range(3):
             looks.append(self.line())
+            rows.append(next((x.strip()[:80] for x in self.t.screen().splitlines() if re.search(r"Working\u2026|Working\.\.\.|Waiting for|Delivering queued", x) and "\u2b22" not in x), ""))
             time.sleep(0.2)
         tail = looks[-1].split("work", 1)[-1]
         m = re.search(r"(?:(\d+)h)?\s*(?:(\d+)m)?\s*(\d+)(?:\.\d+)?s", tail)
         return {"when": label, "at": time.time(), "works": sum(bool(re.search(r"[\u2801-\u28ff]", x)) for x in looks) >= 2,
-                "clock": int(m[1] or 0) * 3600 + int(m[2] or 0) * 60 + int(m[3]) if m else None, "line": looks[-1][:110]}
+                "clock": int(m[1] or 0) * 3600 + int(m[2] or 0) * 60 + int(m[3]) if m else None, "row": sum(map(bool, rows)) >= 2, "row text": rows[-1], "line": looks[-1][:110]}
 
     def open(self):
         t = self.t
@@ -254,6 +255,23 @@ def ends_away(o, visit):
     return r + [o.read("3 s later")]
 
 
+def sub_goes_on(k):
+    def act(o, visit):
+        """5. The subagent still works at the return; the main session waits for it. Later all is over."""
+        began = o.model.began("SUB")
+        until(began + 4 + k * 0.7)
+        o.open()
+        time.sleep(2)
+        o.back()
+        time.sleep(0.5)
+        r = [o.read(f"just after the return, {time.time() - began:.1f} s after the subagent's start")]
+        until(began + 24)
+        r += [o.read("24 s after its start")]
+        until(began + 37)
+        return r + [o.read("7 s after its end")]
+    return act
+
+
 def follows(gap):
     def act(o, visit):
         """Run A ends `gap` seconds after Esc (before it, when negative), and the queued message B follows at once."""
@@ -284,6 +302,9 @@ def main():
         case("2. a second main run began while the subagent was in view", model, 0, second_run)
         case("3a. the subagent ends while it is in view", model, 30, ends_in_view, (True,))
         case("3b. the subagent ends while the main session is in view", model, 30, ends_away, (True,))
+    if only in ("", "subagent"):
+        for k in range(8):
+            case(f"5. the subagent still works at the return, try {k}", model, 30, sub_goes_on(k), (True,))
     if only in ("", "follows"):
         for gap in (-1.0, -0.5, -0.2, -0.05, 0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0):
             case(f"4. run A ends {gap} s after Esc, B follows at once", model, 0, follows(gap), (True, False) if gap == 0 else (True,))

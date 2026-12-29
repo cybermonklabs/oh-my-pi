@@ -23,11 +23,14 @@ p4 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p4)
 RES, VARIANT, OMP, say = p4.RES, p4.VARIANT, p4.OMP, p4.say
 rows = []
+# probe_signs.py puts its own cases on this set-up.
+MORE, CASES = lambda home: None, None
 
 
 class Model:
     def __init__(self):
         self.log, self.release, self.mode, self.compact = [], threading.Event(), "set-up", True
+        self.second = threading.Event()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -61,6 +64,14 @@ class Model:
                         text, call = "BEHIND-THE-DIVIDER", ("read", {"path": "note.txt"})
                     else:
                         text = "SUMMARY-OF-THE-RACE"
+                elif outer.mode == "signs":
+                    said = json.dumps(last.get("content"))
+                    run = "A" if "GO-NOW" in said else "B" if "SECOND-RUN" in said else None
+                    text = "NOTED"
+                    if run and "read" in tools:
+                        outer.log.append({"at": time.time(), "held": True, "run": run})
+                        (outer.release if run == "A" else outer.second).wait(120)
+                        text = f"{run}-OVER"
                 outer.log.append({"at": time.time(), "last": last["role"], "said": json.dumps(last.get("content"))[-120:], "answer": call[0] if call else text})
                 parts = [({"role": "assistant", "content": text if not call or outer.mode == "race" else ""}, None)]
                 if call:
@@ -214,6 +225,7 @@ def main():
     template = p4.Term("template", {})
     (template.work / "note.txt").write_text("a note\n")
     configure(template.home, model.port)
+    MORE(template.home)
     try:
         p = subprocess.run([*OMP, "--no-title", "--no-lsp", "--no-extensions", "-p", "SPAWN-IT"], env=template.env, cwd=template.work,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
@@ -227,6 +239,9 @@ def main():
             raise RuntimeError(f"UNKNOWN: the long session was not made: {g.stderr[-600:]}")
         add("set-up", **json.loads(g.stdout.strip().splitlines()[-1]), bytes=files[0].stat().st_size)
         shutil.copytree(template.home, saved(template), symlinks=True, ignore=shutil.ignore_patterns("*.sock", "run"))
+        if CASES:
+            CASES(template, model)
+            return
         model.mode = "race"
         tries = []
         for offset, model.compact in [(o, c) for c in (True, False) for o in (-1, -3, -3, -8)]:

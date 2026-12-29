@@ -30,16 +30,22 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: jobs, variant: line, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "" }
-          - { probe: jobs, variant: published, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "" }
-          - { probe: view, variant: repaired-clock, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "clock" }
-          - { probe: view, variant: before-clock, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "clock" }
-          - { probe: view, variant: published-clock, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "clock" }
-          - { probe: view, variant: repaired-follows, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "follows" }
-          - { probe: view, variant: before-follows, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "follows" }
-          - { probe: view, variant: published-follows, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "follows" }
-          - { probe: race, variant: repaired, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "" }
-          - { probe: race, variant: before, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "" }
+          - { probe: signs, variant: repaired-ended, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "ended" }
+          - { probe: signs, variant: before-ended, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "ended" }
+          - { probe: signs, variant: published-ended, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "ended" }
+          - { probe: signs, variant: repaired-still, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "still" }
+          - { probe: signs, variant: before-still, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "still" }
+          - { probe: signs, variant: published-still, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "still" }
+          - { probe: signs, variant: repaired-follows, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "follows" }
+          - { probe: signs, variant: before-follows, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "follows" }
+          - { probe: signs, variant: published-follows, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "follows" }
+          - { probe: signs, variant: repaired-pause, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "pause" }
+          - { probe: signs, variant: before-pause, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "pause" }
+          - { probe: signs, variant: published-pause, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "pause" }
+          - { probe: signs, variant: middle-follows, commit: 9331b3799c08e2e18acd5e6b1f1c7631be75bdbe, plan: "", cases: "follows" }
+          - { probe: view, variant: repaired-subagent, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "subagent" }
+          - { probe: view, variant: before-subagent, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "subagent" }
+          - { probe: view, variant: published-subagent, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "subagent" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -78,7 +84,7 @@ jobs:
           bash tool/.github/sami-checks/bun.sh chrome
           PUPPETEER_EXECUTABLE_PATH=$(sed -n 's/^PUPPETEER_EXECUTABLE_PATH=//p' "$GITHUB_ENV" | tail -n 1) bash tool/.github/line-tester/setup-browsers.sh
       - name: Terminals and an editor
-        if: matrix.probe == 'handoff' || matrix.probe == 'focus' || matrix.probe == 'race' || matrix.probe == 'typing' || matrix.probe == 'view' || matrix.probe == 'jobs'
+        if: matrix.probe == 'handoff' || matrix.probe == 'focus' || matrix.probe == 'race' || matrix.probe == 'typing' || matrix.probe == 'view' || matrix.probe == 'jobs' || matrix.probe == 'signs'
         run: |
           sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q tmux xterm xdotool vim imagemagick fonts-dejavu-core xvfb > "$RUNNER_TEMP/apt.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt.log"; exit 1; }
@@ -110,7 +116,7 @@ jobs:
           export PATH="$HOME/.bun/bin:$PATH"
           python3 -I tool/.github/line-tester/probe10.py
       - name: A subagent's view, a subagent's job
-        if: matrix.probe == 'view' || matrix.probe == 'jobs'
+        if: matrix.probe == 'view' || matrix.probe == 'jobs' || matrix.probe == 'signs'
         run: |
           export PATH="$HOME/.bun/bin:$PATH"
           python3 -I tool/.github/line-tester/probe_${{ matrix.probe }}.py
