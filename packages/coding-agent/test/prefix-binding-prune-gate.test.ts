@@ -91,6 +91,7 @@ function newSession(model: Model): AgentSession {
 			getApiKey: async () => "test-key",
 			find: () => undefined,
 			selectorSuppression: () => undefined,
+			getAvailable: () => [],
 		} as never,
 	});
 	session.agent.replaceMessages(session.buildDisplaySessionContext().messages);

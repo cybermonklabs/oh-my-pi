@@ -5,13 +5,16 @@
 //! spawning thread (whose own signal mask never changes), that, on data
 //! prepared before the clone, places itself, takes a foreground job's
 //! terminal, sets the umask and cwd, installs the fds, sets every signal's
-//! disposition, empties its signal mask, sets its OOM adjustment and the
-//! resource limits, and execs the program. The clone copies none of the
-//! host's memory, and the kernel lets a vfork child set its own OOM
-//! adjustment without changing the host's. The adjustment, 1000, has the
+//! disposition, empties its signal mask, sets its OOM adjustment, its nice
+//! value and the resource limits, and execs the program. The clone copies
+//! none of the host's memory, and the kernel lets a vfork child set its own
+//! OOM adjustment without changing the host's. The adjustment, 1000, has the
 //! kernel kill the external and what it starts before the host when it
 //! picks one process to kill for lack of memory; it does not spare the host
-//! when a cgroup is killed as a whole (`memory.oom.group=1`).
+//! when a cgroup is killed as a whole (`memory.oom.group=1`). The nice
+//! value, 19, has the host's threads run first where the external's and
+//! theirs want the same CPU; the external still gets every CPU the host
+//! leaves.
 //!
 //! On macOS, `posix_spawn` whenever it can express the spec: placement via
 //! `POSIX_SPAWN_SETSID`/`SETPGROUP`, stdio and extra fds via `adddup2`, cwd
@@ -24,13 +27,14 @@
 //! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
 //! `setsid`), the only path on other Unix systems.
 //! Linux spawns that track file changes also keep this fork path, with the
-//! OOM adjustment set before the filter's existing listener handshake.
+//! OOM adjustment and the nice value set before the filter's existing
+//! listener handshake.
 //!
 //! A spec with redirections for the process to apply
 //! ([`SpawnSpec::redirs`]) takes a bare `fork`: the other paths wait for the
 //! exec, and an open in the child may wait for a FIFO's other end, which
 //! only the child may do (`fork_redirs`). On Linux that child sets its OOM
-//! adjustment too.
+//! adjustment and its nice value too.
 //!
 //! **glibc's own signals**, 32 and 33, reach every external as bash's fork
 //! and exec leaves them: ignored when the process ignores them, else at
@@ -1525,14 +1529,41 @@ fn launch(
 	}
 	#[cfg(not(target_os = "macos"))]
 	let _ = state;
-	#[cfg(target_os = "linux")]
-	if seccomp.is_none() {
-		return vfork_exec(prog, fds, place);
-	}
 	// Keep file-change tracking's existing fork handshake: its child installs
 	// the listener after all setup, before exec, and receives the same OOM
 	// adjustment.
-	fork_exec(prog, fds, place, seccomp.cloned())
+	#[cfg(target_os = "linux")]
+	let launched = if seccomp.is_none() {
+		vfork_exec(prog, fds, place)
+	} else {
+		fork_exec(prog, fds, place, seccomp.cloned())
+	};
+	#[cfg(not(target_os = "linux"))]
+	let launched = fork_exec(prog, fds, place, seccomp.cloned());
+	// Both return once the program's exec is done.
+	if let Ok((pid, _)) = &launched {
+		#[cfg(all(test, target_os = "linux"))]
+		if let Some(f) = AFTER_EXEC.with(|b| b.borrow_mut().take()) {
+			f(*pid);
+		}
+		omp_builtins::lower_tool_priority(pid.cast_unsigned());
+	}
+	launched
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+	/// Tests: runs once a program this thread launches has exec'd, before it
+	/// gets the nice value of tool processes ([`after_exec`]).
+	static AFTER_EXEC: std::cell::RefCell<Option<Box<dyn FnOnce(i32)>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: run `f` with the pid of the next program this thread launches, once
+/// it has exec'd and before it gets the nice value of tool processes.
+#[cfg(all(test, target_os = "linux"))]
+fn after_exec(f: impl FnOnce(i32) + 'static) {
+	AFTER_EXEC.with(|b| *b.borrow_mut() = Some(Box::new(f)));
 }
 
 /// Retry only a refused group join before exec. A failure after the program
@@ -1690,9 +1721,12 @@ fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Re
 		closed:  prog.closed,
 		ignored: ignored_set,
 		limits:  &limits,
+		host:    None,
 	};
 	// The thread's launcher starts before the spawn: its start allocates.
 	vfork::prepare()?;
+	let host = omp_builtins::HostFiles::list(&[]);
+	child.host = Some(&host);
 	let handover = Handover::of(prog.tty);
 	retry_join(
 		place,
@@ -1770,6 +1804,17 @@ fn fork_exec(
 	if let Place::Group(pgid) = place {
 		cmd.process_group(pgid);
 	}
+	// The child still needs its tracking socket, and the terminal for a
+	// give-back.
+	#[cfg(target_os = "linux")]
+	let host = {
+		let kept: Vec<RawFd> = seccomp
+			.iter()
+			.map(|setup| setup.socket_fd())
+			.chain(tty)
+			.collect();
+		omp_builtins::HostFiles::list(&kept)
+	};
 	// SAFETY: the hook runs in the forked child before exec and calls only
 	// async-signal-safe functions (umask, dup2, close, signal, setsid,
 	// signal-mask restoration, execve, and the terminal's handover) on data
@@ -1792,6 +1837,8 @@ fn fork_exec(
 				for &target in &closed {
 					libc::close(target);
 				}
+				#[cfg(target_os = "linux")]
+				host.close();
 				for (n, &ign) in ignore.iter().enumerate().skip(1) {
 					let n = n as i32;
 					if n == libc::SIGKILL || n == libc::SIGSTOP {
@@ -2283,8 +2330,7 @@ fn fork_redirs(
 	if pid == 0 {
 		// SAFETY: as above (the forked child).
 		unsafe {
-			// A fork child has memory of its own: this changes only its own
-			// adjustment.
+			// A fork child has memory of its own: this changes only its value.
 			#[cfg(target_os = "linux")]
 			omp_builtins::prefer_oom_kill();
 			match place {
@@ -2324,6 +2370,12 @@ fn fork_redirs(
 			// this open (bash's parent keeps no end of another job's pipe).
 			close_all_but(&keep, open_max, sweep);
 			close_reused(&inherited);
+			// The parent does not wait for this child's exec, so the child sets
+			// its own nice value; only now that it holds none of the host's
+			// descriptors ([`omp_builtins::lower_tool_priority`]). It has one
+			// thread, the one that execs.
+			#[cfg(target_os = "linux")]
+			libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, omp_builtins::TOOL_NICE);
 			libc::umask(mask);
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;

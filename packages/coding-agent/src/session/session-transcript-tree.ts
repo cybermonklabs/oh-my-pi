@@ -17,7 +17,7 @@
  * ({@link listTranscriptTree}) walks the directory, as it always has.
  */
 import * as path from "node:path";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { transcriptByteChunks } from "./session-loader";
 import {
@@ -52,6 +52,41 @@ export function listTranscriptTree(storage: SessionStorage, dir: string, pattern
 	};
 	walk(dir);
 	return found;
+}
+
+/**
+ * {@link SessionStorage.drainSessions} on a store that queues writes and omits it, by calls such a store has: wait
+ * until nothing is queued on the session files `files` returns, nor on any file the store lists below them. Takes no
+ * failure ({@link SessionStorage.confirmWrites}), so each stays for its own path's drain. A queued write shows in the
+ * listing or in its file's size and time, one that prepares its body in neither: the second wait in a row that leaves
+ * them as they were is the last. Returns false when the store cannot be waited for so: it has no `confirmWrites`, or a
+ * listing failed.
+ */
+export async function confirmSessionTrees(storage: SessionStorage, files: () => readonly string[]): Promise<boolean> {
+	if (!storage.confirmWrites) return false;
+	const look = () => {
+		const trees = files().map(file => [file, ...listTranscriptTree(storage, file.replace(/\.jsonl$/, ""), "*")]);
+		return [...new Set(trees.flat())].map(file => {
+			const stat = storage.existsSync(file) ? storage.statSync(file) : undefined;
+			return { file, size: stat?.size, mtimeMs: stat?.mtimeMs };
+		});
+	};
+	try {
+		let seen = look();
+		for (let unchanged = 0; unchanged < 2;) {
+			await Promise.allSettled(seen.map(({ file }) => storage.confirmWrites?.(file)));
+			const now = look();
+			unchanged = Bun.deepEquals(now, seen) ? unchanged + 1 : 0;
+			seen = now;
+		}
+		return true;
+	} catch (error) {
+		logger.warn("Failed to list the files of a session that closes", {
+			files: files(),
+			error: toError(error).message,
+		});
+		return false;
+	}
 }
 
 /** A transcript a tree operation placed, as `from` → `to`. */

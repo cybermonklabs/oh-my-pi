@@ -834,8 +834,9 @@ export interface SessionStorage {
 	 */
 	readonly defersSyncPublish?: boolean;
 	/**
-	 * Resolve once every write this storage queued for `path` has been confirmed
-	 * by, or rejected by, the backing store. In-body backends never queue, so
+	 * Resolve once every write this storage queued for `path`, and every one that
+	 * still prepares its body, has been confirmed by, or rejected by, the backing
+	 * store. Takes no failure from {@link drain}. In-body backends never queue, so
 	 * they omit this; {@link defersSyncPublish} marks the backends that provide
 	 * it.
 	 */
@@ -1265,8 +1266,9 @@ export interface SessionStorage {
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
-	 * Wait for every backing write scheduled by this storage to become durably
-	 * visible. Sync backends (file, memory) return immediately because their
+	 * Wait for every backing write scheduled by this storage, or with `path`
+	 * for those to that path alone, to become durably visible.
+	 * Sync backends (file, memory) return immediately because their
 	 * writes complete in-body; async backends (Redis/SQL via
 	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
 	 * driving a graceful shutdown does not exit while a fire-and-forget
@@ -1278,6 +1280,19 @@ export interface SessionStorage {
 	 * reported to `path`'s drain.
 	 */
 	drain(path?: string): Promise<void>;
+	/**
+	 * Wait until one look at the store finds no write queued on the session
+	 * files that `files` returns, nor on their subagents' transcripts. `files`
+	 * is called again at each look, so a session or a write added during a
+	 * wait counts too. A write of any other session is not waited for. Reports
+	 * no failure and takes none: each stays for its own path's {@link drain}.
+	 * For an owner that closes, after which the process may exit. A store
+	 * whose writes are complete when the call returns omits it. On a store that
+	 * queues writes and omits it, a close waits by {@link confirmWrites} for the
+	 * files the store lists; without that either, it drains the whole store,
+	 * which takes every failure, and logs the one that reports.
+	 */
+	drainSessions?(files: () => readonly string[]): Promise<void>;
 	/**
 	 * Resolve once this store may queue more transcript appends, or when `signal` fires; return undefined
 	 * when already admitted. Each store accounts for its own unsettled appends, not another store's.

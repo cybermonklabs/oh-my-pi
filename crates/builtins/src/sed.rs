@@ -8528,7 +8528,7 @@ fn shell_command(cmd: &[u8], host: &Host) -> io::Result<ProcessCommand> {
 	// `output()` captures the child's stdio instead of inheriting the TUI's.
 	c.current_dir(host.native_cwd()?);
 	c.env_clear().envs(host.env());
-	// On Linux `sh` gets the OOM adjustment of tool processes.
+	// On Linux `sh` gets the OOM adjustment and the nice value of tool processes.
 	crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
 	Ok(c)
 }
@@ -8551,7 +8551,16 @@ fn shell_command(_cmd: &[u8], _host: &Host) -> io::Result<ProcessCommand> {
 /// Run `cmd` through the platform shell for `e` or `s///e` and return its standard output.
 fn shell_output(cmd: &[u8], host: &Host) -> SedResult<Vec<u8>> {
 	shell_command(cmd, host)
-		.and_then(|mut shell| shell.output())
+		.and_then(|mut shell| {
+			// The streams of `output()`.
+			let child = shell
+				.stdin(std::process::Stdio::null())
+				.stdout(std::process::Stdio::piped())
+				.stderr(std::process::Stdio::piped())
+				.spawn()?;
+			crate::host::lower_tool_priority(child.id());
+			child.wait_with_output()
+		})
 		.map(|output| output.stdout)
 		.map_err(|_| SedError::new(4, "error in subprocess"))
 }
