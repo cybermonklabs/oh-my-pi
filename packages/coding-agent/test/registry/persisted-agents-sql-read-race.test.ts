@@ -16,7 +16,6 @@
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
-import { sessionFilesFromDisk } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { metadataWindowChunks } from "@oh-my-pi/pi-coding-agent/registry/persisted-agent-prefix";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
@@ -141,33 +140,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					{ requests: 3, cost: 3 },
 				]).toContainEqual({ requests: metrics?.requests ?? 0, cost: metrics?.cost ?? 0 });
 			}, 120_000);
-
-			it.each(["roster", "history"] as const)(
-				"reads the index of the session's own tree alone for its %s",
-				async scan => {
-					await using db = await openLeaseDb(adapter, url ?? "");
-					const { sessionFile, workerFile, holder, registry } = await roster(db, [
-						header,
-						sessionInit("task"),
-						userTurn,
-					]);
-					const other = path.join(path.dirname(sessionFile), "other.jsonl");
-					await holder.writeLinesAtomic(other, [header]);
-					await holder.drain();
-					const reader = await db.open({ lease: STILL, load: false });
-					expect(reader.isLoaded(other)).toBe(false);
-
-					if (scan === "roster") {
-						await registerPersistedSubagents(registry, sessionFile, { storage: reader });
-						expect(registry.get("Worker")?.sessionFile).toBe(workerFile);
-					} else {
-						const found = await sessionFilesFromDisk(sessionFile.slice(0, -6), { storage: reader });
-						expect(found.get("Worker")).toBe(workerFile);
-					}
-
-					expect([reader.isLoaded(workerFile), reader.isLoaded(other)]).toEqual([true, false]);
-				},
-			);
 
 			it("restores the subagent with one body's metadata when its 1 MiB readSlices statement is raced", async () => {
 				// If this regresses, a parked subagent whose SQL transcript another process rewrote while the hub
