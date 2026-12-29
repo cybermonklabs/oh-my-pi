@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Reading a URL no longer asks again under another user agent when the refusal (HTTP 403, 429, 503 or 999) carries an `X-RateLimit-Remaining` header, as GitHub's API sends: the other agents share the same quota, so each retry only spent more of it. A refusal without that header still goes to the next user agent
+- URL reads stop switching user agents after an HTTP 403, 429, 503 or 999 response with an `X-RateLimit-Remaining` header
 
 ## [18.18.6] - 2026-11-09
 

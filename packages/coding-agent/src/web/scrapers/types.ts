@@ -52,7 +52,8 @@ const USER_AGENTS = [
  * keyed on the agent all serve the page to the next user agent. On these statuses an
  * `X-RateLimit-Remaining` header, whatever its value, ends the rotation: no other user agent is
  * asked, also when the refusal's body breaks off. A 429 to the last agent, or to a caller's own,
- * still gets its one wait and one more request under the same agent.
+ * is asked again once under the same agent after its bounded Retry-After wait; a second 429 is
+ * returned.
  */
 const BLOCKED_STATUSES = new Set([403, 429, 503, 999]);
 
@@ -176,7 +177,7 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 
 		const userAgent = USER_AGENTS[attempt];
 		const requestSignal = ptree.combineSignals(signal, timeout * 1000);
-		// A rate-limited refusal stays the answer when its body fails to arrive.
+		// A rate-limited refusal ends the rotation also when its body fails to arrive; a saved wall still wins.
 		let rateLimitedRefusal: LoadPageResult | undefined;
 
 		try {
