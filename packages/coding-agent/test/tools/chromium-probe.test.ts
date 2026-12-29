@@ -8,6 +8,46 @@ import { chromiumCdpAvailable, chromiumDevToolsListening } from "./chromium-prob
 // The same executable the gate probes; none resolving is the one reason to skip the real-browser case.
 const REAL_EXECUTABLE = process.platform === "linux" ? await ensureChromiumExecutable() : undefined;
 
+/**
+ * Whether this host can load `executable` at all, read apart from the probe: `--version` exits 0 once the dynamic
+ * loader has found every library Chrome links, and 127 with "error while loading shared libraries" when one is
+ * missing (a runner without Chrome's system libraries). That refusal is the host the probe exists to count as
+ * unavailable. Any other answer is no reading, so it throws with what Chrome printed.
+ */
+function hostLoads(executable: string): boolean {
+	const result = Bun.spawnSync([executable, "--version"], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: 20_000,
+	});
+	if (result.exitCode === 0) return true;
+	const output = `${result.stdout.toString()}${result.stderr.toString()}`.trim();
+	if (result.exitCode === 127 && output.includes("error while loading shared libraries")) return false;
+	throw new Error(`${executable} --version ended with ${result.exitCode ?? result.signalCode}: ${output}`);
+}
+
+/**
+ * A browser that answers its first `/json/version` as Chrome's DevTools endpoint does, marking that it answered
+ * (`ANSWERED_MARKER`), and exits at any later request. A probe that missed the endpoint leaves no mark; one that
+ * polls on past the answer finds the browser gone.
+ */
+const ANSWERING_BROWSER = `
+const flag = process.argv.find(arg => arg.startsWith("--remote-debugging-port="));
+const port = Number(flag?.slice("--remote-debugging-port=".length));
+let answered = false;
+Bun.serve({
+	hostname: "127.0.0.1",
+	port,
+	fetch(request) {
+		if (answered || new URL(request.url).pathname !== "/json/version") process.exit(0);
+		answered = true;
+		require("node:fs").writeFileSync(process.env.ANSWERED_MARKER, "");
+		return Response.json({ Browser: "AnsweringBrowser/1.0" });
+	},
+});
+`;
+
 // What the browser suites' gate decides: skip only on evidence the browser cannot run here.
 describe("chromium probe", () => {
 	let dir = "";
@@ -48,10 +88,30 @@ describe("chromium probe", () => {
 		expect(await chromiumCdpAvailable(path.join(dir, "no-such-browser"), 300)).toBe(false);
 	});
 
-	it.skipIf(!REAL_EXECUTABLE)(
-		"counts this host's Chromium as available",
+	it.skipIf(process.platform === "win32")(
+		"counts a browser whose CDP endpoint answers as available",
 		async () => {
-			expect(await chromiumCdpAvailable(REAL_EXECUTABLE ?? "")).toBe(true);
+			const script = path.join(dir, "answering-browser.js");
+			const marker = path.join(dir, "answering-browser.answered");
+			await Bun.write(script, ANSWERING_BROWSER);
+			const answering = await fakeExecutable(
+				"answering-browser",
+				`ANSWERED_MARKER="${marker}" exec "${process.execPath}" "${script}" "$@"`,
+			);
+			// The wait outlasts the fake's start on a loaded host; it ends at the answer, not at the wait's end.
+			expect(await chromiumCdpAvailable(answering, 10_000)).toBe(true);
+			expect(await Bun.file(marker).exists()).toBe(true);
+		},
+		30_000,
+	);
+
+	it.skipIf(!REAL_EXECUTABLE)(
+		"counts this host's Chromium as available exactly when the host can load it",
+		async () => {
+			// A Chromium whose libraries are missing exists on disk and cannot run: the probe must say so, or the
+			// browser suites fail at launch instead of skipping. One that loads must read as available.
+			const executable = REAL_EXECUTABLE ?? "";
+			expect(await chromiumCdpAvailable(executable)).toBe(hostLoads(executable));
 		},
 		30_000,
 	);

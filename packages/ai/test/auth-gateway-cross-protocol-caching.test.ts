@@ -1,9 +1,8 @@
 /**
- * E2E test: send an OpenAI Responses request to an ANTHROPIC backend through
- * the auth-gateway and assert that prompt caching still works across the
- * cross-protocol translate path. This is the canonical mixed-format use case
- * — clients targeting `/v1/responses` should keep their caching benefits
- * regardless of which credential the model resolves to.
+ * Send an OpenAI Responses request to an ANTHROPIC backend through the auth-gateway and assert that prompt
+ * caching still works across the cross-protocol translate path. This is the canonical mixed-format use case —
+ * clients targeting `/v1/responses` should keep their caching benefits regardless of which credential the model
+ * resolves to.
  *
  * Pipeline under test:
  *   client → POST /v1/responses (OpenAI shape)
@@ -19,15 +18,24 @@
  * encoder forgets to surface a usage subfield, or the per-turn message rebuild
  * mutates the cached prefix bytes.
  *
- * Skips unless a local gateway is reachable at the default `127.0.0.1:4000`
- * (override via `OMP_E2E_GATEWAY_URL`) AND the bearer token file exists at
- * `~/.omp/auth-gateway.token`.
+ * Two suites run the same two turns:
+ * - against the gateway in this process, in front of the prompt-cache stand-in upstream
+ *   (`helpers/prompt-cache-upstream.ts`), which reports the cache usage Anthropic reports for the wire it
+ *   receives. It needs no account, runs everywhere, and reads the upstream wire, so an instructions block that
+ *   arrives without a breakpoint, or with different bytes on the second turn, fails here;
+ * - against a live gateway at `127.0.0.1:4000` (override with `OMP_E2E_GATEWAY_URL`) with the bearer token file
+ *   `~/.omp/auth-gateway.token` and `E2E=1`. It skips with its reason when that gateway is absent.
  *
- * To run: `bun --cwd packages/ai test test/auth-gateway-cross-protocol-caching.test.ts`
- * with the gateway live (`omp auth-gateway serve` or pm2).
+ * To run the live one: `bun --cwd packages/ai test test/auth-gateway-cross-protocol-caching.test.ts`
  */
 import { describe, expect, it } from "bun:test";
-import { AUTH_GATEWAY_E2E_URL, checkAuthGatewayE2EAvailable } from "./helpers";
+import { AUTH_GATEWAY_E2E_URL, checkAuthGatewayE2EAvailable, withOfficialVendorEndpoints } from "./helpers";
+import {
+	ANTHROPIC_STAND_IN_KEY,
+	anthropicStandInModel,
+	startPromptCacheGateway,
+	startPromptCacheUpstream,
+} from "./helpers/prompt-cache-upstream";
 
 interface OpenAIResponsesUsage {
 	input_tokens: number;
@@ -50,6 +58,9 @@ interface OpenAIResponse {
 const MODEL = Bun.env.OMP_E2E_ANTHROPIC_MODEL ?? "claude-sonnet-4-5";
 
 const gateway = await checkAuthGatewayE2EAvailable();
+if (!gateway.ok) console.warn(`[skip] cross-protocol caching e2e: ${gateway.reason}`);
+
+withOfficialVendorEndpoints();
 
 // Long deterministic instructions, repeated to clear Anthropic's 1024-token
 // cache floor for Sonnet.
@@ -75,8 +86,8 @@ interface ResponseInputMessage {
 	content: string | Array<{ type: string; text?: string }>;
 }
 
-async function callGateway(body: unknown, token: string): Promise<OpenAIResponse> {
-	const res = await fetch(`${AUTH_GATEWAY_E2E_URL}/v1/responses`, {
+async function callGateway(url: string, body: unknown, token: string): Promise<OpenAIResponse> {
+	const res = await fetch(`${url}/v1/responses`, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
@@ -106,74 +117,126 @@ function extractAssistantText(res: OpenAIResponse): string {
 	return "";
 }
 
-describe.skipIf(!gateway.ok)("auth-gateway: openai-responses → anthropic caching e2e", () => {
-	if (!gateway.ok) {
-		console.warn(`[skip] cross-protocol caching e2e: ${gateway.reason}`);
-		return;
-	}
-	const token = gateway.token;
-	if (!token) throw new Error("invariant: token must be present when gateway.ok is true");
+/** The instructions for one run. Prefix-tree caching is positional, so the nonce goes first. */
+function instructionsWithNonce(): string {
+	const nonce = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
+	return `[run-nonce: ${nonce}]\n\n${INSTRUCTIONS}`;
+}
 
-	it("caches the instructions prefix across a cross-protocol translate (responses→anthropic)", async () => {
-		// Prepend nonce so prefix-tree caching (chunk-level) starts cold on every run.
-		const nonce = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
-		const instructionsWithNonce = `[run-nonce: ${nonce}]\n\n${INSTRUCTIONS}`;
+describe("auth-gateway: openai-responses → anthropic caching e2e", () => {
+	it.skipIf(!gateway.ok)(
+		"caches the instructions prefix across a cross-protocol translate (responses→anthropic)",
+		async () => {
+			const token = gateway.token;
+			if (!token) throw new Error("invariant: token must be present when gateway.ok is true");
+			// Prepend nonce so prefix-tree caching (chunk-level) starts cold on every run.
+			const instructions = instructionsWithNonce();
 
-		// ── Turn 1 ───────────────────────────────────────────────────────
-		const turn1Input: ResponseInputMessage[] = [{ role: "user", content: "Respond with the single word: alpha" }];
-		const turn1 = await callGateway(
-			{
-				model: MODEL,
-				max_output_tokens: 4,
-				instructions: instructionsWithNonce,
-				input: turn1Input,
-			},
-			token,
-		);
+			// ── Turn 1 ───────────────────────────────────────────────────────
+			const turn1Input: ResponseInputMessage[] = [{ role: "user", content: "Respond with the single word: alpha" }];
+			const turn1 = await callGateway(
+				AUTH_GATEWAY_E2E_URL,
+				{
+					model: MODEL,
+					max_output_tokens: 4,
+					instructions,
+					input: turn1Input,
+				},
+				token,
+			);
 
-		const turn1Text = extractAssistantText(turn1);
-		expect(turn1Text.length).toBeGreaterThan(0);
+			const turn1Text = extractAssistantText(turn1);
+			expect(turn1Text.length).toBeGreaterThan(0);
 
-		// First turn cannot hit the cache (nothing to read yet thanks to the nonce).
-		const turn1Cached = turn1.usage.input_tokens_details?.cached_tokens ?? 0;
-		expect(turn1Cached).toBe(0);
-		// Confirm the request actually crossed the 1024-token caching floor;
-		// otherwise no cache entry gets created and turn 2 can't possibly read.
-		expect(turn1.usage.input_tokens).toBeGreaterThan(1024);
+			// First turn cannot hit the cache (nothing to read yet thanks to the nonce).
+			const turn1Cached = turn1.usage.input_tokens_details?.cached_tokens ?? 0;
+			expect(turn1Cached).toBe(0);
+			// Confirm the request actually crossed the 1024-token caching floor;
+			// otherwise no cache entry gets created and turn 2 can't possibly read.
+			expect(turn1.usage.input_tokens).toBeGreaterThan(1024);
 
-		// ── Turn 2: append assistant + new user, re-send with same instructions ──
-		const turn2Input: ResponseInputMessage[] = [
-			...turn1Input,
-			{ role: "assistant", content: turn1Text },
-			{ role: "user", content: "Respond with the single word: beta" },
-		];
-		const turn2 = await callGateway(
-			{
-				model: MODEL,
-				max_output_tokens: 4,
-				instructions: instructionsWithNonce,
-				input: turn2Input,
-			},
-			token,
-		);
+			// ── Turn 2: append assistant + new user, re-send with same instructions ──
+			const turn2Input: ResponseInputMessage[] = [
+				...turn1Input,
+				{ role: "assistant", content: turn1Text },
+				{ role: "user", content: "Respond with the single word: beta" },
+			];
+			const turn2 = await callGateway(
+				AUTH_GATEWAY_E2E_URL,
+				{
+					model: MODEL,
+					max_output_tokens: 4,
+					instructions,
+					input: turn2Input,
+				},
+				token,
+			);
 
-		const turn2Text = extractAssistantText(turn2);
-		expect(turn2Text.length).toBeGreaterThan(0);
+			const turn2Text = extractAssistantText(turn2);
+			expect(turn2Text.length).toBeGreaterThan(0);
 
-		// Second turn MUST hit the cache populated by turn 1. The Anthropic
-		// provider auto-places cache markers via the default `short` retention,
-		// and the openai-responses encoder maps Anthropic's
-		// cache_read_input_tokens → input_tokens_details.cached_tokens.
-		// If cached_tokens is 0, one of:
-		//   - openai-responses parser stripped per-turn content into different
-		//     bytes (so the cache prefix moved),
-		//   - the anthropic provider failed to apply cache_control markers,
-		//   - the encoder forgot to surface the cached-tokens subfield.
-		const turn2Cached = turn2.usage.input_tokens_details?.cached_tokens ?? 0;
-		expect(turn2Cached).toBeGreaterThan(0);
-		// The cached prefix should cover at least the instructions block we
-		// established on turn 1 — sanity check that we're not catching a
-		// trivial overlap.
-		expect(turn2Cached).toBeGreaterThan(1024);
-	}, 90_000);
+			// Second turn MUST hit the cache populated by turn 1. The Anthropic
+			// provider auto-places cache markers via the default `short` retention,
+			// and the openai-responses encoder maps Anthropic's
+			// cache_read_input_tokens → input_tokens_details.cached_tokens.
+			// If cached_tokens is 0, one of:
+			//   - openai-responses parser stripped per-turn content into different
+			//     bytes (so the cache prefix moved),
+			//   - the anthropic provider failed to apply cache_control markers,
+			//   - the encoder forgot to surface the cached-tokens subfield.
+			const turn2Cached = turn2.usage.input_tokens_details?.cached_tokens ?? 0;
+			expect(turn2Cached).toBeGreaterThan(0);
+			// The cached prefix should cover at least the instructions block we
+			// established on turn 1 — sanity check that we're not catching a
+			// trivial overlap.
+			expect(turn2Cached).toBeGreaterThan(1024);
+		},
+		90_000,
+	);
+});
+
+describe("auth-gateway: openai-responses → anthropic caching over the stand-in upstream", () => {
+	it("translates the instructions into a broken-on system head and surfaces cached_tokens", async () => {
+		const upstream = startPromptCacheUpstream();
+		const model = anthropicStandInModel("claude-stand-in-cross-protocol", upstream.url);
+		const gatewayHandle = await startPromptCacheGateway(model, ANTHROPIC_STAND_IN_KEY);
+		const instructions = instructionsWithNonce();
+		try {
+			const turn1Input: ResponseInputMessage[] = [{ role: "user", content: "Respond with the single word: alpha" }];
+			const turn1 = await callGateway(
+				gatewayHandle.url,
+				{ model: model.id, max_output_tokens: 4, instructions, input: turn1Input },
+				gatewayHandle.token,
+			);
+			expect(extractAssistantText(turn1)).toBe("alpha");
+			expect(turn1.usage.input_tokens_details?.cached_tokens ?? 0).toBe(0);
+
+			const turn2Input: ResponseInputMessage[] = [
+				...turn1Input,
+				{ role: "assistant", content: extractAssistantText(turn1) },
+				{ role: "user", content: "Respond with the single word: beta" },
+			];
+			const turn2 = await callGateway(
+				gatewayHandle.url,
+				{ model: model.id, max_output_tokens: 4, instructions, input: turn2Input },
+				gatewayHandle.token,
+			);
+			expect(extractAssistantText(turn2)).toBe("beta");
+			expect(turn2.usage.input_tokens_details?.cached_tokens ?? 0).toBeGreaterThan(1024);
+
+			// The Responses instructions must reach Anthropic as a system block with
+			// a breakpoint, and its bytes must not move between the turns.
+			expect(upstream.requests).toHaveLength(2);
+			const systems = upstream.requests.map(request => request.body.system as Array<Record<string, unknown>>);
+			for (const blocks of systems) {
+				expect(blocks.at(-1)?.cache_control).toMatchObject({ type: "ephemeral" });
+				expect(blocks.map(block => block.text).join("")).toContain(INSTRUCTIONS_PARAGRAPH);
+			}
+			const [first, second] = systems;
+			expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+		} finally {
+			await gatewayHandle.close();
+			upstream.stop();
+		}
+	}, 30_000);
 });
