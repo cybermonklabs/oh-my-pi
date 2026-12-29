@@ -279,13 +279,11 @@ impl<K: Clone + Eq + Hash, V: Clone> Fifo<K, V> {
 	}
 
 	fn insert(&mut self, key: K, value: V) {
-		let ordinal = self
-			.record(&key)
-			.map(|&(ordinal, _)| ordinal)
-			.unwrap_or_else(|| {
-				self.inserted += 1;
-				self.inserted - 1
-			});
+		let known = self.record(&key).map(|&(ordinal, _)| ordinal);
+		let ordinal = known.unwrap_or_else(|| {
+			self.inserted += 1;
+			self.inserted - 1
+		});
 		self.forget();
 		self.write(key, ordinal, value);
 	}
