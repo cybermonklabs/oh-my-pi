@@ -69,6 +69,7 @@ describe("AgentSession turn started by a triggered custom message or a backgroun
 				getApiKey: async () => "test-key",
 				find: () => undefined,
 				selectorSuppression: () => undefined,
+				getAvailable: () => [],
 			} as never,
 			extensionRunner: {
 				emitBeforeAgentStart: async (

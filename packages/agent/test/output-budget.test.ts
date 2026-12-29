@@ -65,6 +65,8 @@ describe("fitOutputTokensToContextWindow", () => {
 			undefined,
 			MIN_FITTED_OUTPUT_TOKENS,
 		],
+		// A compaction summary asks for the room it counted; the floor would push it past the window.
+		["never raises an explicit cap below the floor", deepseek, promptOf(990_000), 577, 577],
 		// The anchor is exact at 990,000 and the 1,000-token tail gets only a 100-token
 		// proportional margin; a host counting ~64 tokens of template framing would 400 on
 		// the old cap of 8,900 (the measured +11..+42 token overshoots).

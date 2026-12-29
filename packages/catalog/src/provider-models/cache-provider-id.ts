@@ -3,7 +3,7 @@ import { isGeneratedProvider } from "../models";
 import { providerEntry } from "../compat/providers";
 import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
 import { CODEX_BASE_URL, isOfficialCodexApiUrl } from "../wire/codex";
-import { getCodexClientVersion } from "../wire/codex-version";
+import { getRecordedCodexClientVersion } from "../wire/codex-version";
 import { CURSOR_DEFAULT_BASE_URL } from "../wire/cursor";
 import { type AccountScope, factoryDroidModelCacheProviderId } from "../wire/factory-droid";
 import { PERSONAL_GITHUB_COPILOT_BASE_URL } from "../wire/github-copilot";
@@ -173,11 +173,13 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// models for the full TTL. Gateway namespaces keep their rows, since
 			// `/models` is still a valid roster route there.
 			const baseUrl = options.baseUrl?.trim().replace(/\/+$/, "");
-			if (!baseUrl || baseUrl === CODEX_BASE_URL) return `${providerId}:models-v2:${getCodexClientVersion()}`;
-			if (isOfficialCodexApiUrl(baseUrl)) {
-				return `${providerId}:models-v2:${getCodexClientVersion()}:${Bun.hash(baseUrl).toString(36)}`;
+			if (!baseUrl || baseUrl === CODEX_BASE_URL) {
+				return `${providerId}:models-v2:${getRecordedCodexClientVersion()}`;
 			}
-			return `${providerId}:${getCodexClientVersion()}:${Bun.hash(baseUrl).toString(36)}`;
+			if (isOfficialCodexApiUrl(baseUrl)) {
+				return `${providerId}:models-v2:${getRecordedCodexClientVersion()}:${Bun.hash(baseUrl).toString(36)}`;
+			}
+			return `${providerId}:${getRecordedCodexClientVersion()}:${Bun.hash(baseUrl).toString(36)}`;
 		}
 		case "kiro": {
 			// An undecodable credential gets its own namespace, never a shared one.

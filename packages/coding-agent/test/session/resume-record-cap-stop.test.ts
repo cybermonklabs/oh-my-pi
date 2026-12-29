@@ -11,6 +11,7 @@ import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-
 import {
 	buildResumeRecord,
 	buildResumeRecordCandidate,
+	MASK_WALK_RUN,
 	RESUME_RECORD_MAX_BYTES,
 	type ResumeRecordSource,
 	recordWithinCap,
@@ -160,6 +161,36 @@ describe("a record past its cap", () => {
 		expect(details.bytes).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES + itemBytes);
 		expect(details.kinds).toEqual([`custom:${UNRULED} (${details.bytes} bytes)`]);
 	});
+
+	it("stops the store mask's walk too, after its newest run and the oldest entries up to the cap", () => {
+		const { session, kept } = sessionOf(session => {
+			for (let index = 0; index < 2 * MASK_WALK_RUN + 100; index++)
+				session.appendCustomEntry(UNRULED, { n: index, pad: "p".repeat(PAD) });
+		});
+		const asked: string[] = [];
+		const { source, copies } = counted({
+			...sourceAt(session, kept, clone),
+			maskChanged: entry => {
+				asked.push(entry.id);
+				return false;
+			},
+		});
+
+		expect(buildResumeRecord(source)).toBeUndefined();
+
+		const stopAt = Math.ceil(
+			(RESUME_RECORD_MAX_BYTES + 1) / bytesOf({ entry: session.getEntries()[0], onPath: true }),
+		);
+		expect(copies()).toBeLessThanOrEqual(stopAt);
+		expect(asked.length).toBeLessThanOrEqual(MASK_WALK_RUN + stopAt);
+		expect(steps).toBe(0);
+		expect(capWarnings()).toEqual([
+			[
+				"Compaction written without its resume record: the record passes its size cap",
+				expect.objectContaining({ countedBeforeStop: true }),
+			],
+		]);
+	});
 });
 
 describe("a record within its cap", () => {
@@ -232,7 +263,31 @@ describe("a record within its cap", () => {
 		expect(record?.ids).toBeDefined();
 		expect(record?.carried.some(item => !item.onPath)).toBe(true);
 		expect(text(record)).toBe(text(wholeThenCapped(second)));
+		// Under a store mask that changed nothing the entries are read in another order, and the record is the same.
+		expect(text(buildResumeRecord({ ...second, maskChanged: () => false }))).toBe(text(record));
 		expect(capWarnings()).toEqual([]);
+	});
+
+	it("asks each carry rule once, in file order, also when the store mask's walk reads from both ends", () => {
+		const rule = "test.cap-stop.asked";
+		const asked: string[] = [];
+		registerCarryRule(rule, {
+			rule: "newest",
+			key: entry => {
+				asked.push(entry.id);
+				return "one";
+			},
+		});
+		const { session, kept } = sessionOf(session => {
+			for (let index = 0; index < 2 * MASK_WALK_RUN + 100; index++) session.appendCustomEntry(rule, { n: index });
+		});
+		const record = buildResumeRecord({ ...sourceAt(session, kept, clone), maskChanged: () => false });
+		const span = session
+			.getEntries()
+			.slice(0, -1)
+			.map(entry => entry.id);
+		expect(asked).toEqual(span);
+		expect(record?.carried.map(item => item.entry.id)).toEqual([span.at(-1)!]);
 	});
 });
 

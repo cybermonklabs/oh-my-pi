@@ -232,7 +232,7 @@ async function allowedFile(
 
 /**
  * Load a project environment with omp-shell's native direnv builtin. Evaluation stays in the host's
- * virtual shell; external commands it starts receive the tool OOM adjustment from the native spawner.
+ * virtual shell; external commands it starts receive the tool OOM adjustment and nice value from the native spawner.
  */
 export async function loadDirenvEnv(
 	cwd: string,

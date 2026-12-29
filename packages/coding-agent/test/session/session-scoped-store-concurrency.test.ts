@@ -429,14 +429,18 @@ for (const c of configs) {
 					w.managers.push(m);
 					const file = m.getSessionFile()!;
 					const id = m.getSessionId();
+					// A new session claims its id when it is created, before its first load, so its lease row exists while the
+					// load is held. Its writes wait for that load.
 					turn(m, "first");
-					await until(async () => (await w.db!.leases(id)).length > 0, 5_000, {
+					// Bounded below bun's 5 s default test timeout, so a row that never comes fails here, by name.
+					await until(async () => (await w.db!.leases(id)).length > 0, 3_000, {
 						what: "the new session's lease row",
-					}).catch(() => undefined);
-					const leaseRows = (await w.db!.leases(id)).length;
+					});
+					const holderBefore = (await w.db!.leases(id))[0]?.holder;
 					await w.db!.ageLease(id, STILL.expiryMs + 60_000);
 					const other = await w.db!.open({ claims: true, load: false, lease: STILL });
 					releaseOther = await other.acquireSessionClaim?.(id, file);
+					const holderAfter = (await w.db!.leases(id))[0]?.holder;
 					gate.resolve();
 					let error: string | undefined;
 					try {
@@ -453,8 +457,8 @@ for (const c of configs) {
 					const atOriginal = (await w.checker.exists(file)) ? await w.checker.readText(file) : "";
 					const result = {
 						held,
-						leaseRows,
 						otherClaimed: typeof releaseOther === "function",
+						leaseTakenOver: holderAfter !== undefined && holderAfter !== holderBefore,
 						error,
 						moved: final !== file,
 						finalHeader: headerId(atFinal),
@@ -464,12 +468,14 @@ for (const c of configs) {
 					};
 					console.log("TAKEOVER_NEW", c.kind, JSON.stringify(result));
 					expect(result.error).toBeUndefined();
+					expect(result.held).toBeGreaterThan(0);
+					expect(result.otherClaimed).toBe(true);
+					expect(result.leaseTakenOver).toBe(true);
 					expect(result.finalFirst).toBe(true);
 					expect(result.finalSecond).toBe(true);
-					if (result.otherClaimed) {
-						expect(result.moved).toBe(true);
-						expect(result.originalHasTurns).toBe(false);
-					}
+					expect(result.moved).toBe(true);
+					expect(result.finalHeader).not.toBe(id);
+					expect(result.originalHasTurns).toBe(false);
 				} finally {
 					gate.resolve();
 					restore();

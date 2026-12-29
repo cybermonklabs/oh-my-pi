@@ -99,6 +99,10 @@ pub struct PtyArgvStartOptions<'env> {
 	pub cols:        Option<u16>,
 	/// PTY row count.
 	pub rows:        Option<u16>,
+	/// Linux: give the executable the nice value of tool processes, 19, right
+	/// after its exec, with what it started since (from a shell's rc files);
+	/// this process's threads keep theirs. Ignored elsewhere.
+	pub tool_nice:   Option<bool>,
 }
 
 /// Result of a PTY command run.
@@ -120,21 +124,25 @@ enum PtyCommand {
 
 /// A program to start on a fresh PTY.
 struct Spawn<'a> {
-	program: &'a str,
-	args:    &'a [String],
+	program:   &'a str,
+	args:      &'a [String],
 	/// Its working directory; none, or one that is not a directory, falls
 	/// back to the home directory.
-	cwd:     Option<&'a Path>,
-	env:     &'a env::Env,
+	cwd:       Option<&'a Path>,
+	env:       &'a env::Env,
+	/// Start it at the nice value of tool processes ([`PtyArgvStartOptions`]).
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux sets it"))]
+	tool_nice: bool,
 }
 
 #[derive(Clone)]
 struct PtyRunConfig {
-	command: PtyCommand,
-	cwd:     Option<String>,
-	env:     Option<HashMap<String, String>>,
-	cols:    u16,
-	rows:    u16,
+	command:   PtyCommand,
+	cwd:       Option<String>,
+	env:       Option<HashMap<String, String>>,
+	cols:      u16,
+	rows:      u16,
+	tool_nice: bool,
 }
 
 enum ReaderEvent {
@@ -321,11 +329,12 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Shell { command: options.command, shell: options.shell },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:   PtyCommand::Shell { command: options.command, shell: options.shell },
+			cwd:       options.cwd,
+			env:       options.env,
+			cols:      dimensions.cols,
+			rows:      dimensions.rows,
+			tool_nice: false,
 		};
 		let handles = Arc::clone(&self.handles);
 		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
@@ -347,11 +356,15 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Argv { application: options.application, args: options.args },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:   PtyCommand::Argv {
+				application: options.application,
+				args:        options.args,
+			},
+			cwd:       options.cwd,
+			env:       options.env,
+			cols:      dimensions.cols,
+			rows:      dimensions.rows,
+			tool_nice: options.tool_nice.unwrap_or(false),
 		};
 		let handles = Arc::clone(&self.handles);
 		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
@@ -1108,10 +1121,11 @@ fn run_pty_sync(
 		env.set(key, value);
 	}
 	let spawn = Spawn {
-		program: &program,
-		args:    &args,
-		cwd:     config.cwd.as_deref().map(Path::new),
-		env:     &env,
+		program:   &program,
+		args:      &args,
+		cwd:       config.cwd.as_deref().map(Path::new),
+		env:       &env,
+		tool_nice: config.tool_nice,
 	};
 	ct.heartbeat()
 		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before openpty: {err}")))?;
@@ -1768,14 +1782,15 @@ mod input_wait_tests {
 		let handles = Arc::new(Mutex::new(PtyHandles::default()));
 		let (tx, rx) = flume::unbounded();
 		let config = PtyRunConfig {
-			command: PtyCommand::Argv {
+			command:   PtyCommand::Argv {
 				application: "/bin/sh".to_string(),
 				args:        vec!["-c".to_string(), script.to_string()],
 			},
-			cwd:     None,
-			env:     None,
-			cols:    80,
-			rows:    24,
+			cwd:       None,
+			env:       None,
+			cols:      80,
+			rows:      24,
+			tool_nice: false,
 		};
 		let run = {
 			let handles = Arc::clone(&handles);
@@ -1881,14 +1896,15 @@ mod exec_failure_tests {
 		let _runtime = runtime.enter();
 		let (tx, rx) = flume::unbounded();
 		let config = PtyRunConfig {
-			command: PtyCommand::Argv {
+			command:   PtyCommand::Argv {
 				application: script.to_string_lossy().into_owned(),
 				args:        vec!["-c".to_string(), "true".to_string()],
 			},
-			cwd:     None,
-			env:     None,
-			cols:    80,
-			rows:    24,
+			cwd:       None,
+			env:       None,
+			cols:      80,
+			rows:      24,
+			tool_nice: false,
 		};
 		let outcome = run_pty_sync(
 			config,
@@ -2008,14 +2024,15 @@ mod zombie_repro_tests {
 			let (tx, rx) = flume::unbounded();
 			let ct = task::CancelToken::new(Some(1), None);
 			let config = PtyRunConfig {
-				command: PtyCommand::Argv {
+				command:   PtyCommand::Argv {
 					application: STORM_CHILD_COMM.to_string(),
 					args:        vec!["5".to_string()],
 				},
-				cwd:     None,
-				env:     None,
-				cols:    80,
-				rows:    24,
+				cwd:       None,
+				env:       None,
+				cols:      80,
+				rows:      24,
+				tool_nice: false,
 			};
 			// Pre-spawn heartbeats bail with `Err`, so `Ok` means this iteration
 			// reached the post-spawn cancellation path.
