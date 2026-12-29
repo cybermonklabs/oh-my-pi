@@ -17,9 +17,11 @@ export function mintSessionInstanceId(): string {
 
 /**
  * What a recipient session did with a message: queued it into a turn, woke for it, refused it as addressed to
- * another instance, or refused it with the reason it admits no message at all ({@link IrcSessionRefusal}).
+ * another instance, refused a broadcast leg because its agent stopped running (`"stopped"`: killed, parked, or no
+ * longer registered), since a broadcast starts no agent, or refused it with the reason it admits no message at all
+ * ({@link IrcSessionRefusal}).
  */
-export type IrcSessionDelivery = "injected" | "woken" | "refused" | IrcSessionRefusal;
+export type IrcSessionDelivery = "injected" | "woken" | "refused" | "stopped" | IrcSessionRefusal;
 
 /**
  * A refusal that names why the recipient admits nothing now, as its sender reads it: a pending transition, or a
