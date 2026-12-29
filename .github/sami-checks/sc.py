@@ -3169,13 +3169,31 @@ def cmd_unreadable_pass(summary_md, verdict_path, why):
     print(said)
 
 
+def selftest_in_temp(body):
+    """Runs BODY in a temporary directory of its own and removes that directory however BODY ends:
+    a pass, a failure (`sys.exit`), or an error. Every file the selftest writes goes under that one
+    directory (each of its own `mkdtemp` calls passes `dir=`), so the one removal takes them all.
+    A run that kept its directory left about 31 MB of fixtures in $TMPDIR each time."""
+    import shutil
+    import tempfile
+
+    d = tempfile.mkdtemp(prefix="sc-selftest-")
+    try:
+        return body(d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def selftest():
+    return selftest_in_temp(selftest_body)
+
+
+def selftest_body(d):
     import contextlib
     import io
     import shutil
     import tempfile
 
-    d = tempfile.mkdtemp()
     fails = []
     # The tested commit of the checks below that read a list by default (tree_list) is the
     # repository this script runs from: the plan job has no tree/ checkout.
@@ -7562,6 +7580,31 @@ def selftest():
           read_findings(findings_at({("rust-test", "rust-test"): "finding\tt\tm\nend\t\u00b2\n"})
                         + "/sc-findings-rust-test/rust-test.tsv")[1],
           "its line 2 is no record of a findings file: 'end\\t\u00b2'")
+
+    # The selftest removes the directory it makes however it ends. The count is of what appears
+    # under a TMPDIR of this row's own, so it reads the entry point a real run goes through
+    # (selftest_in_temp), not a copy of its rule; the three bodies are the three ways a run ends.
+    left = {}
+    for case, body in (("a body that returns", lambda w: "done"),
+                       ("a body that fails", lambda w: sys.exit("the body failed")),
+                       ("a body that raises", lambda w: 1 / 0)):
+        private = tempfile.mkdtemp(prefix="selftest-tmpdir-", dir=d)
+        kept_tmpdir, kept_tempdir = os.environ.get("TMPDIR"), tempfile.tempdir
+        os.environ["TMPDIR"], tempfile.tempdir = private, private
+        before = len(os.listdir(private))
+        try:
+            selftest_in_temp(body)
+        except (SystemExit, ZeroDivisionError):
+            pass
+        finally:
+            tempfile.tempdir = kept_tempdir
+            if kept_tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = kept_tmpdir
+        left[case] = (before, len(os.listdir(private)))
+    check("the selftest removes the directory it makes, on a pass and on a failure", left,
+          {"a body that returns": (0, 0), "a body that fails": (0, 0), "a body that raises": (0, 0)})
 
     if fails:
         for f in fails:
