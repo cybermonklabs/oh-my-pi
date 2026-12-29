@@ -380,6 +380,8 @@ export interface InteractiveModeInitOptions {
 	autoStartCollab?: boolean;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
+	/** The caller asks the user something before any prompt runs, and lifts the composer's submit gate after it. */
+	holdSubmit?: boolean;
 	/** Host-owned work that can wait until the live composer has had time to handle input. */
 	startupBackgroundWork?: () => void;
 }

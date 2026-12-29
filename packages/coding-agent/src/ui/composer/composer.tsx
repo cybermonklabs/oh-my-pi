@@ -2599,14 +2599,14 @@ export class Composer {
 
 	/**
 	 * Refuse submissions while the app cannot take one (startup). Lifting it sends the draft when an Enter
-	 * was refused and the draft is still the one line it was pressed on.
+	 * was refused and the draft is still the one line it was pressed on, unless `sendRefused` is false.
 	 */
-	setDisableSubmit(disabled: boolean): void {
+	setDisableSubmit(disabled: boolean, sendRefused = true): void {
 		this.#disableSubmit.set(disabled);
 		if (disabled) return;
 		const refused = this.#refusedSubmit;
 		this.#refusedSubmit = undefined;
-		if (refused === this.#revision && !this.expandedText().trim().includes("\n")) this.submit();
+		if (sendRefused && refused === this.#revision && !this.expandedText().trim().includes("\n")) this.submit();
 	}
 
 	/** The app's status facts in the native composer. */

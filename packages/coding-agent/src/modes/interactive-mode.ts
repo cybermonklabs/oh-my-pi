@@ -2611,7 +2611,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#refreshSlashCommandIcons();
 
 		// Everything is wired: lift the bootstrap submit gate set in the constructor.
-		this.composer.setDisableSubmit(false);
+		if (!options.holdSubmit) this.composer.setDisableSubmit(false);
 		this.#idleMaintenanceActivity.ready = true;
 		if (!options.suppressWelcomeIntro) this.playWelcomeIntro();
 		this.syncIdleMaintenanceView();

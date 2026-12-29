@@ -809,6 +809,12 @@ async function runInteractiveMode(
 			settings.getGlobalSettings(),
 			settings.getProjectSettings(),
 		]);
+		// Setup scenes, the startup worktree question and the foreign-config offer wait on the user before any
+		// prompt runs.
+		const asksFirst =
+			setupScenes.length > 0 ||
+			foreignConfigTools.length > 0 ||
+			(offersStartupWorktree && mode.mayAskForStartupWorktree());
 
 		// The terminal going away ends the session. When this process has lost
 		// its parent (the shell or terminal host exited and it was reparented)
@@ -833,13 +839,10 @@ async function runInteractiveMode(
 				clearInitialTerminalHistory: true,
 				autoStartCollab: joinLink === undefined,
 				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
-				// Setup scenes, the startup worktree question and the foreign-config offer wait on
-				// the user before any prompt runs, so they keep the boot `idle`.
+				holdSubmit: asksFirst,
+				// A question keeps the boot `idle`.
 				startupRun:
-					setupScenes.length === 0 &&
-					foreignConfigTools.length === 0 &&
-					!(offersStartupWorktree && mode.mayAskForStartupWorktree()) &&
-					(startupGoal !== undefined || initialMessage !== undefined || initialMessages.length > 0),
+					!asksFirst && (startupGoal !== undefined || initialMessage !== undefined || initialMessages.length > 0),
 			}),
 		);
 
@@ -893,6 +896,8 @@ async function runInteractiveMode(
 				mode.showWarning(`Could not offer to keep inherited config: ${errorMessage(error)}`);
 			}
 		}
+		// What was typed before the questions stays in the editor, for the user to send.
+		if (asksFirst) mode.composer.setDisableSubmit(false, false);
 
 		// `omp join <link>` dispatches like a typed `/join`, keeping collab guards and errors in one place.
 		if (joinLink !== undefined) {

@@ -14,6 +14,7 @@ import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/o
 import { toExtensionPathEntry } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import * as setup from "@oh-my-pi/pi-coding-agent/modes/setup";
 import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 import {
 	applyStartupComposerPreferences,
@@ -310,6 +311,101 @@ describe("outer startup collaboration gate", () => {
 			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
 		}
 	});
+});
+
+describe("a prompt typed before a question of the start", () => {
+	it.each([true, false])(
+		"waits unsent in the composer behind the setup screen, else it is sent (setup=%s)",
+		async asks => {
+			const originalProject = getProjectDir();
+			const tty = { stdin: process.stdin.isTTY, stdout: process.stdout.isTTY };
+			resetSettingsForTest();
+			await initTheme();
+			const testSession = await createTestSession({ inMemory: true });
+			setProjectDir(testSession.tempDir);
+			const settings = await Settings.init({ inMemory: true, cwd: testSession.tempDir });
+			for (const flag of [cfgStartupCheckUpdate, cfgStartupShowSplash]) flag.override(settings, false);
+			cfgStartupSetupWizard.override(settings, asks);
+			cfgStartupChangelogMode.override(settings, "hidden");
+			cfgMarketplaceAutoUpdate.override(settings, "off");
+			vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+			vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
+			const prompt = vi.spyOn(testSession.session, "prompt").mockResolvedValue(true);
+			const answered = Promise.withResolvers<void>();
+			const wizard = vi.spyOn(setup, "runSetupWizard").mockReturnValue(answered.promise);
+			const finished = new Error("finished observing startup");
+			let mode: InteractiveMode | undefined;
+			vi.spyOn(InteractiveMode.prototype, "getUserInput").mockImplementation(async function (this: InteractiveMode) {
+				mode = this;
+				throw finished;
+			});
+			for (const stream of [process.stdin, process.stdout])
+				Object.defineProperty(stream, "isTTY", { value: true, configurable: true });
+			const authStorage = await AuthStorage.create(":memory:");
+			const term = createModeTerminal({ columns: 80, rows: 24 });
+			beginStartupComposer({ driver: term.memory.options, version: "test", cache: false });
+			term.type("PROMPT-ONE");
+			term.press("enter");
+			const rawArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
+			const running = runRootCommand(parseArgs(rawArgs), rawArgs, {
+				settings,
+				discoverAuthStorage: async () => authStorage,
+				modelCacheDbPath: ":memory:",
+				createAgentSession: async options => {
+					if (!options?.preloadedExtensions || !options.eventBus) throw new Error("Missing startup context");
+					await options.sessionManager?.close();
+					return {
+						session: testSession.session,
+						setToolUIContext: () => {},
+						extensionsResult: { ...options.preloadedExtensions, preparedExtensions: [] },
+						eventBus: options.eventBus,
+					};
+				},
+			}).then(
+				() => undefined,
+				error => error,
+			);
+			try {
+				if (asks) {
+					await term.waitFor(() => wizard.mock.calls.length > 0);
+					// Another Enter on its way to the setup screen sends nothing either.
+					term.press("enter");
+					await term.settle();
+					expect(prompt).not.toHaveBeenCalled();
+					answered.resolve();
+				}
+				expect(await running).toBe(finished);
+				await term.settle();
+				const sent = () => prompt.mock.calls.map(call => call[0]);
+				expect({ setups: wizard.mock.calls.length, sent: sent(), draft: mode?.composer.text() }).toEqual(
+					asks ? { setups: 1, sent: [], draft: "PROMPT-ONE" } : { setups: 0, sent: ["PROMPT-ONE"], draft: "" },
+				);
+				if (asks) {
+					term.press("enter");
+					await term.waitFor(() => prompt.mock.calls.length > 0);
+					expect(sent()).toEqual(["PROMPT-ONE"]);
+				}
+			} finally {
+				answered.resolve();
+				await running;
+				mode?.stop();
+				await mode?.shell.stop();
+				stopPendingStartupComposer();
+				vi.restoreAllMocks();
+				term.dispose();
+				authStorage.close();
+				// setProjectDir chdir'd into tempDir; Windows cannot delete the process cwd.
+				setProjectDir(originalProject);
+				await testSession.cleanup();
+				resetSettingsForTest();
+				for (const [stream, isTTY] of [
+					[process.stdin, tty.stdin],
+					[process.stdout, tty.stdout],
+				] as const)
+					Object.defineProperty(stream, "isTTY", { value: isTTY, configurable: true });
+			}
+		},
+	);
 });
 
 describe("startup prepaint frame", () => {
