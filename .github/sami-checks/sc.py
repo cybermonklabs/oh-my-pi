@@ -1805,7 +1805,8 @@ def passing_outputs(results_dir, unreadable):
                         yield p, name, out
             elif f.endswith(".log"):
                 stem = f[:-len(".log")]
-                if any(os.path.exists(os.path.join(dp, stem + s)) for s in (".junit.xml", ".xml")):
+                reports = [stem + ".junit.xml"] + ([stem + ".xml"] if RETRY_XML.search(stem + ".xml") else [])
+                if any(os.path.exists(os.path.join(dp, r)) for r in reports):
                     # A runner that wrote a JUnit report beside its log (bun's shards, nextest, and
                     # each of their retries) is read by that report; the log is the program's own
                     # output, where a line of JSON is a test's `console.log`, not a record of this
@@ -4950,6 +4951,10 @@ def selftest():
     # The runners write a JUnit report of each retry beside the retry's log, `<stem>.retryN.xml`,
     # and nextest keeps the output of the tests that passed in it: that report is this run's too.
     retry_log, retry_xml = "sc-res-probe/logs/shard_1.retry1.log", "sc-res-probe/logs/shard_1.retry1.xml"
+    # The control for that: a log beside an XML file of another kind (a runner's own listing, say)
+    # is still read as a log, because nothing else reads that file.
+    other_log, other_xml = "sc-res-probe/logs/shard_2.log", "sc-res-probe/logs/shard_2.xml"
+    other_log_out = json.dumps(dict(probe_ok, stdout=nm_said + "\n")) + "\n"
     retry_log_out = "running 1 test\nordinary retry text\n"
     retry_xml_out = ('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites><testsuite name="bun" tests="1" failures="0">'
                      '<testcase name="recalls" classname="bun/recalls.test.ts" time="0.1"><system-out>'
@@ -4986,6 +4991,8 @@ def selftest():
                                                                               {probe_log: recovered_out})
     step_cases["a retry's JUnit report beside its log, the row planned"] = ({}, False, None, None, None, planned,
                                                                             {retry_log: retry_log_out, retry_xml: retry_xml_out})
+    step_cases["a log beside an XML file that is no report, the row planned"] = ({}, False, None, None, None, planned,
+                                                                                 {other_log: other_log_out, other_xml: retry_xml_out})
     step_cases["a runner's log beside its JUnit report, the row planned"] = ({}, False, None, None, None, planned,
                                                                             {bun_log: bun_out, bun_junit: bun_junit_out})
     step_cases["a fault beside an unreadable event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: fault_out})
@@ -5055,6 +5062,7 @@ def selftest():
                             ("a result the runner took from --logfile, the row planned",
                              ("--logfile", "the test's own output was not read")),
                             ("a retry's JUnit report beside its log, the row planned", (nm_said,)),
+                            ("a log beside an XML file that is no report, the row planned", (nm_said,)),
                             ("a whole event and a cut one on one line, the row planned", ("probe.log:2 (a report line that does not parse)",)),
                             ("a prefixed whole event, the row planned",
                              ("probe.log:2 (a report line that does not parse)",)),
@@ -5077,6 +5085,7 @@ def selftest():
            "an event a pipe split after three bytes, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
            "a result the runner took from --logfile, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
            "a retry's JUnit report beside its log, the row planned": (1, "FAIL", "FAIL", "PASS", True),
+           "a log beside an XML file that is no report, the row planned": (1, "FAIL", "FAIL", "PASS", True),
            "a whole event and a cut one on one line, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
            "a prefixed whole event, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
            "a runner's log beside its JUnit report, the row planned": (0, "PASS", "PASS", "PASS", False),
