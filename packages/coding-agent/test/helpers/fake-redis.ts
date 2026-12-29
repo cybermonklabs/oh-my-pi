@@ -481,10 +481,7 @@ export function createFakeRedis(): FakeRedis {
 			deleteField(receiptKey, "pending");
 			return ["ok", grown, index];
 		},
-		"-- OMP_RETAINED_PUT": (
-			[objectKey, generationKey, sourceKey],
-			[meta = "", text = "", token = "", path = ""],
-		) => {
+		"-- OMP_RETAINED_PUT": ([objectKey, generationKey, sourceKey], [meta = "", text = "", token = "", path = ""]) => {
 			if (token !== "") {
 				const raw = fieldOf(generationKey, captureField(path));
 				if (raw === null) return ["lost"];

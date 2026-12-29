@@ -2169,8 +2169,16 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#readCommand: "EVAL" | "EVAL_RO" = "EVAL";
 	readonly #captureLease: { expiryMs: number; heartbeatMs: number };
-	/** Each capture reservation this store made, by token: its path and its renewal timer (see `CAPTURE_SCRIPT`). */
-	readonly #captureBeats = new Map<string, { path: string; timer: ReturnType<typeof setInterval> }>();
+	/**
+	 * Each capture reservation this store made, by token: its path, its renewal timer (see `CAPTURE_SCRIPT`) and the
+	 * local clock at its last successful renewal, which is when it was recorded until one succeeds. The field lives
+	 * `expiryMs` past each renewal on the server's clock, so once that long has passed here with no renewal through,
+	 * this store no longer holds the reservation.
+	 */
+	readonly #captureBeats = new Map<
+		string,
+		{ path: string; timer: ReturnType<typeof setInterval>; lastRenewMs: number }
+	>();
 	/** The tokens a renewal found expired (see `CAPTURE_SCRIPT`): their captures end with a refusal. */
 	readonly #captureLost = new Set<string>();
 
@@ -3166,13 +3174,17 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 						.then(renewed => {
 							// C1.1: the script refuses a renewal of a reservation that expired; the capture ends there.
 							if (!renewed) this.#captureLost.add(token);
+							else {
+								const beat = this.#captureBeats.get(token);
+								if (beat) beat.lastRenewMs = Date.now();
+							}
 						})
 						.catch(() => {
-							// A renewal that fails leaves the reservation to expire, as a stopped store's does.
+							// A renewal that fails records no renewal, so the reservation lapses with its expiry.
 						});
 				}, this.#captureLease.heartbeatMs);
 				timer.unref?.();
-				this.#captureBeats.set(token, { path, timer });
+				this.#captureBeats.set(token, { path, timer, lastRenewMs: Date.now() });
 				return token;
 			},
 			releaseCapture: async token => {
@@ -3183,7 +3195,13 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				this.#captureLost.delete(token);
 				await this.#capture("release", held.path, token);
 			},
-			captureHeld: token => !this.#captureLost.has(token),
+			captureHeld: token => {
+				if (this.#captureLost.has(token)) return false;
+				const beat = this.#captureBeats.get(token);
+				// A renewal that failed, and one that never ran, both leave the field to expire: this store holds the
+				// reservation only while a renewal has succeeded within its expiry.
+				return beat === undefined || Date.now() - beat.lastRenewMs < this.#captureLease.expiryMs;
+			},
 		};
 	}
 }

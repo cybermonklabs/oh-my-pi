@@ -4789,8 +4789,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#tree: SqlTreeBackend | undefined;
 	/** The tree tables' creation, once per store; a failed one runs again on the next use. */
 	#treeTables: Promise<void> | undefined;
-	/** Each capture reservation this store made, by token: its path and its renewal timer (see `reserveCapture`). */
-	readonly #captureBeats = new Map<string, { path: string; timer: ReturnType<typeof setInterval> }>();
+	/**
+	 * Each capture reservation this store made, by token: its path, its renewal timer (see `reserveCapture`) and the
+	 * local clock at its last successful renewal, which is when it was recorded until one succeeds. A reservation
+	 * lives `expiryMs` past each renewal on the database clock, so once that long has passed here with no renewal
+	 * through, this store no longer holds it, whatever the renewal reported or failed to report.
+	 */
+	readonly #captureBeats = new Map<
+		string,
+		{ path: string; timer: ReturnType<typeof setInterval>; lastRenewMs: number }
+	>();
 	/** The tokens a renewal found expired (see `#beatCapture`): their captures end with a refusal. */
 	readonly #captureLost = new Set<string>();
 	/** Whether `<t>_capt` was found: a table once made stays, so later checks skip the look (see #refuseCaptured). */
@@ -7399,7 +7407,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await run(transaction, remove, { path: held.path, token });
 				});
 			},
-			captureHeld: token => !this.#captureLost.has(token),
+			captureHeld: token => {
+				if (this.#captureLost.has(token)) return false;
+				const beat = this.#captureBeats.get(token);
+				// A renewal that failed, and one that never ran, both leave the row to expire: this store holds the
+				// reservation only while a renewal has succeeded within its expiry.
+				return beat === undefined || Date.now() - beat.lastRenewMs < this.#expiryMs;
+			},
 			captureStillHolds: async (executor, path, token) => {
 				// The session row first, as a reservation does: a delete or rewrite holding it commits before these
 				// reads, so a retention written in this transaction never passes on a source that is already gone.
@@ -8718,7 +8732,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Renew the capture reservation `token` of `path` each heartbeat, until it is released. The renewal needs a row
 	 * that has not expired on the database clock, so a renewal that arrives late never revives one (C1.1); the read
-	 * that follows it, in the same transaction, finds the reservation gone and ends the capture.
+	 * that follows it, in the same transaction, finds the reservation gone and ends the capture. A renewal that
+	 * fails, or never runs, records nothing: the reservation then lapses `expiryMs` after the last one that did, and
+	 * {@link SqlTreeBackend.captureHeld} answers for that.
 	 */
 	#beatCapture(captures: string, path: string, token: string): void {
 		const renew = statement(
@@ -8738,14 +8754,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				held = (await run(transaction, live, { path, token })).length === 1;
 			})
 				.then(() => {
-					if (!held) this.#captureLost.add(token);
+					if (held) {
+						const beat = this.#captureBeats.get(token);
+						if (beat) beat.lastRenewMs = Date.now();
+					} else this.#captureLost.add(token);
 				})
 				.catch(() => {
-					// A renewal that fails leaves the reservation to expire, as a stopped store's does.
+					// A renewal that fails records no renewal, so the reservation lapses with its expiry.
 				});
 		}, this.#heartbeatMs);
 		timer.unref?.();
-		this.#captureBeats.set(token, { path, timer });
+		this.#captureBeats.set(token, { path, timer, lastRenewMs: Date.now() });
 	}
 
 	async #lockSize(transaction: SqlSessionStorageTransaction, path: string): Promise<number | null> {
