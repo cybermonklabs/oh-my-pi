@@ -308,6 +308,10 @@ async function expectOverlappingReloadsToRunTheirOwnSource(
 		return { pending };
 	};
 	try {
+		// A reload of an unchanged graph is the extension's last load and runs nothing (reloadLegacyPiModule's graph
+		// cache). An edit to a dependency the walk reads makes the first reload evaluate the graph again, while the
+		// entry, and so its module hash, stays the old one.
+		await Bun.write(root.join("held", "dependency.cjs"), "module.exports = { reloaded: true };\n");
 		const first = await startReload(holds[0]);
 		await Bun.write(file, source("new"));
 		await editDependencies();

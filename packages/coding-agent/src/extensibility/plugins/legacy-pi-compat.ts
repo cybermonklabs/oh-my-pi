@@ -2766,9 +2766,9 @@ async function installExtensionGraphHook(
 }
 
 /**
- * Ensure every currently reachable extension source module has a load-time
- * rewrite hook. The entry graph can grow across reloads, so each call collects
- * the current graph and registers hooks for paths not covered by earlier loads.
+ * Ensure every module of `graph`, the extension's currently reachable source
+ * graph, has a load-time rewrite hook. The entry graph can grow across reloads,
+ * so each call registers hooks for paths not covered by earlier loads.
  *
  * When `loadTag` names a reloading load (its `?mtime=` tag), the walk's ESM/TS
  * dependency sources are kept under that tag for every async hook to serve,
@@ -2781,6 +2781,7 @@ async function installExtensionGraphHook(
  */
 async function ensureExtensionGraphHook(
 	entryRealPath: string,
+	graph: ExtensionModuleGraph,
 	loadTag: string | null,
 ): Promise<{ entry: TaggedEntry | undefined; clear(): void }> {
 	const {
@@ -2789,7 +2790,7 @@ async function ensureExtensionGraphHook(
 		commonJsPaths,
 		cacheBustResolvedImportModules: discoveredCacheBustModules,
 		synchronousSourcePaths,
-	} = await collectExtensionModules(entryRealPath);
+	} = graph;
 	let cacheBustResolvedImportModules = extensionGraphCacheBustResolvedImportModules.get(entryRealPath);
 	if (!cacheBustResolvedImportModules) {
 		cacheBustResolvedImportModules = new Set<string>();
@@ -2892,6 +2893,34 @@ async function ensureExtensionGraphHook(
 }
 
 /**
+ * The last load of each entry with `reload` (by its real path): the fingerprint of the module graph it evaluated and
+ * the namespace it gave, with the entry bytes it ran. Bun keeps every module it evaluates for the life of the process,
+ * a `?mtime=` import being a module of its own, and nothing unloads one. So a load whose graph is unchanged returns
+ * this load: evaluating it again for each session that loads the extension (an isolated subagent's, a revived one's
+ * in another directory) would keep one more copy of every module of the graph, and of its state, each time.
+ */
+const reloadedExtensionGraphs = new Map<string, { fingerprint: string; load: Promise<ReloadedLegacyPiModule> }>();
+
+/**
+ * The paths and sources of a graph's modules, hashed in path order, and the entry's bytes: equal exactly when no
+ * module changed and the entry would run the same bytes.
+ */
+function extensionGraphFingerprint(graph: ExtensionModuleGraph): string {
+	const hasher = new Bun.CryptoHasher("sha256");
+	for (const modulePath of [...graph.modules.keys()].sort()) {
+		const source = graph.modules.get(modulePath)!;
+		// A path holds no NUL, and the length bounds the source: no two graphs hash the same bytes.
+		hasher.update(`${modulePath}\0${source.length}\0`);
+		hasher.update(source);
+	}
+	if (graph.entryBytes) {
+		hasher.update(`\0entry bytes\0${graph.entryBytes.byteLength}\0`);
+		hasher.update(graph.entryBytes);
+	}
+	return hasher.digest("hex");
+}
+
+/**
  * Load a legacy Pi extension module from its real on-disk location.
  *
  * The extension runs in place, so its `import.meta.url` is the real source file
@@ -2900,16 +2929,19 @@ async function ensureExtensionGraphHook(
  * temp-directory mirroring and no asset copying. Graph-scoped `onLoad` hooks
  * rewrite ESM/TS sources and expose evaluated CommonJS namespaces directly.
  *
- * Each call re-evaluates the module graph so an edited extension is picked up
- * (`reload`, the default, through {@link reloadLegacyPiModule}). With
- * `reload: false` the entry and its relative imports keep their plain paths, so
- * Bun evaluates them once per process and every importer shares them, as a
- * native `import()` would.
+ * With `reload` (the default, through {@link reloadLegacyPiModule}), a call
+ * evaluates the module graph again when a module of it changed since the
+ * entry's last load, so an edited extension is picked up; an unchanged graph
+ * gives the namespace of that load, so a process keeps one evaluation of each
+ * version of an extension however many sessions load it. With `reload: false`
+ * the entry and its relative imports keep their plain paths, so Bun evaluates
+ * them once per process and every importer shares them, as a native `import()`
+ * would.
  */
 export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
 	if (options.reload !== false) return (await reloadLegacyPiModule(resolvedPath)).module;
 	const entryRealPath = await resolveLegacyPiEntry(resolvedPath);
-	const graph = await ensureExtensionGraphHook(entryRealPath, null);
+	const graph = await ensureExtensionGraphHook(entryRealPath, await collectExtensionModules(entryRealPath), null);
 	try {
 		return await import(legacyPiEntrySpecifier(entryRealPath));
 	} finally {
@@ -2928,26 +2960,52 @@ export interface ReloadedLegacyPiModule {
 }
 
 /**
- * Re-evaluate a legacy Pi extension module (see {@link loadLegacyPiModule}) and return the entry bytes it ran, so a
- * caller can hash exactly the entry code that ran without reading the file a second time.
+ * Load a legacy Pi extension module with `reload` (see {@link loadLegacyPiModule}) and return the entry bytes it ran,
+ * so a caller can hash exactly the entry code that ran without reading the file a second time. The graph is
+ * evaluated again only when a module of it changed since the entry's last load; otherwise this returns that load.
  *
  * @throws When the entry was not loaded from the bytes this load read, which no graph hook should allow.
  */
 export async function reloadLegacyPiModule(resolvedPath: string): Promise<ReloadedLegacyPiModule> {
 	const entryRealPath = await resolveLegacyPiEntry(resolvedPath);
+	const graph = await collectExtensionModules(entryRealPath);
+	// An entry the walk could not read (a bundled virtual one) has no fingerprint: it is evaluated again, as before.
+	if (!graph.modules.has(entryRealPath)) return importReloadedGraph(entryRealPath, graph);
+	const fingerprint = extensionGraphFingerprint(graph);
+	const last = reloadedExtensionGraphs.get(entryRealPath);
+	if (last?.fingerprint === fingerprint) return last.load;
+	// Recorded before the import settles, so concurrent loads of the same graph (a batch of isolated subagents
+	// starting together) share this one evaluation.
+	const load = importReloadedGraph(entryRealPath, graph);
+	reloadedExtensionGraphs.set(entryRealPath, { fingerprint, load });
+	// A failed load is not kept, so the next load imports the graph again.
+	load.catch(() => {
+		if (reloadedExtensionGraphs.get(entryRealPath)?.load === load) {
+			reloadedExtensionGraphs.delete(entryRealPath);
+		}
+	});
+	return load;
+}
+
+/** Installs `graph`'s load hooks and imports its entry as a new module, from the entry bytes the walk read. */
+async function importReloadedGraph(
+	entryRealPath: string,
+	graph: ExtensionModuleGraph,
+): Promise<ReloadedLegacyPiModule> {
 	const loadTag = nextLegacyPiLoadTag();
-	const graph = await ensureExtensionGraphHook(entryRealPath, loadTag);
+	const hooked = await ensureExtensionGraphHook(entryRealPath, graph, loadTag);
 	try {
+		// Dynamic import is required: legacy extension entry paths are user/plugin supplied at runtime.
 		const module: unknown = await import(`${legacyPiEntrySpecifier(entryRealPath)}?mtime=${loadTag}`);
-		if (graph.entry && !graph.entry.served) {
+		if (hooked.entry && !hooked.entry.served) {
 			throw new Error(`Extension entry ${entryRealPath} did not load from the bytes this load read`);
 		}
-		return { module, entryBytes: graph.entry?.bytes };
+		return { module, entryBytes: hooked.entry?.bytes };
 	} finally {
 		// Drop whatever the initial import didn't consume: graph modules only
 		// reached by lazy dynamic imports must be read from disk at their actual
 		// import time, not served from this load-time snapshot.
-		graph.clear();
+		hooked.clear();
 	}
 }
 
