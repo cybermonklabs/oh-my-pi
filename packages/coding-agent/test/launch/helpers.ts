@@ -17,20 +17,21 @@ export interface EmbeddedBroker {
 /**
  * Starts the in-process broker for the scope and waits until it accepts connections, so that
  * `client` connects to it and starts no broker of its own. When another process holds the scope
- * this fails, and `refused` leaves neither that broker nor `client` behind.
+ * this fails, and `refused` leaves neither that broker nor `client` behind. Its idle grace is
+ * `idleGraceMs`, 5 s unless given.
  */
 export async function startBroker(
 	client: DaemonBrokerClient,
 	projectDir: string,
 	runtimeDir: string,
-	options: DaemonBrokerStartOptions = {},
+	{ idleGraceMs = 5_000, ...options }: DaemonBrokerStartOptions & { idleGraceMs?: number } = {},
 ): Promise<EmbeddedBroker> {
 	const saved = [DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV, DAEMON_IDLE_GRACE_ENV].map(
 		name => [name, process.env[name]] as const,
 	);
 	process.env[DAEMON_PROJECT_DIR_ENV] = projectDir;
 	process.env[DAEMON_RUNTIME_DIR_ENV] = runtimeDir;
-	process.env[DAEMON_IDLE_GRACE_ENV] = "5000";
+	process.env[DAEMON_IDLE_GRACE_ENV] = String(idleGraceMs);
 	const listening = Promise.withResolvers<boolean>();
 	const finished = startDaemonBrokerFromEnvironment({ ...options, onListening: () => listening.resolve(true) });
 	for (const [name, value] of saved) {

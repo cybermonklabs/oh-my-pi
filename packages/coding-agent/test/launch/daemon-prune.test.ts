@@ -1,13 +1,18 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { Process } from "@oh-my-pi/pi-natives";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createDaemonBrokerClient } from "../../src/launch/client";
-import { daemonBrokerEndpoint } from "../../src/launch/paths";
+import { daemonBrokerEndpoint, probeBrokerEndpoint } from "../../src/launch/paths";
 import {
+	daemonProcessDomain,
 	hasLiveDaemonProjectPresence,
 	pruneDeadDaemonRuntimeDirs,
+	readDaemonBrokerLease,
+	readLiveDaemonBrokerPid,
 	registerDaemonProjectPresence,
 } from "../../src/launch/presence";
 
@@ -24,6 +29,27 @@ beforeAll(async () => {
 	await proc.exited;
 	deadPid = proc.pid;
 });
+
+/**
+ * A live process this one may not signal: `process.kill(pid, 0)` fails with EPERM, so it runs under another user.
+ * pid 1 first, then on Linux every pid in /proc. Undefined when there is none, as in a container that runs every
+ * process as one user.
+ */
+function otherUserPid(): number | undefined {
+	const candidates = [1];
+	if (process.platform === "linux") {
+		for (const name of fsSync.readdirSync("/proc")) if (/^\d+$/.test(name)) candidates.push(Number(name));
+	}
+	for (const pid of candidates) {
+		try {
+			process.kill(pid, 0);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EPERM") return pid;
+		}
+	}
+	return undefined;
+}
+const OTHER_USER_PID = process.platform === "win32" ? undefined : otherUserPid();
 
 /** A presence record exactly as this process registers one. */
 async function ownPresenceRecord(tempRoot: string): Promise<Record<string, unknown>> {
@@ -289,9 +315,36 @@ describe("pruneDeadDaemonRuntimeDirs", () => {
 			await fs.mkdir(current, { recursive: true });
 			const own = await ownPresenceRecord(tempDir.path());
 			const otherUser = await scope(daemons, "bbbbbbbbbbbbbbbb", {});
-			// pid 1 runs as root: `process.kill(1, 0)` fails with EPERM, which means it exists.
+			// pid 1 runs as root: `process.kill(1, 0)` fails with EPERM, which means it exists. The entry records
+			// pid 1's own start mark (none when this process cannot read it), as an omp running as pid 1 writes it.
 			const entry = path.join(otherUser, "clients", "1-x.json");
-			await Bun.write(entry, JSON.stringify({ ...own, pid: 1 }));
+			const start = Process.fromPid(1)?.startMark ?? undefined;
+			await Bun.write(entry, JSON.stringify({ ...own, pid: 1, start }));
+			await fs.utimes(otherUser, STALE, STALE);
+
+			await pruneDeadDaemonRuntimeDirs(current);
+
+			expect(await fs.exists(entry)).toBe(true);
+		},
+	);
+
+	// The row above names pid 1, which in a container may run as this process's own user. This one records a process
+	// that `process.kill(pid, 0)` refuses with EPERM. Where no such process exists it skips: no result, not a pass.
+	it.skipIf(OTHER_USER_PID === undefined)(
+		"keeps a scope whose recorded process this process may not signal (EPERM)",
+		async () => {
+			const pid = OTHER_USER_PID;
+			if (pid === undefined) throw new Error("UNKNOWN: no process of another user");
+			expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "EPERM" }));
+			using tempDir = TempDir.createSync("@omp-daemon-prune-eperm-");
+			const daemons = path.join(tempDir.path(), "run", "daemons");
+			const current = path.join(daemons, "aaaaaaaaaaaaaaaa");
+			await fs.mkdir(current, { recursive: true });
+			const own = await ownPresenceRecord(tempDir.path());
+			const otherUser = await scope(daemons, "bbbbbbbbbbbbbbbb", {});
+			const entry = path.join(otherUser, "clients", `${pid}-x.json`);
+			const start = Process.fromPid(pid)?.startMark ?? undefined;
+			await Bun.write(entry, JSON.stringify({ ...own, pid, start }));
 			await fs.utimes(otherUser, STALE, STALE);
 
 			await pruneDeadDaemonRuntimeDirs(current);
@@ -393,6 +446,112 @@ describe("pruneDeadDaemonRuntimeDirs", () => {
 		const current = path.join(tempDir.path(), "run", "daemons", "hash0000000000000");
 		await expect(pruneDeadDaemonRuntimeDirs(current)).resolves.toBeUndefined();
 	});
+
+	// A scope is removed only where its lease is read whole AND the process it names is shown gone. The reader's
+	// probe: a lease whose pid is no process id read as a dead process, and the scope went with it.
+	describe("and a lease that does not show its broker gone", () => {
+		/** A scope past the stale grace, with no client and no socket: only `broker.pid` can show it gone. */
+		async function staleScope(root: string, label: string, body: string): Promise<string> {
+			const dir = path.join(root, label.repeat(16));
+			await fs.mkdir(dir, { recursive: true });
+			await fs.writeFile(path.join(dir, "broker.pid"), body);
+			await fs.utimes(dir, STALE, STALE);
+			expect(await probeBrokerEndpoint(daemonBrokerEndpoint(dir))).toBe("absent");
+			return dir;
+		}
+
+		it("keeps an old scope whose broker.pid holds a number that cannot be a pid", async () => {
+			using tempDir = TempDir.createSync("@omp-daemon-prune-invalid-pid-");
+			const root = path.join(tempDir.path(), "run", "daemons");
+			const domain = await daemonProcessDomain();
+			const scope = await staleScope(root, "a", JSON.stringify({ pid: 1.5, domain }));
+			expect(await readDaemonBrokerLease(scope)).toMatchObject({ state: "unreadable" });
+
+			await pruneDeadDaemonRuntimeDirs(path.join(root, "current"));
+
+			expect(await fs.exists(path.join(scope, "broker.pid"))).toBe(true);
+		});
+
+		it("keeps torn JSON and a live pid from another boot, and still reclaims an ended pid (control)", async () => {
+			using tempDir = TempDir.createSync("@omp-daemon-prune-torn-");
+			const root = path.join(tempDir.path(), "run", "daemons");
+			const domain = await daemonProcessDomain();
+			const torn = await staleScope(root, "b", '{"pid":');
+			const foreign = await staleScope(root, "c", JSON.stringify({ pid: process.pid, domain: FOREIGN_DOMAIN }));
+			const dead = await staleScope(root, "d", JSON.stringify({ pid: deadPid, domain }));
+			expect({
+				torn: await readDaemonBrokerLease(torn),
+				foreign: (await readDaemonBrokerLease(foreign)).state,
+				dead: (await readDaemonBrokerLease(dead)).state,
+			}).toMatchObject({ torn: { state: "unreadable" }, foreign: "foreign", dead: "dead" });
+
+			await pruneDeadDaemonRuntimeDirs(path.join(root, "current"));
+
+			expect({
+				torn: await fs.exists(torn),
+				foreign: await fs.exists(foreign),
+				dead: await fs.exists(dead),
+			}).toEqual({ torn: true, foreign: true, dead: false });
+		});
+
+		// The same pid in a client presence entry, with no broker.pid: the sweep keeps the scope, while the broker's
+		// own idle check (the control) removes the entry, written long ago, as no record, and does not count it.
+		it("keeps an old scope whose client presence entry holds a number that cannot be a pid", async () => {
+			using tempDir = TempDir.createSync("@omp-daemon-prune-invalid-client-");
+			const root = path.join(tempDir.path(), "run", "daemons");
+			const own = await ownPresenceRecord(tempDir.path());
+			const dir = path.join(root, "f".repeat(16));
+			const entry = path.join(dir, "clients", "invalid.json");
+			await fs.mkdir(path.dirname(entry), { recursive: true });
+			await Bun.write(entry, JSON.stringify({ ...own, pid: 1.5 }));
+			await fs.utimes(entry, STALE, STALE);
+			await fs.utimes(dir, STALE, STALE);
+			expect(await probeBrokerEndpoint(daemonBrokerEndpoint(dir))).toBe("absent");
+
+			await pruneDeadDaemonRuntimeDirs(path.join(root, "current"));
+			const sweptKept = await fs.exists(entry);
+			const counted = await hasLiveDaemonProjectPresence(dir);
+
+			expect({ sweptKept, counted, idleCheckKept: await fs.exists(entry) }).toEqual({
+				sweptKept: true,
+				counted: false,
+				idleCheckKept: false,
+			});
+		});
+
+		it("says where the operator reads it which scope it kept and why", async () => {
+			using tempDir = TempDir.createSync("@omp-daemon-prune-warns-");
+			const root = path.join(tempDir.path(), "run", "daemons");
+			const domain = await daemonProcessDomain();
+			const kept = await staleScope(root, "e", JSON.stringify({ pid: 1.5, domain }));
+			const reclaimed = await staleScope(root, "f", JSON.stringify({ pid: deadPid, domain }));
+			const warnings: { message: string; context?: Record<string, unknown> }[] = [];
+			const warn = spyOn(logger, "warn").mockImplementation((message: string, context) => {
+				warnings.push({ message, context });
+			});
+			try {
+				await pruneDeadDaemonRuntimeDirs(path.join(root, "current"));
+			} finally {
+				warn.mockRestore();
+			}
+
+			// The control: the scope it did remove is named in no warning.
+			expect({
+				kept: warnings.filter(entry => entry.context?.dir === kept),
+				reclaimed: warnings.filter(entry => entry.context?.dir === reclaimed),
+				scopes: { kept: await fs.exists(kept), reclaimed: await fs.exists(reclaimed) },
+			}).toEqual({
+				kept: [
+					{
+						message: "Kept daemon runtime dir: whether its broker is gone is not known",
+						context: { dir: kept, reason: "broker.pid unreadable: its pid 1.5 is no process id" },
+					},
+				],
+				reclaimed: [],
+				scopes: { kept: true, reclaimed: false },
+			});
+		});
+	});
 });
 
 describe("hasLiveDaemonProjectPresence", () => {
@@ -410,5 +569,273 @@ describe("hasLiveDaemonProjectPresence", () => {
 		// but one it cannot prove dead stays for later sweeps, which keep its scope.
 		expect(await fs.exists(foreignEntry)).toBe(true);
 		expect(await fs.exists(ownDeadEntry)).toBe(false);
+	});
+
+	// An entry that is no record, as an older build's write in flight leaves it, dated `offsetMs` from now. Its age
+	// is the time since that write, never negative: a wall clock stepped back since the write leaves it dated ahead
+	// of this clock, and it was written no earlier than now.
+	for (const [label, offsetMs, held] of [
+		["dated 60 s ahead of this clock", 60_000, true],
+		["written 2 s ago (control)", -2_000, true],
+		["written 60 s ago (control)", -60_000, false],
+	] as const) {
+		it(`${held ? "is held by, and keeps," : "removes"} an entry that is no record ${label}`, async () => {
+			using tempDir = TempDir.createSync("@omp-daemon-presence-clock-");
+			const runtimeDir = path.join(tempDir.path(), "scope");
+			const entry = path.join(runtimeDir, "clients", "partial.json");
+			await fs.mkdir(path.dirname(entry), { recursive: true });
+			await fs.writeFile(entry, '{"pid":');
+			const written = new Date(Date.now() + offsetMs);
+			await fs.utimes(entry, written, written);
+			// The instrument: the file carries a date on the side of this clock the row means.
+			const writtenMs = (await fs.stat(entry)).mtimeMs;
+			expect(Math.sign(writtenMs - Date.now())).toBe(Math.sign(offsetMs));
+			const warnings: { message: string; context?: Record<string, unknown> }[] = [];
+			const warn = spyOn(logger, "warn").mockImplementation((message: string, context) => {
+				warnings.push({ message, context });
+			});
+			let holds: boolean;
+			try {
+				holds = await hasLiveDaemonProjectPresence(runtimeDir);
+			} finally {
+				warn.mockRestore();
+			}
+
+			const reason =
+				offsetMs > 0
+					? `not JSON; dated ${new Date(writtenMs).toISOString()}, ahead of this clock, so a write may be in flight`
+					: held
+						? "not JSON; written within 30 s, so a write may be in flight"
+						: "not JSON";
+			expect({ holds, kept: await fs.exists(entry), warnings }).toEqual({
+				holds: held,
+				kept: held,
+				warnings: [
+					{
+						message: held
+							? "Daemon broker kept running: a client presence entry cannot be read"
+							: "Daemon broker removed a client presence entry that is no record",
+						context: { entry, reason },
+					},
+				],
+			});
+		});
+	}
+});
+
+describe("registerDaemonProjectPresence", () => {
+	// An entry that is no record holds the broker only for a grace, since an older build may still be writing it.
+	// An entry this build writes must never look like one: it arrives in clients/ whole, by a rename.
+	it("writes its entry outside clients/ and renames it in whole, leaving nothing else behind", async () => {
+		using tempDir = TempDir.createSync("@omp-daemon-presence-write-");
+		const projectDir = path.join(tempDir.path(), "project");
+		const runtimeDir = path.join(tempDir.path(), "scope");
+		const clientsDir = path.join(runtimeDir, "clients");
+		await fs.mkdir(projectDir, { recursive: true });
+		const writtenIn: string[] = [];
+		const renamedInto: string[] = [];
+		const realWriteFile = fs.writeFile;
+		const realRename = fs.rename;
+		const writes = spyOn(fs, "writeFile").mockImplementation((async (...args: Parameters<typeof fs.writeFile>) => {
+			writtenIn.push(path.dirname(String(args[0])));
+			return realWriteFile(...args);
+		}) as typeof fs.writeFile);
+		const renames = spyOn(fs, "rename").mockImplementation((async (...args: Parameters<typeof fs.rename>) => {
+			renamedInto.push(path.dirname(String(args[1])));
+			return realRename(...args);
+		}) as typeof fs.rename);
+		let presence: Awaited<ReturnType<typeof registerDaemonProjectPresence>>;
+		try {
+			presence = await registerDaemonProjectPresence(projectDir, runtimeDir);
+		} finally {
+			writes.mockRestore();
+			renames.mockRestore();
+		}
+		try {
+			const entries = await fs.readdir(clientsDir);
+			const entry = path.join(clientsDir, entries[0] ?? "UNKNOWN: no entry");
+			const record = (await Bun.file(entry).json()) as { pid?: unknown };
+			expect({
+				writtenInClients: writtenIn.filter(dir => dir === clientsDir),
+				renamedIntoClients: renamedInto.filter(dir => dir === clientsDir).length,
+				entries: entries.length,
+				pid: record.pid,
+				mode: process.platform === "win32" ? "n/a" : (await fs.stat(entry)).mode & 0o777,
+				leftBeside: (await fs.readdir(runtimeDir)).filter(name => name !== "clients"),
+			}).toEqual({
+				writtenInClients: [],
+				renamedIntoClients: 1,
+				entries: 1,
+				pid: process.pid,
+				mode: process.platform === "win32" ? "n/a" : 0o600,
+				leftBeside: [],
+			});
+		} finally {
+			await presence.close();
+		}
+	});
+});
+
+describe("a broker lease and the pid it records", () => {
+	/** A real broker's own `broker.pid`, read while it runs in this test's runtime dir, and what ends that broker. */
+	async function leaseRecord(
+		tempDir: TempDir,
+		runtimeDir: string,
+	): Promise<{ record: Record<string, unknown>; pid: number; close: () => Promise<void> }> {
+		const projectDir = path.join(tempDir.path(), "project");
+		await fs.mkdir(projectDir, { recursive: true });
+		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		let broker: Process | null = null;
+		const close = async (): Promise<void> => {
+			await client.request({ op: "shutdown" }).catch(() => undefined);
+			client.close();
+			if (broker && !(await broker.waitForExit({ timeoutMs: 10_000 }))) {
+				await broker.terminate({ group: true, gracefulMs: 0, timeoutMs: 2_000 });
+			}
+		};
+		try {
+			const ping = await client.request({ op: "ping" });
+			if (ping.op !== "ping" || ping.pid === undefined) throw new Error("UNKNOWN: the broker named no process");
+			broker = Process.fromPid(ping.pid);
+			const record = (await Bun.file(path.join(runtimeDir, "broker.pid")).json()) as Record<string, unknown>;
+			return { record, pid: ping.pid, close };
+		} catch (error) {
+			await close();
+			throw error;
+		}
+	}
+
+	it("records the broker's own start mark, so a process that reuses the pid is not that broker", async () => {
+		using tempDir = TempDir.createSync("@omp-broker-lease-mark-");
+		const lease = await leaseRecord(tempDir, path.join(tempDir.path(), "run", "daemons", "aaaaaaaaaaaaaaaa"));
+		try {
+			expect(lease.record.start).toBe(Process.fromPid(lease.pid)?.startMark ?? "UNKNOWN: no mark for the broker");
+		} finally {
+			await lease.close();
+		}
+	}, 30_000);
+
+	// Each row plants the record a real broker wrote, then names in it a process that is not that broker: what the
+	// scope holds once the broker is gone. `omp ps` names the broker readLiveDaemonBrokerPid names: both read the
+	// record through readDaemonBrokerLease.
+	const cases = [
+		{
+			row: "reclaims a scope whose broker.pid names, by the broker's pid, an unrelated live process",
+			pid: "live",
+			start: "broker",
+			reclaimed: true,
+		},
+		{
+			row: "reclaims a scope whose broker.pid names a process that has ended (control)",
+			pid: "dead",
+			start: "broker",
+			reclaimed: true,
+		},
+		{
+			row: "keeps a scope whose broker.pid names a live process by that process's own mark (control)",
+			pid: "live",
+			start: "own",
+			reclaimed: false,
+		},
+		{
+			row: "keeps, by the pid alone, a scope whose broker.pid has no mark, as an older build wrote it",
+			pid: "live",
+			start: "none",
+			reclaimed: false,
+		},
+	] as const;
+	for (const { row, pid: named, start: mark, reclaimed } of cases) {
+		it(
+			row,
+			async () => {
+				using tempDir = TempDir.createSync("@omp-daemon-prune-reused-");
+				const daemons = path.join(tempDir.path(), "run", "daemons");
+				const current = path.join(daemons, "aaaaaaaaaaaaaaaa");
+				const left = path.join(daemons, "bbbbbbbbbbbbbbbb");
+				await fs.mkdir(current, { recursive: true });
+				await fs.mkdir(path.join(left, "clients"), { recursive: true });
+				const lease = await leaseRecord(tempDir, path.join(daemons, "cccccccccccccccc"));
+				await lease.close();
+				const stranger = Bun.spawn(["sleep", "60"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+				try {
+					const pid = named === "live" ? stranger.pid : deadPid;
+					const start =
+						mark === "broker"
+							? lease.record.start
+							: mark === "own"
+								? (Process.fromPid(stranger.pid)?.startMark ?? undefined)
+								: undefined;
+					await Bun.write(path.join(left, "broker.pid"), JSON.stringify({ ...lease.record, pid, start }));
+					await fs.utimes(left, STALE, STALE);
+					const namedByPs = await readLiveDaemonBrokerPid(left);
+
+					await pruneDeadDaemonRuntimeDirs(current);
+
+					// The instrument: the process the record names ran throughout.
+					expect({ scopeLeft: await fs.exists(left), namedByPs, strangerExit: stranger.exitCode }).toEqual({
+						scopeLeft: !reclaimed,
+						namedByPs: reclaimed ? undefined : pid,
+						strangerExit: null,
+					});
+				} finally {
+					stranger.kill("SIGKILL");
+					await stranger.exited;
+				}
+			},
+			30_000,
+		);
+	}
+
+	// The lease names this test's own process by its pid and start mark; only the PID namespace it records differs. A
+	// lease from another namespace names a process there, which the same pid and mark here say nothing about.
+	for (const namespace of ["this", "another"] as const) {
+		it(`${namespace === "this" ? "names" : "names no"} broker for a live pid and start mark recorded in ${namespace} PID namespace${namespace === "this" ? " (control)" : ""}, and keeps its scope`, async () => {
+			using tempDir = TempDir.createSync("@omp-daemon-lease-domain-");
+			const daemons = path.join(tempDir.path(), "run", "daemons");
+			const current = path.join(daemons, "aaaaaaaaaaaaaaaa");
+			const leased = path.join(daemons, "bbbbbbbbbbbbbbbb");
+			await fs.mkdir(current, { recursive: true });
+			await fs.mkdir(path.join(leased, "clients"), { recursive: true });
+			const start = Process.fromPid(process.pid)?.startMark;
+			if (!start) throw new Error("UNKNOWN: this process has no start mark");
+			const domain = await daemonProcessDomain();
+			// On Linux the next PID namespace of the same boot, as a container on this host records it; elsewhere a
+			// namespace no process here records.
+			const linux = /^(.+\/pid:\[)(\d+)(\])$/.exec(domain);
+			const another = linux ? `${linux[1]}${BigInt(linux[2]) + 1n}${linux[3]}` : FOREIGN_DOMAIN;
+			const recorded = namespace === "this" ? domain : another;
+			await Bun.write(
+				path.join(leased, "broker.pid"),
+				JSON.stringify({ pid: process.pid, start, domain: recorded }),
+			);
+			await fs.utimes(leased, STALE, STALE);
+
+			await pruneDeadDaemonRuntimeDirs(current);
+
+			expect({ namedByPs: await readLiveDaemonBrokerPid(leased), scopeKept: await fs.exists(leased) }).toEqual({
+				namedByPs: namespace === "this" ? process.pid : undefined,
+				scopeKept: true,
+			});
+		});
+	}
+
+	// `kill(0, 0)` signals this process's own group and `kill(-1, 0)` every process it may signal: both succeed, so a
+	// pid that is no process id must never reach the liveness check, in either reader.
+	it("names no broker for a broker.pid whose pid is 0 or -1, as the lease reads it, and none for an ended one (control)", async () => {
+		using tempDir = TempDir.createSync("@omp-daemon-lease-pid-");
+		const domain = await daemonProcessDomain();
+		const read = async (pid: number) => {
+			const dir = path.join(tempDir.path(), `pid${pid}`);
+			await fs.mkdir(dir, { recursive: true });
+			await Bun.write(path.join(dir, "broker.pid"), JSON.stringify({ pid, domain }));
+			const lease = await readDaemonBrokerLease(dir);
+			const why = lease.state === "unreadable" ? lease.why : undefined;
+			return { named: await readLiveDaemonBrokerPid(dir), lease: lease.state, why };
+		};
+		expect({ zero: await read(0), negative: await read(-1), ended: await read(deadPid) }).toEqual({
+			zero: { named: undefined, lease: "unreadable", why: "its pid 0 is no process id" },
+			negative: { named: undefined, lease: "unreadable", why: "its pid -1 is no process id" },
+			ended: { named: undefined, lease: "dead", why: undefined },
+		});
 	});
 });
