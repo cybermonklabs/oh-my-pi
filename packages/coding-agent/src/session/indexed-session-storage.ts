@@ -321,6 +321,8 @@ export interface SessionStorageBackend {
 	 * `EEXIST` naming `dst` and change neither path.
 	 */
 	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
+	/** See {@link SessionStorage.idLookupFallback}. */
+	readonly idLookupFallback?: SessionStorage["idLookupFallback"];
 	/**
 	 * The stored files whose id row names `id` (in lower case), each with its
 	 * size and time: see {@link SessionStorage.findPathsById}. `undefined` when
@@ -1885,6 +1887,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	listAllSync(): string[] {
 		if (!this.#loadedAll) throw new SessionIndexScopeError(undefined);
 		return [...this.#index.keys()];
+	}
+
+	get idLookupFallback(): SessionStorage["idLookupFallback"] {
+		return this.#backend.idLookupFallback;
 	}
 
 	/**

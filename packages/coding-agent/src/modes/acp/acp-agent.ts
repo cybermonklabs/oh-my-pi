@@ -3219,8 +3219,8 @@ export class AcpAgent implements Agent {
 	 */
 	async #findStoredSession(sessionId: string, cwd: string): Promise<StoredSessionInfo | undefined> {
 		const sessionDir = this.#sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd));
-		const stored = await findSessionByIdTable(sessionId, sessionDir);
-		if (stored) return stored;
+		const lookup = await findSessionByIdTable(sessionId, sessionDir);
+		if (lookup.session !== undefined || !lookup.allowListingFallback) return lookup.session;
 		let found = (await this.#listStoredSessions(cwd)).find(session => session.id === sessionId);
 		// The cwd-derived directory only covers sessions stored under the current
 		// naming scheme. Sessions written under a legacy/hashed project directory

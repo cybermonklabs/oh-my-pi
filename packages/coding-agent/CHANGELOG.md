@@ -89,6 +89,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- ACP opens on an externally provisioned SQL store use the id index without a whole-store fallback, including on a miss, while preserving eligible own-directory copies and the existing fallback where no id table is available.
 - With `secrets.maskSessionStore` on, a value that only a project's own `secrets.yml` names stays masked in the stored session when the session leaves that project. Before, `/move`, `/wt` into a new worktree without the file, a branch made after the directory changed, and the late output of a command wrote the session again by the mask of the present project alone, and the value stood in the session store in plain text. A session moved by an earlier version can still hold such a value: change the secret.
 - Going back to a session from a subagent's view shows that session's own state: the turning sign and `time_spent` stop when its run ended while the subagent was in view, and for a run still going they count from that run's start. ([#22188](https://github.com/can1357/oh-my-pi/pull/22188) by [@asuffield](https://github.com/asuffield))
 - `omp cleanse` started in a subdirectory of a repository reports the errors its checkers find, instead of `Clean` over an error that a checker configured at the repository's root found. It runs a checker configured in the subdirectory there, instead of looking for the subdirectory inside itself, and leaves the repository's other directories alone.

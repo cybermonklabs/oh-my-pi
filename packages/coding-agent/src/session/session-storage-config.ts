@@ -213,6 +213,8 @@ function isSessionStorage(value: unknown): value is SessionStorage {
 		const flag = Reflect.get(value, property);
 		if (flag !== undefined && typeof flag !== "boolean") return false;
 	}
+	const idLookupFallback = Reflect.get(value, "idLookupFallback");
+	if (idLookupFallback !== undefined && idLookupFallback !== "list" && idLookupFallback !== "none") return false;
 	const tier = Reflect.get(value, "blobTier");
 	if (tier === undefined) return true;
 	if (tier === null || typeof tier !== "object") return false;

@@ -56,6 +56,7 @@ import {
 	storedSessionHeaderRecord,
 	sessionIdRowKey,
 	sessionIdTableKey,
+	sessionLeaseRoot,
 } from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 import { sortPinnedFirst } from "./session-pins";
@@ -3939,6 +3940,7 @@ async function sessionHoldingId(
 	sessionArg: string,
 	groups: ReadonlyArray<readonly string[]>,
 	storage: SessionStorage,
+	accept?: (session: SessionInfo) => boolean,
 ): Promise<SessionInfo | undefined> {
 	for (const files of groups) {
 		if (files.length === 0) continue;
@@ -3948,7 +3950,7 @@ async function sessionHoldingId(
 			fresh: true,
 			lineScan: false,
 		});
-		const match = findResumeMatch(sessions, sessionArg, true);
+		const match = findResumeMatch(accept ? sessions.filter(accept) : sessions, sessionArg, true);
 		if (match) return match;
 	}
 	return undefined;
@@ -3995,6 +3997,7 @@ async function resolveWholeSessionId(
 	storage: SessionStorage,
 	options: ResolveResumableSessionOptions,
 	tableRead?: SessionIdRead,
+	accept?: (session: SessionInfo) => boolean,
 ): Promise<ResolvedSessionMatch | undefined> {
 	const id = sessionIdTableKey(sessionArg);
 	const namedForId = (file: string): boolean => {
@@ -4063,6 +4066,7 @@ async function resolveWholeSessionId(
 			localCandidates.filter(file => !namedForId(file) && (unnamed(file) || rowed.has(path.resolve(file)))),
 		],
 		storage,
+		accept,
 	);
 	if (local) return { session: local, scope: "local" };
 	if (!globalToo) return undefined;
@@ -4086,31 +4090,41 @@ async function resolveWholeSessionId(
 		sessionArg,
 		[others.filter(namedForId), others.filter(file => !namedForId(file))],
 		storage,
+		accept,
 	);
 	return global ? { session: global, scope: "global" } : undefined;
 }
 
+/** A stored-id lookup's session and whether ACP may try its legacy listings after a miss. */
+export interface SessionByIdLookupResult {
+	session: SessionInfo | undefined;
+	allowListingFallback: boolean;
+}
+
 /**
- * The session a listing of `localDir`, or else of every project directory, shows under the id `sessionId`, found by the
- * store's id table ({@link resolveWholeSessionId}), so that no other session is read; of its copies, the newest
- * ({@link newestSessionCopy}). An older build wrote no row for its files, and an append adds none, so the files named
- * for the id are weighed too, and those of `localDir` whose names hold no id. The table also names files no listing
- * shows (a subagent's transcript, a leftover backup), and takes an id in any letter case. Such a match gives
- * `undefined`, as a store without the table and an id it does not name do: only a listing can tell then.
+ * Find a listing-visible session by the id table and own-directory candidates, then compare its newest copies.
+ * A file's stored header must name `sessionId`; foreign sessions, backups and subagent transcripts do not match.
+ * Own-directory files without id rows are compared even when the table answers. The storage's fallback policy
+ * applies only after an eligible lookup gets an id-table answer; no table or an unsupported key allows listing.
  */
 export async function findSessionByIdTable(
 	sessionId: string,
 	localDir: string,
 	storage: SessionStorage = defaultSessionStorage(),
-): Promise<SessionInfo | undefined> {
-	if (storage.findPathsById === undefined || sessionIdRowKey(sessionId) === undefined) return undefined;
+): Promise<SessionByIdLookupResult> {
+	const result: SessionByIdLookupResult = { session: undefined, allowListingFallback: true };
+	if (storage.findPathsById === undefined || sessionIdRowKey(sessionId) === undefined) return result;
 	const tableRead: SessionIdRead = {};
-	const session = (await resolveWholeSessionId(sessionId, localDir, true, storage, {}, tableRead))?.session;
 	const listed = (file: string): boolean =>
 		file.endsWith(".jsonl") &&
 		(path.dirname(path.resolve(file)) === path.resolve(localDir) ||
 			inProjectDirs([file], getSessionsDir()).length > 0);
-	if (session?.id !== sessionId || isForeignSession(session) || !listed(session.path)) return undefined;
+	const accept = (candidate: SessionInfo): boolean =>
+		candidate.id === sessionId && !isForeignSession(candidate) && listed(candidate.path);
+	const session = (await resolveWholeSessionId(sessionId, localDir, true, storage, {}, tableRead, accept))?.session;
+	result.allowListingFallback =
+		storage.idLookupFallback !== "none" || tableRead.read !== true || tableRead.files === undefined;
+	if (!session) return result;
 	let files = tableRead.files;
 	if (files) {
 		const named = (await storage.findPathsNamedFor?.(sessionId)) ?? [];
@@ -4120,7 +4134,28 @@ export async function findSessionByIdTable(
 			...sameDirectoryCopies(sessionId, localDir, storage),
 		];
 	}
-	return (await newestSessionCopy(session, storage, { tableRead: { id: sessionId, files } })).session;
+	const copies = files ?? sameDirectoryCopies(sessionId, path.dirname(session.path), storage);
+	const ownRoot = `${path.resolve(localDir)}${path.sep}`;
+	const sessionsRoot = `${path.resolve(getSessionsDir())}${path.sep}`;
+	const candidates = [...new Set(copies)].filter(file => {
+		if (file === session.path || !file.endsWith(".jsonl")) return false;
+		if (listed(file)) return true;
+		const resolved = path.resolve(file);
+		const lease = sessionLeaseRoot(file);
+		if (lease && resolved.startsWith(`${lease.stem}${path.sep}`)) return false;
+		return !resolved.startsWith(ownRoot) && !resolved.startsWith(sessionsRoot);
+	});
+	const eligible = new Set([session.path]);
+	for (const candidate of await collectSessionsFromFiles(candidates, storage, {
+		withStatus: false,
+		fresh: true,
+		lineScan: false,
+	})) {
+		if (candidate.id === sessionId && !isForeignSession(candidate)) eligible.add(candidate.path);
+	}
+	files = copies.filter(file => eligible.has(file));
+	result.session = (await newestSessionCopy(session, storage, { tableRead: { id: sessionId, files } })).session;
+	return result;
 }
 
 /**

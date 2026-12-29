@@ -958,6 +958,11 @@ export interface SessionStorage {
 	 */
 	listAllSync?(): string[];
 	/**
+	 * Whether an id lookup may fall back to listing after an actual id-table answer. Omitted means `"list"`.
+	 * `"none"` does not establish index availability: a lookup without a usable id-table answer still falls back.
+	 */
+	readonly idLookupFallback?: "list" | "none";
+	/**
 	 * The stored files whose session header names `id`, compared in lower case,
 	 * each with its size and time, as the store's id table holds them: SQL and
 	 * Redis storage keep one row per stored file whose header names an id,

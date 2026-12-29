@@ -27,11 +27,15 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
+import { overlayTitleSlotContent } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
+import { SQL } from "bun";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { rejectionMessage } from "./helpers/rejection";
 import { LEASE_BACKENDS, openLeaseDb, reserveWrapped, transcript } from "./session/sql-session-lease-fixture";
+import { recordingClient, type SentStatement } from "./session/sql-statement-recorder";
 
 const API: Api = "test-acp-session-reopen";
 const PROVIDER = "reopen";
@@ -48,7 +52,7 @@ interface World {
 	dirB: string;
 	/** The conversation of each request the model got. */
 	requests: string[];
-	start(sessionDir?: string): Host;
+	start(sessionDir?: string, beforeCreate?: () => void): Host;
 	join(...parts: string[]): string;
 }
 
@@ -108,7 +112,7 @@ async function createWorld(): Promise<World> {
 		dirB,
 		requests,
 		join: (...parts) => temp.join(...parts),
-		start: sessionDir => {
+		start: (sessionDir, beforeCreate) => {
 			let opened: AgentSession | undefined;
 			const factory = createAcpSessionFactory({
 				baseOptions: {
@@ -141,6 +145,7 @@ async function createWorld(): Promise<World> {
 			const agent = new AcpAgent(
 				connection,
 				async (cwd, options) => {
+					beforeCreate?.();
 					const created = await factory(cwd, options);
 					opened = created.session;
 					return created;
@@ -444,6 +449,270 @@ describe.each(LEASE_BACKENDS)("reopening a session of a shared $adapter store fr
 		await world.db.sql(`INSERT INTO ${world.db.table}_ids (path, session_id) VALUES (@1, @2)`, [copy, id]);
 		return copy;
 	}
+
+	it.skipIf(backend.adapter !== "postgres" || backend.url === undefined).each(["id row", "own directory"] as const)(
+		"an externally provisioned ACP lookup opens the newest copy from its %s without a session-table scan",
+		async winner => {
+			const world = await createSharedWorld();
+			const { db, storage, sessionId } = world;
+			const ownDir = path.dirname(world.file);
+			const rowed = path.join(SessionManager.getDefaultSessionDir(world.dirB), path.basename(world.file));
+			const own = path.join(ownDir, "current.jsonl");
+			const original = overlayTitleSlotContent(await storage.readText(world.file), {
+				title: "Keyed copy",
+				source: "user",
+				updatedAt: "2026-12-29T00:00:00.000Z",
+			});
+			const last = JSON.parse(original.trimEnd().split("\n").at(-1)!);
+			const copyAt = async (file: string, text: string, minutes: number) => {
+				const time = Date.parse(last.timestamp) + minutes * 60_000;
+				const turn = {
+					type: "message",
+					id: `copy-${minutes}`,
+					parentId: last.id,
+					timestamp: new Date(time).toISOString(),
+					message: { role: "user", content: text, timestamp: time },
+				};
+				await storage.writeText(file, `${original}${JSON.stringify(turn)}\n`);
+			};
+			await copyAt(rowed, "row-backed life", 1);
+			if (winner === "own directory") await copyAt(own, "own-directory life", 2);
+			else await storage.writeText(own, original);
+			await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [own]);
+			const stale = path.join(ownDir, `2026-12-05T00-00-00-000Z_${Bun.randomUUIDv7()}.jsonl`);
+			await copyAt(stale, "another session", 4);
+			await storage.writeText(stale, (await storage.readText(stale)).replaceAll(sessionId, Bun.randomUUIDv7()));
+			await db.sql(`UPDATE ${db.table}_ids SET session_id = @1 WHERE path = @2`, [sessionId, stale]);
+			await db.sql(
+				`INSERT INTO ${db.table} (path, content, mtime_ms, byte_len) ` +
+					`SELECT CAST(@1 AS TEXT) || n || '.jsonl', '', 0, 0 FROM generate_series(1, 512) AS n`,
+				[`${SessionManager.getDefaultSessionDir(world.join("unrelated"))}/other-`],
+			);
+			const sent: SentStatement[] = [];
+			let lookup = false;
+			const reader = await db.open({
+				claims: false,
+				createTable: false,
+				load: false,
+				wrap: client => recordingClient(client, sent, { recording: () => lookup }),
+			});
+			setDefaultSessionStorage(reader);
+			const host = world.start(undefined, () => {
+				lookup = false;
+			});
+			lookup = true;
+			await host.agent.resumeSession({ sessionId, cwd: world.dirA, mcpServers: [] });
+			lookup = false;
+			const opened = host.session().sessionManager.getSessionFile();
+			interface PlanNode {
+				"Node Type": string;
+				"Relation Name"?: string;
+				"Index Cond"?: string;
+				Plans?: PlanNode[];
+			}
+			const scans = (node: PlanNode): PlanNode[] => [
+				...(node["Relation Name"] === db.table &&
+				(node["Node Type"] === "Seq Scan" || (/Index (Only )?Scan$/.test(node["Node Type"]) && !node["Index Cond"]))
+					? [node]
+					: []),
+				...(node.Plans ?? []).flatMap(scans),
+			];
+			const plans: Array<{ sql: string; values: unknown[]; plan: PlanNode; scans: PlanNode[] }> = [];
+			const planner = new SQL({ url: db.dsn, max: 1 });
+			try {
+				for (const statement of sent.filter(
+					({ sql }) => sql.startsWith("SELECT ") && new RegExp(`\\b${db.table}\\b`).test(sql),
+				)) {
+					const [row] = await planner.transaction(async transaction => {
+						// A tiny fixture must not hide an available key range behind a cheaper heap scan.
+						await transaction.unsafe("SET LOCAL enable_seqscan = off");
+						return (await transaction.unsafe(
+							`EXPLAIN (FORMAT JSON) ${statement.sql}`,
+							statement.values,
+						)) as Array<{
+							"QUERY PLAN": unknown;
+						}>;
+					});
+					const value = row?.["QUERY PLAN"];
+					const [plan] = (typeof value === "string" ? JSON.parse(value) : value) as Array<{ Plan: PlanNode }>;
+					plans.push({ ...statement, plan: plan.Plan, scans: scans(plan.Plan) });
+				}
+			} finally {
+				await planner.end();
+			}
+			console.log("ACP_KEYED_PLANS", JSON.stringify({ winner, opened, statements: sent, plans }));
+			expect(plans.length).toBeGreaterThan(0);
+			expect({ scans: plans.flatMap(plan => plan.scans), opened }, JSON.stringify(plans)).toEqual({
+				scans: [],
+				opened: winner === "id row" ? rowed : own,
+			});
+			await host.prompt(sessionId, "next life");
+			expect(world.requests.at(-1)).toContain(winner === "id row" ? "row-backed life" : "own-directory life");
+			expect(world.requests.at(-1)).not.toContain("another session");
+		},
+		60_000,
+	);
+
+	it.skipIf(backend.adapter !== "postgres" || backend.url === undefined)(
+		"an externally provisioned ACP lookup with an id table stops at an indexed miss",
+		async () => {
+			const world = await createSharedWorld();
+			const sent: SentStatement[] = [];
+			let lookup = false;
+			const reader = await world.db.open({
+				claims: false,
+				createTable: false,
+				load: false,
+				wrap: client => recordingClient(client, sent, { recording: () => lookup }),
+			});
+			setDefaultSessionStorage(reader);
+			const host = world.start(undefined, () => {
+				lookup = false;
+			});
+			const missing = Bun.randomUUIDv7();
+			lookup = true;
+			await expect(
+				host.agent.resumeSession({ sessionId: missing, cwd: world.dirB, mcpServers: [] }),
+			).rejects.toThrow(`ACP session not found: ${missing}`);
+			lookup = false;
+			const wholeLoads = sent.filter(({ sql }) => /^SELECT path, mtime_ms, byte_len FROM \S+$/.test(sql));
+			const plans: Array<SentStatement & { plan: Array<Record<string, unknown>> }> = [];
+			for (const statement of wholeLoads) {
+				plans.push({
+					...statement,
+					plan: await world.db.sql(`EXPLAIN (FORMAT JSON) ${statement.sql}`, statement.values),
+				});
+			}
+			console.log("ACP_KEYED_MISS", JSON.stringify({ statements: sent, plans }));
+			expect(wholeLoads, JSON.stringify(plans)).toEqual([]);
+			expect(() => reader.statSync(world.file)).toThrow(SessionIndexScopeError);
+		},
+		60_000,
+	);
+
+	it.skipIf(backend.adapter !== "postgres" || backend.url === undefined)(
+		"an externally provisioned ACP lookup without an id table keeps the listing fallback",
+		async () => {
+			const world = await createSharedWorld();
+			const file = path.join(path.dirname(world.file), `2026-12-05T00-00-00-000Z_${Bun.randomUUIDv7()}.jsonl`);
+			await world.storage.rename(world.file, file);
+			await world.db.sql(`DROP TABLE ${world.db.table}_ids`);
+			const sent: SentStatement[] = [];
+			let lookup = false;
+			const reader = await world.db.open({
+				claims: false,
+				createTable: false,
+				load: false,
+				wrap: client => recordingClient(client, sent, { recording: () => lookup }),
+			});
+			setDefaultSessionStorage(reader);
+			const host = world.start(undefined, () => {
+				lookup = false;
+			});
+			lookup = true;
+			await host.agent.resumeSession({ sessionId: world.sessionId, cwd: world.dirB, mcpServers: [] });
+			lookup = false;
+			expect(host.session().sessionManager.getSessionFile()).toBe(file);
+			expect(sent.some(({ sql }) => /^SELECT path, mtime_ms, byte_len FROM \S+$/.test(sql))).toBe(true);
+			await host.prompt(world.sessionId, "next life");
+			expect(world.requests.at(-1)).toContain("first life");
+		},
+		60_000,
+	);
+
+	it
+		.skipIf(backend.adapter !== "postgres" || backend.url === undefined)
+		.each(["foreign session", "other-case header", "subagent transcript", "backup"] as const)(
+		"an externally provisioned ACP lookup skips an ineligible %s before its own unindexed current.jsonl",
+		async invalid => {
+			const world = await createSharedWorld();
+			const { db, storage, sessionId } = world;
+			const original = await storage.readText(world.file);
+			const current = path.join(path.dirname(world.file), "current.jsonl");
+			await storage.writeText(current, original);
+			await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [current]);
+			const last = JSON.parse(original.trimEnd().split("\n").at(-1)!);
+			const time = Date.parse(last.timestamp) + 60_000;
+			const turn = {
+				type: "message",
+				id: "ineligible",
+				parentId: last.id,
+				timestamp: new Date(time).toISOString(),
+				message: { role: "user", content: "ineligible life", timestamp: time },
+			};
+			let candidate = world.file;
+			let text = `${original}${JSON.stringify(turn)}\n`;
+			if (invalid === "foreign session") {
+				text = text.replace('{"type":"session"', '{"origin":"chrome","type":"session"');
+			} else if (invalid === "other-case header") {
+				text = text.replaceAll(sessionId, sessionId.toUpperCase());
+			} else {
+				await storage.writeText(world.file, "null\n");
+				candidate =
+					invalid === "backup"
+						? `${world.file}.1.bak`
+						: path.join(world.file.slice(0, -".jsonl".length), path.basename(world.file));
+			}
+			await storage.writeText(candidate, text);
+			await db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [Date.now() + 60_000, candidate]);
+			const sent: SentStatement[] = [];
+			let lookup = false;
+			const reader = await db.open({
+				claims: false,
+				createTable: false,
+				load: false,
+				wrap: client => recordingClient(client, sent, { recording: () => lookup }),
+			});
+			setDefaultSessionStorage(reader);
+			const host = world.start(undefined, () => {
+				lookup = false;
+			});
+			lookup = true;
+			await host.agent.resumeSession({ sessionId, cwd: world.dirA, mcpServers: [] });
+			lookup = false;
+			expect(host.session().sessionManager.getSessionFile()).toBe(current);
+			expect(sent.filter(({ sql }) => /^SELECT path, mtime_ms, byte_len FROM \S+$/.test(sql))).toEqual([]);
+			expect(sent.filter(({ sql }) => sql.startsWith("SELECT f.path AS path, "))).toHaveLength(1);
+			await host.prompt(sessionId, "next life");
+			expect(world.requests.at(-1)).toContain("first life");
+			expect(world.requests.at(-1)).not.toContain("ineligible life");
+		},
+		60_000,
+	);
+
+	it.skipIf(backend.adapter !== "postgres" || backend.url === undefined)(
+		"an externally provisioned ACP lookup keeps direct copies under a generated-stem session directory",
+		async () => {
+			const world = await createSharedWorld();
+			const { db, storage, sessionId } = world;
+			const sessionDir = world.join(`2026-12-05T00-00-00-000Z_${sessionId}`, "own-sessions");
+			const seed = path.join(sessionDir, path.basename(world.file));
+			await storage.rename(world.file, seed);
+			const current = path.join(sessionDir, "current.jsonl");
+			await storeNewerCopy({ ...world, file: seed }, current);
+			const sent: SentStatement[] = [];
+			let lookup = false;
+			const reader = await db.open({
+				claims: false,
+				createTable: false,
+				load: false,
+				wrap: client => recordingClient(client, sent, { recording: () => lookup }),
+			});
+			setDefaultSessionStorage(reader);
+			const host = world.start(sessionDir, () => {
+				lookup = false;
+			});
+			lookup = true;
+			await host.agent.resumeSession({ sessionId, cwd: world.dirA, mcpServers: [] });
+			lookup = false;
+			expect(host.session().sessionManager.getSessionFile()).toBe(current);
+			expect(sent.filter(({ sql }) => /^SELECT path, mtime_ms, byte_len FROM \S+$/.test(sql))).toEqual([]);
+			expect(sent.filter(({ sql }) => sql.startsWith("SELECT f.path AS path, "))).toHaveLength(1);
+			await host.prompt(sessionId, "next life");
+			expect(world.requests.at(-1)).toContain("later life");
+		},
+		60_000,
+	);
 
 	test.each([
 		["open_session", "sessionId", "dir-b"],

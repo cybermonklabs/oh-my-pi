@@ -4300,6 +4300,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return this.#table;
 	}
 
+	get idLookupFallback(): "list" | "none" {
+		return this.#createTable ? "list" : "none";
+	}
+
 	/** Whether this store claims sessions. */
 	get claims(): boolean {
 		return this.#gate !== undefined;
@@ -6301,8 +6305,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return sid === undefined ? [] : this.#indexRows("findPathsById", this.#q.ids.byId, { sid });
 	}
 
-	/** The stored files whose names end in `_<id>.jsonl`; SQLite's `LIKE` also takes `id` in other letter case. */
+	/**
+	 * The stored files whose names end in `_<id>.jsonl`; SQLite's `LIKE` also takes `id` in other letter case.
+	 * Externally provisioned stores rely on the owner's id-table fill instead of a suffix scan.
+	 */
 	async findPathsNamedFor(id: string): Promise<SessionStorageIndexEntry[]> {
+		if (!this.#createTable) return [];
 		const pattern = `%!_${id.replace(/[!%_]/g, "!$&")}.jsonl`;
 		return this.#indexRows("findPathsNamedFor", this.#q.loadNamed, { pattern });
 	}
