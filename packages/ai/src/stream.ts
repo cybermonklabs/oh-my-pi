@@ -147,6 +147,7 @@ let providerInFlightLockIdentifiedObserverOverride: ((lockDir: string) => Promis
 let providerInFlightLockMkdirOverride: ((lockDir: string) => Promise<void>) | undefined;
 let providerInFlightLockPlatformOverride: NodeJS.Platform | undefined;
 let providerInFlightLockRetryTimings: { budgetMs?: number; initialDelayMs?: number; maxDelayMs?: number } | undefined;
+let providerInFlightOwnerAliveOverride: ((pid: number) => boolean) | undefined;
 
 export function configureProviderMaxInFlightRequests(limits: Record<string, number> | undefined): void {
 	configuredProviderMaxInFlightRequests = limits ?? {};
@@ -214,7 +215,7 @@ async function writeProviderInFlightInfo(dir: string, token: string): Promise<vo
 async function isProviderInFlightDirStale(dir: string, staleMs: number): Promise<boolean> {
 	const info = await readProviderInFlightInfo(path.join(dir, "info.json"));
 	if (info) {
-		if (!isPidAlive(info.pid)) return true;
+		if (!(providerInFlightOwnerAliveOverride ?? isPidAlive)(info.pid)) return true;
 		return Date.now() - info.timestamp > staleMs;
 	}
 
@@ -237,7 +238,7 @@ async function isProviderInFlightDirStale(dir: string, staleMs: number): Promise
 async function readProviderInFlightStaleLock(lockDir: string): Promise<ProviderInFlightStaleLock | null> {
 	const infoPath = path.join(lockDir, "info.json");
 	const info = await readProviderInFlightInfo(infoPath);
-	if (info) return isPidAlive(info.pid) ? null : { token: info.token };
+	if (info) return (providerInFlightOwnerAliveOverride ?? isPidAlive)(info.pid) ? null : { token: info.token };
 
 	try {
 		const stat = await fs.stat(lockDir);
@@ -624,6 +625,9 @@ export const __providerInFlightForTesting = {
 	},
 	setLockRetryTimings(timings: { budgetMs?: number; initialDelayMs?: number; maxDelayMs?: number } | undefined): void {
 		providerInFlightLockRetryTimings = timings;
+	},
+	setOwnerAliveOverride(isAlive: ((pid: number) => boolean) | undefined): void {
+		providerInFlightOwnerAliveOverride = isAlive;
 	},
 	providerDir(provider: string): string {
 		return providerInFlightDir(provider);

@@ -37,6 +37,7 @@ afterEach(async () => {
 	__providerInFlightForTesting.setLockMkdirOverride(undefined);
 	__providerInFlightForTesting.setLockPlatformOverride(undefined);
 	__providerInFlightForTesting.setLockRetryTimings(undefined);
+	__providerInFlightForTesting.setOwnerAliveOverride(undefined);
 	if (limiterRoot !== undefined) {
 		await fs.rm(limiterRoot, { recursive: true, force: true });
 		limiterRoot = undefined;
@@ -674,13 +675,22 @@ describe("provider in-flight request limits", () => {
 	});
 
 	test("does not delete a fresh lock after observing a stale lock", async () => {
+		// The owner is dead because the probe says so. Any real pid number can be live on the
+		// machine that runs the test: 999999 was once a live thread id there.
+		const deadOwnerPid = 999999;
+		const probedPids: number[] = [];
+		__providerInFlightForTesting.setOwnerAliveOverride(pid => {
+			probedPids.push(pid);
+			return pid !== deadOwnerPid;
+		});
 		const lockDir = __providerInFlightForTesting.lockDir("tests");
 		await fs.mkdir(lockDir, { recursive: true });
 		await Bun.write(
 			path.join(lockDir, "info.json"),
-			JSON.stringify({ pid: 999999, timestamp: Date.now() - 60_000, token: "stale-lock" }),
+			JSON.stringify({ pid: deadOwnerPid, timestamp: Date.now() - 60_000, token: "stale-lock" }),
 		);
 		const staleRelease = await __providerInFlightForTesting.captureStaleLockRelease("tests");
+		expect(probedPids).toContain(deadOwnerPid);
 		expect(staleRelease).not.toBeNull();
 
 		await fs.rm(lockDir, { recursive: true, force: true });
