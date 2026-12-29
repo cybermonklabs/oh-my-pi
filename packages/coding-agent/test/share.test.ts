@@ -26,6 +26,7 @@ import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
 import { SqlSessionStorage } from "../src/session/sql-session-storage";
 import type { SubagentSpawnSpec } from "../src/task/spawn-spec";
+import { generateSession, KiB } from "./session/resume-tail-fixture";
 
 const IV_LENGTH = 12;
 const TEST_MAX_SEALED_BYTES = 4_000;
@@ -755,6 +756,25 @@ describe("shareSession", () => {
 			}
 			expect(sm.getHeader()).toMatchObject(data.header!);
 			expect(await Bun.file(file).text()).toBe(persisted);
+		} finally {
+			server.stop(true);
+			await sm.close();
+		}
+	});
+
+	test("uploads every entry of a session read from its newest compaction on", async () => {
+		using tempDir = TempDir.createSync("@omp-share-partial-");
+		const { file } = await generateSession(tempDir.path(), 1300 * KiB, { lastBefore: 100 * KiB });
+		const sm = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const { server, uploads, base } = shareServer();
+		try {
+			expect(sm.isHistoryLoaded()).toBe(false);
+			const result = await shareSession(sm, { serverUrl: base });
+			const { entries } = await decodeUpload(result.url, uploads[0]!);
+			expect(entries[0]?.parentId).toBeNull();
+			expect(entries.map(entry => entry.id)).toEqual(sm.getEntries().map(entry => entry.id));
 		} finally {
 			server.stop(true);
 			await sm.close();
