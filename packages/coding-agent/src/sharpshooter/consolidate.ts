@@ -3,7 +3,7 @@ import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, Effort, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { Effort, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { prompt, withFileLock } from "@oh-my-pi/pi-utils";
 
@@ -31,6 +31,7 @@ import {
 } from "./types";
 
 import { cfgSharpshooterIntervalMinutes } from "./settings";
+import { noConversation, sendComplete } from "../session/provider-send";
 
 const PROJECT_DOC_TOKEN_LIMIT = 6000;
 
@@ -199,7 +200,7 @@ async function consolidateLocked(
 			}, retryOptions);
 		const response = await retryCharged(
 			() =>
-				completeSimple(
+				sendComplete(
 					model,
 					{
 						systemPrompt: [system],
@@ -218,6 +219,7 @@ async function consolidateLocked(
 						// the transport dispatches it (`CostCapError`, nothing sent).
 						beforeDispatch: agentPauseGate.dispatchHold(undefined, admitAttempt),
 					},
+					noConversation("sharpshooter-consolidate"),
 				),
 			{ provider: model.provider },
 		);

@@ -23,7 +23,6 @@ import {
 	type CompletionProbe,
 	type CompletionProbeInput,
 	type CredentialCompletionResult,
-	completeSimple,
 	type Model,
 	type OAuthRequestIdentity,
 } from "@oh-my-pi/pi-ai";
@@ -38,7 +37,6 @@ import {
 	DEFAULT_AUTH_GATEWAY_BIND,
 	type ModelResolveOptions,
 	parseAuthGatewayClients,
-	startAuthGateway,
 } from "@oh-my-pi/pi-ai/auth-gateway";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
@@ -58,6 +56,7 @@ import {
 } from "../session/auth-broker-config";
 import { runAuthGatewayStdio } from "./auth-gateway-stdio";
 import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
+import { noConversation, sendComplete, startTicketedAuthGateway } from "../session/provider-send";
 
 export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check";
 
@@ -450,17 +449,20 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	});
 	await rebuildCatalog();
 
-	const handle = startAuthGateway({
-		storage,
-		bind,
-		bearerTokens: gatewayToken ? [gatewayToken] : [],
-		trustProxyHeaders: flags.trustProxyHeaders,
-		version: VERSION,
-		resolveModel: (id, options) => resolveGatewayModel(id, index, options),
-		listModels: () => index.qualified.values(),
-		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
-		clients,
-	});
+	const handle = startTicketedAuthGateway(
+		{
+			storage,
+			bind,
+			bearerTokens: gatewayToken ? [gatewayToken] : [],
+			trustProxyHeaders: flags.trustProxyHeaders,
+			version: VERSION,
+			resolveModel: (id, options) => resolveGatewayModel(id, index, options),
+			listModels: () => index.qualified.values(),
+			excludeProviders: new Set(cfgDisabledProviders.get(settings)),
+			clients,
+		},
+		noConversation("auth-gateway-http"),
+	);
 	process.stdout.write(`auth-gateway listening on ${handle.url}\n`);
 	if (gatewayToken) {
 		process.stdout.write(`bearer token: ${getTokenFilePath()} (chmod 0600)\n`);
@@ -774,7 +776,7 @@ async function probeOneModel(
 	// are required" without it). `disableReasoning` is intentionally NOT set:
 	// providers like Fireworks reject the "none" effort it maps to, and we'd
 	// rather burn 16 reasoning tokens than misdiagnose a healthy credential.
-	const response = await completeSimple(
+	const response = await sendComplete(
 		model,
 		{
 			systemPrompt: ["Connectivity check. Reply with the single word 'pong'."],
@@ -790,6 +792,7 @@ async function probeOneModel(
 			// completion omp issues outside an agent loop goes out unheld.
 			beforeDispatch: agentPauseGate.dispatchHold(attemptSignal),
 		},
+		noConversation("auth-gateway-check-probe"),
 	);
 	const latencyMs = Date.now() - start;
 	if (response.stopReason === "error" || response.stopReason === "aborted") {

@@ -15,7 +15,7 @@ import type {
 	ToolSpeculationExecutionContext,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import {
 	BINARY_SNIFF_BYTES,
 	type ImageMetadata,
@@ -204,6 +204,7 @@ import {
 	cfgReadSummarizeProse,
 } from "./settings";
 import { cfgImagesAutoResize } from "../modes/settings";
+import { type CompleteImpl, noConversation, ticketedCompleteImpl } from "../session/provider-send";
 
 /** Largest profile (`*.sample.txt`, `*.cpuprofile`) converted to a bottleneck summary; bigger files read as plain text. */
 const MAX_PROFILE_SUMMARY_BYTES = 32 * 1024 * 1024;
@@ -1207,7 +1208,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	constructor(
 		private readonly session: ToolSession,
-		private readonly completeImageRequest: typeof completeSimple = completeSimple,
+		private readonly completeImageRequest: CompleteImpl = ticketedCompleteImpl(noConversation("read-image-question")),
 	) {}
 
 	/** Live `read.defaultLimit`, clamped to `[1, DEFAULT_MAX_LINES]`. */

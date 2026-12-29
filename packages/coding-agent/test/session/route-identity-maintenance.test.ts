@@ -35,6 +35,7 @@ import {
 	gatewaySessionOptions,
 	mockGatewayFetch,
 } from "../helpers/anthropic-gateway";
+import { sessionlessTicket } from "../helpers/send-ticket";
 
 const CONTEXT_WINDOW = 100_000;
 const THRESHOLD = 50_000;
@@ -171,6 +172,8 @@ describe("session maintenance compares models by serving route, API included", (
 			sideStreamFn: async () => {
 				throw new Error("The compact seam should be used instead of the side stream");
 			},
+			// Each compaction takes the request builder's ticket when it starts; here the conversation never moves.
+			requestTicket: sessionlessTicket,
 			providerSessionState: new Map(),
 			buildVisibleCompactionContext: async () =>
 				sessionManager.buildSessionContext({ model, allowOpenAiNativeCompactionReplay: false }),

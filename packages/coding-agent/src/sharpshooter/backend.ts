@@ -3,6 +3,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { MemoryBackend, MemoryBackendSearchItem, MemoryBackendStatus } from "../memory-backend/types";
 import { truncateApproxTokens } from "../mnemopi/config";
 import type { AgentSession } from "../session/agent-session";
+import { sessionGates, withSendGates } from "../session/provider-send";
 import { runSharpshooterConsolidation } from "./consolidate";
 import { maybeStartSharpshooterExtraction, resolveSharpshooterModel } from "./extract";
 import {
@@ -104,8 +105,9 @@ export const sharpshooterBackend: MemoryBackend = {
 				// Backend startup can race the first turn's events (print mode
 				// submits while resolveMemoryBackend is still importing us).
 				// Catch up when the newest transcript message is already a user prompt.
-				if (session.messages.at(-1)?.role === "user") {
-					maybeStartSharpshooterExtraction({ session, settings, modelRegistry, agentDir });
+				const newest = session.messages.at(-1);
+				if (newest?.role === "user") {
+					maybeStartSharpshooterExtraction({ session, settings, modelRegistry, agentDir, message: newest });
 				}
 				(session as SharpshooterAgentSession)[kSharpshooterSessionResources] = {
 					unsubscribe,
@@ -146,16 +148,20 @@ export const sharpshooterBackend: MemoryBackend = {
 			logger.debug("Sharpshooter: consolidation skipped without an active session.");
 			return;
 		}
-		await runSharpshooterConsolidation({
-			agentDir,
-			cwd,
-			settings: session.settings,
-			modelRegistry: session.modelRegistry,
-			sessionId: session.sessionId,
-			costGate: () => session.costGate,
-			ledger: session.sessionManager,
-			force: true,
-		});
+		// The send point puts the consolidation under this session tree's gates by name: a command runs it outside the
+		// session's model-call scope.
+		await withSendGates(sessionGates(session), () =>
+			runSharpshooterConsolidation({
+				agentDir,
+				cwd,
+				settings: session.settings,
+				modelRegistry: session.modelRegistry,
+				sessionId: session.sessionId,
+				costGate: () => session.costGate,
+				ledger: session.sessionManager,
+				force: true,
+			}),
+		);
 	},
 
 	async status({ agentDir, cwd }): Promise<MemoryBackendStatus> {

@@ -58,6 +58,24 @@ export interface RegisteredCustomApi {
 	stream: CustomStreamFn;
 	streamSimple: CustomStreamSimpleFn;
 	sourceId?: string;
+	/** Set from {@link CustomApiOptions.readsDispatchHoldAtWire}. */
+	readsDispatchHoldAtWire?: true;
+}
+
+/** What a custom API's registration declares about its stream functions. */
+export interface CustomApiOptions {
+	/**
+	 * The stream functions read the request's dispatch hold (`StreamOptions.beforeDispatch`) in the synchronous step
+	 * that sends it, after every payload hook and every await: through `dispatchWhenOpen`, through the fetch the
+	 * request carries (`StreamOptions.fetch`, a transport fetch that reads it there), or by sending in the step the
+	 * stream function is called, with no payload hook before it.
+	 *
+	 * Every custom API is called in the synchronous step in which the dispatch chokepoint read the hold's probe,
+	 * after the hold answered and after every await and payload hook of this package: a probe that throws there (a
+	 * stale ticket) calls the stream function zero times, and the stream fails with what it threw. For an API without
+	 * this flag that read is the last one, made before the handoff; one with it reads the hold again at its own wire.
+	 */
+	readsDispatchHoldAtWire?: boolean;
 }
 
 const customApiRegistry = new Map<string, RegisteredCustomApi>();
@@ -69,19 +87,22 @@ function assertCustomApiName(api: string): void {
 }
 
 /**
- * Register a custom API streaming function.
+ * Register a custom API streaming function; `declared` says whether it reads the dispatch hold at its own wire
+ * ({@link CustomApiOptions}).
  */
 export function registerCustomApi(
 	api: string,
 	streamSimple: CustomStreamSimpleFn,
 	sourceId?: string,
 	stream?: CustomStreamFn,
+	declared?: CustomApiOptions,
 ): void {
 	assertCustomApiName(api);
 	customApiRegistry.set(api, {
 		stream: stream ?? ((model, context, options) => streamSimple(model, context, options as SimpleStreamOptions)),
 		streamSimple,
 		sourceId,
+		...(declared?.readsDispatchHoldAtWire === true ? { readsDispatchHoldAtWire: true as const } : {}),
 	});
 }
 

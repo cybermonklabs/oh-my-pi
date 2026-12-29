@@ -41,6 +41,7 @@ import { StatsNotice } from "@oh-my-pi/pi-tui/overlays/stats-notice";
 import { handleTodoAcp } from "./helpers/todo";
 import { buildUsageReportText } from "./helpers/usage-report";
 import type { SlashCommandRuntime, SlashCommandSpec } from "./types";
+import { noConversation } from "../session/provider-send";
 
 async function handleUsageResetCommand(
 	arg: string,
@@ -202,6 +203,7 @@ function launchSessionStatsDashboard(
 		onUsage: journalJudgmentUsage(owner.sessionManager),
 		telemetry: owner.session.agent.telemetry,
 		cache: sharedJudgmentCache(),
+		ticket: noConversation("stats-frustration"),
 	});
 	return launchStatsDashboard(args, async () => judge);
 }

@@ -427,6 +427,12 @@ export interface ProviderContextRequest {
 	 * it was.
 	 */
 	sideRequest?: boolean;
+	/**
+	 * The ticket the request carries to its host's send point, opaque here: a transform that sends requests of its own
+	 * for this one (a provider-file upload) sends them under it. A side request carries its caller's; the loop's own
+	 * requests carry none here, and the host reads the ticket of the model call it admitted.
+	 */
+	ticket?: object;
 }
 
 /**

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Agent, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -239,11 +240,20 @@ describe("Mnemopi managed completion under /pause", () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-6");
 		if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-6");
 		const sent: boolean[] = [];
-		vi.spyOn(ai, "completeSimple").mockImplementation(async (candidate, _context, options) => {
-			// The provider layer's contract: await the request's hold, then send.
-			await options?.beforeDispatch?.();
-			sent.push(agentPauseGate.paused);
-			return memoryModelReply(candidate);
+		// The memory completion sends on the session's side stream, whose send point calls `streamSimple`.
+		vi.spyOn(ai, "streamSimple").mockImplementation((candidate, _context, options) => {
+			const stream = new AssistantMessageEventStream();
+			void (async () => {
+				try {
+					// The provider layer's contract: await the request's hold, then send.
+					await options?.beforeDispatch?.();
+					sent.push(agentPauseGate.paused);
+					stream.end(memoryModelReply(candidate));
+				} catch (error) {
+					stream.fail(error);
+				}
+			})();
+			return stream;
 		});
 		const dir = TempDir.createSync("@memory-managed-pause-db-");
 		cleanups.push(() => dir.removeSync());

@@ -122,6 +122,8 @@ import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import type { SessionSend } from "./provider-send";
+import { type SessionRequestPath, StaleRequestError } from "./session-request-census";
 import { isUserQueuedMessage } from "./queued-messages";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 import {
@@ -604,6 +606,12 @@ export interface TurnRecoveryHost {
 	 * the judge path need not provide it.
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
+	/**
+	 * Build a request of `path` from the committed conversation and send it with `send`, built once more on a stale
+	 * refusal; a second refusal rejects with it (`AgentSession.sendFromCommitted`). The smart unexpected-stop judgment
+	 * reads the conversation only through this.
+	 */
+	sendFromCommitted<T>(path: SessionRequestPath, send: (request: SessionSend) => Promise<T>): Promise<T>;
 	sessionId(): string;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	/** Queues a hidden, agent-attributed context message for the session's next prompt (`retry.fallbackNotice`). */
@@ -2942,18 +2950,34 @@ export class TurnRecovery {
 			const sessionSignal = this.#host.unexpectedStopAbortSignal?.();
 			const onSessionAbort = (): void => controller.abort();
 			sessionSignal?.addEventListener("abort", onSessionAbort, { once: true });
-			const stop = { message: text, request: this.#latestOperatorRequest() };
 			let classification: boolean | undefined;
 			try {
-				classification = await classifyUnexpectedStop(stop, {
-					settings: this.#host.settings,
-					registry: this.#host.modelRegistry,
-					sessionId: this.#host.sessionId(),
-					model: this.#host.model() ?? undefined,
-					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
-					onUsage: journalJudgmentUsage(this.#host.sessionManager),
-					telemetry: this.#host.agent.telemetry,
-					signal: controller.signal,
+				// The operator's request comes from the request builder: the committed conversation, never a history a
+				// committed transition left behind; the judge's request goes out under that build's ticket.
+				classification = await this.#host.sendFromCommitted("unexpected-stop", request =>
+					classifyUnexpectedStop(
+						{ message: text, request: this.#latestOperatorRequest(request.messages) },
+						{
+							settings: this.#host.settings,
+							registry: this.#host.modelRegistry,
+							sessionId: this.#host.sessionId(),
+							model: this.#host.model() ?? undefined,
+							metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
+							onUsage: journalJudgmentUsage(this.#host.sessionManager),
+							telemetry: this.#host.agent.telemetry,
+							signal: controller.signal,
+							ticket: request.ticket,
+						},
+					),
+				);
+			} catch (error) {
+				if (!(error instanceof StaleRequestError)) throw error;
+				// Refused as stale after the one rebuild: nothing was judged or sent, and the user hears the cause.
+				await this.#host.emitSessionEvent({
+					type: "notice",
+					level: "warning",
+					message: `The unexpected-stop judgment was not sent: ${error.message}`,
+					source: "unexpected-stop",
 				});
 			} finally {
 				clearTimeout(timeout);
@@ -2994,9 +3018,8 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** The operator's latest typed request, which a text-only stop is judged against. */
-	#latestOperatorRequest(): string | undefined {
-		const messages = this.#host.agent.state.messages;
+	/** The operator's latest typed request in `messages`, which a text-only stop is judged against. */
+	#latestOperatorRequest(messages: readonly AgentMessage[]): string | undefined {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const request = operatorTitleText(messages[i]!);
 			if (request !== undefined) return request;

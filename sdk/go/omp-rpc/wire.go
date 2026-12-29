@@ -2808,6 +2808,8 @@ func (v *ThinkingLevelCycleResult) decodeFrom(raw map[string]json.RawMessage) er
 
 type CancellationResult struct {
 	Cancelled bool `json:"cancelled"`
+	// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	FailuresAfterCommit []string `json:"failuresAfterCommit,omitempty"`
 }
 
 func (v *CancellationResult) UnmarshalJSON(data []byte) error {
@@ -2818,6 +2820,7 @@ func (v *CancellationResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out CancellationResult
 	d := fieldDecoder{raw: raw, owner: "CancellationResult"}
 	d.required("cancelled", &out.Cancelled)
+	d.optional("failuresAfterCommit", &out.FailuresAfterCommit)
 	if d.err != nil {
 		return d.err
 	}
@@ -2831,6 +2834,8 @@ type OpenSessionResult struct {
 	Resumed     bool    `json:"resumed"`
 	SessionID   string  `json:"sessionId"`
 	SessionFile *string `json:"sessionFile,omitempty"`
+	// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	FailuresAfterCommit []string `json:"failuresAfterCommit,omitempty"`
 }
 
 func (v *OpenSessionResult) UnmarshalJSON(data []byte) error {
@@ -2844,6 +2849,7 @@ func (v *OpenSessionResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("resumed", &out.Resumed)
 	d.required("sessionId", &out.SessionID)
 	d.optional("sessionFile", &out.SessionFile)
+	d.optional("failuresAfterCommit", &out.FailuresAfterCommit)
 	if d.err != nil {
 		return d.err
 	}
@@ -2969,6 +2975,8 @@ func (v *BranchMessage) decodeFrom(raw map[string]json.RawMessage) error {
 type BranchResult struct {
 	Text      string `json:"text"`
 	Cancelled bool   `json:"cancelled"`
+	// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	FailuresAfterCommit []string `json:"failuresAfterCommit,omitempty"`
 }
 
 func (v *BranchResult) UnmarshalJSON(data []byte) error {
@@ -2980,6 +2988,7 @@ func (v *BranchResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "BranchResult"}
 	d.required("text", &out.Text)
 	d.required("cancelled", &out.Cancelled)
+	d.optional("failuresAfterCommit", &out.FailuresAfterCommit)
 	if d.err != nil {
 		return d.err
 	}
@@ -2993,6 +3002,8 @@ type NavigateTreeResult struct {
 	Aborted *bool `json:"aborted,omitempty"`
 	// The target was a user message: its text, for the editor; the leaf moved to its parent.
 	EditorText *string `json:"editorText,omitempty"`
+	// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	FailuresAfterCommit []string `json:"failuresAfterCommit,omitempty"`
 }
 
 func (v *NavigateTreeResult) UnmarshalJSON(data []byte) error {
@@ -3005,6 +3016,7 @@ func (v *NavigateTreeResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("cancelled", &out.Cancelled)
 	d.optional("aborted", &out.Aborted)
 	d.optional("editorText", &out.EditorText)
+	d.optional("failuresAfterCommit", &out.FailuresAfterCommit)
 	if d.err != nil {
 		return d.err
 	}
@@ -3496,6 +3508,8 @@ func (v *LogoutAccountType) UnmarshalJSON(data []byte) error {
 
 type HandoffResult struct {
 	SavedPath *string `json:"savedPath,omitempty"`
+	// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	FailuresAfterCommit []string `json:"failuresAfterCommit,omitempty"`
 }
 
 func (v *HandoffResult) UnmarshalJSON(data []byte) error {
@@ -3506,6 +3520,7 @@ func (v *HandoffResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out HandoffResult
 	d := fieldDecoder{raw: raw, owner: "HandoffResult"}
 	d.optional("savedPath", &out.SavedPath)
+	d.optional("failuresAfterCommit", &out.FailuresAfterCommit)
 	if d.err != nil {
 		return d.err
 	}

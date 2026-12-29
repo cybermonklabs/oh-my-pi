@@ -4,7 +4,7 @@
  * `title.refreshAfterPrompts` check regenerates only a title the session has
  * moved away from.
  */
-import { type Judge, judgeQuestions } from "@oh-my-pi/pi-ai";
+import { type DispatchHold, type Judge, judgeQuestions } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import questionFile from "../prompts/judge/title-drift.json" with { type: "json" };
 import { splitCardTitle } from "../utils/title-card";
@@ -22,17 +22,21 @@ const TITLE_FITS_THRESHOLD = 0.5;
 
 const QUESTIONS = judgeQuestions(questionFile);
 
-/** `true` when `title` no longer fits `recent`, `false` when it does, `undefined` when no judge answered. */
+/**
+ * `true` when `title` no longer fits `recent`, `false` when it does, `undefined` when no judge answered.
+ * `beforeDispatch` holds each request the judgment sends, read where it goes on the wire (`JudgeOptions`).
+ */
 export async function classifyTitleDrift(
 	judge: Judge,
 	title: string,
 	recent: TitleDriftTurn[],
 	signal?: AbortSignal,
+	beforeDispatch?: DispatchHold,
 ): Promise<boolean | undefined> {
 	try {
 		// The card is how the terminal indexes the session, not what it works on.
 		const state = { title: splitCardTitle(title)?.title ?? title, recent };
-		const { answers } = await judge.judge({ state, questions: { fits: QUESTIONS.fits } }, { signal });
+		const { answers } = await judge.judge({ state, questions: { fits: QUESTIONS.fits } }, { signal, beforeDispatch });
 		return answers.fits.noul < TITLE_FITS_THRESHOLD;
 	} catch (error) {
 		logger.debug("title-drift: classification failed", {

@@ -19,6 +19,7 @@ import {
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
+import { sessionlessTicket } from "./helpers/send-ticket";
 import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { isWsl, logger, setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { mockWindowsConsoleTitle, type WindowsConsoleTitleMock } from "./terminal-title-test-utils";
@@ -77,6 +78,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -104,7 +106,12 @@ describe("title generator", () => {
 		}) as never);
 
 		agentPauseGate.pause();
-		const pending = generateSessionTitle("Investigate the resolver", createRegistry(model), createSettings(model));
+		const pending = generateSessionTitle(
+			"Investigate the resolver",
+			sessionlessTicket(),
+			createRegistry(model),
+			createSettings(model),
+		);
 		// The request is parked, not merely late: the promise does not settle
 		// while the gate holds, and nothing reached the provider.
 		await drainMicrotasks();
@@ -125,6 +132,7 @@ describe("title generator", () => {
 		agentPauseGate.pause();
 		const pending = generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			createRegistry(localModel),
 			createSettings(localModel),
 		);
@@ -149,6 +157,7 @@ describe("title generator", () => {
 		agentPauseGate.pause();
 		const pending = generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 			undefined,
@@ -187,7 +196,12 @@ describe("title generator", () => {
 			resolver: () => async () => "test-key",
 		} as never;
 
-		const pending = generateSessionTitle("Investigate the resolver", registry, createSettings(model));
+		const pending = generateSessionTitle(
+			"Investigate the resolver",
+			sessionlessTicket(),
+			registry,
+			createSettings(model),
+		);
 		await drainMicrotasks();
 		expect(await Promise.race([pending, Promise.resolve(PARKED)])).toBe(PARKED);
 		expect(completeSimpleMock).not.toHaveBeenCalled();
@@ -208,9 +222,13 @@ describe("title generator", () => {
 			content: [{ type: "text", text: "<title>Hooked Title</title>" }],
 		} as never);
 
-		expect(await generateSessionTitle("Investigate the resolver", createRegistry(model), createSettings(model))).toBe(
-			"Hooked Title",
+		const hooked = await generateSessionTitle(
+			"Investigate the resolver",
+			sessionlessTicket(),
+			createRegistry(model),
+			createSettings(model),
 		);
+		expect(hooked).toBe("Hooked Title");
 		const options = completeSimpleMock.mock.calls[0]?.[2] as { beforeDispatch?: () => Promise<void> } | undefined;
 		const beforeDispatch = options?.beforeDispatch;
 		if (!beforeDispatch) throw new Error("the title request carries no dispatch hold");
@@ -241,7 +259,7 @@ describe("title generator", () => {
 			content: [],
 		} as never);
 
-		const title = await generateSessionTitle("Investigate the resolver", registry, settings);
+		const title = await generateSessionTitle("Investigate the resolver", sessionlessTicket(), registry, settings);
 
 		expect(title).toBe("Local Title");
 		expect(generateMock).toHaveBeenCalledWith(localModel.id, "Investigate the resolver");
@@ -261,7 +279,7 @@ describe("title generator", () => {
 			content: [],
 		} as never);
 
-		const title = await generateSessionTitle("Investigate the resolver", registry, settings);
+		const title = await generateSessionTitle("Investigate the resolver", sessionlessTicket(), registry, settings);
 
 		expect(title).toBeNull();
 		expect(completeSimpleMock).not.toHaveBeenCalled();
@@ -291,6 +309,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"the login button is broken on mobile",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -328,6 +347,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"the login button is broken on mobile",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -344,6 +364,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"fix title generation for <think> tag parsing",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -361,6 +382,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 			undefined,
@@ -385,6 +407,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"optimize the CNPG kernel report pipeline",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -401,6 +424,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"the login button is broken on mobile",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -417,6 +441,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"add OAuth authentication to the API",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -433,6 +458,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"the CI tests keep failing",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -448,7 +474,7 @@ describe("title generator", () => {
 			content: [],
 		} as never);
 
-		const title = await generateSessionTitle("hi", createRegistry(model), createSettings(model));
+		const title = await generateSessionTitle("hi", sessionlessTicket(), createRegistry(model), createSettings(model));
 
 		expect(title).toBeNull();
 		expect(completeSimpleMock).not.toHaveBeenCalled();
@@ -463,6 +489,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"I have a quick question for you",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -480,6 +507,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"I have a quick question for you",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -497,6 +525,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"I have a quick question for you",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -516,6 +545,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			{
 				getAvailable: () => [model],
 				getApiKey: async () => undefined,
@@ -548,6 +578,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			{
 				getAvailable: () => [model],
 				getApiKey: async () => {
@@ -588,6 +619,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			{
 				getAvailable: () => [primary, fallback],
 				getApiKey: async () => {
@@ -632,6 +664,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -655,6 +688,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -673,6 +707,7 @@ describe("title generator", () => {
 
 		await generateSessionTitle(
 			"plan a setup screen\n```\nWelcome to Claude Code v2.1.158\n```\npick provider then theme",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -693,6 +728,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"the login button is broken on mobile",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -711,6 +747,7 @@ describe("title generator", () => {
 
 			const title = await generateSessionTitle(
 				"the login button is broken on mobile",
+				sessionlessTicket(),
 				createRegistry(model),
 				createSettings(model),
 			);
@@ -728,6 +765,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"fix title generation for <think> tag parsing",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -744,6 +782,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"fix title generation for a ```thinking fence",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -761,6 +800,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"refactor the error handling in the api client",
+			sessionlessTicket(),
 			createRegistry(model),
 			createSettings(model),
 		);
@@ -795,7 +835,7 @@ describe("title generator", () => {
 			resolver: () => async () => "test-key",
 		} as never;
 
-		await generateSessionTitle("Some message", registry, currentSettings);
+		await generateSessionTitle("Some message", sessionlessTicket(), registry, currentSettings);
 		expect(mockComplete).toHaveBeenCalled();
 		expect(mockComplete.mock.calls[0]?.[0]).toBe(tinyModel);
 
@@ -809,7 +849,7 @@ describe("title generator", () => {
 			},
 		});
 
-		await generateSessionTitle("Some message", registry, currentSettings);
+		await generateSessionTitle("Some message", sessionlessTicket(), registry, currentSettings);
 		expect(mockComplete).toHaveBeenCalled();
 		expect(mockComplete.mock.calls[0]?.[0]).toBe(commitModel);
 
@@ -820,7 +860,7 @@ describe("title generator", () => {
 			modelRoles: { smol: `${smolModel.provider}/${smolModel.id}` },
 		});
 
-		await generateSessionTitle("Some message", registry, currentSettings);
+		await generateSessionTitle("Some message", sessionlessTicket(), registry, currentSettings);
 		expect(mockComplete).toHaveBeenCalled();
 		expect(mockComplete.mock.calls[0]?.[0]).toBe(smolModel);
 	});
@@ -837,7 +877,14 @@ describe("title generator", () => {
 			resolver: () => async () => "test-key",
 		};
 		expect(
-			await generateSessionTitle("Investigate", registry as never, createSettings(model), undefined, model),
+			await generateSessionTitle(
+				"Investigate",
+				sessionlessTicket(),
+				registry as never,
+				createSettings(model),
+				undefined,
+				model,
+			),
 		).toBeNull();
 		expect(completeSimpleMock).not.toHaveBeenCalled();
 	});
@@ -882,7 +929,14 @@ describe("title generator", () => {
 			resolver: () => async () => "test-key",
 		} as never;
 
-		const title = await generateSessionTitle("Investigate routing", registry, settings, undefined, openaiRouted);
+		const title = await generateSessionTitle(
+			"Investigate routing",
+			sessionlessTicket(),
+			registry,
+			settings,
+			undefined,
+			openaiRouted,
+		);
 		expect(title).toBe("Routed Recovery");
 		const attempted = completeSimpleMock.mock.calls.map(call => formatModelStringWithRouting(call[0] as Model<Api>));
 		expect(attempted).toEqual([
@@ -926,7 +980,14 @@ describe("title generator", () => {
 			resolver: () => async () => "test-key",
 		} as never;
 
-		const title = await generateSessionTitle("Investigate the resolver", registry, settings, undefined, current);
+		const title = await generateSessionTitle(
+			"Investigate the resolver",
+			sessionlessTicket(),
+			registry,
+			settings,
+			undefined,
+			current,
+		);
 		expect(title).toBe(`From ${currentFallback.id}`);
 		const attempted = completeSimpleMock.mock.calls.map(call => (call[0] as Model<Api>).id);
 		expect(attempted).toEqual([current.id, currentFallback.id]);
@@ -967,6 +1028,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
+			sessionlessTicket(),
 			registry,
 			settings,
 			undefined,

@@ -7,7 +7,7 @@
  */
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, DispatchHold, Model } from "@oh-my-pi/pi-ai";
-import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
+import { noConversation, sendConnectionPrewarm } from "./provider-send";
 
 /**
  * Fire-and-forget HTTP warm-up of `model`'s host, skipped while `/pause` holds.
@@ -17,7 +17,9 @@ import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-pre
  * `PI_REQ_DEBUG` dump awaits the filesystem).
  */
 export function prewarmUnlessPaused(model: Model<Api>): void {
-	if (!agentPauseGate.paused) void prewarmModelConnection(model, { skipIf: () => agentPauseGate.paused });
+	if (!agentPauseGate.paused) {
+		void sendConnectionPrewarm(model, { skipIf: () => agentPauseGate.paused }, noConversation("connection-prewarm"));
+	}
 }
 
 /**

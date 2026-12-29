@@ -1,7 +1,107 @@
-import { logger } from "@oh-my-pi/pi-utils";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { type FetchWithRetryOptions, fetchWithRetry, logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { DispatchHold, Model } from "../types";
 import { raceWithSignal } from "./abort";
+
+/** The refusal one dispatch met, read by the dispatch chokepoint once its stream ends ({@link runDispatch}). */
+interface DispatchRefusalSlot {
+	refusal: object | undefined;
+}
+
+const dispatchScope = new AsyncLocalStorage<DispatchRefusalSlot>();
+
+/**
+ * Records what a hold or its probe threw as the refusal of its request (`AIError.markDispatchRefusal`) and returns
+ * it. A throw once `signal` has aborted is the request's cancellation, the caller's own reason, and is returned as it
+ * is: a cancelled request ends as cancelled. A refusal the caller then cancels on is the same object, recorded when
+ * it was thrown.
+ */
+function refusedBy(thrown: unknown, signal: AbortSignal | null | undefined): unknown {
+	if (signal?.aborted) return thrown;
+	const refusal = AIError.markDispatchRefusal(thrown);
+	const slot = dispatchScope.getStore();
+	if (slot && slot.refusal === undefined) slot.refusal = refusal;
+	return refusal;
+}
+
+/**
+ * Runs `dispatch`, one provider dispatch, and returns what it returns with the refusal a hold or its probe threw
+ * anywhere inside it, across its awaits: the dispatch chokepoint fails its stream with that object, whatever reply
+ * the provider built from it. A model call nested in it runs its own.
+ */
+export function runDispatch<T>(dispatch: () => T): { result: T; refusal: () => object | undefined } {
+	const slot: DispatchRefusalSlot = { refusal: undefined };
+	const result = dispatchScope.run(slot, dispatch);
+	return { result, refusal: () => slot.refusal };
+}
+
+const chatDispatchScope = new AsyncLocalStorage<Model>();
+
+/** Runs `dispatch` as `model`'s chat dispatch, across its awaits ({@link chatDispatchModel}). */
+export function runChatDispatch<T>(model: Model, dispatch: () => T): T {
+	return chatDispatchScope.run(model, dispatch);
+}
+
+/**
+ * The model of the chat dispatch the caller runs in (`withProviderInFlightLimit` in `stream.ts`), or `undefined`
+ * outside one. A host's own fetch reads it to know that a request it sends is a chat request whose in-flight slot the
+ * dispatch took, and to read that model's guards in the step that sends.
+ */
+export function chatDispatchModel(): Model | undefined {
+	return chatDispatchScope.getStore();
+}
+
+/**
+ * Whether `failure` carries a dispatch hold's refusal (`AIError.isDispatchRefusal`), or the dispatch this runs in
+ * met one ({@link runDispatch}) whatever failure a transport built from it: a retry layer reads it before it sends
+ * anything again, and sends nothing then.
+ */
+export function refusedDispatch(failure: unknown): boolean {
+	return AIError.isDispatchRefusal(failure) || dispatchScope.getStore()?.refusal !== undefined;
+}
+
+/**
+ * Refuses a request whose hold must be read in the step that sends it (`DispatchHold.requiresWireRead`) on `route`,
+ * which cannot read it there: throws `AIError.WireReadUnsupportedError`, a refusal no layer sends again, before
+ * anything is sent. A hold without that requirement passes.
+ */
+export function refuseUnreadableHold(hold: DispatchHold | readonly DispatchHold[] | undefined, route: string): void {
+	const holds = hold === undefined ? NO_HOLDS : typeof hold === "function" ? [hold] : hold;
+	if (holds.some(held => held.requiresWireRead === true)) {
+		throw refusedBy(new AIError.WireReadUnsupportedError(route), undefined);
+	}
+}
+
+/**
+ * `fetchWithRetry` that never sends a refused request again. A refusal thrown by the fetch (a transport fetch's hold
+ * or probe) ends the request at once, with no backoff and no further attempt, and rejects with the refusal itself;
+ * `fetchWithRetry` alone retries every throw. The request's signal is passed on as it is: the transport finds the
+ * pre-response guard by it.
+ */
+export async function fetchWithRetryUnlessRefused(
+	url: string | URL | ((attempt: number) => string | URL),
+	options: FetchWithRetryOptions = {},
+): Promise<Response> {
+	let refusal: object | undefined;
+	const fetchImpl = options.fetch ?? fetch;
+	const response = await fetchWithRetry(url, {
+		...options,
+		fetch: async (input, init) => {
+			try {
+				return await fetchImpl(input, init);
+			} catch (error) {
+				refusal = AIError.dispatchRefusalOf(error);
+				if (refusal === undefined) throw error;
+				// A status `fetchWithRetry` never retries: it returns this at once, with no backoff, and the
+				// refusal is thrown in its place below. Nothing was sent, and nobody reads this response.
+				return new Response(null, { status: 400 });
+			}
+		},
+	});
+	if (refusal !== undefined) throw refusal;
+	return response;
+}
 
 /**
  * Await a caller's dispatch hold immediately before one request-producing
@@ -95,8 +195,16 @@ export async function dispatchWhenOpen<T>(
 		// after the pass that asked the others has never been awaited, so it
 		// sends the barrier round as a closed probe does. The signal is read
 		// here as well as in the waits: a cancellation can land in the
-		// microtasks between any await above and this step.
-		if (asked === holds.length && !holds.some(held => held.isClosed?.() === true)) {
+		// microtasks between any await above and this step. A probe that
+		// throws refuses the request: nothing is sent, and its error is the
+		// refusal ({@link dispatchRefusalOf}).
+		let closed: boolean;
+		try {
+			closed = asked !== holds.length || holds.some(held => held.isClosed?.() === true);
+		} catch (error) {
+			throw refusedBy(error, signal);
+		}
+		if (!closed) {
 			throwIfAborted(signal);
 			return send();
 		}
@@ -210,11 +318,20 @@ async function askHold(
 			})
 		: undefined;
 	// The marker only observes the hold; it must not keep a process alive.
-	marker?.unref();
 	try {
-		const pending = hold();
+		let pending: Promise<void> | void;
+		try {
+			pending = hold();
+		} catch (error) {
+			throw refusedBy(error, signal);
+		}
 		const late = observe && pending !== undefined && Bun.peek.status(pending) === "pending";
-		if (pending) await raceWithSignal(pending, signal ?? undefined);
+		if (pending) {
+			const answered = pending.then(undefined, error => {
+				throw refusedBy(error, signal);
+			});
+			await raceWithSignal(answered, signal ?? undefined);
+		}
 		throwIfAborted(signal);
 		return parked ? "parked" : late ? "late" : "now";
 	} finally {

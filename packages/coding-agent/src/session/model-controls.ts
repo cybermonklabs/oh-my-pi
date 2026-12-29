@@ -65,6 +65,7 @@ import {
 	cfgTierOpenai,
 } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
+import { noConversation } from "./provider-send";
 
 /** Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix. */
 export function takesPerMessageEffort(model: Model): boolean {
@@ -859,6 +860,8 @@ export class ModelControls {
 						model,
 						sessionId: this.#host.sessionId(),
 						signal: controller.signal,
+						// The prompt being sent, before it joins the conversation; no history.
+						ticket: noConversation("auto-thinking"),
 						metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
 						onUsage: usage => {
 							const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);

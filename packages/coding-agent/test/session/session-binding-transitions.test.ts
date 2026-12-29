@@ -21,6 +21,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
+import { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
@@ -432,15 +433,18 @@ describe("a transition publishes the agent's journal only with that journal's me
 			const { a, b, session, peer } = await runA(tempDir);
 			const held = gate();
 			let managerDuring: string | undefined;
+			let bDuring: string | undefined;
 			let during: BindingView | undefined;
 			let armed = true;
-			// The reconciler runs after the switch wrote its model record to B's conversation, before its commit.
+			// The reconciler runs before the commit, when the switch has written nothing to B's journal: the model record
+			// it decided is written at the commit.
 			session.setSessionSwitchReconciler(async () => {
 				if (!armed) return;
 				armed = false;
-				// The write reaches storage, which finds B held by the other writer and moves to a sibling.
+				// Nothing of the switch reaches storage here, so the manager stays on B.
 				await session.sessionManager.flush();
 				managerDuring = session.sessionManager.getSessionFile();
+				bDuring = fs.readFileSync(b, "utf8");
 				during = await binding(peer);
 				await held.pass();
 			});
@@ -452,9 +456,11 @@ describe("a transition publishes the agent's journal only with that journal's me
 			openManagers.push(writer);
 			writer.appendMessage({ role: "user", content: "another writer", timestamp: Date.now() });
 			await writer.flush();
+			const bBefore = fs.readFileSync(b, "utf8");
 			const other = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 			if (!other || other.id === session.model?.id) throw new Error("Expected another anthropic model");
-			// The explicit model is recorded in B's conversation: a write the switch makes before its commit.
+			// The explicit model is recorded in B's conversation at the commit: that write finds B held by the other
+			// writer, and moves the conversation to a sibling.
 			const switched = session.switchSession(b, { model: other });
 			await held.reached;
 			held.open();
@@ -464,13 +470,15 @@ describe("a transition publishes the agent's journal only with that journal's me
 			expect({
 				during,
 				siblingIsNew: sibling !== a && sibling !== b,
-				// The move happened while the switch held its conversation: before the hook, in this case.
-				movedInHold: managerDuring === sibling,
+				// Before the commit the manager held B, and B's journal had no write of the switch.
+				onBInHold: managerDuring === b,
+				bUnwrittenInHold: bDuring === bBefore,
 				after: await binding(peer),
 			}).toEqual({
 				during: whole(a, A_WHOLE),
 				siblingIsNew: true,
-				movedInHold: true,
+				onBInHold: true,
+				bUnwrittenInHold: true,
 				after: whole(sibling, [B_TEXT]),
 			});
 		});
@@ -540,7 +548,9 @@ describe("a transition publishes the agent's journal only with that journal's me
 			});
 		});
 
-		it("keeps the new journal with its empty conversation published when a step after the open fails: /new commits at the open", async () => {
+		// The failure comes after the commit: the /new resolves on the new journal and reports it. A rejection here, which
+		// this row expected before, told the caller the session stayed on A while it ran the new journal.
+		it("keeps the new journal with its empty conversation published when a step after the open fails, and resolves: /new commits at the open", async () => {
 			using tempDir = TempDir.createSync("@omp-binding-new-late-");
 			const { a, session, peer } = await runA(tempDir);
 			const held = gate();
@@ -557,7 +567,7 @@ describe("a transition publishes the agent's journal only with that journal's me
 				after: await binding(peer),
 				manager: session.sessionManager.getSessionFile(),
 			}).toEqual({
-				outcome: "failed: injected failure after the new journal opened",
+				outcome: "ran: true",
 				opened: true,
 				atFailure: whole(opened, []),
 				after: whole(opened, []),
@@ -1074,9 +1084,8 @@ describe("a transition publishes the agent's journal only with that journal's me
 			}).toEqual({ seq, sameObjects: true, view: whole(a, A_WHOLE) });
 		});
 
-		it("a switch whose step after its commit fails stays on B: the publish is its last step that rolls back", async () => {
-			using tempDir = TempDir.createSync("@omp-binding-after-commit-");
-			const { b, session, peer } = await runA(tempDir);
+		/** Fail Bash's settle of the next transition that commits, the first step after the switch's commit. */
+		function failBashSettleAtCommit(): void {
 			const finish = BashRunner.prototype.finishSessionTransition;
 			spyOn(BashRunner.prototype, "finishSessionTransition").mockImplementation(function (
 				this: BashRunner,
@@ -1085,16 +1094,162 @@ describe("a transition publishes the agent's journal only with that journal's me
 				if (args[1]) throw new Error("injected failure after the commit");
 				return finish.apply(this, args);
 			});
+		}
+
+		/** The notices `session` emits from now on, as `<level>: <message>`. */
+		function noticesOf(session: AgentSession): string[] {
+			const notices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice") notices.push(`${event.level}: ${event.message}`);
+			});
+			return notices;
+		}
+
+		// The switch committed, so it resolves as committed and the failure is reported beside it: a rejection would
+		// tell the caller the session stayed on A, and the callers act on that (no re-render, no registry reset).
+		it("a switch whose step after its commit fails stays on B, resolves as committed and reports the failure: the publish is its last step that rolls back", async () => {
+			using tempDir = TempDir.createSync("@omp-binding-after-commit-");
+			const { b, session, peer } = await runA(tempDir);
+			failBashSettleAtCommit();
+			const notices = noticesOf(session);
+			let sessionChanges = 0;
+			session.registerSessionChangeCallback(() => {
+				sessionChanges++;
+			});
 			expect({
 				outcome: await outcomeOf(session.switchSession(b)),
 				manager: session.sessionManager.getSessionFile(),
 				view: await binding(peer),
+				// The steps after the one that failed still ran: the session id's observers heard of B.
+				sessionChanges,
+				notices,
 			}).toEqual({
-				outcome: "failed: injected failure after the commit",
+				outcome: "ran: true",
 				manager: b,
 				view: whole(b, [B_TEXT]),
+				sessionChanges: 1,
+				notices: [
+					`error: Switched to session ${session.sessionManager.getSessionId()}, but finishing the switch failed: injected failure after the commit`,
+				],
 			});
 		});
+
+		// One party shows the failure: the caller that passed a FailuresAfterCommit gets it there, and no notice repeats it.
+		it("a switch given a FailuresAfterCommit records the failure after its commit there and emits no notice", async () => {
+			using tempDir = TempDir.createSync("@omp-binding-after-commit-owner-");
+			const { b, session, peer } = await runA(tempDir);
+			failBashSettleAtCommit();
+			const notices = noticesOf(session);
+			const failures = new FailuresAfterCommit();
+			const outcome = await outcomeOf(session.switchSession(b, { failuresAfterCommit: failures }));
+			expect({
+				outcome,
+				manager: session.sessionManager.getSessionFile(),
+				view: await binding(peer),
+				recorded: failures.messages,
+				notices,
+			}).toEqual({
+				outcome: "ran: true",
+				manager: b,
+				view: whole(b, [B_TEXT]),
+				recorded: [
+					`Switched to session ${session.sessionManager.getSessionId()}, but finishing the switch failed: injected failure after the commit`,
+				],
+				notices: [],
+			});
+		});
+
+		// Every transition commits at one step and keeps the session where it took it: a step after that which fails is
+		// reported beside the commit, and the transition resolves. The injection is a step past each one's commit.
+		const injected = () => {
+			throw new Error("injected failure after the commit");
+		};
+		const failAfterCommit =
+			(method: "advisor clearCost" | "advisor resetSessionState" | "memory reset") => (): void => {
+				if (method === "advisor clearCost")
+					spyOn(SessionAdvisors.prototype, "clearCost").mockImplementationOnce(injected);
+				else if (method === "advisor resetSessionState")
+					spyOn(SessionAdvisors.prototype, "resetSessionState").mockImplementationOnce(injected);
+				else spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(injected);
+			};
+		it.each([
+			{
+				transition: "/new",
+				inject: failAfterCommit("advisor clearCost"),
+				run: (session: AgentSession) => session.newSession(),
+				moved: (session: AgentSession) => `Started new session ${session.sessionManager.getSessionId()}`,
+				what: "new session",
+			},
+			{
+				transition: "branch",
+				inject: failAfterCommit("advisor clearCost"),
+				run: (session: AgentSession) => session.branch(entryOf(session, A_LATER)),
+				moved: (session: AgentSession) => `Branched into session ${session.sessionManager.getSessionId()}`,
+				what: "branch",
+			},
+			{
+				transition: "fork at an entry",
+				inject: failAfterCommit("advisor clearCost"),
+				run: (session: AgentSession) => session.fork(entryOf(session, A_ROOT)),
+				moved: (session: AgentSession) => `Forked into session ${session.sessionManager.getSessionId()}`,
+				what: "fork",
+			},
+			{
+				transition: "whole-session fork",
+				inject: failAfterCommit("memory reset"),
+				run: (session: AgentSession) => session.fork(),
+				moved: (session: AgentSession) => `Forked into session ${session.sessionManager.getSessionId()}`,
+				what: "fork",
+			},
+			{
+				transition: "/btw promotion",
+				inject: failAfterCommit("advisor clearCost"),
+				run: (session: AgentSession) => promoteBtw(session),
+				moved: (session: AgentSession) =>
+					`Branched the /btw answer into session ${session.sessionManager.getSessionId()}`,
+				what: "branch",
+			},
+			{
+				transition: "context reset",
+				inject: failAfterCommit("memory reset"),
+				run: (session: AgentSession) => session.resetSessionContext(),
+				moved: () => "Cleared the context",
+				what: "reset",
+			},
+			{
+				transition: "tree navigation",
+				inject: failAfterCommit("advisor resetSessionState"),
+				run: (session: AgentSession) => session.navigateTree(entryOf(session, A_LATER)),
+				moved: () => "Moved to another point of the session tree",
+				what: "navigation",
+			},
+		])(
+			"a $transition whose step after its commit fails stays committed, resolves and reports the failure",
+			async ({ inject, run, moved, what }) => {
+				using tempDir = TempDir.createSync("@omp-binding-after-commit-each-");
+				const { a, session } = await runA(tempDir);
+				const before = { file: session.sessionManager.getSessionFile(), leaf: session.sessionManager.getLeafId() };
+				const notices = noticesOf(session);
+				inject();
+				const outcome = await outcomeOf(run(session));
+				const after = { file: session.sessionManager.getSessionFile(), leaf: session.sessionManager.getLeafId() };
+				expect({
+					resolved: outcome.startsWith("ran: "),
+					// The session is where the transition took it: another journal, or (a reset, a tree move) A with
+					// another conversation or leaf.
+					changed: after.file !== before.file || after.leaf !== before.leaf || session.messages.length === 0,
+					onA: after.file === a,
+					notices,
+				}).toEqual({
+					resolved: true,
+					changed: true,
+					onA: what === "reset" || what === "navigation",
+					notices: [
+						`error: ${moved(session)}, but finishing the ${what} failed: injected failure after the commit`,
+					],
+				});
+			},
+		);
 	});
 
 	describe("a session homed on a real worker", () => {

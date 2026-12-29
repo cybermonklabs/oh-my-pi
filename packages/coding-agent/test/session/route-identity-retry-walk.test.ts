@@ -215,6 +215,7 @@ describe("the retry walk compares a route with the API", () => {
 			promptGeneration: () => 0,
 			promptSequence: () => 0,
 			sessionId: () => "test-session",
+			sendFromCommitted: () => Promise.reject(new Error("no request is built in this test")),
 			emitSessionEvent: async event => {
 				events.push(event as { type: string; to?: string });
 			},
@@ -1376,6 +1377,9 @@ describe("a session compares the route a run installs or sends on with the reque
 		cleanups.push(() => session.dispose());
 		// The requested model moves to chat completions while a request still goes out on Responses.
 		if (requestOnCompletions) await session.setModel({ ...row, api: "openai-completions" } as Model);
+		// The run's admission issues each model call its ticket (`model-call`): this request stands in for a call of the
+		// run it admitted, and the send point checks that ticket.
+		vi.spyOn(session, "takeModelCallTicket").mockImplementationOnce(() => session.requestSend("model-call").ticket);
 		const stream = await session.agent.streamFn(
 			row,
 			{
