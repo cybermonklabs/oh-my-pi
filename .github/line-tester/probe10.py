@@ -31,6 +31,8 @@ OFFSETS = (0.03, 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1.0, 1.3, 1.7, 2.2, 3.0)
 class Model:
     def __init__(self):
         self.seen, self.all = [], set()
+        # All user messages of the last request, and how long an answer takes.
+        self.last, self.delay = [], 0
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -53,6 +55,10 @@ class Model:
                 if own and "<composer-prediction>" not in own[-1]:
                     outer.seen.append(own[-1])
                     outer.all.update(own)
+                    outer.last = own
+                    until = time.time() + outer.delay
+                    while time.time() < until and outer.delay:
+                        time.sleep(0.05)
                 chunk = lambda d, f: {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices": [{"index": 0, "delta": d, "finish_reason": f}]}
                 usage = {**chunk({}, None), "choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10}}
                 out = "".join("data: " + json.dumps(x) + "\n\n" for x in (chunk({"role": "assistant", "content": "ANSWER"}, None), chunk({}, "stop"), usage)) + "data: [DONE]\n\n"
@@ -606,6 +612,127 @@ def entered(model, huge):
         p4.row(f"Enter behind a slow paste of {n} lines", tries=len(tries), read=len(good), results=[(x["offset"], x["gap"], x["sent by that Enter"], x["more Enters until it was sent"], x["messages"], x["messages after one more Enter"], x["whole, once, in order"]) for x in good], each=tries)
 
 
+WORDS = ("say hello one", "say hello two", "say hello three")
+
+
+def omp_pids(t):
+    found = []
+    for pid in subprocess.run(["pgrep", "-f", "no-title"], capture_output=True, text=True).stdout.split():
+        try:
+            if str(t.home) in Path(f"/proc/{pid}/environ").read_text(errors="replace") and Path(f"/proc/{pid}/comm").read_text().strip() not in ("bash", "python3") and "tmux" not in Path(f"/proc/{pid}/comm").read_text():
+                found.append(int(pid))
+        except OSError:
+            pass
+    return found
+
+
+def program(model, case, first_at, then_, form="one call", offsets=(0.0, 0.03, 0.06, 0.1, 0.15, 0.2, 0.3, 0.5, 0.8, 1.2), busy=0, before=None):
+    """A program drives omp: each message is `tmux send-keys '<text>' Enter`. Which of them reach the model without a further key, and how often each."""
+    def say(t, text):
+        if form == "one call":
+            t.tmux("send-keys", text, "Enter")
+        else:
+            t.tmux("send-keys", "-l", text)
+            t.tmux("send-keys", "Enter")
+
+    def sent(word):
+        return sum(x.count(word) for x in model.last)
+
+    def arrives(word, limit):
+        end = time.time() + limit
+        while time.time() < end and not sent(word):
+            time.sleep(0.02)
+        return bool(sent(word))
+    tries = []
+    load = [subprocess.Popen(["python3", "-c", "while True: pass"]) for _ in range(busy)]
+    for k, offset in enumerate(offsets):
+        t = None
+        model.delay, model.last = 0, []
+        try:
+            t = term(re.sub(r"\W+", "-", f"program-{case}-{k}"), model)
+            n = len(model.seen)
+            began = launch(t)
+            began = time.time() if not isinstance(began, float) else began
+            after(began, first_at + offset)
+            times = {}
+            now = lambda: round(time.time() - began, 3)
+
+            def note(word, text=None):
+                times[word] = now()
+                say(t, text or word)
+            if before:
+                before(t)
+            then_(t, model, note, arrives)
+            model.delay = 0
+            rested = rest(t, model, 4)
+            count = {w: sent(w) for w in times}
+            screen = shown(t)
+            m = len(model.seen)
+            t.keys("Enter")
+            rest(t, model, 1.5, 60, 2)
+            row = {"offset": offset, "typed at": times, "sent": count, "all sent once": all(x == 1 for x in count.values()), "messages": [x[-60:] for x in model.seen[n:m]][:6], "sent only with one more Enter": [w for w in times if not count[w] and sent(w)],
+                   "sent in the end": {w: sent(w) for w in times}, "rested": rested, "screen": screen}
+            if not row["all sent once"]:
+                (RES / f"input-{VARIANT}-{t.dir.name}.txt").write_text(f"launch {began:.4f}\n" + Path(str(t.count) + ".in").read_text())
+            tries.append(row)
+        except Exception as e:
+            tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500]})
+        finally:
+            model.delay = 0
+            if t:
+                kill(t)
+    for p in load:
+        p.kill()
+        p.wait()
+    good = [x for x in tries if "error" not in x]
+    p4.row(f"program, {form}: {case}", tries=len(tries), read=len(good), all_sent_once=sum(x["all sent once"] for x in good),
+           not_sent=[(x["offset"], [w[10:] for w, c in x["sent"].items() if not c]) for x in good if 0 in x["sent"].values()], twice=[(x["offset"], x["sent"]) for x in good if max(x["sent"].values()) > 1], each=tries)
+    (RES / f"probe10-{VARIANT}.json").write_text(json.dumps(p4.rows, indent=1))
+
+
+def three(pause):
+    """The first message, and behind each answer the next one."""
+    def act(t, model, note, arrives):
+        for k, w in enumerate(WORDS):
+            if k:
+                time.sleep(pause)
+            note(w)
+            arrives(w, 8)
+    return act
+
+
+def while_busy(pause, stopped):
+    """The first message starts a turn of some seconds; two more come in it. `stopped`: omp reads nothing meanwhile, as on a
+    machine under load, so that both stand in one read."""
+    def act(t, model, note, arrives):
+        model.delay = 6
+        note(WORDS[0])
+        arrives(WORDS[0], 8)
+        time.sleep(pause)
+        pids = omp_pids(t) if stopped else []
+        if stopped and not pids:
+            raise RuntimeError("UNKNOWN: omp not found")
+        for pid in pids:
+            os.kill(pid, signal.SIGSTOP)
+        note(WORDS[1])
+        note(WORDS[2])
+        if stopped:
+            time.sleep(0.3)
+            for pid in pids:
+                os.kill(pid, signal.SIGCONT)
+        time.sleep(1.5)
+    return act
+
+
+def by_hand(t, model, note, arrives):
+    """A person: key by key."""
+    for c in WORDS[0]:
+        t.tmux("send-keys", "-l", c)
+        time.sleep(0.06)
+    time.sleep(0.3)
+    t.tmux("send-keys", "Enter")
+
+
 def pieces(model, huge):
     """The same on a plain terminal."""
     cr = lambda x: x.replace("\n", "\r").encode()
@@ -802,6 +929,22 @@ def main():
         slowly(model, huge, ((4096, 0.001), (1 << 20, 0.0)))
     if group in ("all", "pieces"):
         pieces(model, huge)
+    if group in ("all", "program"):
+        for form in ("one call", "two calls"):
+            program(model, f"three messages, the next one 0.2 s behind the answer, {form}", 0, three(0.2), form)
+            program(model, f"three messages, the next one 3 s behind the answer, {form}", 0, three(3.0), form)
+    if group in ("all", "busy"):
+        program(model, "two messages at once in a running turn, machine under load", 0, while_busy(0.0, False), busy=8)
+        program(model, "two messages at once in a running turn, read together", 0, while_busy(0.0, True))
+        program(model, "two messages at once 3 s into a running turn, read together", 0, while_busy(3.0, True))
+        program(model, "two messages at once in a running turn, first message 5 s after the launch, read together", 5, while_busy(0.0, True))
+    if group in ("all", "later"):
+        program(model, "three messages, the first one 5 s after the launch", 5, three(0.2))
+        program(model, "three messages 3 s behind an early paste of 100 lines", 0, lambda t, m, note, arrives: (time.sleep(3), three(0.2)(t, m, note, arrives)), before=paste(huge[:5700]))
+        program(model, "three messages 3 s behind an early paste of 5 lines", 0, lambda t, m, note, arrives: (time.sleep(3), three(0.2)(t, m, note, arrives)), before=paste(huge[:285]))
+        starts("typed by hand 4 s after the launch", model, lambda t: by_hand(t, model, None, None), offsets=(4.0, 4.3, 4.6, 5.0, 6.0), wanted=lambda x: x["sent"] == [WORDS[0]])
+        starts("typed by hand from the launch on", model, lambda t: by_hand(t, model, None, None), offsets=(0.03, 0.1, 0.3, 0.6, 1.0), wanted=lambda x: x["sent"] == [WORDS[0]])
+        starts("a marked paste of 300 lines 4 s after the launch", model, paste(huge[:300 * 57]), offsets=(4.0, 4.3, 4.6, 5.0, 6.0), wanted=nothing, whole=huge[:300 * 57])
     if group in ("all", "entered"):
         starts("a prompt and Enter during a start", model, typed, wanted=exactly, offsets=(0.0, 0.03, 0.1, 0.2, 0.3))
         entered(model, huge)

@@ -30,9 +30,17 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: typing, variant: repair-slow, commit: 03519c986698fb65a7062894b4faf1f33b64cd30, plan: "", cases: "slow" }
-          - { probe: typing, variant: repair-fast, commit: 03519c986698fb65a7062894b4faf1f33b64cd30, plan: "", cases: "fast" }
-          - { probe: typing, variant: repair-entered, commit: 03519c986698fb65a7062894b4faf1f33b64cd30, plan: "", cases: "entered" }
+          - { probe: typing, variant: new-slow, commit: 04e19ac4d2970ab9d9f7c7aca603216b17dbcf82, plan: "", cases: "slow" }
+          - { probe: typing, variant: new-fast, commit: 04e19ac4d2970ab9d9f7c7aca603216b17dbcf82, plan: "", cases: "fast" }
+          - { probe: typing, variant: new-entered, commit: 04e19ac4d2970ab9d9f7c7aca603216b17dbcf82, plan: "", cases: "entered" }
+          - { probe: typing, variant: new-program, commit: 04e19ac4d2970ab9d9f7c7aca603216b17dbcf82, plan: "", cases: "program" }
+          - { probe: typing, variant: new-busy, commit: 04e19ac4d2970ab9d9f7c7aca603216b17dbcf82, plan: "", cases: "busy" }
+          - { probe: typing, variant: new-later, commit: 04e19ac4d2970ab9d9f7c7aca603216b17dbcf82, plan: "", cases: "later" }
+          - { probe: typing, variant: published-program, commit: 04e19ac4d2970ab9d9f7c7aca603216b17dbcf82, plan: "", cases: "program" }
+          - { probe: typing, variant: published-busy, commit: 04e19ac4d2970ab9d9f7c7aca603216b17dbcf82, plan: "", cases: "busy" }
+          - { probe: typing, variant: published-later, commit: 04e19ac4d2970ab9d9f7c7aca603216b17dbcf82, plan: "", cases: "later" }
+          - { probe: typing, variant: last-busy, commit: 03519c986698fb65a7062894b4faf1f33b64cd30, plan: "", cases: "busy" }
+          - { probe: typing, variant: last-later, commit: 03519c986698fb65a7062894b4faf1f33b64cd30, plan: "", cases: "later" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
