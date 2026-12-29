@@ -92,10 +92,11 @@ const CALLBACK_LIMIT: u64 = 16 * 1024;
 // watch itself wakes the claim as soon as the relay links the callback in.
 #[cfg(not(test))]
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
-// Long enough in tests that a wake by the watch and a wake by the poll stay
-// far apart even on a loaded runner, so the tests can tell them apart.
+// In tests the poll waits longer than nextest lets a test run (4 periods of
+// 60 s), so only the directory watch can wake a parked wait: a test that sees
+// the claim knows the watch woke it, however long a loaded host took.
 #[cfg(test)]
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_secs(3600);
 const CLEANUP_TIMEOUT_MS: u32 = 15_000;
 const SETUP_TIMEOUT_MS: u32 = 30_000;
 const DEFAULT_WAIT_TIMEOUT_MS: u32 = 300_000;
