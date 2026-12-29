@@ -881,6 +881,23 @@ describe("read URL refused for one user agent", () => {
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
+	it("gives a rate-limited refusal that states no media type an empty one, also when its body breaks off", async () => {
+		const { url, agents } = serveRaw(() => ({
+			head: "HTTP/1.1 503 Service Unavailable\r\nX-RateLimit-Remaining: 0",
+			body: "Service Unavailable",
+			breaksOff: true,
+		}));
+
+		const result = await loadPage(url);
+
+		expect(result.status).toBe(503);
+		// The read that broke off names no media type either: it does not become a binary answer.
+		expect(result.contentType).toBe("");
+		expect(result.content).toBe("");
+		expect(result.error).toBe(await brokenBodyError());
+		expect(agents).toEqual(["curl/8.0"]);
+	});
+
 	it("gives a rate-limited refusal the media type its header states, without the spacing", async () => {
 		// The space before the charset is the server's own; the media type the caller reads has none.
 		const { url, agents } = serveRaw(() => ({
