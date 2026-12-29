@@ -5,6 +5,10 @@
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- With `--no-session` or an SDK session on `SessionManager.inMemory()`, eval `agent()` calls, eval workpool runs and launches refused because another agent holds the name no longer leave their temporary directory behind once the session and the agent have ended.
+- With `--no-session` or an SDK session on `SessionManager.inMemory()`, a vibe worker's temporary directory leaves the `agent://` and `history://` search list when its parent session ends.
+- An SDK session whose disposal is refused because a project move is under way stays fully in use: it keeps its agent, listeners and tool cleanup until the disposal that ends it.
+- A cleanup that a tool registers with `ToolSession.registerDisposeCallback` after its session or advisor slate has ended now runs at once, and one cleanup that throws no longer stops the others.
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
 
 - `omp auth-broker migrate --include-oauth` now moves OAuth logins to the broker instead of leaving a second active copy locally, finishes moves that were cut short, and reports a login whose refresh token no longer works as failed instead of uploaded. This also works with brokers that run an older version

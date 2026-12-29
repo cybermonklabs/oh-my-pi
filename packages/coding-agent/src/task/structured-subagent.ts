@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { postmortem, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -752,16 +752,58 @@ function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 				released = true;
 				holders--;
 				if (holders === 0) {
-					removal = (async () => {
-						await fs.rm(lease.artifactsDir, { recursive: true, force: true });
-						lease.unregister?.();
+					const removing = (async () => {
+						try {
+							await fs.rm(lease.artifactsDir, { recursive: true, force: true });
+						} finally {
+							lease.unregister?.();
+						}
 					})();
+					removal = removing;
+					// The last holder often lets go as its session ends, just before the process exits.
+					const stopExitWait = postmortem.register(`artifacts-removal:${lease.artifactsDir}`, () => removing, {
+						exitOnly: true,
+					});
+					void removing.then(stopExitWait, stopExitWait);
 				}
 			}
 			return removal ?? Promise.resolve();
 		};
 	};
 	return { releaseResult: holder(), releaseAgent: holder() };
+}
+
+/**
+ * `release`, held back while the run's deferred cleanup is pending: it then runs, as tracked late cleanup, once that
+ * cleanup settles either way, and the call returns at once, so no caller waits on a child that may never finish
+ * shutting down. Made here, not in `runStructuredSubagent`, so a job or session that keeps the closure keeps nothing
+ * of the run.
+ */
+function afterDeferredCleanup(
+	pending: Promise<void> | undefined,
+	release: () => Promise<void>,
+	artifactsDir: string,
+): () => Promise<void> {
+	return () => {
+		if (!pending) return release();
+		trackLateCleanup(pending.then(release, release), { resource: "artifacts", artifactsDir });
+		return Promise.resolve();
+	};
+}
+
+/**
+ * Hand a retained lease to the session its result went to: the session reads the lease (`agent://<id>`) until it is
+ * disposed, and lets go of it then (at once when its disposal already ran its cleanups). A module-level function, not
+ * a closure in the caller, so the callback keeps nothing of the run.
+ */
+export function releaseResultWithSession(
+	session: ToolSession,
+	releaseResult: () => Promise<void>,
+	context: { artifactsDir: string } | { agentId: string },
+): void {
+	session.registerDisposeCallback?.(() => {
+		trackLateCleanup(releaseResult(), { resource: "artifacts", ...context });
+	});
 }
 
 /**
@@ -1223,29 +1265,28 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	} finally {
 		promptCacheMember?.leave();
 		if (temporaryHolds) {
-			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
-			if (agentId === undefined || !AgentLifecycleManager.global().has(agentId)) {
+			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent. A launch refused
+			// because another agent holds the id never had an agent, whatever the lifecycle holds under that id.
+			if (agentId === undefined || settled?.refused || !AgentLifecycleManager.global().has(agentId)) {
 				await temporaryHolds.releaseAgent();
 			}
+			// Every path lets go of the result only after the run's deferred cleanup, and the lease goes only once both
+			// holders let go: so it outlives a child still shutting down and writing to it.
+			const releaseResult = afterDeferredCleanup(deferredCleanup, temporaryHolds.releaseResult, lease.artifactsDir);
 			const shouldRetainArtifacts =
 				request.detached === true ||
 				retainSalvagedArtifact ||
 				(request.retainArtifacts && (completedSuccessfully || hasValidStructuredOutput)) ||
 				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
 			if (!shouldRetainArtifacts) {
-				if (deferredCleanup) {
-					trackLateCleanup(deferredCleanup.then(temporaryHolds.releaseResult), {
-						resource: "artifacts",
-						artifactsDir: lease.artifactsDir,
-					});
-				} else {
-					await temporaryHolds.releaseResult();
-				}
+				await releaseResult();
 			} else if (request.onArtifactsRetained) {
 				// Retained rather than cleaned up now: the caller (e.g. an async
 				// job body) owns disposing it once the retained handle is no
 				// longer needed, instead of it leaking for the process lifetime.
-				request.onArtifactsRetained(temporaryHolds.releaseResult);
+				request.onArtifactsRetained(releaseResult);
+			} else {
+				releaseResultWithSession(request.session, releaseResult, { artifactsDir: lease.artifactsDir });
 			}
 		}
 	}

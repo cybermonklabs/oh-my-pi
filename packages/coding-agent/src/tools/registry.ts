@@ -609,7 +609,10 @@ export interface ToolSession {
 	 * refuses `notify` on a service.
 	 */
 	queueServiceNotify?(entry: AsyncNotifyEntry): void;
-	/** Register cleanup that runs when this session is disposed; returns a handle that removes the cleanup. */
+	/**
+	 * Register cleanup that runs when this session is disposed, or at once when its disposal has already run its
+	 * cleanups; returns a handle that removes the cleanup.
+	 */
 	registerDisposeCallback?(callback: () => void): (() => void) | void;
 	/** Register cleanup that runs when this ToolSession adopts a different session ID. */
 	registerSessionChangeCallback?(callback: () => void): (() => void) | void;

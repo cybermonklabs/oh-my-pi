@@ -3,11 +3,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	AgentIdOwnedError,
 	AgentLifecycleManager,
 	LAUNCH_CLEANUP_DEADLINE_MS,
 	releaseLaunchAfter,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { taskResult } from "../helpers/Ucodingagen10";
@@ -100,6 +102,8 @@ describe("a launch refused for an id a live agent holds", () => {
 		const result = await runSubprocess(executorOptions({ id: OWNER, artifactsDir }));
 		expect(result.exitCode).not.toBe(0);
 		expect(result.error).toContain("already owned");
+		// Its caller releases what it gave this launch's release hook: no agent of its own can call it.
+		expect(result.refused).toBe(true);
 		expect(create).not.toHaveBeenCalled();
 		expect(await Bun.file(outputPath).text()).toBe("The owner's report.\n");
 		expect(await Bun.file(path.join(artifactsDir, `${OWNER}.json`)).exists()).toBe(false);
@@ -124,6 +128,22 @@ describe("a launch refused for an id a live agent holds", () => {
 			}),
 		});
 		expect(result.error).toContain("already owned");
+		expect(result.refused).toBe(true);
 		expect(openWorkspace).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		[
+			"refused the id because another agent took it while the launch was starting",
+			new AgentIdOwnedError(OWNER),
+			true,
+		],
+		["failed for another reason", new Error("disk full"), undefined],
+	])("reports refused only when session creation %s", async (_name, error, refused) => {
+		vi.spyOn(sdkModule, "createAgentSession").mockRejectedValue(error);
+		const result = await runSubprocess(executorOptions({ id: OWNER, artifactsDir }));
+		expect(result.exitCode).not.toBe(0);
+		expect(result.error).toContain(error.message);
+		expect(result.refused).toBe(refused);
 	});
 });

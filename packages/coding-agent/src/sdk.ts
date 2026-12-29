@@ -1950,6 +1950,39 @@ export interface AutoLearnCaptureRunnerOptions {
 	onSkillMutated?: (mutation: { name: string; action: "create" | "update" | "delete" }) => void;
 }
 
+/**
+ * Cleanup a session runs once, when it is disposed. One added after that runs at once, and one that throws is
+ * logged without stopping the rest.
+ */
+class DisposeCallbacks {
+	#callbacks = new Set<() => void>();
+	#ran = false;
+
+	add(callback: () => void): () => void {
+		if (this.#ran) {
+			runDisposeCallback(callback);
+			return () => {};
+		}
+		this.#callbacks.add(callback);
+		return () => this.#callbacks.delete(callback);
+	}
+
+	run(): void {
+		this.#ran = true;
+		for (const callback of this.#callbacks) runDisposeCallback(callback);
+		this.#callbacks.clear();
+	}
+}
+
+function runDisposeCallback(callback: () => void): void {
+	try {
+		callback();
+	} catch (error) {
+		// Passed as is: `String()` throws for some values.
+		logger.warn("Session dispose: cleanup callback failed", { error });
+	}
+}
+
 /** A tool the provider runs itself (a refused copy could not stop it); resolved headers can switch one on. */
 function hostRunsTool(model: Model, name: string): boolean {
 	return model.api === "anthropic-messages" && anthropicHostRunsTool(model as Model<"anthropic-messages">, name);
@@ -3039,7 +3072,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// entries capture it at fetch time and are dropped at injection if a newer
 		// mutation (any tool) bumped it in the meantime.
 		const fileMutationVersions = new Map<string, number>();
-		const disposeCallbacks = new Set<() => void>();
+		const disposeCallbacks = new DisposeCallbacks();
 		const activeToolNames = new Set<string>();
 		const toolRegistry = new Map<string, Tool & Pick<ToolDefinition, "defaultInactive">>();
 		const setActiveToolNames = (names: Iterable<string>): void => {
@@ -3201,10 +3234,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			queueLaunchCompletion: notification =>
 				session?.queueLaunchCompletion(notification) ??
 				Promise.reject(new Error("Session unavailable for launch completion delivery")),
-			registerDisposeCallback: callback => {
-				disposeCallbacks.add(callback);
-				return () => disposeCallbacks.delete(callback);
-			},
+			registerDisposeCallback: callback => disposeCallbacks.add(callback),
 			registerSessionChangeCallback: callback => session?.registerSessionChangeCallback(callback),
 			bumpFileMutationVersion: path => {
 				const next = (fileMutationVersions.get(path) ?? 0) + 1;
@@ -6218,11 +6248,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const activeToolNames = new Set<string>();
 				advisorSession.isToolActive = name => activeToolNames.has(name);
 				// Cleanup the slate's tools register runs when the slate is released, and goes with it.
-				const releaseCallbacks = new Set<() => void>();
-				advisorSession.registerDisposeCallback = callback => {
-					releaseCallbacks.add(callback);
-					return () => releaseCallbacks.delete(callback);
-				};
+				const releaseCallbacks = new DisposeCallbacks();
+				advisorSession.registerDisposeCallback = callback => releaseCallbacks.add(callback);
 				const tools: Tool[] = [];
 				for (const name of advisorBuiltinNames) {
 					if (!granted.has(name)) continue;
@@ -6258,9 +6285,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						advisorSession.state = new ToolConversationState();
 					},
 					release: () => {
-						// oxlint-disable-next-line unicorn/no-useless-spread -- a callback may unregister another mid-release
-						for (const callback of [...releaseCallbacks]) callback();
-						releaseCallbacks.clear();
+						releaseCallbacks.run();
 						// Through the getter: a store no call created yet is created closed, so a
 						// late call cannot create an open one.
 						getEditStore(advisorSession).close();
@@ -7194,35 +7219,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					await originalDispose(disposeOptions);
 				} finally {
-					// The tiny-model client is a process singleton shared by every session.
-					// Only the session that owns process state drops its connections, once:
-					// that fails every request still in flight, and a repeat dispose must not
-					// cancel requests other sessions made since.
-					if (bindsProcessState && !tinyClientReleased) {
-						tinyClientReleased = true;
-						try {
-							await shutdownTinyTitleClient();
-						} catch (error) {
-							logger.warn("Session dispose: tiny-model client shutdown failed", { error: String(error) });
+					// A disposal refused at its start (a project move under way) leaves the session live and in use.
+					if (session.isDisposed) {
+						// The tiny-model client is a process singleton shared by every session.
+						// Only the session that owns process state drops its connections, once:
+						// that fails every request still in flight, and a repeat dispose must not
+						// cancel requests other sessions made since.
+						if (bindsProcessState && !tinyClientReleased) {
+							tinyClientReleased = true;
+							try {
+								await shutdownTinyTitleClient();
+							} catch (error) {
+								logger.warn("Session dispose: tiny-model client shutdown failed", { error: String(error) });
+							}
 						}
-					}
-					unregisterUnlessParked();
-					unsubscribeCredentialDisabled();
-					unsubscribeMediaCredentials?.();
-					unbindSessionEffects?.();
-					restoreProviderToggles?.();
-					unsubscribeMcpNotifications?.();
-					unregisterMcpPostmortem?.();
-					try {
-						for (const callback of disposeCallbacks) callback();
-					} finally {
-						disposeCallbacks.clear();
+						unregisterUnlessParked();
+						unsubscribeCredentialDisabled();
+						unsubscribeMediaCredentials?.();
+						unbindSessionEffects?.();
+						restoreProviderToggles?.();
+						unsubscribeMcpNotifications?.();
+						unregisterMcpPostmortem?.();
+						disposeCallbacks.run();
 						await releaseDsmReferences(toolSession);
+						// Drop refs so the process-global postmortem list doesn't retain
+						// the bridge closure past explicit dispose.
+						unsubscribeMcpNotifications = undefined;
+						unregisterMcpPostmortem = undefined;
 					}
-					// Drop refs so the process-global postmortem list doesn't retain
-					// the bridge closure past explicit dispose.
-					unsubscribeMcpNotifications = undefined;
-					unregisterMcpPostmortem = undefined;
 				}
 			};
 		}
