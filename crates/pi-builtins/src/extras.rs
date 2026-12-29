@@ -485,6 +485,36 @@ mod tests {
 		assert_eq!(echo_then_cancel(&["grep", "--line-buffered", "x"], b"hello x\n"), Ok(130));
 	}
 
+	/// cat reading the console's input, as in an interactive shell with no
+	/// redirect: a cancel while no key is pressed ends it with 130. The read
+	/// blocked in the console until a line ended, where no cancel reached it.
+	#[cfg(all(windows, feature = "util.cat"))]
+	#[test]
+	fn a_cancel_ends_a_read_of_the_console() {
+		let console = match std::fs::OpenOptions::new().read(true).write(true).open("CONIN$") {
+			Ok(console) if std::io::IsTerminal::is_terminal(&console) => console,
+			Ok(_) => panic!("UNKNOWN: CONIN$ is not a console here"),
+			Err(error) => panic!("UNKNOWN: no console to read here: {error}"),
+		};
+		let ended = on_runtime(async move {
+			let (mut invocation, _stdin, _stdout, _stderr) = piped(&["cat"]);
+			invocation.stdio[0] = Fd::from(console);
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			let running = tokio::spawn(run(invocation));
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			if running.is_finished() {
+				return Err(format!("UNKNOWN: cat ended before the cancel, with {:?}", running.await));
+			}
+			cancel.cancel();
+			tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.map_err(|_| "cat still ran 10 s after the cancel".to_owned())
+				.map(|code| code.expect("cat task"))
+		});
+		assert_eq!(ended, Ok(130));
+	}
+
 	#[cfg(feature = "util.sleep")]
 	#[tokio::test]
 	async fn sleep_runs_as_a_process_builtin() {

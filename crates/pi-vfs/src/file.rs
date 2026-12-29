@@ -249,6 +249,80 @@ pub fn wait_pipe_readable(file: &std::fs::File, is_cancelled: impl Fn() -> bool)
 	}
 }
 
+/// Waits until the Windows console input `file` holds a key press, checking
+/// `is_cancelled` at least every [`POLL_SLICE`]; fails with
+/// [`crate::cancelled`] once it is.
+///
+/// A console read blocks in the console's line editor until a line ends
+/// (with line input off, until a key is pressed), and no cancel reaches it:
+/// `CancelSynchronousIo` ends the caller's request, but the console goes on
+/// with the line and drops it when it ends (microsoft/terminal#12143). So
+/// the read starts only once a key is down. A console input handle is
+/// signalled while its buffer holds any record, so the records a read skips
+/// (key releases and focus, menu, mouse and buffer-size events) are taken
+/// off here, or the wait would spin on them. Once a key is down the read
+/// runs as before: a cancel while a line is partly typed takes effect when
+/// the line ends. Any probe failure counts as ready, so the read reports the
+/// real result.
+#[cfg(windows)]
+pub fn wait_console_input(file: &std::fs::File, is_cancelled: impl Fn() -> bool) -> io::Result<()> {
+	use std::os::windows::io::AsRawHandle as _;
+
+	use windows_sys::Win32::{
+		Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+		System::{
+			Console::{INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, ReadConsoleInputW},
+			Threading::WaitForSingleObject,
+		},
+	};
+
+	const RECORDS: u32 = 64;
+	let handle = file.as_raw_handle();
+	// SAFETY: `INPUT_RECORD` is plain data, for which all zeros is a value.
+	let mut records: [INPUT_RECORD; RECORDS as usize] = unsafe { std::mem::zeroed() };
+	let mut pause = Duration::from_millis(1);
+	loop {
+		if is_cancelled() {
+			return Err(crate::cancelled());
+		}
+		// SAFETY: `file` owns the handle for the whole call.
+		let waited = unsafe { WaitForSingleObject(handle, pause.as_millis() as u32) };
+		if waited == WAIT_TIMEOUT {
+			pause = (pause * 2).min(POLL_SLICE);
+			continue;
+		}
+		if waited != WAIT_OBJECT_0 {
+			return Ok(());
+		}
+		let mut peeked = 0u32;
+		// SAFETY: `records` holds `RECORDS` records; only it and `peeked`
+		// are written.
+		if unsafe { PeekConsoleInputW(handle, records.as_mut_ptr(), RECORDS, &raw mut peeked) } == 0 {
+			return Ok(());
+		}
+		let key_down = records[..peeked as usize].iter().any(|record| {
+			// SAFETY: `EventType` says `KeyEvent` is the union's field.
+			u32::from(record.EventType) == KEY_EVENT && unsafe { record.Event.KeyEvent.bKeyDown } != 0
+		});
+		if key_down {
+			return Ok(());
+		}
+		if peeked == 0 {
+			std::thread::sleep(pause);
+			pause = (pause * 2).min(POLL_SLICE);
+			continue;
+		}
+		// The skipped records are the oldest `peeked` in the buffer while no
+		// one else reads it.
+		let mut taken = 0u32;
+		// SAFETY: as for the peek.
+		if unsafe { ReadConsoleInputW(handle, records.as_mut_ptr(), peeked, &raw mut taken) } == 0 {
+			return Ok(());
+		}
+		pause = Duration::from_millis(1);
+	}
+}
+
 /// Waits up to `timeout` for a read of `fd` not to block; `false` once
 /// `timeout` passed.
 ///

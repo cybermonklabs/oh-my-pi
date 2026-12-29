@@ -2897,26 +2897,31 @@ impl ChildEnv {
 /// cancellation flag.
 ///
 /// When fd 0 is a descriptor whose reads can block (on unix, a pipe, FIFO,
-/// terminal, socket or device; on Windows, a pipe), reads wait for readiness
-/// in short slices so an abort or `timeout` is observed even when input never
-/// arrives. A cancelled read fails with [`pi_vfs::cancelled`], not EOF,
-/// so a utility never reports a result for input it did not finish reading
+/// terminal, socket or device; on Windows, a pipe or a console), reads wait
+/// for readiness in short slices so an abort or `timeout` is observed even
+/// when input never arrives. A cancelled read fails with
+/// [`pi_vfs::cancelled`], not EOF, so a utility never reports a result for
+/// input it did not finish reading
 /// (`timeout 1 md5sum - < big` printed a checksum of a prefix); it unwinds
 /// rather than leaving a detached thread writing to descriptors the host has
 /// moved on from, and what it says about the error is dropped.
 pub(crate) struct Stdin {
-	file:   OpenFile,
+	file:    OpenFile,
 	#[cfg_attr(not(unix), allow(dead_code, reason = "readiness polling is unix-only"))]
-	fd:     Option<i32>,
+	fd:      Option<i32>,
 	/// Whether fd 0 is a Windows pipe, decided once here rather than by a
 	/// `GetFileType` before every read.
 	#[cfg_attr(not(windows), allow(dead_code, reason = "Windows pipes have no pollable descriptor"))]
-	pipe:   bool,
+	pipe:    bool,
+	/// Whether fd 0 is a Windows console's input, whose reads start only once
+	/// a key is down ([`pi_vfs::wait_console_input`]).
+	#[cfg_attr(not(windows), allow(dead_code, reason = "only a Windows console read waits for a key"))]
+	console: bool,
 	/// The command's cancellation. A provider-backed fd 0 (`< virtual://f`) has
 	/// no descriptor to poll, and the facade that opened it is usually the
 	/// outer command's, not this command's (a `timeout` operand), so its reads
 	/// are raced against this command's token directly.
-	cancel: CommandCancel,
+	cancel:  CommandCancel,
 }
 
 /// Whether fd 0 needs the Windows pipe readiness probe; `false` off Windows
@@ -2931,13 +2936,26 @@ const fn is_pipe_file(_file: &OpenFile) -> bool {
 	false
 }
 
+/// Whether fd 0 is a Windows console's input buffer; `false` off Windows.
+#[cfg(windows)]
+fn is_console_file(file: &OpenFile) -> bool {
+	matches!(file, OpenFile::File(file)
+		if !crate::openfile::is_pipe(file) && std::io::IsTerminal::is_terminal(&**file))
+}
+
+#[cfg(not(windows))]
+const fn is_console_file(_file: &OpenFile) -> bool {
+	false
+}
+
 impl Stdin {
 	/// fd 0 over `file`, classified once: whether its reads wait for
 	/// readiness and how.
 	fn new(file: OpenFile, cancel: CommandCancel) -> Self {
 		let fd = pollable_fd(&file);
 		let pipe = is_pipe_file(&file);
-		Self { file, fd, pipe, cancel }
+		let console = is_console_file(&file);
+		Self { file, fd, pipe, console, cancel }
 	}
 
 	/// Mirror of `std::io::Stdin::lock`; the handle is already the lockable
@@ -3004,10 +3022,12 @@ impl Read for Stdin {
 			pi_vfs::wait_readable(fd, || self.cancel.fired())?;
 		}
 		#[cfg(windows)]
-		if self.pipe
-			&& let OpenFile::File(file) = &self.file
-		{
-			pi_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
+		if let OpenFile::File(file) = &self.file {
+			if self.pipe {
+				pi_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
+			} else if self.console {
+				pi_vfs::wait_console_input(file, || self.cancel.fired())?;
+			}
 		}
 		match (&self.file, &self.cancel.token) {
 			(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
@@ -4463,10 +4483,11 @@ mod testing {
 			};
 			let host = Self {
 				stdin:                 Stdin {
-					pipe:   false,
-					file:   OpenFile::stream(stdin),
-					fd:     None,
-					cancel: command_cancel.clone(),
+					pipe:    false,
+					console: false,
+					file:    OpenFile::stream(stdin),
+					fd:      None,
+					cancel:  command_cancel.clone(),
 				},
 				stdout:                SigpipeGuard::wrap(
 					stdout,
