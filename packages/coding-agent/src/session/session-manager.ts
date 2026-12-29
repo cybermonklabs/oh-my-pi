@@ -360,6 +360,175 @@ export function isSessionExclusive(): boolean {
  */
 const sessionMoveOffs = new Map<string, { to: string; copied: Promise<void> }>();
 
+/**
+ * A clock of this process's session deletes: it moves on when a delete of a session file with its artifacts
+ * ({@link SessionManager.dropSession}, {@link SessionManager.deleteSessionFile}) starts and when one ends. A manager
+ * notes it when it is made (`SessionManager.#madeAt`).
+ */
+let sessionDeleteClock = 0;
+
+/** One delete of a session file with its artifacts that this process started; see {@link sessionDeletes}. */
+interface SessionDelete {
+	/** The deleted session file, as the delete named it. */
+	readonly file: string;
+	/** Its key: resolved on file storage, where every path names one file; as given on any other store. */
+	readonly key: string;
+	/** {@link sessionDeleteClock} when the delete ended; `Infinity` while it runs. */
+	until: number;
+}
+
+/** The bucket of {@link sessionDeletes} that every file storage shares: they all name the same files by path. */
+const FILE_STORAGE_DELETES = {};
+
+/**
+ * The deletes this process started, by store. A subagent transcript under a deleted session's artifacts directory,
+ * whose manager was made before that delete ended, writes nothing more: `SessionManager.#endIfUnderDeletedSession`
+ * ends its persistence, and each of its entries that the store never got is logged as dropped. So does one made
+ * after the delete ended as a subagent of the deleted session or of a transcript under it, while the store does not
+ * hold that parent again: a task the delete cancelled that opens its transcript late. Any other manager made after
+ * the delete ended (a session started later at that key, its subagents, a session moved under the directory) is not
+ * affected. A delete is here from its start, so a subagent records nothing new for the store while the delete runs;
+ * it is taken back when the delete fails or leaves the session file in place. In-process only, like
+ * {@link sessionMoveOffs}.
+ */
+const sessionDeletes = new WeakMap<object, SessionDelete[]>();
+
+function sessionDeletesBucket(storage: SessionStorage): object {
+	return storage instanceof FileSessionStorage ? FILE_STORAGE_DELETES : storage;
+}
+
+function sessionDeleteKey(storage: SessionStorage, file: string): string {
+	return storage instanceof FileSessionStorage ? path.resolve(file) : file;
+}
+
+/** The name an artifact save is recorded under in its directory ({@link sessionWritesInFlight}): any file there. */
+const ARTIFACT_WRITE_KEY = "artifact";
+
+/**
+ * The writes managers handed their store ({@link SessionManager}'s `#storeWrite`) that have not settled, by the
+ * bucket of {@link sessionDeletes}, with the key each writes under. A delete waits for those under its session's
+ * artifacts directory before it removes the tree: a file store takes no queue a drain could wait for, and its write
+ * makes the directory again.
+ */
+const sessionWritesInFlight = new WeakMap<object, Map<Promise<unknown>, string>>();
+
+/** Record `write`, which `storage` was handed for `file`, in {@link sessionWritesInFlight} until it settles. */
+function trackSessionWrite<T>(storage: SessionStorage, file: string, write: Promise<T>): Promise<T> {
+	const bucket = sessionDeletesBucket(storage);
+	let writes = sessionWritesInFlight.get(bucket);
+	if (!writes) {
+		writes = new Map();
+		sessionWritesInFlight.set(bucket, writes);
+	}
+	const open = writes;
+	open.set(write, sessionDeleteKey(storage, file));
+	const settle = (): void => void open.delete(write);
+	write.then(settle, settle);
+	return write;
+}
+
+/**
+ * Wait until no write in {@link sessionWritesInFlight} lies under the artifacts directory of `sessionFile`. Its first
+ * look runs before it yields, so a write handed over after it started is one that saw the delete and was not sent.
+ */
+async function settleWritesUnder(storage: SessionStorage, sessionFile: string): Promise<void> {
+	const stem = artifactsDirectoryFor(sessionDeleteKey(storage, sessionFile));
+	if (stem === null) return;
+	const prefix = artifactsKeyPrefix(stem);
+	for (;;) {
+		const open = Array.from(sessionWritesInFlight.get(sessionDeletesBucket(storage)) ?? [])
+			.filter(([, key]) => key.startsWith(prefix))
+			.map(([write]) => write);
+		if (open.length === 0) return;
+		await Promise.allSettled(open);
+	}
+}
+
+/**
+ * Delete the session file `sessionFile` with its artifacts through `remove`, recorded in {@link sessionDeletes} from
+ * the start. Before the removal, the writes under the session's tree that were handed to the store before the delete
+ * started land (those in {@link sessionWritesInFlight}, then those the store queued), so none lands after it. The
+ * delete stays recorded when the store no longer holds the session file afterwards; otherwise (it failed, the file
+ * was already gone and the artifacts may remain, or the store deletes nothing) it is taken back.
+ */
+async function deleteSessionTree(
+	storage: SessionStorage,
+	sessionFile: string,
+	remove: () => Promise<void>,
+): Promise<void> {
+	const bucket = sessionDeletesBucket(storage);
+	let deletes = sessionDeletes.get(bucket);
+	if (!deletes) {
+		deletes = [];
+		sessionDeletes.set(bucket, deletes);
+	}
+	const record: SessionDelete = { file: sessionFile, key: sessionDeleteKey(storage, sessionFile), until: Infinity };
+	deletes.push(record);
+	sessionDeleteClock++;
+	let deleted = false;
+	try {
+		// Recorded and looked at in one step: a write handed over later saw the record.
+		await settleWritesUnder(storage, sessionFile);
+		if (storage.drainSessions) await storage.drainSessions(() => [sessionFile]).catch(() => undefined);
+		else await storage.drain().catch(() => undefined);
+		await remove();
+		deleted = !storeHoldsSync(storage, sessionFile);
+	} finally {
+		record.until = ++sessionDeleteClock;
+		if (!deleted) deletes.splice(deletes.indexOf(record), 1);
+	}
+}
+
+/** Whether `storage` holds `file` now; `false` when it cannot say (a key-indexed store that has not loaded it). */
+function storeHoldsSync(storage: SessionStorage, file: string): boolean {
+	try {
+		return storage.existsSync(file);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The deleted session file (see {@link sessionDeletes}) whose artifacts directory holds `sessionFile` in `storage`,
+ * for a manager made at `madeAt` on {@link sessionDeleteClock} whose header names `parentSession` as its parent;
+ * `undefined` when there is none.
+ */
+function deletedSessionOver(
+	storage: SessionStorage,
+	sessionFile: string,
+	madeAt: number,
+	parentSession: string | undefined,
+): string | undefined {
+	const deletes = sessionDeletes.get(sessionDeletesBucket(storage));
+	if (!deletes?.length) return undefined;
+	const file = sessionDeleteKey(storage, sessionFile);
+	for (const deleted of deletes) {
+		const stem = artifactsDirectoryFor(deleted.key);
+		if (stem === null) continue;
+		const prefix = artifactsKeyPrefix(stem);
+		if (!file.startsWith(prefix)) continue;
+		if (madeAt < deleted.until) return deleted.file;
+		// Made after the delete ended: only a subagent of the deleted tree whose parent the store does not hold again.
+		if (parentSession === undefined) continue;
+		const parent = sessionDeleteKey(storage, parentSession);
+		if ((parent === deleted.key || parent.startsWith(prefix)) && !storeHoldsSync(storage, parentSession)) {
+			return deleted.file;
+		}
+	}
+	return undefined;
+}
+
+/** Whether the directory `dir` lies in the artifacts directory of a session this process deleted ({@link sessionDeletes}). */
+function inDeletedTree(storage: SessionStorage, dir: string): boolean {
+	const deletes = sessionDeletes.get(sessionDeletesBucket(storage));
+	if (!deletes?.length) return false;
+	const inside = artifactsKeyPrefix(sessionDeleteKey(storage, dir));
+	return deletes.some(deleted => {
+		const stem = artifactsDirectoryFor(deleted.key);
+		return stem !== null && inside.startsWith(artifactsKeyPrefix(stem));
+	});
+}
+
 /** How long a subagent transcript whose parent's lease is lost waits for the parent to go on in a sibling. */
 const PARENT_MOVE_WAIT_MS = 1000;
 
@@ -2211,6 +2380,10 @@ export class SessionManager {
 	readonly #persist: boolean;
 	readonly #storage: SessionStorage;
 	readonly #blobs: BlobStore;
+	/** {@link sessionDeleteClock} when this manager was made: a delete that ended before then does not end its file. */
+	readonly #madeAt = sessionDeleteClock;
+	/** The deleted session that ended this manager's persistence, and the file it had ({@link #endIfUnderDeletedSession}). */
+	#underDeletedSession: { deletedSession: string; sessionFile: string } | undefined;
 
 	#sessionId = "";
 	/**
@@ -2633,7 +2806,9 @@ export class SessionManager {
 		this.#blobs = new BlobStore(getBlobsDir(), storage.blobTier);
 		this.#coldStoreEnabled = coldStore;
 
-		if (persist && sessionDir) {
+		// A directory in a deleted session's tree is left for the first write to make: a task the delete cancelled may
+		// open its transcript there late, and writes nothing (see sessionDeletes).
+		if (persist && sessionDir && !inDeletedTree(storage, this.#sessionDir)) {
 			try {
 				this.#storage.ensureDirSync(this.#sessionDir);
 			} catch (error) {
@@ -4266,9 +4441,14 @@ export class SessionManager {
 				});
 			const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard };
 			try {
-				await (this.#storage.writeLinesAtomic
-					? this.#storage.writeLinesAtomic(target, body.lines, options)
-					: this.#storage.writeTextAtomic(target, Array.from(body.lines).join(""), options));
+				const write = this.#storeWrite(target, () =>
+					this.#storage.writeLinesAtomic
+						? this.#storage.writeLinesAtomic(target, body.lines, options)
+						: this.#storage.writeTextAtomic(target, Array.from(body.lines).join(""), options),
+				);
+				// Under a deleted session nothing is published, as when the guard refuses.
+				if (!write) return;
+				await write;
 			} catch (error) {
 				// Another holder took the session over: publish in the sibling the loss
 				// moved this session to, or move it there now (see #onSessionClaimLost).
@@ -5230,7 +5410,7 @@ export class SessionManager {
 	 * session that another writer owns stops here at once, which needs no read.
 	 */
 	#rewriteSynchronously(): void {
-		if (this.#released) return;
+		if (this.#released || this.#endIfUnderDeletedSession()) return;
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
 		if (this.#deferRewriteForPendingDrop()) return;
 		const livePath = this.#liveRelocationWritePath();
@@ -5418,7 +5598,7 @@ export class SessionManager {
 	 */
 	async #rewriteAtomically(queuedRecovery = false): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		if (this.#released) return;
+		if (this.#released || this.#endIfUnderDeletedSession()) return;
 		// The body is the whole file: the entries before the newest compaction's cut of a session read from it on are
 		// read first, or the body's serialization refuses (SessionHistoryNotLoadedError).
 		if (this.#history) await this.loadHistory();
@@ -5525,9 +5705,14 @@ export class SessionManager {
 						commitGuard: () => !this.#released && this.#diskEpoch === epoch,
 					};
 					try {
-						await (this.#storage.writeLinesAtomic
-							? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-							: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
+						const write = this.#storeWrite(sessionFile, () =>
+							this.#storage.writeLinesAtomic
+								? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
+								: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options),
+						);
+						// Under a deleted session nothing is published; the next write ends the file's persistence.
+						if (!write) return "skipped";
+						await write;
 					} catch (error) {
 						// Another holder took the session over: the next pass publishes
 						// the whole transcript in the sibling it moves to; a session
@@ -5654,7 +5839,7 @@ export class SessionManager {
 	 * retried by the next append.
 	 */
 	#appendToCurrentSessionFile(): void {
-		if (this.#pendingDropOfSessionFile()) return;
+		if (this.#pendingDropOfSessionFile() || this.#endIfUnderDeletedSession()) return;
 		// Atomic replacement / move window: do not open a fresh append writer that
 		// a Windows EPERM replace could detach from the current JSONL path.
 		// - moveTo: write a full body to the live relocation path (source pre-
@@ -5921,7 +6106,10 @@ export class SessionManager {
 					return false;
 				}
 				try {
-					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()));
+					const write = this.#storeWrite(sessionFile, () =>
+						this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask())),
+					);
+					if (write) await write;
 					return false;
 				} catch {
 					this.#rewriteRequired = true;
@@ -6174,6 +6362,53 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * End this manager's persistence when its file lies under the artifacts directory of a deleted session that
+	 * {@link sessionDeletes} says it belongs to: a subagent of that session. As for {@link dropSession}'s own file,
+	 * nothing more is written to that file or that directory, and the entries stay in memory. Each entry the store
+	 * never got is logged as dropped, once. Returns whether the persistence ended, now or before.
+	 */
+	#endIfUnderDeletedSession(): boolean {
+		if (this.#underDeletedSession && this.#sessionFile === undefined) return true;
+		this.#underDeletedSession = undefined;
+		const sessionFile = this.#persist ? this.#sessionFile : undefined;
+		if (sessionFile === undefined) return false;
+		const deletedSession = this.#deletedSessionOver(sessionFile);
+		if (deletedSession === undefined) return false;
+		const durable = this.#durable;
+		const unsaved = !this.#hasUnsavedEntries()
+			? []
+			: durable?.generation === this.#entriesGeneration
+				? this.#entries.slice(durable.issued)
+				: this.#entries;
+		this.#underDeletedSession = { deletedSession, sessionFile };
+		this.#endSessionFilePersistence();
+		for (const entry of unsaved) this.#logDroppedEntry(entry.type);
+		return true;
+	}
+
+	/** Log that an entry of kind `type` is not written: this manager's file is under a deleted session. */
+	#logDroppedEntry(type: string): void {
+		logger.warn("Dropped a session entry under a deleted session", { ...this.#underDeletedSession, type });
+	}
+
+	/** The deleted session above `file` that this manager belongs to ({@link sessionDeletes}), if any. */
+	#deletedSessionOver(file: string): string | undefined {
+		return deletedSessionOver(this.#storage, file, this.#madeAt, this.#header?.parentSession);
+	}
+
+	/**
+	 * Hand the store the write `write` makes of `file` (this manager's session file, the sibling it moves to, a file in
+	 * its artifacts directory), and record it so that a delete of a session above `file` waits for it
+	 * ({@link sessionWritesInFlight}). Returns `undefined`, and writes nothing, when `file` lies under a deleted session
+	 * this manager belongs to ({@link #deletedSessionOver}). The look and the hand-over are one step, so a delete either
+	 * waits for the write or the write sees the delete.
+	 */
+	#storeWrite<T>(file: string, write: () => Promise<T>): Promise<T> | undefined {
+		if (this.#deletedSessionOver(file) !== undefined) return undefined;
+		return trackSessionWrite(this.#storage, file, write());
+	}
+
 	#recordEntry(entry: SessionEntry): void {
 		if (this.#released) {
 			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
@@ -6181,6 +6416,8 @@ export class SessionManager {
 			if (this.#exclusiveStop) this.#exclusiveStop.dropped = true;
 			return;
 		}
+		// A subagent of a deleted session keeps the entry in memory only.
+		if (this.#endIfUnderDeletedSession()) this.#logDroppedEntry(entry.type);
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}
@@ -6284,7 +6521,12 @@ export class SessionManager {
 	}
 
 	#artifactManagerForSession(): ArtifactManagerApi | null {
-		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager;
+		// A subagent of a deleted session writes no artifact there either: it keeps them in memory. So does a manager
+		// that adopted the deleted session's own artifact manager.
+		if (this.#endIfUnderDeletedSession()) return null;
+		const adopted = this.#adoptedArtifactManager;
+		if (adopted)
+			return this.#deletedSessionOver(path.join(adopted.dir, ARTIFACT_WRITE_KEY)) === undefined ? adopted : null;
 
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) {
@@ -7853,7 +8095,16 @@ export class SessionManager {
 	 * it is another path in file storage, and another key in any other storage
 	 * (`sameSessionKey`), so the absolute key a relative current key resolves
 	 * to, which can hold another session, is deleted as that session and the
-	 * current one keeps saving. For the current session file:
+	 * current one keeps saving. Either way, a subagent transcript under the
+	 * deleted session's artifacts directory, open in this process, writes
+	 * nothing more from the start of the delete: each entry the store never
+	 * got is dropped with a warning that names the deleted session and the
+	 * entry's kind. So does one a task the delete cancelled opens there
+	 * later, while the store does not hold its parent again. The writes
+	 * handed to the store there before the delete started land first, and
+	 * the delete removes them, so no `close()` waits for a write there. A
+	 * delete that fails or leaves the session file in place takes this back
+	 * for transcripts that have not written since. For the current session file:
 	 * - From the moment this is called, nothing this manager starts writes
 	 *   that path: no append, heal, rewrite or title write. A publish already
 	 *   on the disk queue lands before the delete; an authoritative repair
@@ -7922,7 +8173,9 @@ export class SessionManager {
 			}
 			let failure: unknown;
 			try {
-				await this.#storage.deleteSessionWithArtifacts(sessionPath);
+				await deleteSessionTree(this.#storage, sessionPath, () =>
+					this.#storage.deleteSessionWithArtifacts(sessionPath),
+				);
 			} catch (err) {
 				if (!isEnoent(err)) failure = err;
 			}
@@ -7985,6 +8238,11 @@ export class SessionManager {
 	#endDroppedSessionFile(sessionFile: string): void {
 		if (this.#sessionFile !== sessionFile) return;
 		this.#droppedSessionFile = sessionFile;
+		this.#endSessionFilePersistence();
+	}
+
+	/** Leave the current session file for good: this manager writes it no more, and the entries stay in memory. */
+	#endSessionFilePersistence(): void {
 		this.#sessionFile = undefined;
 		this.#durable = undefined;
 		this.#refusedSessionSwitch = undefined;
@@ -8120,7 +8378,7 @@ export class SessionManager {
 			}
 		}
 		try {
-			await storage.deleteSessionWithArtifacts(sessionPath);
+			await deleteSessionTree(storage, sessionPath, () => storage.deleteSessionWithArtifacts(sessionPath));
 		} finally {
 			release();
 		}
@@ -9292,9 +9550,17 @@ export class SessionManager {
 					return this.#dropHeld(sessionFile, "another writer changed the file");
 				const options = { expectedSize: now.state.kind === "present" ? now.state.size : null };
 				try {
-					await (this.#storage.writeLinesAtomic
-						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-						: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
+					const write = this.#storeWrite(sessionFile, () =>
+						this.#storage.writeLinesAtomic
+							? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
+							: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options),
+					);
+					// Under a deleted session there is nothing to send: its entries are logged as dropped.
+					if (!write) {
+						this.#endIfUnderDeletedSession();
+						return this.#unhold();
+					}
+					await write;
 					await this.#storage.drain(sessionFile);
 				} catch (error) {
 					if (!(error instanceof SessionWriteConflictError)) throw error;
@@ -10350,9 +10616,15 @@ export class SessionManager {
 	async saveArtifact(content: string, toolType: string): Promise<string | undefined> {
 		if (this.#released) return undefined;
 		const manager = this.#artifactManagerForSession();
-		if (manager) return manager.save(content, toolType);
+		if (manager) {
+			// A file in the manager's directory: a delete of a session above it waits for the save, or refuses it.
+			const save = this.#storeWrite(path.join(manager.dir, ARTIFACT_WRITE_KEY), () =>
+				manager.save(content, toolType),
+			);
+			if (save) return save;
+		}
 
-		// Non-persistent session: keep an in-memory copy so spill truncation works.
+		// Non-persistent session, or one under a deleted session: keep an in-memory copy so spill truncation works.
 		this.#inMemoryArtifacts ??= new Map();
 		const id = String(this.#inMemoryArtifactCounter++);
 		this.#inMemoryArtifacts.set(id, content);
@@ -10544,6 +10816,8 @@ export class SessionManager {
 	 * Set the session display name.
 	 * @param source "user" for explicit renames; "auto" for generated titles.
 	 *   Auto titles are ignored once the user has set a name.
+	 * @returns `false`, and the name stays, when the title is ignored, or dropped because the session's file is under a
+	 *   session this process deleted (a subagent of a deleted session; see `#recordEntry`).
 	 */
 	async setSessionName(name: string, source: SessionTitleSource = "auto", trigger?: string): Promise<boolean> {
 		if (this.#released) return false;
@@ -10551,6 +10825,10 @@ export class SessionManager {
 
 		const title = SessionManager.#cleanTitle(name);
 		if (!title) return false;
+		if (this.#endIfUnderDeletedSession()) {
+			this.#logDroppedEntry(TITLE_CHANGE_ENTRY_TYPE);
+			return false;
+		}
 
 		const previousTitle = this.#sessionName;
 		const timestamp = nowIso();
