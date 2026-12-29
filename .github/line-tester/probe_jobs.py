@@ -6,6 +6,7 @@ during it, and with jobs that end just when the reminder goes out. LT_VARIANT na
 import http.server
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import threading
@@ -146,6 +147,19 @@ def run(name, setting="block", delay=1.0, jobs=(job(30),), task=None, idle=None,
 
 def main():
     (RES / "logs").mkdir(parents=True, exist_ok=True)
+    if os.environ.get("LT_CASES") == "budget":
+        # The stop comes at 1.5 times the budget: at the fifth request for 3. The job outlives all of it, so a report that comes
+        # before the job's end was asked for at the budget.
+        ask = lambda n: ("write", {"path": "agent://Jobber", "content": f"QUESTION {n}: which build is it?"})
+        quiet = {"softRequestBudget": 3, "softRequestBudgetNotice": False}
+        for again in (1, 2, 3):
+            run(f"budget 3, two messages during the wait, try {again}", jobs=[job(60)], idle="none", task=quiet, script=[pause(6), ask(1), pause(4), ask(2)])
+        run("budget 3 with its notice, two messages", jobs=[job(60)], idle="none", task={"softRequestBudget": 3}, script=[pause(6), ask(1), pause(4), ask(2)])
+        run("budget 3, two of three jobs end during the wait", jobs=[job(8, 41), job(12, 43), job(60, 42)], idle="none", task=quiet)
+        run("budget 3, no message: the job ends below the budget", jobs=[job(30)], idle="none", task=quiet)
+        run("budget 2: reached by the answer to the reminder", jobs=[job(60)], idle="none", task={"softRequestBudget": 2, "softRequestBudgetNotice": False})
+        run("budget 3, two messages, wait.idleTimeout as it is", jobs=[job(60)], task=quiet, script=[pause(6), ask(1), pause(4), ask(2)])
+        return
     for value, delay in (("block", 1.0), ("block", 0.05), ("handoff", 1.0), (None, 1.0)):
         run(f"task.pendingJobs {value}, the model takes {delay} s", value, delay)
     run("reads the job after each reminder, then text", reads=True)
