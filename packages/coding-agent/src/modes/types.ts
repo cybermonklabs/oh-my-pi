@@ -380,6 +380,8 @@ export interface InteractiveModeInitOptions {
 	autoStartCollab?: boolean;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
+	/** The caller asks the user something before any prompt runs, and lifts the composer's submit gate after it. */
+	holdSubmit?: boolean;
 	/** Host-owned work that can wait until the live composer has had time to handle input. */
 	startupBackgroundWork?: () => void;
 }
@@ -433,10 +435,11 @@ export interface RenderInitialMessagesOptions {
 	 */
 	renew?: boolean;
 	/**
-	 * Called synchronously, once, with the session context the committed transcript was built from.
-	 * Not called when a newer replay supersedes this one.
+	 * Called synchronously, once, with the session context the committed transcript was built from
+	 * and how many of the session's entries it read. Not called when a newer replay supersedes
+	 * this one.
 	 */
-	onCommit?: (context: SessionContext) => void;
+	onCommit?: (context: SessionContext, entriesRead: number) => void;
 }
 
 /** How {@link InteractiveModeContext.showStatus} shows a notice. */

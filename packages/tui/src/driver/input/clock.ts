@@ -5,6 +5,12 @@ export interface Clock {
 	schedule(ms: number, fn: () => void): () => void;
 }
 
+/**
+ * A timer that runs this late ran on a blocked loop, before the input that had come in time was read: a wait for
+ * input goes on this long for it, once. Longer than the decoder holds a line end for a paste.
+ */
+export const LATE_READ_MS = 20;
+
 export const systemClock: Clock = {
 	now: () => performance.now(),
 	schedule(ms, fn) {

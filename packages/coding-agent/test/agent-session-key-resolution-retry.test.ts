@@ -47,7 +47,11 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { hasRestorableTurn, SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import {
+	hasRestorableTurn,
+	recordSessionActivation,
+	SESSION_EXIT_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1073,6 +1077,7 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 			// If this regresses, the parent's stop reads to the subagent as its parent's process exit: the subagent's
 			// turn keeps its key marker, and `--restore` of the parent sends the stopped work again.
 			const { parent, workerModel } = await openParentWithKeyedWorker({ async: false, retryDelayMs: 5_000 });
+			recordSessionActivation(parent.sessionManager);
 			const backoff = holdBackoff();
 			const prompting = parent.prompt("Delegate reading the notes.").catch(() => undefined);
 			// The worker's first request went out; its next one has no key and waits out the backoff.
@@ -1099,15 +1104,19 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 			});
 			expect(hasRestorableTurn(branch)).toBe(false);
 
-			// A new process restores the parent: no subagent goes on.
+			// A new process restores the parent: no subagent goes on. With the stop broken, this check fails for a
+			// bare abort() and /new, not for Esc, where only the checks above notice it.
 			const manager = new AsyncJobManager({});
 			cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
 			manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
 			const followUp = vi
 				.spyOn(executorModule, "runSubagentFollowUpTurn")
 				.mockRejectedValue(new Error("relaunched a subagent whose parent stopped it"));
+			// Each start records itself; the restore reads the subagents of the start before its own.
+			const reopened = await SessionManager.open(parentFile);
+			recordSessionActivation(reopened);
 			const restoring = {
-				sessionManager: await SessionManager.open(parentFile),
+				sessionManager: reopened,
 				asyncJobManager: manager,
 				settings: Settings.isolated(),
 				restoreInterruptedTurn: vi.fn(async () => false),

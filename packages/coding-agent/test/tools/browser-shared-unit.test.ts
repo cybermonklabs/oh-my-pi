@@ -9,6 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as daemonClientModule from "@oh-my-pi/pi-coding-agent/daemon/client";
@@ -440,6 +441,30 @@ describe("ensureSharedBrowser", () => {
 			expect(message).toContain(`held by ${browser} (pid ${pid})`);
 			expect(message).not.toContain("ProcessSingleton");
 			expect(stub.leases.size).toBe(0);
+		});
+
+		it("names a holder that another user runs, which omp would not take over", async () => {
+			const { browser, pid } = await holdProfile();
+			const lockPath = path.join(profile, "SingletonLock");
+			const other = process.getuid!() + 1;
+			const { lstat, readFile, readlink } = fsPromises;
+			spyOn(fsPromises, "lstat").mockImplementation((async (file: fs.PathLike, options?: fs.StatOptions) => {
+				const stats = await lstat(file, options as never);
+				return file === lockPath ? Object.assign(stats, { uid: other }) : stats;
+			}) as typeof fsPromises.lstat);
+			spyOn(fsPromises, "readFile").mockImplementation((async (file: fs.PathLike, options?: unknown) => {
+				const text = await readFile(file, options as never);
+				return file === `/proc/${pid}/status`
+					? String(text).replace(/^Uid:.*$/m, `Uid:\t${other}\t${other}\t${other}\t${other}`)
+					: text;
+			}) as typeof fsPromises.readFile);
+			// Only root may read which program another user's process runs.
+			spyOn(fsPromises, "readlink").mockImplementation((async (file: fs.PathLike, options?: unknown) => {
+				if (file === `/proc/${pid}/exe`) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+				return await readlink(file, options as never);
+			}) as typeof fsPromises.readlink);
+
+			expect((await attachError()).message).toContain(`held by ${browser} (pid ${pid})`);
 		});
 
 		it("keeps the existing error when the daemon refuses the start", async () => {

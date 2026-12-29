@@ -2611,7 +2611,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#refreshSlashCommandIcons();
 
 		// Everything is wired: lift the bootstrap submit gate set in the constructor.
-		this.composer.setDisableSubmit(false);
+		if (!options.holdSubmit) this.composer.setDisableSubmit(false);
 		this.#idleMaintenanceActivity.ready = true;
 		if (!options.suppressWelcomeIntro) this.playWelcomeIntro();
 		this.syncIdleMaintenanceView();
@@ -7380,16 +7380,21 @@ export class InteractiveMode implements InteractiveModeContext {
 		return cfgWorktreeOnStart.get(this.settings) === "ask";
 	}
 
-	/** Apply `worktree.onStart` to a fresh launch (no-op outside git; failures only warn). */
-	async maybeAutoCreateWorktree(): Promise<void> {
+	/**
+	 * Apply `worktree.onStart` to a fresh launch (no-op outside git; failures only warn). Resolves to whether the
+	 * user was asked.
+	 */
+	async maybeAutoCreateWorktree(): Promise<boolean> {
+		let asks = false;
 		try {
 			if (
 				cfgWorktreeOnStart.get(this.settings) === "off" ||
 				!(await canAutoCreateWorktree(this.sessionManager.getCwd(), this.settings))
 			)
-				return;
+				return false;
+			asks = this.mayAskForStartupWorktree();
 			if (
-				!this.mayAskForStartupWorktree() ||
+				!asks ||
 				(await this.showHookConfirm(
 					"Create a worktree for this session?",
 					"Work happens on a new wt/* branch; this checkout stays untouched.",
@@ -7399,6 +7404,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} catch (err) {
 			this.showWarning(`Worktree not created: ${errorMessage(err)}`);
 		}
+		return asks;
 	}
 
 	withBtwSessionMove(operation: () => Promise<boolean>): Promise<boolean> {

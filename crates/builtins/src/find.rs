@@ -5953,8 +5953,13 @@ mod tests {
 		print_to_a_full_pipe_yields_to_the_reader("-fls");
 	}
 
-	/// A chain as deep as path syscalls reach must be walked, in both visit
-	/// orders, not overflow the stack of the thread the shell runs on.
+	/// A chain deeper than find's walk could recurse through on a 256 KiB
+	/// stack must be walked, in both visit orders, not overflow the stack of
+	/// the thread the shell runs on. Before the walk kept its directories on a
+	/// stack of its own, it recursed once per level and overflowed that stack
+	/// by 55 levels in a debug build; 200 leave it a margin, and deeper
+	/// chains prove nothing more while every lookup by path below the walk's
+	/// open directories grows.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn walks_a_directory_chain_deeper_than_the_stack() {
 		let dir = crate::deep_tree::tempdir();
@@ -5962,12 +5967,7 @@ mod tests {
 		// Removed before `dir` drops, whose `remove_dir_all` would hold one
 		// descriptor per level of the chain.
 		let _chain = crate::deep_tree::RemoveTree(root.join("deep"));
-		// Stay under the host's PATH_MAX: every level adds "/d".
-		#[cfg(unix)]
-		let path_max = usize::try_from(libc::PATH_MAX).expect("PATH_MAX is positive");
-		#[cfg(not(unix))]
-		let path_max = 4096;
-		let depth = (path_max - 96 - root.join("deep/f").as_os_str().len()) / 2;
+		let depth = 200;
 		crate::deep_tree::dir_chain(&root.join("deep"), depth);
 		let leaf = (0..depth).fold(PathBuf::from("deep"), |path, _| path.join("d")).join("f");
 		fs::write(root.join(&leaf), b"x").unwrap();

@@ -14,6 +14,7 @@ import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/o
 import { toExtensionPathEntry } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import * as setup from "@oh-my-pi/pi-coding-agent/modes/setup";
 import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 import {
 	applyStartupComposerPreferences,
@@ -25,6 +26,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as sessionWorktree from "@oh-my-pi/pi-coding-agent/session/session-worktree";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { commandUsage, hintUsage } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
 import { MemoryStdin, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
@@ -312,6 +314,112 @@ describe("outer startup collaboration gate", () => {
 	});
 });
 
+describe("a prompt typed before a question of the start", () => {
+	it.each([
+		{ start: "the setup screen", asks: true },
+		{ start: "the worktree question", asks: true },
+		{ start: "the worktree setting where no worktree is possible", asks: false },
+		{ start: "no question", asks: false },
+	])("waits unsent in the composer when the start asks, else it is sent: $start", async ({ start, asks }) => {
+		const originalProject = getProjectDir();
+		const tty = { stdin: process.stdin.isTTY, stdout: process.stdout.isTTY };
+		resetSettingsForTest();
+		await initTheme();
+		const testSession = await createTestSession({
+			inMemory: true,
+			settingsOverrides: { "worktree.onStart": start.includes("worktree") ? "ask" : "off" },
+		});
+		setProjectDir(testSession.tempDir);
+		const settings = await Settings.init({ inMemory: true, cwd: testSession.tempDir });
+		for (const flag of [cfgStartupCheckUpdate, cfgStartupShowSplash]) flag.override(settings, false);
+		cfgStartupSetupWizard.override(settings, start === "the setup screen");
+		vi.spyOn(sessionWorktree, "canAutoCreateWorktree").mockResolvedValue(asks);
+		cfgStartupChangelogMode.override(settings, "hidden");
+		cfgMarketplaceAutoUpdate.override(settings, "off");
+		vi.spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
+		vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
+		const prompt = vi.spyOn(testSession.session, "prompt").mockResolvedValue(true);
+		const answered = Promise.withResolvers<void>();
+		const question = vi.fn(() => answered.promise);
+		vi.spyOn(setup, "runSetupWizard").mockImplementation(question);
+		vi.spyOn(InteractiveMode.prototype, "showHookConfirm").mockImplementation(async () => {
+			await question();
+			return false;
+		});
+		const finished = new Error("finished observing startup");
+		let mode: InteractiveMode | undefined;
+		vi.spyOn(InteractiveMode.prototype, "getUserInput").mockImplementation(async function (this: InteractiveMode) {
+			mode = this;
+			throw finished;
+		});
+		for (const stream of [process.stdin, process.stdout])
+			Object.defineProperty(stream, "isTTY", { value: true, configurable: true });
+		const authStorage = await AuthStorage.create(":memory:");
+		const term = createModeTerminal({ columns: 80, rows: 24 });
+		beginStartupComposer({ driver: term.memory.options, version: "test", cache: false });
+		term.type("PROMPT-ONE");
+		term.press("enter");
+		const rawArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
+		const running = runRootCommand(parseArgs(rawArgs), rawArgs, {
+			settings,
+			discoverAuthStorage: async () => authStorage,
+			modelCacheDbPath: ":memory:",
+			createAgentSession: async options => {
+				if (!options?.preloadedExtensions || !options.eventBus) throw new Error("Missing startup context");
+				await options.sessionManager?.close();
+				return {
+					session: testSession.session,
+					setToolUIContext: () => {},
+					extensionsResult: { ...options.preloadedExtensions, preparedExtensions: [] },
+					eventBus: options.eventBus,
+				};
+			},
+		}).then(
+			() => undefined,
+			error => error,
+		);
+		try {
+			if (asks) {
+				await term.waitFor(() => question.mock.calls.length > 0);
+				// Another Enter on its way to the question sends nothing either.
+				term.press("enter");
+				await term.settle();
+				expect(prompt).not.toHaveBeenCalled();
+				answered.resolve();
+			}
+			expect(await running).toBe(finished);
+			await term.settle();
+			const sent = () => prompt.mock.calls.map(call => call[0]);
+			expect({ asked: question.mock.calls.length, sent: sent(), draft: mode?.composer.text() }).toEqual(
+				asks ? { asked: 1, sent: [], draft: "PROMPT-ONE" } : { asked: 0, sent: ["PROMPT-ONE"], draft: "" },
+			);
+			if (asks) {
+				term.press("enter");
+				await term.waitFor(() => prompt.mock.calls.length > 0);
+				expect(sent()).toEqual(["PROMPT-ONE"]);
+			}
+		} finally {
+			answered.resolve();
+			await running;
+			mode?.stop();
+			await mode?.shell.stop();
+			stopPendingStartupComposer();
+			vi.restoreAllMocks();
+			term.dispose();
+			authStorage.close();
+			// setProjectDir chdir'd into tempDir; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			await testSession.cleanup();
+			resetSettingsForTest();
+			for (const [stream, isTTY] of [
+				[process.stdin, tty.stdin],
+				[process.stdout, tty.stdout],
+			] as const)
+				Object.defineProperty(stream, "isTTY", { value: isTTY, configurable: true });
+		}
+	});
+});
+
 describe("startup prepaint frame", () => {
 	let settings: Settings;
 	let config: StartupPreferences;
@@ -406,17 +514,17 @@ describe("startup prepaint frame", () => {
 		const startupHost = lease.frame.shell.host;
 		term.type("alpha");
 		term.press("enter");
-		await term.waitFor(() => lease.frame.composer.text() === "alpha");
 		await term.settle();
-		expect(lease.frame.composer.text()).toBe("alpha");
+		// Refused: it ends its line.
+		expect(lease.frame.composer.text()).toBe("alpha\n");
 		term.type(" ");
 		term.paste("one\ntwo");
 		term.type(" omega");
 		term.press("left");
 		await term.settle();
-		expect(lease.frame.composer.text()).toBe("alpha ");
+		expect(lease.frame.composer.text()).toBe("alpha\n ");
 
-		const expectedDraft = "alpha one\ntwo omega";
+		const expectedDraft = "alpha\n one\ntwo omega";
 		const expectedCursor = expectedDraft.length - 1;
 		initTheme({ symbolPreset: "ascii" });
 		cfgComposerShape.set(settings, "box");
@@ -467,23 +575,111 @@ describe("startup prepaint frame", () => {
 			await enteredInit.promise;
 			term.type("alpha");
 			term.press("enter");
-			await term.waitFor(() => mode.composer.text() === "alpha");
 			await term.settle();
+			expect(mode.composer.text().trimEnd()).toBe("alpha");
 			expect(prompt).not.toHaveBeenCalled();
 
 			releaseInit.resolve();
 			await initializing;
-			// Init wired the submit pipeline and lifted the gate: an Enter before
-			// the input loop's first getUserInput dispatches directly with steer
-			// instead of being silently dropped.
-			term.press("enter");
+			// Init wired the submit pipeline and lifted the gate: the refused Enter sends the unchanged draft.
 			await term.waitFor(() => prompt.mock.calls.length > 0);
 			expect(prompt).toHaveBeenCalledWith("alpha", expect.objectContaining({ streamingBehavior: "steer" }));
+			expect(mode.composer.text()).toBe("");
+			// An Enter before the input loop's first getUserInput dispatches directly with steer
+			// instead of being silently dropped.
+			term.type("beta");
+			term.press("enter");
+			await term.waitFor(() => prompt.mock.calls.length > 1);
+			expect(prompt).toHaveBeenLastCalledWith("beta", expect.objectContaining({ streamingBehavior: "steer" }));
 			expect(mode.composer.text()).toBe("");
 		} finally {
 			releaseInit.resolve();
 		}
 	});
+
+	it("sends a prompt typed before the mode existed once, when it can", async () => {
+		const lease = await prepaint();
+		term.type("alpha");
+		term.press("enter");
+		await term.settle();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.waitFor(() => prompt.mock.calls.length > 0);
+		await term.settle();
+		expect(prompt.mock.calls.map(call => call[0])).toEqual(["alpha"]);
+		expect(mode.composer.text()).toBe("");
+	});
+
+	it.each(["typed", "pasted"])("keeps the line end of the Enter the start refused before %s text", async how => {
+		const lease = await prepaint();
+		term.type("alpha");
+		term.press("enter");
+		if (how === "typed") term.type("beta");
+		else term.paste("beta");
+		await term.settle();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.settle();
+		expect(prompt).not.toHaveBeenCalled();
+		expect(mode.composer.text()).toBe("alpha\nbeta");
+	});
+
+	it.each(["", "beta"])("ends the line of an Enter behind a refused send button, then %j", async more => {
+		const lease = await prepaint();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		term.type("alpha");
+		await term.settle();
+		mode.composer.submit(); // what a click on the button does
+		// One at a time: two line ends with text behind them in one go are a paste, which the start keeps for the mode.
+		term.press("enter");
+		await term.settle();
+		term.press("enter");
+		await term.settle();
+		if (more) term.type(more);
+		await term.settle();
+		expect(mode.composer.text()).toBe(`alpha\n${more}`);
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.waitFor(() => (more ? mode.composer.text() === "alpha\nbeta" : prompt.mock.calls.length > 0));
+		expect(prompt.mock.calls.map(call => call[0])).toEqual(more ? [] : ["alpha"]);
+	});
+
+	it("keeps two lines typed during the start in the composer, also when each ended in Enter", async () => {
+		const lease = await prepaint();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		term.type("alpha");
+		term.press("enter");
+		await term.settle();
+		term.press("enter");
+		await term.settle();
+		term.type("beta");
+		term.press("enter");
+		await term.settle();
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.settle();
+		expect(prompt).not.toHaveBeenCalled();
+		expect(mode.composer.text()).toBe("alpha\nbeta");
+	});
+
+	it.each(["alpha\nbeta", "\nalpha\n", "alpha\n"])(
+		"keeps the pasted %j in the composer when an Enter behind it was refused",
+		async text => {
+			const lease = await prepaint();
+			const { mode, session } = await adopt(lease);
+			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+			term.paste(text);
+			term.press("enter");
+			// The start keeps a paste, and the keys behind it, for the mode: both are in before it takes them.
+			await term.settle();
+			await mode.init({ suppressWelcomeIntro: true });
+			await term.settle();
+			expect(prompt).not.toHaveBeenCalled();
+			expect(mode.composer.expandedText()).toBe(text);
+		},
+	);
 
 	it("accepts input while the initial CLI prompt's first turn is still running", async () => {
 		const lease = await prepaint();

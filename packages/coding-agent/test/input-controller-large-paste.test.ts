@@ -64,6 +64,19 @@ describe("InputController.handleLargePaste gate", () => {
 		expect(t.editor.text()).toBe("");
 	});
 
+	it("does not quit on ctrl+d behind a paste that still waits for its menu, and does on an empty draft", async () => {
+		const t = createContext({ wired: true });
+		t.menu.mockResolvedValue();
+		t.paste(lines(100));
+		t.press("ctrl+d");
+		await Promise.resolve();
+		expect(t.ctx.shutdown).not.toHaveBeenCalled();
+		expect(t.menu.mock.calls).toEqual([[lines(100), 100]]);
+
+		t.press("ctrl+d");
+		expect(t.ctx.shutdown).toHaveBeenCalledTimes(1);
+	});
+
 	it("a remapped submit delivered with a large paste sends the pasted text instead of opening its menu", async () => {
 		const previous = getKeybindings();
 		const t = createContext({ threshold: 12, wired: true });

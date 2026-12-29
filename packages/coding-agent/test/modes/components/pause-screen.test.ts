@@ -413,7 +413,10 @@ describe("pause screen", () => {
 		}
 	});
 
-	it("repaints after a close failure and releases the gate even when that paint fails", async () => {
+	it.each([
+		["reports the close failure when that paint succeeds", undefined, "focus restore failed"],
+		["still does when that paint fails too", new Error("paint failed"), "paint failed"],
+	])("repaints after a close failure and releases the gate: %s", async (_name, paintFailure, reported) => {
 		const run = startPause();
 		const overlay = run.ctx.shell.overlays.top()!;
 		const close = overlay.close.bind(overlay);
@@ -428,13 +431,13 @@ describe("pause screen", () => {
 				async renderAccepted() {
 					painted = true;
 					run.term.render();
-					throw new Error("paint failed");
+					if (paintFailure) throw paintFailure;
 				},
 			},
 		});
 		try {
 			run.term.press("enter");
-			await expect(run.done).rejects.toThrow("paint failed");
+			await expect(run.done).rejects.toThrow(reported);
 			expect(painted).toBe(true);
 			expect(run.ctx.shell.overlays.open()).toBe(false);
 			expect(agentPauseGate.paused).toBe(false);

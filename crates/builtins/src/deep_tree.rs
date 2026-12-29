@@ -8,7 +8,15 @@
 #[cfg(any(unix, feature = "util.du", feature = "util.find"))]
 use std::path::PathBuf;
 
-/// The root for temporary fixtures, preferring Bazel's per-test directory.
+/// Where a deep test makes its trees: Bazel's per-test `TEST_TMPDIR` when it
+/// is set, else the system's temporary directory. `TEST_TMPDIR` lies below
+/// the test's sandbox directory, which Bazel removes, also after it kills the
+/// test; under the process-wrapper sandbox `/tmp` is the host's, where a
+/// killed test's tree would stay. A Bazel 9.2.0 server that removed a chain
+/// of 1,215 levels left in its sandbox died (exit 37; it survived 1,205), so
+/// a chain stays far shorter unless its depth is what the test is about:
+/// cp's `copies_a_tree_deeper_than_the_stack` and its chains past `PATH_MAX`,
+/// and rm's chain of 5,000 levels.
 #[cfg(any(unix, feature = "util.du", feature = "util.find"))]
 pub(crate) fn temp_root() -> PathBuf {
 	std::env::var_os("TEST_TMPDIR")

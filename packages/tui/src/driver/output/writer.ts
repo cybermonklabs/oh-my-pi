@@ -98,6 +98,8 @@ export interface FrameImages {
 	 * placement, so everything drawn again must be transmitted again.
 	 */
 	cleared?(): void;
+	/** {@link cleared} for an erase no frame follows: returns the deletes alone, never image data. */
+	takeCleared?(): string;
 }
 
 /** Configuration of a {@link FrameWriter}. */
@@ -448,6 +450,25 @@ export class FrameWriter {
 		this.#options.onInvalidate?.("replay");
 	}
 
+	/**
+	 * Queued output was dropped, so what the normal screen shows, and where, is unknown: erase it
+	 * without scrolling any of it into history. The program that takes the terminal next starts on
+	 * an empty screen. A session that drew only fullscreen frames left nothing there.
+	 */
+	eraseScreen(): void {
+		if (!this.#started || !this.#inlineWritten) return;
+		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
+		// Direct image placements are no cells: an erase leaves them on screen.
+		const images = this.#options.images?.takeCleared?.() ?? "";
+		this.#send(`${leaveAlt}${images}${position(0, 0)}${this.#eraseBelow(this.#rows)}`);
+		this.#shown = [];
+		this.#cursorRow = 0;
+		this.#cursorCol = 0;
+		this.#topLo = this.#topHi = 0;
+		this.#extent = this.#rows;
+		this.#stale = false;
+	}
+
 	/** The terminal's size changed (raw, unsettled; called once per change). */
 	resize(columns: number, rows: number): void {
 		columns = Math.max(1, columns);
@@ -534,6 +555,43 @@ export class FrameWriter {
 	}
 
 	/**
+	 * Write the frame a resize or an anchor probe holds back now, as {@link stop} would. A handoff that
+	 * returns does it while it still limits its wait: the frame can carry a whole transcript.
+	 */
+	finishDeferred(): void {
+		const deferred = this.#deferred;
+		if (!this.#started || !deferred) return;
+		this.#epoch++;
+		this.#anchoring = false;
+		const resizing = this.#resize;
+		resizing?.cancel?.();
+		this.#resize = undefined;
+		this.#deferred = undefined;
+		this.#paintDeferred(deferred, this.#alt ? this.#leaveAlt() : "", resizing);
+	}
+
+	#paintDeferred(deferred: FramePlan, leaveAlt: string, resizing: Transaction | undefined): void {
+		// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
+		// still on screen is blanked first, so the frame streams down from its top.
+		let prefix = leaveAlt;
+		// A height-only grow keeps a short viewport's known top. Recover it absolutely:
+		// Warp may have moved the hardware cursor while the in-place resize was quiet.
+		const top =
+			resizing?.top !== undefined && resizing.columns === this.#columns && !resizing.shrank
+				? Math.min(resizing.top, this.#rows - 1)
+				: undefined;
+		if (this.#stale && top !== undefined) {
+			prefix += `\x1b[${top + 1};1H`;
+			this.#cursorRow = 0;
+			this.#cursorCol = 0;
+		}
+		if (this.#stale) prefix += this.#preErase();
+		this.#stale = false;
+		if (top !== undefined) this.#topLo = this.#topHi = top;
+		this.#paintInline(deferred, prefix);
+	}
+
+	/**
 	 * Hand the terminal back: leave the alternate screen, write the last frame
 	 * a resize or an anchor probe held back (inline, from where the viewport
 	 * starts), put the cursor on the line after the visible content, restore
@@ -554,26 +612,7 @@ export class FrameWriter {
 		this.#deferred = undefined;
 		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
 		const pendingLeaveAlt = leaveAlt || this.#unflushedLeaveAlt;
-		if (deferred) {
-			// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
-			// still on screen is blanked first, so the frame streams down from its top.
-			let prefix = leaveAlt;
-			// A height-only grow keeps a short viewport's known top. Recover it absolutely:
-			// Warp may have moved the hardware cursor while the in-place resize was quiet.
-			const top =
-				resizing?.top !== undefined && resizing.columns === this.#columns && !resizing.shrank
-					? Math.min(resizing.top, this.#rows - 1)
-					: undefined;
-			if (this.#stale && top !== undefined) {
-				prefix += `\x1b[${top + 1};1H`;
-				this.#cursorRow = 0;
-				this.#cursorCol = 0;
-			}
-			if (this.#stale) prefix += this.#preErase();
-			this.#stale = false;
-			if (top !== undefined) this.#topLo = this.#topHi = top;
-			this.#paintInline(deferred, prefix);
-		}
+		if (deferred) this.#paintDeferred(deferred, leaveAlt, resizing);
 		let out = deferred ? "" : leaveAlt;
 		const content = this.#shown.findLastIndex(row => row !== "");
 		const target = this.#topLo + content + 1;

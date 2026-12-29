@@ -16,7 +16,7 @@ import { isDarkBackground, type Rgb } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
 import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
 import type { InputEvent, TerminalCapabilities } from "../contract";
-import { type Clock, systemClock } from "../input/clock";
+import { type Clock, LATE_READ_MS, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
 import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
 import type { TerminalReply } from "../input/replies";
@@ -121,6 +121,36 @@ export interface ConsoleMode {
 		onResize: (columns: number, rows: number) => void,
 		onFail: (reason: string) => void,
 	): (() => void) | null;
+}
+
+/**
+ * Restore the Enter that ends what the kernel held before raw mode; null when there is none. ICRNL folded it
+ * into LF, which the composer reads as a line break, so a prompt typed during startup was never sent. The held
+ * typing is the read's ESC-free start (probe replies may follow). CRLF (a Windows console line) has its Enter.
+ */
+function restoreHeldEnter(chunk: Buffer | string): Buffer | null {
+	const bytes = Buffer.from(chunk);
+	const escape = bytes.indexOf(0x1b);
+	const last = (escape === -1 ? bytes.length : escape) - 1;
+	if (bytes[last] !== 0x0a || bytes[last - 1] === 0x0d) return null;
+	bytes[last] = 0x0d;
+	return bytes;
+}
+
+type KeyInput = Extract<InputEvent, { type: "key" }>;
+
+/** What {@link ProcessTerminalInput} knows of the input that came before the terminal could mark a paste. */
+interface UnmarkedInput {
+	/** The Enter behind the first line, until it is clear that nothing follows it. */
+	enter: KeyInput | undefined;
+	/** Ends the wait of {@link enter}. */
+	cancel: (() => void) | undefined;
+	/** More than one line came: it is text, and none of its line ends submits. */
+	several: boolean;
+	/** The next CR is the LF of a held line ({@link restoreHeldEnter}), so an LF behind it is a break of its own. */
+	restored: boolean;
+	/** The last key was a CR: an LF behind it belongs to the same line end. */
+	afterCr: boolean;
 }
 
 const nativeConsoleMode: ConsoleMode = {
@@ -301,6 +331,11 @@ export class ProcessTerminalInput implements TerminalInput {
 	#started = false;
 	#drain: { promise: Promise<void>; activity(): void; da1(): void; finish(): void } | undefined;
 	#wasRaw = false;
+	/** Raw mode was just entered on a cooked tty: the next read starts with what the kernel held ({@link restoreHeldEnter}). */
+	#heldTyping = false;
+	/** Until the terminal answers the first probe of a start; see {@link #takeUnmarked}. */
+	#unmarked: UnmarkedInput | undefined;
+	readonly #isLoopStalled: (() => boolean) | undefined;
 	/** The `hello` went out with this start's mode probes. */
 	#helloSent = false;
 	#size: { columns: number; rows: number };
@@ -427,7 +462,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			{ input: event => this.#onInput(event), reply: reply => this.#onReply(reply) },
 			{ ...options.decoder, clock: this.#clock, backspaceIsCtrl: rawBackspaceIsCtrl(env) },
 		);
-		this.#decoder.isStalled = options.isLoopStalled;
+		this.#isLoopStalled = options.isLoopStalled;
 	}
 
 	get columns(): number {
@@ -534,6 +569,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#started = true;
 		this.#lastIdempotentRestore = "";
 		this.#lastPopRestore = "";
+		this.#unmarked = { enter: undefined, cancel: undefined, several: false, restored: false, afterCr: false };
+		// A blocked loop batches typed keys into one read only where a paste would be marked: see `onModeReport`.
+		this.#decoder.isStalled = undefined;
+		this.#decoder.unmarkedRest = this.#probeTimeoutMs;
 		this.#enterRawMode();
 		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
 		// Only a console in VT input mode reports what a terminal sends; any other is read through stdin.
@@ -567,6 +606,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		// Unicode 14 widths advance U+FE0F two cells.
 		if (unicode) this.#setVs16Wide(true);
 		const keyboard = this.#probe("\x1b[?u", () => {
+			// Answered in order: the terminal marks every paste from here on.
+			this.#endUnmarked();
 			if (this.#kittyFlags === null) this.#enableKeyboardFallback();
 		});
 		const background = this.#queryBackground();
@@ -650,6 +691,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#backgroundQueuedCache = false;
 		this.#backgroundCacheRefresh = null;
 		this.#startup = false;
+		this.#unmarked = undefined;
 		this.#emojiProbe = null;
 		if (this.#cpr) {
 			this.#cpr.resolve(null);
@@ -837,6 +879,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#wasRaw = stdin.isRaw ?? false;
 		try {
 			stdin.setRawMode(true);
+			this.#heldTyping = !this.#wasRaw;
 		} catch (error) {
 			logger.warn("failed to enable raw mode", { error: String(error) });
 		}
@@ -905,6 +948,14 @@ export class ProcessTerminalInput implements TerminalInput {
 		// in exchange no keystroke from a newly attached client waits for a probe,
 		// and the in-band resize report needs no path of its own.
 		if (chunk.length > 0) this.#invalidateAudience();
+		if (this.#heldTyping && chunk.length > 0) {
+			this.#heldTyping = false;
+			const restored = restoreHeldEnter(chunk);
+			if (restored) {
+				chunk = restored;
+				if (this.#unmarked) this.#unmarked.restored = true;
+			}
+		}
 		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
 		if (this.#drain) this.#drain.activity();
 		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
@@ -961,6 +1012,23 @@ export class ProcessTerminalInput implements TerminalInput {
 		for (const listener of this.#resizeListeners) listener(size.columns, size.rows);
 	}
 
+	/**
+	 * Schedule the end of a wait for input. Input that came in time goes first: what waits in the decoder for its
+	 * turn, and what a blocked loop (this timer is late) has not read yet, which gets one more read.
+	 */
+	#scheduleAfterInput(ms: number, fn: () => void): () => void {
+		const due = this.#clock.now() + ms;
+		let prolonged = false;
+		const end = (): void => {
+			const late = !prolonged && this.#clock.now() - due >= LATE_READ_MS;
+			if (!late && !this.#decoder.waiting) return fn();
+			prolonged = true;
+			cancel = this.#schedule(LATE_READ_MS, end);
+		};
+		let cancel = this.#schedule(ms, end);
+		return () => cancel();
+	}
+
 	#schedule(ms: number, fn: () => void): () => void {
 		const cancel = this.#clock.schedule(ms, () => {
 			this.#cancels.delete(cancel);
@@ -982,6 +1050,66 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
+		if (this.#unmarked && this.#takeUnmarked(this.#unmarked, event)) return;
+		this.#deliver(event);
+	}
+
+	/**
+	 * Until the terminal has read our request to mark pastes, the lines of a paste end like typed ones, in
+	 * whatever reads they come. So only one line with one Enter behind it, and nothing more, submits: that Enter
+	 * waits for the terminal's first answer, which comes behind all unmarked input. Every other line end is a
+	 * line break of the draft. Returns whether the event was taken.
+	 */
+	#takeUnmarked(input: UnmarkedInput, event: InputEvent): boolean {
+		if (event.type !== "paste" && (event.type !== "key" || event.key.kind === "release")) return false;
+		const raw = event.type === "key" ? event.key.raw : undefined;
+		const sameBreak = input.afterCr && raw === "\n";
+		input.afterCr = raw === "\r" && !input.restored;
+		if (sameBreak) return true;
+		const enter = input.enter;
+		if (enter) {
+			input.cancel?.();
+			input.enter = undefined;
+			input.several = true;
+			this.#deliver({ type: "key", key: { ...enter.key, raw: "\n" } });
+		}
+		if (raw === "\n" || (event.type === "paste" && /[\r\n]/.test(event.paste.text))) input.several = true;
+		if (event.type === "paste" && input.restored) {
+			// The first CR of the text is the LF of the held line: a blank line's LF behind it would count as its second half.
+			input.restored = false;
+			this.#deliver({ ...event, paste: { ...event.paste, text: event.paste.text.replace("\r", "\n") } });
+			return true;
+		}
+		if (event.type !== "key" || raw !== "\r") return false;
+		input.restored = false;
+		if (input.several) {
+			this.#deliver({ type: "key", key: { ...event.key, raw: "\n" } });
+			return true;
+		}
+		input.enter = event;
+		// A terminal that answers nothing does not hold it for long.
+		input.cancel = this.#scheduleAfterInput(this.#probeTimeoutMs, () => this.#submitUnmarked(input));
+		return true;
+	}
+
+	/** Nothing followed the waiting Enter: it submits. */
+	#submitUnmarked(input: UnmarkedInput): void {
+		const enter = input.enter;
+		if (!enter) return;
+		input.cancel?.();
+		input.enter = undefined;
+		this.#deliver(enter);
+	}
+
+	#endUnmarked(): void {
+		const input = this.#unmarked;
+		if (!input) return;
+		this.#unmarked = undefined;
+		this.#decoder.unmarkedRest = undefined;
+		this.#submitUnmarked(input);
+	}
+
+	#deliver(event: InputEvent): void {
 		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
 			try {
 				const reply = JSON.parse(event.body) as { r?: unknown };
@@ -1025,7 +1153,7 @@ export class ProcessTerminalInput implements TerminalInput {
 				resolve();
 			},
 		};
-		const cancelExpiry = this.#schedule(this.#replyTimeoutMs, () => sentinel.settle(true));
+		const cancelExpiry = this.#scheduleAfterInput(this.#replyTimeoutMs, () => sentinel.settle(true));
 		this.#sentinels.push(sentinel);
 		this.#unansweredDa1++;
 		this.#port.write(queries + DA1);
@@ -1482,7 +1610,11 @@ export class ProcessTerminalInput implements TerminalInput {
 				return;
 			case 2004:
 				this.#update({ bracketedPaste: on });
-				if (on) this.#rearmPaste = true;
+				if (on) {
+					this.#rearmPaste = true;
+					// A paste arrives marked now, so an unmarked burst on a blocked loop is batched typing.
+					this.#decoder.isStalled = this.#isLoopStalled;
+				}
 				return;
 			case 2027:
 				if (insideMultiplexer(this.#env)) return;

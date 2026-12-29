@@ -442,7 +442,7 @@ export class InputController {
 
 	/** Paste `text` read from the clipboard into the composer: one big enough to collapse goes through the large-paste flow. */
 	#pasteIntoComposer(text: string): void {
-		if (!this.#handleComposerTextPaste(text)) this.ctx.composer.insertText(text.replace(/\r\n?/g, "\n"));
+		if (!this.#handleComposerTextPaste(text)) this.ctx.composer.pasteText(text.replace(/\r\n?/g, "\n"));
 	}
 
 	#handleComposerTextPaste(raw: string, inBand = false): boolean {
@@ -791,7 +791,9 @@ export class InputController {
 		}
 		if (km.matches(key, "app.exit")) {
 			// The default exit chord doubles as forward-delete: with text in the draft it deletes.
-			if (this.ctx.composer.text() !== "" && km.matches(key, "tui.editor.deleteCharForward")) {
+			// A paste that still waits for its menu is text too, and quitting would lose it.
+			const draft = this.ctx.composer.text() !== "" || this.#pendingLargePaste !== undefined;
+			if (draft && km.matches(key, "tui.editor.deleteCharForward")) {
 				this.ctx.composer.deleteCharForward();
 				return true;
 			}
@@ -3157,7 +3159,7 @@ export class InputController {
 			await this.#landAttachment(load, preview, { path: absolutePath, kind: "video" });
 		} catch (error) {
 			if (error instanceof VideoError) {
-				this.ctx.composer.insertText(pastedPath);
+				this.ctx.composer.pasteText(pastedPath);
 				// Failing the last load can synchronously submit this draft.
 				load.fail();
 				this.ctx.showStatus(error.message);
