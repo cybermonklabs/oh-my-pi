@@ -1,0 +1,18 @@
+name: "Test servers (PostgreSQL, MariaDB, Redis, PgBouncer)"
+description: >
+   Start the servers packages/coding-agent's tests document and export the variables that name them
+   for the steps that follow. Without them every case that needs a server skips itself: 165 of the
+   package's 2,713 test files hold at least one such case, and no CI set any of these variables.
+
+   start.sh says what it starts, with which settings, and which variables stay unset with the reason
+   the INFRA-9191 test environment census gives; probe.ts is the control that each server answers as
+   the tests read it. Run this after the step that puts bun on PATH.
+
+runs:
+   using: composite
+   steps:
+      - name: Start the test servers
+        shell: bash
+        # The bound start.sh holds itself to, around it too: an outer timeout stops a hang the
+        # script cannot see, and its own calls run with --foreground so this one reaches them.
+        run: timeout --signal=KILL "${OMP_TEST_SERVERS_DEADLINE:-900}" bash "${{ github.action_path }}/start.sh"

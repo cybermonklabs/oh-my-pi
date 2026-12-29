@@ -759,7 +759,12 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # The test servers come from the tool half, like every other check script: the row then
+          # compares an older commit and a candidate against one fixture, and a dispatch of a commit
+          # from before the action existed still starts its servers.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/actions/test-servers
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -778,6 +783,11 @@ jobs:
         run: bash tool/.github/sami-checks/bun.sh addon
       - name: The Chrome the tree's puppeteer-core pins
         run: bash tool/.github/sami-checks/bun.sh chrome
+      # The servers 165 of the row's files read: PostgreSQL with a standby and PgBouncer, two MariaDB
+      # servers and Redis. Without them every server-backed case of those files skips itself, and no
+      # CI set the URLs at all (the action servers.sh runs says what it starts and why).
+      - name: The test servers the coding-agent suites read
+        run: bash tool/.github/sami-checks/servers.sh
       - name: Tests
         run: bash tool/.github/sami-checks/ts.sh ca "${{ matrix.shard }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
