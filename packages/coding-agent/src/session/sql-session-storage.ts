@@ -1048,6 +1048,17 @@ interface LeaseQueries {
 	/** The holder of `@sid`'s lease and whether its heartbeat expired. */
 	probe: Statement;
 	/**
+	 * MySQL and MariaDB: the session setting under which the server ends a statement once it has run `@limit`, a wait
+	 * for a lock on the lease table included (MySQL 8's `max_execution_time`, a `SELECT`'s bound in milliseconds;
+	 * MariaDB's `max_statement_time`, in seconds), `value` turning milliseconds into its unit, and `reset`, which sets
+	 * it back to the server's default. An acquire's holder lookup sets it on a connection it holds alone to what is
+	 * left of its wait, sends `probe`, and resets it before the connection goes back to the pool. The bound is a bound
+	 * value, not part of the text: each text is one prepared statement on a connection for as long as the connection
+	 * lives, and the server's `max_prepared_stmt_count` counts every connection's, so a bound in the text left a new
+	 * one for each time left. Unset on PostgreSQL, whose lookup sets `statement_timeout` in its own read transaction.
+	 */
+	probeLimit: Record<MysqlLockForm, { set: Statement; value: (ms: number) => number; reset: string }> | undefined;
+	/**
 	 * The sweep of expired leases' marker row `@sid` ({@link LEASE_SWEEP_MARKER}), taken for `@holder`:
 	 * on PostgreSQL inserted, or taken over only when its heartbeat is over {@link LEASE_SWEEP_INTERVAL_MS}
 	 * old (or that far ahead of the database clock), returning a row when this store won the sweep; on
@@ -1607,6 +1618,52 @@ function withinBound(work: Promise<void>, ms: number): Promise<"done" | "timeout
 	);
 	return promise;
 }
+
+/** What {@link beforeDeadline} answers when the deadline passed first. */
+const PAST_DEADLINE = Symbol("past deadline");
+
+/**
+ * `work`'s value when it comes before `deadline` (a `performance.now()` time), else {@link PAST_DEADLINE} once the
+ * deadline has passed. `work` runs on: `late` gets its value when it comes after all (a reserved connection, given
+ * back before anything is sent on it), and a rejection after the deadline is dropped. A rejection before it is
+ * thrown. The timer never keeps the process alive.
+ */
+async function beforeDeadline<T>(
+	work: Promise<T>,
+	deadline: number,
+	late: (value: T) => unknown,
+): Promise<T | typeof PAST_DEADLINE> {
+	const passed = Promise.withResolvers<typeof PAST_DEADLINE>();
+	const timer = setTimeout(() => passed.resolve(PAST_DEADLINE), Math.max(0, deadline - performance.now()));
+	timer.unref();
+	try {
+		const first = await Promise.race([work, passed.promise]);
+		if (first !== PAST_DEADLINE && performance.now() < deadline) return first;
+		void work.then(value => late(value)).catch(() => undefined);
+		return PAST_DEADLINE;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * An acquire's wait ended while its holder lookup waited for a connection of the store's pool: the connection goes
+ * back once it comes, nothing sent on it, and the claim is refused.
+ */
+class LeaseWaitOver extends StoreError {
+	constructor() {
+		super("SqlSessionStorage: an acquire's wait ended before its holder lookup had a connection");
+	}
+}
+
+/**
+ * `statement_timeout` for the rest of a PostgreSQL transaction, `@ms` milliseconds as text. The bound is a bound
+ * value, so every bound sends one text: a text is one prepared statement on its connection while the connection lives.
+ */
+const PG_LOCAL_STATEMENT_TIMEOUT = statement(
+	"postgres",
+	"SELECT pg_catalog.set_config('statement_timeout', @ms, true)",
+);
 
 /**
  * The code {@link PgLeaseReleaseStopped} carries, so a log of the store's own designed stop is not read as a
@@ -3880,6 +3937,20 @@ function buildLeaseQueries(
 			`SELECT host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale ` +
 				`FROM ${leases} WHERE session_id = @sid`,
 		),
+		probeLimit: mysql
+			? {
+					mysql: {
+						set: sql("SET SESSION max_execution_time = @limit"),
+						value: ms => ms,
+						reset: "SET SESSION max_execution_time = DEFAULT",
+					},
+					mariadb: {
+						set: sql("SET SESSION max_statement_time = @limit"),
+						value: ms => ms / 1000,
+						reset: "SET SESSION max_statement_time = DEFAULT",
+					},
+				}
+			: undefined,
 		sweepMarker: mysql
 			? sql(
 					`SELECT CASE WHEN ${sweepDue("heartbeat_at")} THEN 1 ELSE 0 END AS due FROM ${leases} ` +
@@ -5099,7 +5170,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * hearing the holder once, and the session claimed then, all within
 	 * `waitMs`: while another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
-	 * its bound has passed. A claim statement that fails for another reason (the
+	 * its bound has passed. The read of the holder's lease is inside `waitMs`
+	 * too, the wait for a connection of the store's pool included: none once
+	 * it has passed, and the server ends one that waits for a lock on the
+	 * lease table when it passes, which refuses the claim. A claim statement that fails for another reason (the
 	 * database is unreachable) counts as held, as a file claim that cannot be
 	 * probed does: it never refuses a session, and the first write under it
 	 * runs the statement again.
@@ -5137,9 +5211,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.release(claim, file, options.onLost, settle);
 			await this.#releases.get(claim.sessionId);
 			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return null;
+			// The holder lookup is part of the wait: none once the wait is over, none once it ended while the lookup
+			// waited for a connection, and the server ends one that is still waiting (behind a lock on the lease
+			// table) when what was left of the wait runs out.
+			if (deadline - performance.now() <= 0) return null;
 			let holder: LeaseProbeRow | undefined;
 			try {
-				holder = (await this.#probeLease(claim.sessionId))[0];
+				const rows = await this.#probeLeaseWithin(claim.sessionId, deadline);
+				if (!rows) return null;
+				holder = rows[0];
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not read a session lease", {
 					sessionId,
@@ -5565,8 +5645,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} else {
 				for (let attempt = 1; ; attempt++) {
 					try {
-						// A refused lock read throws the transaction away and runs it again within the claim's bound.
-						await retryLockRefusals(claim.lockBoundMs, deadline =>
+						// A refused lock read throws the transaction away and runs it again within what is left of the
+						// claim's bound, which a slow read of a path's header may have used up: then it tries once.
+						await retryLockRefusals(deadline - performance.now(), deadline =>
 							this.#client.transaction(async transaction => {
 								held = false;
 								const [row] = (await this.#lockingRead(transaction, "lock", values)) as LeaseLockRow[];
@@ -6019,10 +6100,92 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return lease.nowait[this.#mysqlLocks];
 	}
 
+	/** The holder of `sessionId`'s lease. */
 	#probeLease(sessionId: string): Promise<LeaseProbeRow[]> {
 		const lease = this.#q.lease;
 		if (!lease) return Promise.resolve([]);
 		return this.#readOne("claimHolder", lease.probe, { sid: sessionId }) as Promise<LeaseProbeRow[]>;
+	}
+
+	/**
+	 * The holder of `sessionId`'s lease, read by `deadline` (a `performance.now()` time), the wait for a connection
+	 * included: `undefined` when the wait ended before the store had one, which goes back to the pool when it comes,
+	 * nothing sent on it. The server ends a read that runs past the deadline, a wait for a lock on the lease table
+	 * included, and it rejects. Its bound is what is left once the connection is the store's: on PostgreSQL
+	 * `statement_timeout` in the read's own transaction; on MySQL and MariaDB the session's bound
+	 * ({@link LeaseQueries.probeLimit}) on a connection the read holds alone, set back to the server's default before
+	 * the connection goes back to the pool, and the connection closed when that fails. A MySQL client without
+	 * `reserve()` reads in one `transaction()`, and sets the bound back inside it.
+	 */
+	async #probeLeaseWithin(sessionId: string, deadline: number): Promise<LeaseProbeRow[] | undefined> {
+		const lease = this.#q.lease;
+		if (!lease) return [];
+		const values = { sid: sessionId };
+		if (this.#adapter === "postgres") {
+			try {
+				return (await this.#postgres(
+					"claimHolder",
+					"read",
+					async transaction => {
+						const left = deadline - performance.now();
+						if (left <= 0) throw new LeaseWaitOver();
+						await run(transaction, PG_LOCAL_STATEMENT_TIMEOUT, { ms: String(Math.ceil(left)) });
+						return run(transaction, lease.probe, values);
+					},
+					undefined,
+					undefined,
+					deadline,
+				)) as LeaseProbeRow[];
+			} catch (err) {
+				if (err instanceof LeaseWaitOver) return undefined;
+				throw err;
+			}
+		}
+		const limit = this.#mysqlLocks ? lease.probeLimit?.[this.#mysqlLocks] : undefined;
+		if (!limit) {
+			throw new StoreError(
+				"SqlSessionStorage: a MySQL lease lookup before start-up found how the server bounds one",
+			);
+		}
+		const reserving = this.#client.reserve?.();
+		if (reserving) {
+			const connection = await beforeDeadline(reserving, deadline, late => late.release());
+			if (connection === PAST_DEADLINE) return undefined;
+			// Whether the connection's bound is the server's default, so the connection may go back to the pool.
+			let settled = true;
+			try {
+				const left = deadline - performance.now();
+				if (left <= 0) return undefined;
+				settled = false;
+				await run(connection, limit.set, { limit: limit.value(Math.ceil(left)) });
+				try {
+					return (await run(connection, lease.probe, values)) as LeaseProbeRow[];
+				} finally {
+					await connection.unsafe(limit.reset);
+					settled = true;
+				}
+			} finally {
+				if (settled) await connection.release();
+				else await Promise.resolve(connection.close()).catch(() => undefined);
+			}
+		}
+		let rows: LeaseProbeRow[] | undefined;
+		const opened = Promise.withResolvers<void>();
+		const transaction = this.#client.transaction(async executor => {
+			opened.resolve();
+			const left = deadline - performance.now();
+			if (left <= 0) return;
+			await run(executor, limit.set, { limit: limit.value(Math.ceil(left)) });
+			try {
+				rows = (await run(executor, lease.probe, values)) as LeaseProbeRow[];
+			} finally {
+				await executor.unsafe(limit.reset);
+			}
+		});
+		transaction.catch((err: unknown) => opened.reject(err));
+		if ((await beforeDeadline(opened.promise, deadline, () => undefined)) === PAST_DEADLINE) return undefined;
+		await transaction;
+		return rows;
 	}
 
 	/**
@@ -6749,7 +6912,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * only way the store sends a statement on PostgreSQL, so no session
 	 * setting that another client of a transaction-mode pool left on a server
 	 * connection reaches one. Each attempt:
-	 * 1. `reserve()` a connection.
+	 * 1. `reserve()` a connection. With `reserveBy` (a `performance.now()`
+	 *    time), one the pool has not handed over by then throws
+	 *    {@link LeaseWaitOver}, and goes back to the pool when it comes,
+	 *    nothing sent on it.
 	 * 2. The opening of `mode` ({@link #openings}) as one simple query: `BEGIN
 	 *    ISOLATION LEVEL READ COMMITTED`, `READ ONLY` for a read and `READ
 	 *    WRITE` otherwise, then `SET LOCAL` of every session setting the
@@ -6868,6 +7034,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			| undefined,
 		after?: readonly string[] | (() => readonly string[]),
 		leaseRelease?: PgLeaseRelease,
+		reserveBy?: number,
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		// Whether the attempt ran again once already because its connection ended in the first round trip.
@@ -6878,7 +7045,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (leaseRelease?.cancelled) throw new PgLeaseReleaseStopped();
 			const reserving = this.#client.reserve?.();
 			if (!reserving) throw new StoreError(PG_NO_RESERVE);
-			const reserved = await reserving;
+			const handed =
+				reserveBy === undefined
+					? await reserving
+					: await beforeDeadline(reserving, reserveBy, late => late.release());
+			if (handed === PAST_DEADLINE) throw new LeaseWaitOver();
+			const reserved = handed;
 			if (leaseRelease) {
 				if (leaseRelease.cancelled) {
 					await reserved.release();
