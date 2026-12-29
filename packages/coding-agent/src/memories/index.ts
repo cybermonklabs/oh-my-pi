@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { AsyncLocalStorage } from "node:async_hooks";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
@@ -8,6 +10,7 @@ import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking"
 import {
 	getAgentDbPath,
 	getMemoriesDir,
+	hasFsCode,
 	isEnoent,
 	isRecord,
 	logger,
@@ -23,6 +26,7 @@ import {
 	entryPatchRecordsIn,
 	isEntryPatchRecord,
 } from "@oh-my-pi/pi-utils/entry-patches";
+import { acquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
 
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
@@ -52,6 +56,7 @@ import {
 	closeMemoryDb,
 	enqueueGlobalWatermark,
 	findThreadIdentitiesByRolloutPath,
+	getMemoryClearGeneration,
 	heartbeatGlobalJob,
 	listStage1OutputsForGlobal,
 	type MemoryThread,
@@ -209,6 +214,8 @@ const memoryToolDeveloperInstructionsBySession = new WeakMap<
 	CachedMemoryToolDeveloperInstructions
 >();
 const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDeveloperInstructionsSnapshot | undefined>();
+/** How often a session's memory was cleared: an adoption that spans a clear is no longer the session's memory. */
+const memoryClears = new WeakMap<MemoryInstructionSession, number>();
 
 function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
 	return session.sessionManager.getSessionFile() ?? undefined;
@@ -264,36 +271,279 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
  * `/memory clear`.
  */
 export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstructionSession | undefined): void {
-	if (session) memoryToolDeveloperInstructionsBySession.delete(session);
+	if (!session) return;
+	memoryToolDeveloperInstructionsBySession.delete(session);
+	memoryClears.set(session, (memoryClears.get(session) ?? 0) + 1);
+}
+
+/**
+ * A host that reports whether a request already stands on its base prompt: an `AgentSession`.
+ * ({@link MemoryInstructionSession} alone cannot answer that.)
+ */
+interface MemoryStartupSession extends MemoryInstructionSession {
+	/** {@link AgentSession.promptUnanswered}. */
+	promptUnanswered?: boolean;
+	isStreaming?: boolean;
+	basePromptCommitHook?: boolean;
+	awaitsStoredPrompt?: boolean;
+	withholdsPromptChange?: boolean;
+	runToolRegistryMutation?: <T>(mutation: () => Promise<T>) => Promise<T>;
+	setAdvisorMemoryPrompt?: (memoryPrompt: string | undefined) => void;
+	refreshBaseSystemPrompt?: (
+		commitIf?: () => boolean,
+		options?: { onCommit?: () => void; preserveHeldSettings?: boolean },
+	) => Promise<void>;
+}
+
+/** A host that publishes a base prompt rebuild's state in that rebuild's commit. */
+interface MemoryStartupCommitSession extends MemoryStartupSession {
+	promptUnanswered: boolean;
+	isStreaming: boolean;
+	awaitsStoredPrompt: boolean;
+	withholdsPromptChange: boolean;
+	runToolRegistryMutation: <T>(mutation: () => Promise<T>) => Promise<T>;
+	setAdvisorMemoryPrompt: (memoryPrompt: string | undefined) => void;
+	refreshBaseSystemPrompt: (
+		commitIf?: () => boolean,
+		options?: { onCommit?: () => void; preserveHeldSettings?: boolean },
+	) => Promise<void>;
+}
+
+function hasPromptCommitHook(session: MemoryStartupSession): session is MemoryStartupCommitSession {
+	return session.basePromptCommitHook === true;
+}
+
+/** The memory startup's own render, for its length and in its task scope alone ({@link startupCandidate}). */
+interface StartupCandidate {
+	session: MemoryInstructionSession;
+	entry: CachedMemoryToolDeveloperInstructions;
+	/** Absent after the adoption ends, including in async work that inherited its scope. */
+	isActive?: () => boolean;
+	withInstall: (install: () => boolean) => boolean;
+	onCommit: (advisorPrompt?: StartupAdvisorPrompt) => void;
+}
+
+interface StartupAdvisorPrompt {
+	value: string | undefined;
+	included: boolean;
+}
+
+export interface StartupMemoryPublication {
+	canInstall: (onCommit: (() => void) | undefined) => boolean;
+	install: (apply: () => boolean) => boolean;
+	publish: () => void;
+}
+
+interface StartupMemoryRender {
+	owner?: () => void;
+	candidate?: StartupCandidate;
+	readCandidate?: boolean;
+	advisorPrompt?: StartupAdvisorPrompt;
+}
+
+/**
+ * Renders in the startup's scope can read its candidate. The session cache and advisors only
+ * adopt it when the startup installs a render that carries it ({@link adoptStartupSummaryInPromptCommit}).
+ */
+const startupCandidate = new AsyncLocalStorage<StartupCandidate>();
+const startupMemoryRender = new AsyncLocalStorage<StartupMemoryRender>();
+
+/** Keep the candidate and advisor block with the render that produced them. */
+export async function trackStartupMemoryRender<T extends object>(
+	render: () => Promise<T>,
+	onCommit?: () => void,
+): Promise<T & { startupMemory?: StartupMemoryPublication }> {
+	if (!startupCandidate.getStore()) return render();
+	const scope: StartupMemoryRender = { owner: onCommit };
+	const result = await startupMemoryRender.run(scope, render);
+	const { candidate, readCandidate, advisorPrompt } = scope;
+	if (!candidate) return result;
+	return {
+		...result,
+		startupMemory: {
+			canInstall: onCommit => onCommit === candidate.onCommit && candidate.isActive?.() === true,
+			install: apply => candidate.isActive?.() === true && candidate.withInstall(apply),
+			publish: () => {
+				if (readCandidate) candidate.onCommit(advisorPrompt);
+			},
+		},
+	};
+}
+
+function getStartupCandidate(session: MemoryInstructionSession): StartupCandidate | undefined {
+	const candidate = startupCandidate.getStore();
+	if (
+		candidate?.session === session &&
+		startupMemoryRender.getStore()?.owner === candidate.onCommit &&
+		candidate.isActive?.()
+	) {
+		return candidate;
+	}
+}
+
+/**
+ * Captures who will publish this render's advisor memory before the render awaits. A rebuild started by
+ * `/memory clear` can inherit the async scope, but it no longer belongs to the startup candidate.
+ */
+export function stageAdvisorMemoryPromptForStartup(
+	session: MemoryInstructionSession,
+): ((advisorPrompt: string | undefined, included: boolean) => void) | undefined {
+	const render = startupMemoryRender.getStore();
+	const candidate = getStartupCandidate(session);
+	if (!render || !candidate) return;
+	render.candidate = candidate;
+	return (advisorPrompt, included) => {
+		render.advisorPrompt = { value: advisorPrompt, included };
+	};
+}
+
+/** Supplies the candidate only to the base-prompt render that can publish it. */
+export function readStartupMemoryInstructions(
+	session: MemoryInstructionSession,
+	settings: Settings,
+): { instructions: string | undefined } | undefined {
+	const render = startupMemoryRender.getStore();
+	const candidate = getStartupCandidate(session);
+	if (!render || !candidate) return;
+	render.candidate = candidate;
+	render.readCandidate = true;
+	return { instructions: renderMemoryToolDeveloperInstructionsSnapshot(candidate.entry.snapshot, settings) };
+}
+
+/**
+ * Whether the startup's summary may still change the prompt: no request stands on it.
+ *
+ * The transcript cannot answer this on its own. A primary model call captures the prompt before its input reaches
+ * `agent.state.messages` ({@link SessionTools.recordPrimaryModelCall}), and a per-turn override builds on the
+ * prompt before the capture, so a session whose first request is already with the provider still reads as an empty
+ * conversation. A host that reports its own binding is asked for it; one that does not (a test double) is read
+ * from the transcript, as before.
+ */
+function memoryPromptUnbound(session: MemoryStartupSession): boolean {
+	if (memoryConversationStarted(session)) return false;
+	if (session.promptUnanswered === false) return false;
+	return session.isStreaming !== true;
 }
 
 /**
  * Refresh the active session's consolidated-memory snapshot after startup maintenance.
  *
  * Startup may finish after the first prompt build and write `memory_summary.md`.
- * The session adopts that summary only while it holds no messages: once a
- * request went out, signed thinking is bound to the prompt it carried, so the
- * new summary waits for the next session, whose cache key (session file) differs.
+ * The session adopts that summary only while no request stands on the prompt
+ * ({@link memoryPromptUnbound}): once a request went out, signed thinking is bound
+ * to the prompt it carried, so the new summary waits for the next session, whose
+ * cache key (session file) differs.
  * It must not reread `learned.md`, because a `learn` call racing with startup
  * belongs to the next session's memory prompt, not the active prompt-cache prefix.
+ *
+ * A host that publishes a rebuild's state in that rebuild's commit
+ * ({@link MemoryStartupCommitSession}) adopts the summary there
+ * ({@link adoptStartupSummaryInPromptCommit}); one that does not (a test double) keeps the older path, which
+ * writes the cache and leaves the rebuild to its caller.
  */
 export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
-	session: MemoryInstructionSession,
+	session: MemoryStartupSession,
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
+	isActive: () => boolean = () => true,
 ): Promise<void> {
-	if (memoryConversationStarted(session)) return;
-	const sessionFile = getMemoryInstructionSessionFile(session);
-	const cached = memoryToolDeveloperInstructionsBySession.get(session);
+	if (!memoryPromptUnbound(session) || !isActive()) return;
+	const db = openMemoryDb(getAgentDbPath(agentDir));
+	let checkingProject = true;
+	try {
+		const generation = getMemoryClearGeneration(db, cwd);
+		const isCurrent = () => checkingProject && isActive() && getMemoryClearGeneration(db, cwd) === generation;
+		if (hasPromptCommitHook(session)) {
+			await adoptStartupSummaryInPromptCommit(session, agentDir, cwd, settings, db, isCurrent);
+			return;
+		}
+		const sessionFile = getMemoryInstructionSessionFile(session);
+		const clears = memoryClears.get(session) ?? 0;
+		const root = getMemoryRoot(agentDir, cwd);
+		const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+		if (!memoryPromptUnbound(session) || !isCurrent()) return;
+		// The session may have changed files or cleared its local cache while the summary was being read.
+		if ((memoryClears.get(session) ?? 0) !== clears) return;
+		if (getMemoryInstructionSessionFile(session) !== sessionFile) return;
+		memoryToolDeveloperInstructionsBySession.set(session, startupEntry(session, root, sessionFile, current));
+	} finally {
+		checkingProject = false;
+		closeMemoryDb(db);
+	}
+}
+
+/**
+ * Adopts the startup's summary in the commit of the rebuild that renders it, and only while nothing stands on the
+ * prompt: no request has bound it ({@link memoryPromptUnbound}), no stored prompt waits to be applied (a rebuild
+ * rendered then does not commit now; its commit is queued behind the apply, and the first request runs it), the
+ * session's memory was not cleared since the summary was read, and the session file is the same. Every check runs
+ * again inside the registry mutation and once more at the commit.
+ *
+ * The session cache, and the advisors' memory block the render produced, change with the prompt, in that commit.
+ * A render the commit drops leaves the session's memory, `/memory view` and the advisors as they were.
+ */
+async function adoptStartupSummaryInPromptCommit(
+	session: MemoryStartupCommitSession,
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	db: Database,
+	isActive: () => boolean,
+): Promise<void> {
 	const root = getMemoryRoot(agentDir, cwd);
+	const sessionFile = getMemoryInstructionSessionFile(session);
+	const clears = memoryClears.get(session) ?? 0;
+	const adoptable = () =>
+		isActive() &&
+		memoryPromptUnbound(session) &&
+		!session.awaitsStoredPrompt &&
+		(memoryClears.get(session) ?? 0) === clears &&
+		getMemoryInstructionSessionFile(session) === sessionFile;
+	if (!adoptable()) return;
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	if (memoryConversationStarted(session)) return;
+	await session.runToolRegistryMutation(async () => {
+		if (!adoptable()) return;
+		const onCommit = (advisor?: StartupAdvisorPrompt) => {
+			if (!candidate.isActive?.() || advisor?.included === false) return;
+			memoryToolDeveloperInstructionsBySession.set(session, candidate.entry);
+			if (advisor) session.setAdvisorMemoryPrompt(advisor.value);
+		};
+		const candidate: StartupCandidate = {
+			session,
+			isActive: adoptable,
+			// Order the final generation check and prompt installation with a clear on another connection.
+			withInstall: db.transaction((install: () => boolean) => adoptable() && install()).immediate,
+			onCommit,
+			entry: startupEntry(session, root, sessionFile, current),
+		};
+		// A rebuild that leaves a change held, or a kept restored transcript prompt in place, renders nothing of
+		// its own or keeps the base: it publishes nothing, and the rebuild that takes the held change in is the
+		// one that carries the summary. Both run in the candidate's scope, so whichever commits renders the
+		// summary and publishes it in its own commit, and a session where neither commits keeps its memory.
+		try {
+			await startupCandidate.run(candidate, async () => {
+				await session.refreshBaseSystemPrompt(adoptable, { onCommit, preserveHeldSettings: true });
+				if (session.withholdsPromptChange) await session.refreshBaseSystemPrompt(adoptable, { onCommit });
+			});
+		} finally {
+			candidate.isActive = undefined;
+		}
+	});
+}
+
+/** The cache entry a startup adopts: the summary it read, over the `learned.md` the session already renders. */
+function startupEntry(
+	session: MemoryInstructionSession,
+	root: string,
+	sessionFile: string | undefined,
+	current: MemoryToolDeveloperInstructionsSnapshot | undefined,
+): CachedMemoryToolDeveloperInstructions {
+	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const baseline = memoryToolDeveloperInstructionsByRoot.get(root);
 	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
 	const learned = cachedLearned ?? baseline?.learned ?? "";
-	const snapshot = current ? { summary: current.summary, learned } : undefined;
-	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
+	return { sessionFile, snapshot: current ? { summary: current.summary, learned } : undefined };
 }
 
 /**
@@ -336,13 +586,22 @@ export async function buildMemoryToolDeveloperInstructions(
  * Clear the persisted memory state and generated artifacts of one project.
  */
 export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
-	const db = openMemoryDb(getAgentDbPath(agentDir));
+	const memoryRoot = getMemoryRoot(agentDir, cwd);
+	await fs.mkdir(path.dirname(memoryRoot), { recursive: true });
+	// A clear must wait for a filesystem step already in progress. Phase two holds
+	// this lock only for metadata, and the OS releases it if the holder exits.
+	const lock = await acquireFileLock(memoryRoot, { retries: Infinity });
 	try {
-		clearMemoryDataInDb(db, cwd);
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			clearMemoryDataInDb(db, cwd);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await fs.rm(memoryRoot, { recursive: true, force: true });
 	} finally {
-		closeMemoryDb(db);
+		lock.release();
 	}
-	await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
 }
 
 /**
@@ -376,22 +635,25 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 	if (!isMemoryStartupActive(options)) return;
 	await runPhase2(options);
 	if (!isMemoryStartupActive(options)) return;
+	// A host with the commit hook renders and commits the summary as one step, under checks the adoption reads
+	// again at the commit; the rebuild below is a host without it (a test double standing in for a session).
+	const session: MemoryStartupSession = options.session;
 	await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
-		options.session,
+		session,
 		options.agentDir,
 		options.session.sessionManager.getCwd(),
 		options.settings,
+		() => isMemoryStartupActive(options),
 	);
+	if (session.basePromptCommitHook === true) return;
 	if (!isMemoryStartupActive(options)) return;
-	if (memoryConversationStarted(options.session)) return;
-	// The rebuild renders asynchronously, so the conversation can start while it runs: `commitIf` reads the two
-	// checks above again, right before the commit. A commit after the session's first request went out would
+	if (!memoryPromptUnbound(session)) return;
+	// The rebuild renders asynchronously, so a request can bind the prompt while it runs: `commitIf` reads the two
+	// checks above again, right before the commit. A commit after the session's first request was captured would
 	// replace the base prompt that request was built from, so the branch's newest reply records a digest the
 	// session no longer holds; every later request then counts the prompt cache entry as unreadable, and the
 	// first settings change held on the bound prompt goes out at once instead of waiting for its deadline.
-	await options.session.refreshBaseSystemPrompt?.(
-		() => isMemoryStartupActive(options) && !memoryConversationStarted(options.session),
-	);
+	await session.refreshBaseSystemPrompt?.(() => isMemoryStartupActive(options) && memoryPromptUnbound(session));
 }
 
 async function runPhase1(options: MemoryStartupOptions): Promise<void> {
@@ -547,74 +809,82 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 		if (claimResult.kind !== "claimed") return;
 
 		const claim = claimResult.claim;
-		const outputs = listStage1OutputsForGlobal(db, config.maxRawMemoriesForGlobal, cwd);
-		const newWatermark = computeCompletionWatermark(claim.inputWatermark, outputs);
-
-		await syncPhase2Artifacts(memoryRoot, outputs);
-		if (!isMemoryStartupActive(options)) return;
-		if (outputs.length === 0) {
-			await cleanupConsolidatedArtifacts(memoryRoot);
-			if (!isMemoryStartupActive(options)) return;
-			const marked = markGlobalPhase2Succeeded(db, {
+		const renewLease = () =>
+			heartbeatGlobalJob(db, {
 				ownershipToken: claim.ownershipToken,
-				newWatermark,
+				leaseSeconds: config.phase2LeaseSeconds,
 				nowSec: unixNow(),
 				cwd,
 			});
-			if (!marked) {
-				logger.warn("Phase2 empty-input completion lost ownership", { memoryRoot });
+		const generation = getMemoryClearGeneration(db, cwd);
+		const wasCleared = () => getMemoryClearGeneration(db, cwd) !== generation;
+		const fail = (reason: string, error?: unknown) => {
+			if (!isMemoryStartupActive(options) || wasCleared()) return;
+			markPhase2FailureWithFallback(db, {
+				claim,
+				retryDelaySeconds: config.phase2RetryDelaySeconds,
+				reason,
+				memoryRoot,
+				cwd,
+				error,
+			});
+		};
+		const checkClaim = db.transaction(() => isMemoryStartupActive(options) && renewLease()).immediate;
+		// Take the clear's file lock before checking SQLite, and release it after
+		// one metadata operation. Slow descriptor writes run outside both locks.
+		const withPhase2Claim: WithPhase2Claim = async change => {
+			if (!isMemoryStartupActive(options)) return;
+			const lock = await acquireFileLock(memoryRoot, { retries: Infinity, signal: options.signal });
+			try {
+				if (checkClaim()) return { value: await change() };
+			} finally {
+				lock.release();
 			}
-			return;
-		}
-
-		if (!isMemoryStartupActive(options)) return;
-		const phase2Model = await resolveMemoryModel({
-			modelRegistry,
-			session,
-			fallbackRole: "smol",
-		});
-		if (!phase2Model) {
-			markPhase2FailureWithFallback(db, {
-				claim,
-				retryDelaySeconds: config.phase2RetryDelaySeconds,
-				reason: "No model available for phase2",
-				memoryRoot,
-				cwd,
-			});
-			return;
-		}
-		const phase2ApiKey = await probeModelApiKey(modelRegistry, phase2Model, session.sessionId);
-		if (!phase2ApiKey) {
-			markPhase2FailureWithFallback(db, {
-				claim,
-				retryDelaySeconds: config.phase2RetryDelaySeconds,
-				reason: "No API key available for phase2",
-				memoryRoot,
-				cwd,
-			});
-			return;
-		}
-
-		if (!isMemoryStartupActive(options)) return;
+		};
 		let heartbeatLostOwnership = false;
 		const heartbeat = setInterval(() => {
 			if (!isMemoryStartupActive(options)) {
 				clearInterval(heartbeat);
 				return;
 			}
-			const ok = heartbeatGlobalJob(db, {
-				ownershipToken: claim.ownershipToken,
-				leaseSeconds: config.phase2LeaseSeconds,
-				nowSec: unixNow(),
-				cwd,
-			});
-			if (!ok) {
+			if (!renewLease()) {
 				heartbeatLostOwnership = true;
 				clearInterval(heartbeat);
 			}
 		}, config.phase2HeartbeatSeconds * 1000);
 
 		try {
+			const outputs = listStage1OutputsForGlobal(db, config.maxRawMemoriesForGlobal, cwd);
+			const newWatermark = computeCompletionWatermark(claim.inputWatermark, outputs);
+			await fs.mkdir(path.dirname(memoryRoot), { recursive: true });
+			if (!(await syncPhase2Artifacts(memoryRoot, outputs, withPhase2Claim, checkClaim))) return;
+			if (!isMemoryStartupActive(options)) return;
+			if (outputs.length === 0) {
+				if (!(await cleanupConsolidatedArtifacts(memoryRoot, withPhase2Claim))) return;
+				const marked = markGlobalPhase2Succeeded(db, {
+					ownershipToken: claim.ownershipToken,
+					newWatermark,
+					nowSec: unixNow(),
+					cwd,
+				});
+				if (!marked) logger.warn("Phase2 empty-input completion lost ownership", { memoryRoot });
+				return;
+			}
+
+			const phase2Model = await resolveMemoryModel({
+				modelRegistry,
+				session,
+				fallbackRole: "smol",
+			});
+			if (!phase2Model) {
+				fail("No model available for phase2");
+				return;
+			}
+			const phase2ApiKey = await probeModelApiKey(modelRegistry, phase2Model, session.sessionId);
+			if (!phase2ApiKey) {
+				fail("No API key available for phase2");
+				return;
+			}
 			if (!isMemoryStartupActive(options)) return;
 			const consolidated = await runConsolidationModel({
 				memoryRoot,
@@ -625,7 +895,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 				signal: options.signal,
 			});
 			if (!isMemoryStartupActive(options)) return;
-			await applyConsolidation(memoryRoot, consolidated);
+			if (!(await applyConsolidation(memoryRoot, consolidated, withPhase2Claim, checkClaim))) return;
 			if (!isMemoryStartupActive(options)) return;
 			if (heartbeatLostOwnership) {
 				throw new Error("Phase2 lease ownership lost before completion");
@@ -640,15 +910,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 				throw new Error("Phase2 could not mark success: ownership lost");
 			}
 		} catch (error) {
-			if (!isMemoryStartupActive(options)) return;
-			markPhase2FailureWithFallback(db, {
-				claim,
-				retryDelaySeconds: config.phase2RetryDelaySeconds,
-				reason: String(error),
-				memoryRoot,
-				cwd,
-				error,
-			});
+			fail(String(error), error);
 		} finally {
 			clearInterval(heartbeat);
 		}
@@ -1206,9 +1468,39 @@ async function runStage1Job(options: {
 	}
 }
 
-async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[]): Promise<void> {
+type WithPhase2Claim = <T>(change: () => Promise<T>) => Promise<{ value: T } | undefined>;
+
+async function writeMemoryArtifact(
+	withPhase2Claim: WithPhase2Claim,
+	checkClaim: () => boolean,
+	destination: string,
+	content: string,
+): Promise<boolean> {
+	const directory = path.dirname(destination);
+	if (!(await withPhase2Claim(() => fs.mkdir(directory, { recursive: true })))) return false;
+	const { O_WRONLY, O_CREAT, O_NONBLOCK } = fsSync.constants;
+	const opened = await withPhase2Claim(() => fs.open(destination, O_WRONLY | O_CREAT | O_NONBLOCK, 0o664));
+	if (!opened) return false;
+	const file = opened.value;
+	try {
+		if (!checkClaim()) return false;
+		// The descriptor remains valid if a clear unlinks the destination during the write.
+		await file.writeFile(content);
+		if ((await file.stat()).isFile()) await file.truncate(Buffer.byteLength(content));
+	} finally {
+		await file.close();
+	}
+	return checkClaim();
+}
+
+async function syncPhase2Artifacts(
+	memoryRoot: string,
+	outputs: Stage1OutputRow[],
+	withPhase2Claim: WithPhase2Claim,
+	checkClaim: () => boolean,
+): Promise<boolean> {
 	const summariesDir = path.join(memoryRoot, "rollout_summaries");
-	await fs.mkdir(summariesDir, { recursive: true });
+	if (!(await withPhase2Claim(() => fs.mkdir(summariesDir, { recursive: true })))) return false;
 
 	const keepFiles = new Set<string>();
 	for (const row of outputs) {
@@ -1218,24 +1510,35 @@ async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[
 		const body = [`thread_id: ${row.threadId}`, `updated_at: ${row.sourceUpdatedAt}`, "", row.rolloutSummary].join(
 			"\n",
 		);
-		await Bun.write(path.join(summariesDir, filename), `${body.trim()}\n`);
+		if (
+			!(await writeMemoryArtifact(
+				withPhase2Claim,
+				checkClaim,
+				path.join(summariesDir, filename),
+				`${body.trim()}\n`,
+			))
+		) {
+			return false;
+		}
 	}
 
 	const currentFiles = await fs.readdir(summariesDir).catch(() => [] as string[]);
 	for (const file of currentFiles) {
 		if (!file.endsWith(".md")) continue;
 		if (keepFiles.has(file)) continue;
-		await fs.rm(path.join(summariesDir, file), { force: true });
+		if (!(await withPhase2Claim(() => fs.rm(path.join(summariesDir, file), { force: true })))) return false;
 	}
 
 	const rawBody = buildRawMemoriesMarkdown(outputs);
-	await Bun.write(path.join(memoryRoot, "raw_memories.md"), rawBody);
+	return writeMemoryArtifact(withPhase2Claim, checkClaim, path.join(memoryRoot, "raw_memories.md"), rawBody);
 }
 
-async function cleanupConsolidatedArtifacts(memoryRoot: string): Promise<void> {
-	await fs.rm(path.join(memoryRoot, "MEMORY.md"), { force: true });
-	await fs.rm(path.join(memoryRoot, "memory_summary.md"), { force: true });
-	await fs.rm(path.join(memoryRoot, "skills"), { recursive: true, force: true });
+async function cleanupConsolidatedArtifacts(memoryRoot: string, withPhase2Claim: WithPhase2Claim): Promise<boolean> {
+	if (!(await withPhase2Claim(() => fs.rm(path.join(memoryRoot, "MEMORY.md"), { force: true })))) return false;
+	if (!(await withPhase2Claim(() => fs.rm(path.join(memoryRoot, "memory_summary.md"), { force: true })))) return false;
+	return Boolean(
+		await withPhase2Claim(() => fs.rm(path.join(memoryRoot, "skills"), { recursive: true, force: true })),
+	);
 }
 
 function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[]): string {
@@ -1372,16 +1675,35 @@ async function applyConsolidation(
 			examples: ConsolidationSkillFileSchema[];
 		}>;
 	},
-): Promise<void> {
-	await Bun.write(path.join(memoryRoot, "MEMORY.md"), `${consolidated.memoryMd.trim()}\n`);
-	await Bun.write(path.join(memoryRoot, "memory_summary.md"), `${consolidated.memorySummary.trim()}\n`);
+	withPhase2Claim: WithPhase2Claim,
+	checkClaim: () => boolean,
+): Promise<boolean> {
+	if (
+		!(await writeMemoryArtifact(
+			withPhase2Claim,
+			checkClaim,
+			path.join(memoryRoot, "MEMORY.md"),
+			`${consolidated.memoryMd.trim()}\n`,
+		))
+	) {
+		return false;
+	}
+	if (
+		!(await writeMemoryArtifact(
+			withPhase2Claim,
+			checkClaim,
+			path.join(memoryRoot, "memory_summary.md"),
+			`${consolidated.memorySummary.trim()}\n`,
+		))
+	) {
+		return false;
+	}
 	const skillsDir = path.join(memoryRoot, "skills");
-	await fs.mkdir(skillsDir, { recursive: true });
+	if (!(await withPhase2Claim(() => fs.mkdir(skillsDir, { recursive: true })))) return false;
 	const keep = new Set<string>();
 	for (const skill of consolidated.skills) {
 		const dir = path.join(skillsDir, skill.name);
 		keep.add(skill.name);
-		await fs.mkdir(dir, { recursive: true });
 		const files = new Map<string, string>();
 		files.set("SKILL.md", `${skill.content.trim()}\n`);
 		for (const item of skill.scripts) {
@@ -1393,25 +1715,35 @@ async function applyConsolidation(
 		for (const item of skill.examples) {
 			files.set(path.posix.join("examples", item.path), `${item.content.trim()}\n`);
 		}
-
 		for (const [relativePath, content] of [...files.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-			await Bun.write(path.join(dir, ...relativePath.split("/")), content);
+			if (
+				!(await writeMemoryArtifact(
+					withPhase2Claim,
+					checkClaim,
+					path.join(dir, ...relativePath.split("/")),
+					content,
+				))
+			) {
+				return false;
+			}
 		}
-
-		const keepFiles = new Set(files.keys());
 		const existingFiles = await listRelativeFiles(dir);
 		for (const relativePath of existingFiles) {
-			if (keepFiles.has(relativePath)) continue;
-			await fs.rm(path.join(dir, ...relativePath.split("/")), { force: true });
+			if (files.has(relativePath)) continue;
+			if (!(await withPhase2Claim(() => fs.rm(path.join(dir, ...relativePath.split("/")), { force: true })))) {
+				return false;
+			}
 		}
-		await pruneEmptyDirectories(dir);
+		if (!(await pruneEmptyDirectories(dir, withPhase2Claim))) return false;
 	}
 	const dirs = await fs.readdir(skillsDir, { withFileTypes: true }).catch(() => []);
 	for (const dirent of dirs) {
-		if (!dirent.isDirectory()) continue;
-		if (keep.has(dirent.name)) continue;
-		await fs.rm(path.join(skillsDir, dirent.name), { recursive: true, force: true });
+		if (!dirent.isDirectory() || keep.has(dirent.name)) continue;
+		if (!(await withPhase2Claim(() => fs.rm(path.join(skillsDir, dirent.name), { recursive: true, force: true })))) {
+			return false;
+		}
 	}
+	return true;
 }
 
 async function listRelativeFiles(rootDir: string, prefix = ""): Promise<string[]> {
@@ -1428,17 +1760,24 @@ async function listRelativeFiles(rootDir: string, prefix = ""): Promise<string[]
 	return files;
 }
 
-async function pruneEmptyDirectories(rootDir: string): Promise<void> {
-	const entries = await fs.readdir(rootDir, { withFileTypes: true }).catch(() => []);
+async function pruneEmptyDirectories(rootDir: string, withPhase2Claim: WithPhase2Claim): Promise<boolean> {
+	let entries: fsSync.Dirent[];
+	try {
+		entries = await fs.readdir(rootDir, { withFileTypes: true });
+	} catch {
+		return true;
+	}
 	for (const entry of entries) {
 		if (!entry.isDirectory()) continue;
 		const child = path.join(rootDir, entry.name);
-		await pruneEmptyDirectories(child);
-		const childEntries = await fs.readdir(child).catch(() => []);
-		if (childEntries.length === 0) {
-			await fs.rm(child, { recursive: true, force: true });
+		if (!(await pruneEmptyDirectories(child, withPhase2Claim))) return false;
+		try {
+			if (!(await withPhase2Claim(() => fs.rmdir(child)))) return false;
+		} catch (error) {
+			if (!isEnoent(error) && !hasFsCode(error, "ENOTEMPTY")) throw error;
 		}
 	}
+	return true;
 }
 
 function computeCompletionWatermark(claimedInputWatermark: number, outputs: Stage1OutputRow[]): number {

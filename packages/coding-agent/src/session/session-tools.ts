@@ -72,6 +72,7 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
+import { type StartupMemoryPublication, trackStartupMemoryRender } from "../memories";
 import { publishedAgentDiscovery } from "../task/discovery-snapshots";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
@@ -325,6 +326,12 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	joinsHeldChange?: boolean;
 	/** A tentative model rebuild must not take in an unrelated pending settings change. */
 	preserveHeldSettings?: boolean;
+	/**
+	 * Runs when the rebuild installs the render for the session to send, in the same registry mutation.
+	 * A live host with no renderer can also publish against its own prompt. Retaining a different base or
+	 * queuing the commit for a stored-prompt apply does not publish the render's state.
+	 */
+	onCommit?: () => void;
 }
 
 /**
@@ -3828,6 +3835,7 @@ export class SessionTools {
 		forcePromptRefresh: boolean,
 		signal?: AbortSignal,
 		isCurrent?: () => boolean,
+		onInstall?: () => void,
 	): Promise<void> {
 		signal?.throwIfAborted();
 		toolNames = normalizeToolNames(toolNames);
@@ -3919,6 +3927,7 @@ export class SessionTools {
 		let implicitRebuildSignature: string | undefined;
 		let rebuiltXdevCatalogNames: readonly string[] | undefined;
 		let rebuiltSettingsRead: ReadonlyMap<AnySetting, unknown> | undefined;
+		let startupMemory: StartupMemoryPublication | undefined;
 		let candidateSurface: PromptSurface | undefined;
 		// The model the render started on, which the commit records the prompt as rendered for.
 		let renderedFor: Model | undefined;
@@ -3974,6 +3983,8 @@ export class SessionTools {
 							rebuildSystemPrompt,
 							{ toolNames: validToolNames, tools: this.#toolRegistry, xdev: this.#xdev },
 							candidate,
+							undefined,
+							onInstall,
 						),
 					);
 					rebuiltSystemPrompt = built.systemPrompt;
@@ -3981,6 +3992,7 @@ export class SessionTools {
 					rebuiltSignature = signature;
 					rebuiltXdevCatalogNames = built.xdevCatalogNames;
 					rebuiltSettingsRead = built.settingsRead;
+					startupMemory = built.startupMemory;
 					candidateSurface = candidate;
 				}
 			}
@@ -4013,6 +4025,7 @@ export class SessionTools {
 			// reproduces it commits.
 			const commitPrompt: PendingPromptCommit = async disposing => {
 				if ((!disposing?.() && this.#host.isDisposed()) || isCurrent?.() === false) return;
+				if (startupMemory?.canInstall(onInstall) === false) return;
 				let restoresTranscriptPrompt = false;
 				if (rebuiltSystemPrompt && implicitRebuildSignature !== undefined) {
 					const binding = this.#implicitRebuildBinding();
@@ -4033,37 +4046,48 @@ export class SessionTools {
 					}
 				}
 				if (rebuiltSystemPrompt && rebuiltSignature) {
+					const blocks = rebuiltSystemPrompt;
+					const signature = rebuiltSignature;
 					const listing = await this.#readPromptListing(
-						systemPromptDigest(rebuiltSystemPrompt),
+						systemPromptDigest(blocks),
 						"stored prompt post-apply commit",
 					);
 					if ((!disposing?.() && this.#host.isDisposed()) || isCurrent?.() === false) return;
-					const committed = this.#lastAppliedToolSignature !== undefined || this.#basePromptRestored;
-					// Replacing the restored transcript prompt drops its inherited cache key unless it restores that prompt.
-					if (committed && !restoresTranscriptPrompt) this.#host.clearInheritedProviderPromptCacheKey();
-					this.#baseSystemPrompt = this.#committedBase(rebuiltSystemPrompt, rebuiltSettingsRead);
-					this.#promptSettingsRead = rebuiltSettingsRead ?? NO_SETTINGS;
-					this.#promptUnreadChanges = NO_SETTINGS;
-					this.#host.clearMemoryPromotionSnapshot();
-					this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
-					invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-					this.#lastAppliedToolSignature = rebuiltSignature;
-					this.#recordBasePromptListing(validToolNames, rebuiltXdevCatalogNames, listing);
-					this.#recordPromptModel(renderedFor);
-					// Commit the exact rendered surface, not one re-derived from mutable live settings.
-					this.#promptSurface = this.#committedSurface(candidateSurface ?? this.#promptSurface);
+					if (startupMemory?.canInstall(onInstall) === false) return;
+					const install = () => {
+						const committed = this.#lastAppliedToolSignature !== undefined || this.#basePromptRestored;
+						// Replacing the restored transcript prompt drops its inherited cache key unless it restores that prompt.
+						if (committed && !restoresTranscriptPrompt) this.#host.clearInheritedProviderPromptCacheKey();
+						this.#baseSystemPrompt = this.#committedBase(blocks, rebuiltSettingsRead);
+						this.#promptSettingsRead = rebuiltSettingsRead ?? NO_SETTINGS;
+						this.#promptUnreadChanges = NO_SETTINGS;
+						this.#host.clearMemoryPromotionSnapshot();
+						this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
+						invalidateToolSchemaMetadata(this.#host.agent.state.tools);
+						this.#lastAppliedToolSignature = signature;
+						this.#recordBasePromptListing(validToolNames, rebuiltXdevCatalogNames, listing);
+						this.#recordPromptModel(renderedFor);
+						// Commit the exact rendered surface, not one re-derived from mutable live settings.
+						this.#promptSurface = this.#committedSurface(candidateSurface ?? this.#promptSurface);
+						this.#publishBasePromptRender(blocks, startupMemory?.publish ?? onInstall);
+						return true;
+					};
+					if (startupMemory) startupMemory.install(install);
+					else install();
 				} else if (frozenSignature) {
 					this.#lastAppliedToolSignature = frozenSignature;
 					this.#promptRosterHeld = true;
 				}
 			};
-			if (rebuiltSystemPrompt) this.#deferStoredPromptCommit(rebuiltSystemPrompt);
-			const pending = this.#promptApplyPlan;
-			if (pending && pending !== this.#applyingPromptPlan) {
-				pending.commits.push(commitPrompt);
-				pending.signature = rebuiltSignature ?? frozenSignature ?? pending.signature;
-			} else {
-				await commitPrompt();
+			if (startupMemory?.canInstall(onInstall) !== false) {
+				if (rebuiltSystemPrompt) this.#deferStoredPromptCommit(rebuiltSystemPrompt);
+				const pending = this.#promptApplyPlan;
+				if (pending && pending !== this.#applyingPromptPlan) {
+					pending.commits.push(commitPrompt);
+					pending.signature = rebuiltSignature ?? frozenSignature ?? pending.signature;
+				} else {
+					await commitPrompt();
+				}
 			}
 			if (restoreDormantDeviceOnlyWrite) {
 				this.#setDeviceOnlyWrite?.(true);
@@ -4151,6 +4175,15 @@ export class SessionTools {
 	 */
 	get #promptUnanswered(): boolean {
 		return this.#latestReply() === undefined && this.#capturedCall === undefined;
+	}
+
+	/**
+	 * {@link #promptUnanswered} for a caller outside the session: whether a rebuild's commit would still replace a
+	 * prompt no request stands on. A primary call captures the prompt before its input reaches the transcript, so
+	 * this reads false from the capture on, while `agent.state.messages` is still empty.
+	 */
+	get promptUnanswered(): boolean {
+		return this.#promptUnanswered;
 	}
 
 	/** Digest of the base prompt the current branch's newest reply with provider output was produced under. */
@@ -4550,6 +4583,16 @@ export class SessionTools {
 	get hasPendingPromptApply(): boolean {
 		const plan = this.#promptApplyPlan;
 		return plan ? plan.sessionId === this.#host.sessionManager.getSessionId() : !this.#promptApplied;
+	}
+
+	/**
+	 * Whether a stored prompt waits to be applied, so a rebuild rendered now does not commit now: its commit is
+	 * queued behind the apply ({@link #prepareBaseSystemPrompt}) and runs at the first operation that sends or
+	 * writes the prompt. A caller whose render may only reach a prompt no request stands on waits for the next
+	 * session instead.
+	 */
+	get awaitsStoredPrompt(): boolean {
+		return this.#promptApplyPlan !== undefined;
 	}
 
 	/**
@@ -6841,11 +6884,13 @@ export class SessionTools {
 				return;
 			}
 			const base = this.#baseSystemPrompt;
+			const onInstall = options?.onCommit;
 			const preserveHeldSettings = options?.preserveHeldSettings;
 			let prepared = await this.#prepareBaseSystemPrompt(commitIf, {
 				keepsToldSections: true,
 				joinsHeldChange: options?.joinsHeldChange,
 				preserveHeldSettings,
+				onInstall,
 			});
 			if (commitIf?.() === false) return;
 			if (
@@ -6854,11 +6899,12 @@ export class SessionTools {
 				prepared &&
 				!sameItems(prepared.systemPrompt, base)
 			) {
-				await this.#absorbHeldSettingsRebuild(commitIf);
-				prepared = await this.#prepareBaseSystemPrompt(commitIf);
+				await this.#absorbHeldSettingsRebuild(commitIf, onInstall);
+				prepared = await this.#prepareBaseSystemPrompt(commitIf, { onInstall });
 			}
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
+			if (!this.#rebuildSystemPrompt && !this.#host.isDisposed()) onInstall?.();
 		});
 	}
 
@@ -7385,7 +7431,7 @@ export class SessionTools {
 	}
 
 	/** Runs a held settings rebuild: the live settings, tool set and skills go into the prompt. */
-	async #absorbHeldSettingsRebuild(isCurrent?: () => boolean): Promise<void> {
+	async #absorbHeldSettingsRebuild(isCurrent?: () => boolean, onInstall?: () => void): Promise<void> {
 		const held = this.#heldSettingsRebuild;
 		if (!held || isCurrent?.() === false) return;
 		const toolNames = held.reconcile ? [...this.#enabledAfterHold(held)] : undefined;
@@ -7396,9 +7442,9 @@ export class SessionTools {
 			await this.#runReleasingHold(held, async () => {
 				if (toolNames) {
 					// The forced apply ends the hold and activates the tools it enables.
-					await this.#applyToolSet(toolNames, true, undefined, isCurrent);
+					await this.#applyToolSet(toolNames, true, undefined, isCurrent, onInstall);
 				} else {
-					const prepared = await this.#prepareBaseSystemPrompt(isCurrent);
+					const prepared = await this.#prepareBaseSystemPrompt(isCurrent, { onInstall });
 					prepared?.commit?.();
 				}
 				if (isCurrent?.() === false) throw new DOMException("Model selection superseded", "AbortError");
@@ -7709,9 +7755,13 @@ export class SessionTools {
 		{ toolNames, tools, xdev, skills }: ListedPromptRoster,
 		candidate: PromptSurface,
 		setBack?: ReadonlyMap<AnySetting, unknown>,
+		onInstall?: () => void,
 	) {
 		const render = () =>
-			this.#promptSurfaceScope.run(candidate, () => rebuildSystemPrompt(toolNames, tools, xdev, skills));
+			trackStartupMemoryRender(
+				() => this.#promptSurfaceScope.run(candidate, () => rebuildSystemPrompt(toolNames, tools, xdev, skills)),
+				onInstall,
+			);
 		return setBack
 			? this.#toolCallSettingsScope.run(
 					this.#settingsWith(setBack, () => true),
@@ -7751,7 +7801,13 @@ export class SessionTools {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (this.#host.isDisposed() || !rebuildSystemPrompt) return undefined;
 		const listed = this.#basePromptListed();
-		return this.#renderBasePrompt(rebuildSystemPrompt, listed, this.#derivePromptSurface(listed.skills), setBack);
+		const built = await this.#renderBasePrompt(
+			rebuildSystemPrompt,
+			listed,
+			this.#derivePromptSurface(listed.skills),
+			setBack,
+		);
+		if (!built.startupMemory) return built;
 	}
 
 	/**
@@ -7772,7 +7828,13 @@ export class SessionTools {
 			keepsToldSections: keepsToldSectionsOption = false,
 			joinsHeldChange = false,
 			preserveHeldSettings = false,
-		}: { keepsToldSections?: boolean; joinsHeldChange?: boolean; preserveHeldSettings?: boolean } = {},
+			onInstall,
+		}: {
+			keepsToldSections?: boolean;
+			joinsHeldChange?: boolean;
+			preserveHeldSettings?: boolean;
+			onInstall?: () => void;
+		} = {},
 	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		// Local alias: closures below cannot observe the field narrowing.
@@ -7787,7 +7849,7 @@ export class SessionTools {
 		const heldRoster =
 			this.#promptRosterHeld && this.#implicitRebuildBinding() !== "free" ? this.#basePromptRoster : undefined;
 		if (heldRoster && !held) {
-			const kept = await this.#prepareHeldRosterPrompt(heldRoster, rebuildSystemPrompt, isCurrent);
+			const kept = await this.#prepareHeldRosterPrompt(heldRoster, rebuildSystemPrompt, isCurrent, onInstall);
 			if (kept) return kept;
 		}
 		// Derive the candidate and run the awaited render inside its scope: the
@@ -7807,15 +7869,17 @@ export class SessionTools {
 		// commit, leaves the record naming the model the prompt was rendered for, and the switch's sync rebuilds.
 		let renderModel = this.#host.model();
 		let renderModelKey = this.#promptModelKeyFor(renderModel);
-		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
+		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before, onInstall);
 		for (let retries = 0; retries < 2; retries++) {
 			const liveModel = this.#host.model();
 			const liveModelKey = this.#promptModelKeyFor(liveModel);
 			if (liveModelKey === renderModelKey || this.#host.isDisposed() || isCurrent?.() === false) break;
 			renderModel = liveModel;
 			renderModelKey = liveModelKey;
-			built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
+			built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before, onInstall);
 		}
+		const canInstall = () => isCurrent?.() !== false && built.startupMemory?.canInstall(onInstall) !== false;
+		if (!canInstall()) return undefined;
 		const promptTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))
 			.filter((tool): tool is AgentTool => tool != null);
@@ -7832,7 +7896,7 @@ export class SessionTools {
 			previousBaseSystemPrompt: string[],
 			disposing?: () => boolean,
 		): Promise<SystemPromptPreparation | undefined> => {
-			if (preserveHeldSettings && this.#keptRestoredPrompt()) return undefined;
+			if (!canInstall() || (preserveHeldSettings && this.#keptRestoredPrompt())) return undefined;
 			// Joining a restored hold uses the same preparation as the immediate joining path, not an ordinary
 			// rebuild's instruction-section-only keep policy.
 			const keepsToldSections = keepsToldSectionsOption && !(joinsHeldChange && this.withholdsPromptChange);
@@ -7846,14 +7910,14 @@ export class SessionTools {
 					if (this.#heldSettingsRebuild) {
 						return {
 							systemPrompt: previousBaseSystemPrompt,
-							commit: () => (disposing?.() || !this.#host.isDisposed()) && isCurrent?.() !== false,
+							commit: () => (disposing?.() || !this.#host.isDisposed()) && canInstall(),
 						};
 					}
 					return this.#keptBasePreparation(
 						previousBaseSystemPrompt,
 						candidate,
 						renderModel,
-						isCurrent,
+						canInstall,
 						undefined,
 						disposing,
 					);
@@ -7869,7 +7933,7 @@ export class SessionTools {
 						previousBaseSystemPrompt,
 						candidate,
 						renderModel,
-						isCurrent,
+						canInstall,
 						built,
 						disposing,
 					);
@@ -7887,7 +7951,7 @@ export class SessionTools {
 					previousBaseSystemPrompt,
 					candidate,
 					renderModel,
-					isCurrent,
+					canInstall,
 					built,
 					disposing,
 				);
@@ -7896,36 +7960,40 @@ export class SessionTools {
 			const listing = held
 				? undefined
 				: await this.#readPromptListing(systemPromptDigest(built.systemPrompt), "stored prompt post-apply commit");
+			const install = () => {
+				// A handler may have rebuilt policy while this preparation was
+				// awaiting its final commit: its own lifecycle published its own
+				// snapshot, so only carry the prompt forward.
+				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
+				this.#baseSystemPrompt = this.#committedBase(built.systemPrompt, built.settingsRead);
+				if (held && standIn?.base === previousBaseSystemPrompt) {
+					this.#baseStandIn = { ...standIn, base: this.#baseSystemPrompt };
+				}
+				if (!held) {
+					this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
+					this.#promptUnreadChanges = NO_SETTINGS;
+				}
+				this.#promptSurface = this.#committedSurface(candidate);
+				this.#host.clearMemoryPromotionSnapshot();
+				if (!sameItems(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
+					this.#host.clearInheritedProviderPromptCacheKey();
+				}
+				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
+				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
+				this.#recordPromptModel(renderModel);
+				this.#lastAppliedToolSignature = signature;
+				if (!held) this.#recordBasePromptListing(activeToolNames, built.xdevCatalogNames, listing);
+				this.#publishBasePromptRender(built.systemPrompt, built.startupMemory?.publish ?? onInstall);
+				return true;
+			};
 			return {
 				systemPrompt: built.systemPrompt,
 				settingsRead: built.settingsRead,
 				commit: () => {
 					// Publish only to a live, current session whose base this
 					// preparation still owns.
-					if ((!disposing?.() && this.#host.isDisposed()) || isCurrent?.() === false) return false;
-					// A handler may have rebuilt policy while this preparation was
-					// awaiting its final commit: its own lifecycle published its own
-					// snapshot, so only carry the prompt forward.
-					if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
-					this.#baseSystemPrompt = this.#committedBase(built.systemPrompt, built.settingsRead);
-					if (held && standIn?.base === previousBaseSystemPrompt) {
-						this.#baseStandIn = { ...standIn, base: this.#baseSystemPrompt };
-					}
-					if (!held) {
-						this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
-						this.#promptUnreadChanges = NO_SETTINGS;
-					}
-					this.#promptSurface = this.#committedSurface(candidate);
-					this.#host.clearMemoryPromotionSnapshot();
-					if (!sameItems(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
-						this.#host.clearInheritedProviderPromptCacheKey();
-					}
-					this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
-					invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-					this.#recordPromptModel(renderModel);
-					this.#lastAppliedToolSignature = signature;
-					if (!held) this.#recordBasePromptListing(activeToolNames, built.xdevCatalogNames, listing);
-					return true;
+					if ((!disposing?.() && this.#host.isDisposed()) || !canInstall()) return false;
+					return built.startupMemory ? built.startupMemory.install(install) : install();
 				},
 			};
 		};
@@ -7937,7 +8005,7 @@ export class SessionTools {
 			systemPrompt: built.systemPrompt,
 			settingsRead: built.settingsRead,
 			commit: () => {
-				if (this.#host.isDisposed() || isCurrent?.() === false || this.#promptApplyPlan !== pending) return false;
+				if (this.#host.isDisposed() || !canInstall() || this.#promptApplyPlan !== pending) return false;
 				pending.commits.push(async disposing => {
 					const joinsHold = joinsHeldChange && this.withholdsPromptChange;
 					const render = await decide(this.#baseSystemPrompt, disposing);
@@ -7945,7 +8013,7 @@ export class SessionTools {
 						if (
 							!render ||
 							(!disposing?.() && this.#host.isDisposed()) ||
-							isCurrent?.() === false ||
+							!canInstall() ||
 							this.#settleKeptRestoredPrompt(render)
 						) {
 							return;
@@ -7961,6 +8029,11 @@ export class SessionTools {
 		};
 	}
 
+	/** Publishes at installation, after the render has become the prompt a live session uses. */
+	#publishBasePromptRender(rendered: readonly string[], publish: (() => void) | undefined): void {
+		if (publish && !this.#host.isDisposed() && sameItems(this.#host.agent.state.systemPrompt, rendered)) publish();
+	}
+
 	/**
 	 * Re-renders a frozen prefix's base prompt against the roster it was
 	 * committed with, so a forced rebuild that changes nothing else (a body-only
@@ -7974,6 +8047,7 @@ export class SessionTools {
 		roster: PromptRoster,
 		rebuildSystemPrompt: SystemPromptRebuilder,
 		isCurrent: (() => boolean) | undefined,
+		onInstall: (() => void) | undefined,
 	): Promise<SystemPromptPreparation | undefined> {
 		const previousBaseSystemPrompt = this.#baseSystemPrompt;
 		const candidate: PromptSurface = {
@@ -7981,9 +8055,10 @@ export class SessionTools {
 			evalToolNames: this.#promptSurface.evalToolNames,
 		};
 		const renderModel = this.#host.model();
-		const built = await this.#renderBasePrompt(rebuildSystemPrompt, roster, candidate);
+		const built = await this.#renderBasePrompt(rebuildSystemPrompt, roster, candidate, undefined, onInstall);
 		if (!sameItems(built.systemPrompt, previousBaseSystemPrompt)) return undefined;
-		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, isCurrent, built);
+		const canInstall = () => isCurrent?.() !== false && built.startupMemory?.canInstall(onInstall) !== false;
+		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, canInstall, built);
 	}
 
 	/**

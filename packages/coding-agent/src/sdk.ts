@@ -184,6 +184,7 @@ import { parseMCPToolName } from "@oh-my-pi/pi-tui/tools/mcp";
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
+import { readStartupMemoryInstructions, stageAdvisorMemoryPromptForStartup } from "./memories";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import {
 	appendRecallBlock,
@@ -4706,17 +4707,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					setActiveRules(nextActiveRules);
 				}
 			}
+			const stageAdvisorMemory = hasSession ? stageAdvisorMemoryPromptForStartup(session) : undefined;
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
-			const backendInstructions = memoryBackend
-				? await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session, {
-						taskDepth,
-					})
-				: undefined;
+			const startupInstructions =
+				hasSession && memoryBackend?.id === "local" ? readStartupMemoryInstructions(session, settings) : undefined;
+			const backendInstructions = startupInstructions
+				? startupInstructions.instructions
+				: memoryBackend
+					? await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session, {
+							taskDepth,
+						})
+					: undefined;
 			// Advisors get the backend's memory block (sharpshooter decisions, mnemopi/
 			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template.
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(backendInstructions);
-			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
+			// tool-availability caveat lives in the wrapper template. A render the memory
+			// startup owns hands it to them in that render's commit, never before: a
+			// render that does not commit leaves their memory as it is.
+			const renderedAdvisorMemory = formatAdvisorMemoryPrompt(backendInstructions);
+			if (!stageAdvisorMemory) {
+				advisorMemoryPrompt = renderedAdvisorMemory;
+				if (hasSession) session.setAdvisorMemoryPrompt(renderedAdvisorMemory);
+			}
+			const stageMemoryForPrompt = (blocks: readonly string[]) => {
+				if (!stageAdvisorMemory) return;
+				const normalizeLines = (text: string) =>
+					text
+						.split("\n")
+						.map(line => line.trim().replace(/\s+/g, " "))
+						.filter(Boolean)
+						.join("\n");
+				const instructions = backendInstructions && normalizeLines(backendInstructions);
+				const prompt = normalizeLines(blocks.join("\n"));
+				stageAdvisorMemory(renderedAdvisorMemory, !instructions || `\n${prompt}\n`.includes(`\n${instructions}\n`));
+			};
 			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings);
 			// Unset only during the initial build; the agent is constructed with them. The request switches follow
 			// the settings the requests read, so a switch changes with the prompt that describes it.
@@ -4755,19 +4778,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
 				const blocks = typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt;
+				stageMemoryForPrompt(blocks);
 				return { systemPrompt: withRecallBlock(blocks), xdevCatalogNames: handedXdevCatalogNames(blocks) };
 			}
 			// Advisors keep the recall; the prompt leaves out the one the conversation carries itself, on every branch:
 			// a request whose context lacks a hidden one sends it again, and a block one follows the prompt.
 			let memoryInstructions = backendInstructions;
 			if (memoryBackend && memoryRecall !== undefined) {
-				const instructions = await memoryBackend.buildDeveloperInstructions(
-					agentDir,
-					sessionManager.getCwd(),
-					settings,
-					session,
-					{ recallDelivered: true, taskDepth },
-				);
+				const instructions = startupInstructions
+					? backendInstructions
+					: await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session, {
+							recallDelivered: true,
+							taskDepth,
+						});
 				memoryInstructions = withoutDeliveredRecall(instructions, memoryRecall.text);
 			}
 
@@ -4928,12 +4951,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 
 			if (typeof options.systemPrompt !== "function") {
+				stageMemoryForPrompt(defaultPrompt.systemPrompt);
 				return recallBlock === undefined
 					? defaultPrompt
 					: { ...defaultPrompt, systemPrompt: withRecallBlock(defaultPrompt.systemPrompt) };
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const blocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
+			stageMemoryForPrompt(blocks);
 			// A prompt that keeps the default prompt's first block (a subagent's wraps the default prompt) lists the
 			// `xd://` devices that block's catalog renders, as the default prompt does; one that drops it lists what a
 			// fixed prompt lists.
