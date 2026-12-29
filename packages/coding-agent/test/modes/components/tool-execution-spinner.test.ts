@@ -476,7 +476,16 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				ui: { requestRender: () => {} },
 				chatContainer,
 				resetObserverRegistry: () => {},
-				eventController: { takeDisplaceableComponents: () => [], resetTranscriptAnchors: () => {} },
+				// In this test the welcome names no running job, and the controller has no previously mounted cards
+				// or rows, so the real `mountRunningJobs` adds and removes nothing.
+				eventController: {
+					takeDisplaceableComponents: () => [],
+					resetTranscriptAnchors: () => {},
+					mountRunningJobs: () => {},
+				} satisfies Pick<
+					EventController,
+					"takeDisplaceableComponents" | "resetTranscriptAnchors" | "mountRunningJobs"
+				>,
 				// The real transcript-commit path is the contract under test: the
 				// guest resync performs no eager teardown, so the orphaned live
 				// block's ticker registration must drop exactly when
