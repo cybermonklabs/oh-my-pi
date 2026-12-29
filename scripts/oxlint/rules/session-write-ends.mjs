@@ -5,8 +5,9 @@
 // loses every later entry of that session without an error. The session's view (`SessionJournalView`) has neither,
 // so `check:types` stops a call through it; this rule holds where the full manager ends its writes. In
 // packages/coding-agent/src outside session-manager.ts it reads:
-// - each `releaseRetainedEntries` member, called, taken or destructured, on any receiver: only the session manager
-//   declares it;
+// - each `releaseRetainedEntries` member, called, or taken by a read, a declared destructuring (`const {
+//   releaseRetainedEntries } = manager`) or an assigned one (`({ releaseRetainedEntries: release } = manager)`), on
+//   any receiver: only the session manager declares it;
 // - each `seal` member, called, taken or destructured, on a receiver that holds the full manager: a name or property
 //   declared with a type that names `SessionManager` (`clone: SessionManager | undefined`, `readonly #journal:
 //   SessionManager`), or given one, as lib/receivers.mjs reads it; a writer field of WRITER_FIELDS (`this.#journal`);
@@ -27,6 +28,7 @@ import {
 	MANAGER_FILE,
 	MANAGER_RECEIVER,
 	managerAliasTracker,
+	ownField,
 	SCOPE,
 	writerFieldsOf,
 } from "../lib/writer-views.mjs";
@@ -98,26 +100,37 @@ export default {
 		const fields = writerFieldsOf(file);
 		const managers = receiverTracker({ types: ["SessionManager"], names: MANAGER_RECEIVER });
 		/** The file's names that take a manager: an ending on one of them is the manager's too. */
-		const aliases = managerAliasTracker(fields);
+		const aliases = managerAliasTracker();
 		/** each ending read: its node, name and receiver */
 		const candidates = [];
+		/** `{ releaseRetainedEntries } = manager`, declared or assigned: the ending taken off its receiver. */
+		const destructured = (pattern, value) => {
+			if (pattern?.type !== "ObjectPattern" || !value) return;
+			for (const property of pattern.properties) {
+				const name = property.type === "Property" ? keyName(property.key, property.computed) : undefined;
+				if (ENDINGS.has(name)) candidates.push({ node: property, name, receiver: unwrap(value) });
+			}
+		};
 		return mergeVisitors(managers.visitors, aliases.visitors, {
 			MemberExpression(node) {
 				const name = keyName(node.property, node.computed);
 				if (ENDINGS.has(name)) candidates.push({ node, name, receiver: unwrap(node.object) });
 			},
 			VariableDeclarator(node) {
-				// `const { releaseRetainedEntries } = manager`: the ending is taken off its receiver, as a read is.
-				if (node.id.type !== "ObjectPattern" || !node.init) return;
-				for (const property of node.id.properties) {
-					const name = property.type === "Property" ? keyName(property.key, property.computed) : undefined;
-					if (ENDINGS.has(name)) candidates.push({ node: property, name, receiver: unwrap(node.init) });
-				}
+				destructured(node.id, node.init);
+			},
+			AssignmentExpression(node) {
+				// `({ releaseRetainedEntries: release } = manager)`: the same taking as the declared form.
+				if (node.operator === "=") destructured(node.left, node.right);
 			},
 			"Program:exit"() {
 				const byKey = new Map();
 				for (const { node, name, receiver } of candidates) {
-					const full = name === "releaseRetainedEntries" || aliases.holds(receiver) || managers.holds(receiver);
+					const full =
+						name === "releaseRetainedEntries" ||
+						ownField(receiver, fields) !== undefined ||
+						aliases.holds(receiver) ||
+						managers.holds(receiver);
 					if (!full) continue;
 					const member = enclosingMember(node);
 					const key = `${member}\u0000${name}`;

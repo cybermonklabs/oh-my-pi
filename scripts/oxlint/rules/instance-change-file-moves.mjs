@@ -47,7 +47,7 @@ import {
 	receiverName,
 	unwrap,
 } from "../lib/class-members.mjs";
-import { managerAliasTracker, writerFieldsOf } from "../lib/writer-views.mjs";
+import { managerAliasTracker, ownField, writerFieldsOf } from "../lib/writer-views.mjs";
 import { repoPath } from "../repo-path.mjs";
 
 const SCOPE = "packages/coding-agent/src/";
@@ -319,7 +319,7 @@ export default {
 		/** The writer fields of the file's classes: a shared entry called on one is the session manager's. */
 		const fields = writerFieldsOf(file);
 		/** The file's names that hold a session manager: a shared entry called on one of them is its own too. */
-		const aliases = managerAliasTracker(fields);
+		const aliases = managerAliasTracker();
 		/** Each call or taking of an entry, in source order, with the AgentSession member it is in. */
 		const sites = [];
 		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
@@ -361,7 +361,9 @@ export default {
 				/** The calls outside a transition, by site. */
 				const bySite = new Map();
 				for (const { node, entry, member, what, receiver } of sites) {
-					if (receiver !== undefined && !aliases.holds(receiver)) continue;
+					if (receiver !== undefined && ownField(receiver, fields) === undefined && !aliases.holds(receiver)) {
+						continue;
+					}
 					if (member?.facts.begins) continue;
 					const site = member ? `${member.key} ${entry}` : entry;
 					if (!bySite.has(site)) bySite.set(site, []);

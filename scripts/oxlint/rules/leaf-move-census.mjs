@@ -38,7 +38,7 @@
 // computed name (`journal[name](…)`) or by reflection; and a class of packages/*/src outside session-manager.ts that
 // declares a name of MANAGER_ONLY (a call of it would be read as a leaf move: move the name to SHARED).
 import { calledName, calleePath, classMemberTracker, keyName, mergeVisitors, unwrap } from "../lib/class-members.mjs";
-import { MANAGER_FILE, managerAliasTracker, SCOPE, writerFieldsOf } from "../lib/writer-views.mjs";
+import { MANAGER_FILE, managerAliasTracker, ownField, SCOPE, writerFieldsOf } from "../lib/writer-views.mjs";
 import { repoPath } from "../repo-path.mjs";
 
 const RULE_FILE = "scripts/oxlint/rules/leaf-move-census.mjs";
@@ -220,7 +220,7 @@ export default {
 		/** The writer fields of the file's classes: a SHARED name called on one is a leaf move. */
 		const fields = writerFieldsOf(file);
 		/** The file's names that hold a session manager: a SHARED name called on one of them is a leaf move too. */
-		const aliases = managerAliasTracker(fields);
+		const aliases = managerAliasTracker();
 		/** Each leaf move, in source order, with the member it is in; a SHARED one with the receiver to read. */
 		const candidates = [];
 		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
@@ -262,8 +262,11 @@ export default {
 			},
 			"Program:exit"() {
 				for (const { node, member, site, receiver } of candidates) {
-					// A SHARED name is the session manager's only on a receiver that holds one.
-					if (receiver !== undefined && !aliases.holds(receiver)) continue;
+					// A SHARED name is the session manager's only on a receiver that holds one: a writer field of
+					// this file, a manager's name, or a name that takes one.
+					if (receiver !== undefined && ownField(receiver, fields) === undefined && !aliases.holds(receiver)) {
+						continue;
+					}
 					if (member) member.facts.move ??= { node, site };
 					else context.report({ node, messageId: "outside", data: { site } });
 				}

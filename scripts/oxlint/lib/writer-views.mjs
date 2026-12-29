@@ -66,14 +66,16 @@ export function namedManager(receiver) {
 
 /**
  * Tracks the local names of one file that hold a session manager, so the rules that read a writer's name on its
- * receiver follow an alias: a binding that takes a value named as a manager (MANAGER_RECEIVER), a writer field of
- * `fields` (`this.#journal`), a property read by a manager's key (`const { sessionManager: journal } = config`), or
- * another such name (`const mgr = manager; const same = mgr`). Without it `const mgr = manager; mgr.newSession()`
- * hides every writer call made on `mgr`, which the rules read before the views did see. Names are read file-wide, as
- * the rest of the receiver reading is. Merge `visitors` into the rule's own (see `mergeVisitors`) and ask `holds`
- * at `Program:exit`, when every alias of the file is known: an alias declared after its use counts too.
+ * receiver follow an alias: a binding that takes a value named as a manager (MANAGER_RECEIVER), a property read by
+ * a manager's key (`const { sessionManager: journal } = config`), or another such name (`const mgr = manager; const
+ * same = mgr`). Without it `const mgr = manager; mgr.newSession()` hides every writer call made on `mgr`, which the
+ * rules read before the views did see. A writer field is no source here: a name that takes one
+ * (`const sm = this.#journal`) is omp/writer-field-reads's to report, and the entries other classes declare too
+ * stay theirs on it — each rule reads its own fields beside this (`ownField`). Names are read file-wide, as the
+ * rest of the receiver reading is. Merge `visitors` into the rule's own (see `mergeVisitors`) and ask `holds` at
+ * `Program:exit`, when every alias of the file is known: an alias declared after its use counts too.
  */
-export function managerAliasTracker(fields = new Set()) {
+export function managerAliasTracker() {
 	/** Each binding that may take a manager, in source order: the name it binds and the value it takes. */
 	const edges = [];
 	/** The names known to hold a manager. */
@@ -82,13 +84,13 @@ export function managerAliasTracker(fields = new Set()) {
 	const take = (binding, value) => {
 		if (binding?.type === "Identifier" && value) edges.push({ name: binding.name, value });
 	};
-	/** Whether `value` holds a session manager: a writer field, a name of one, or a name already known to. */
+	/** Whether `value` holds a session manager: a name of one, or a name already known to. */
 	const holdsValue = value => {
 		const node = unwrap(value);
 		if (node?.type === "LogicalExpression") return holdsValue(node.left) || holdsValue(node.right);
 		if (node?.type === "ConditionalExpression") return holdsValue(node.consequent) || holdsValue(node.alternate);
 		if (!node) return false;
-		if (ownField(node, fields) !== undefined || namedManager(node)) return true;
+		if (namedManager(node)) return true;
 		return node.type === "Identifier" && aliases.has(node.name);
 	};
 	const resolve = () => {
@@ -123,7 +125,7 @@ export function managerAliasTracker(fields = new Set()) {
 				}
 			},
 		},
-		/** Whether `receiver`, a call's object, holds a session manager: a writer field, a manager's name, or an alias. */
+		/** Whether `receiver`, a call's object, holds a session manager by its name or as an alias of one. */
 		holds(receiver) {
 			resolve();
 			return holdsValue(receiver);
