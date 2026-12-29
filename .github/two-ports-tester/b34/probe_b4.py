@@ -76,6 +76,7 @@ ZSH = BASE / "bin" / "zsh"
 ZSH.parent.mkdir()
 ZSH.symlink_to(OBASH)
 STRACE = shutil.which("strace")
+OBASH_OPTS = ["--no-extras"]
 
 
 def markers_in(data):
@@ -165,7 +166,7 @@ class Reader:
 
 
 def spawn(fifo_w, slave, env, err, use_strace=None):
-    argv = [str(ZSH), "--no-extras", "-f", str(SCRIPT)]
+    argv = [str(ZSH), *OBASH_OPTS, "-f", str(SCRIPT)]
     if use_strace:
         argv = [STRACE, "-f", "-qq", "-o", str(err.with_suffix(".strace")), "-P", str(use_strace), "-e", "trace=write",
                 "-e", "inject=write:delay_exit=400000", *argv]
@@ -326,6 +327,14 @@ def analyse(row, data, whole):
 
 def main():
     say("B4 obash", OBASH, "strace", STRACE)
+    # The line's obash takes `--no-extras` (every command bash does not build in comes from PATH); the published
+    # pi-shell obash has no such option and reads it as the zsh option `no_extras`. Use it only where it is known.
+    probe = subprocess.run([str(ZSH), "--no-extras", "-f", "-c", "exit 0"], capture_output=True, timeout=30,
+                           env={"PATH": "/usr/bin:/bin", "HOME": str(BASE)}, cwd=BASE)
+    if probe.returncode != 0:
+        OBASH_OPTS.clear()
+    add("options", no_extras_supported=probe.returncode == 0, obash_opts=list(OBASH_OPTS),
+        probe_stderr=probe.stderr.decode(errors="replace")[-300:])
     row, whole = run_fifo("whole", "whole", blocking_route=True, reader_reads=True)
     rows_seen = markers_in(whole)
     row.update(screen_bytes=len(whole), rows_seen=len(rows_seen), parts=(len(whole) + PART - 1) // PART)
@@ -350,7 +359,7 @@ def main():
     mark, err = d / "mark", RES / "logs" / f"b4-term-{VARIANT}.err"
     env = {"HOME": str(d), "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "C.UTF-8", "TP_ROWS": str(ROWS_FILE),
            "TP_MARK": str(mark), "TP_TRAP_SLEEP": "2"}
-    p = subprocess.Popen([str(ZSH), "--no-extras", "-f", str(SCRIPT)], stdin=slave, stdout=slave, stderr=err.open("w"),
+    p = subprocess.Popen([str(ZSH), *OBASH_OPTS, "-f", str(SCRIPT)], stdin=slave, stdout=slave, stderr=err.open("w"),
                          env=env, cwd=BASE, start_new_session=True, restore_signals=False, close_fds=True)
     rd = Reader(master, "pty")
     end = time.time() + 60
