@@ -109,7 +109,8 @@ def stored(home):
 def attempt(template, model, offset):
     t = p4.Term(f"race{offset}", {})
     shutil.rmtree(t.home)
-    shutil.copytree(template.home, t.home, symlinks=True)
+    # Without the sockets of the template's own background process.
+    shutil.copytree(template.home, t.home, symlinks=True, ignore=shutil.ignore_patterns("*.sock", "run"))
     # The session belongs to a working directory: use the template's.
     t.work = template.work
     model.release.clear()
