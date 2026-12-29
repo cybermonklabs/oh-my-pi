@@ -22,7 +22,10 @@
 //! 268435456 bytes`), where bash and zsh would grow until the process runs
 //! out of memory (`omp bash /dev/zero`).
 
-#![deny(clippy::disallowed_methods, reason = "every whole read here goes through pi_builtins::held")]
+#![deny(
+	clippy::disallowed_methods,
+	reason = "every whole read here goes through pi_builtins::held"
+)]
 
 mod host;
 mod pending_fs;

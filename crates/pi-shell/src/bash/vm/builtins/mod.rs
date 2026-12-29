@@ -217,52 +217,52 @@ pub const fn done(status: i32) -> R {
 
 /// What a builtin runs against.
 pub struct Ctx<'a, 'c> {
-	pub k:           &'a mut Kernel,
-	pub cx:          &'a mut Cx<'c>,
-	pub vp:          &'a mut Vproc,
-	probes:          &'a [(Probe, ProbeResult)],
+	pub k:               &'a mut Kernel,
+	pub cx:              &'a mut Cx<'c>,
+	pub vp:              &'a mut Vproc,
+	probes:              &'a [(Probe, ProbeResult)],
 	/// Where in `probes` the re-run's next probe is expected: a builtin
 	/// asks again in the order it was answered, so its answers are found
 	/// without searching the log (a builtin that asks many probes, each a
 	/// re-run, would otherwise compare every answer per probe).
-	probe_at:        std::cell::Cell<usize>,
+	probe_at:            std::cell::Cell<usize>,
 	/// Output and diagnostics in order.
-	pub chunks:      Vec<Chunk>,
+	pub chunks:          Vec<Chunk>,
 	/// Script line (diagnostics, `$LINENO`).
-	pub line:        u32,
+	pub line:            u32,
 	/// The builtin's name (diagnostic prefix).
-	pub name:        &'static str,
+	pub name:            &'static str,
 	/// argv indexes of words written as compound assignments
 	/// (`declare a=(…)`).
-	pub compound:    Vec<u32>,
+	pub compound:        Vec<u32>,
 	/// The builtin failed in a way fatal to a posix shell when it is a
 	/// special builtin not run through `command`: bash's `EX_USAGE` (a bad
 	/// option, a non-numeric argument, an invalid name) or a `.` file that
 	/// cannot be read.
-	pub usage_error: bool,
+	pub usage_error:     bool,
 	/// A variable the builtin binds (`read`, `printf -v`, `mapfile`) hit an
 	/// arithmetic subscript error ([`io::bind_lhs`]): bash's
 	/// `array_expand_index` abandons the line, so [`run`] turns the
 	/// builtin's outcome into [`Control::DiscardAll`] with status 1.
-	pub discard:     bool,
+	pub discard:         bool,
 	/// Replay log of the substitutions the builtin ran
 	/// ([`Slot::Builtin`](super::proc::Slot)).
-	pub log:         Vec<super::proc::Atom>,
+	pub log:             Vec<super::proc::Atom>,
 	/// Replay position in `log` (0 at each run).
-	pub log_cursor:  usize,
+	pub log_cursor:      usize,
 	/// argv indexes (counting argv\[0\]) of fields from words written as
 	/// array references, `d[$k]` (bash's `W_ARRAYREF`): `unset` takes their
 	/// key as is.
-	pub arrayref:    Vec<u32>,
+	pub arrayref:        Vec<u32>,
 	/// Times the builtin ran again after a frame it pushed returned
 	/// ([`Control::Resume`]).
-	pub resumed:     u32,
+	pub resumed:         u32,
 	/// The replay log entry of the argument whose arithmetic
 	/// [`Self::arith_argument`] replays, until [`Self::arith_end`].
-	pub arith_at:    Option<usize>,
+	pub arith_at:        Option<usize>,
 	/// The progress the run before left ([`Resume`]), and the progress this
 	/// run leaves when it asks for its next part.
-	pub(crate) resume: Option<Resume>,
+	pub(crate) resume:   Option<Resume>,
 	/// The progress over its operands the run before left ([`Operands`]),
 	/// and the progress this run leaves when an operand asks for a probe.
 	pub(crate) operands: Option<Operands>,
@@ -443,7 +443,13 @@ impl<'a, 'c> Ctx<'a, 'c> {
 	/// what it emitted is dropped (the next run starts there and emits it
 	/// again; the caller drops its buffered output) and the progress is left
 	/// for the next run.
-	pub(crate) fn operands_stop(&mut self, next: usize, mark: OperandMark, status: i32, need: Need) -> Need {
+	pub(crate) fn operands_stop(
+		&mut self,
+		next: usize,
+		mark: OperandMark,
+		status: i32,
+		need: Need,
+	) -> Need {
 		self.chunks.truncate(mark.chunks);
 		if let Some(Chunk::Out(_, buf)) = self.chunks.last_mut() {
 			buf.truncate(mark.last);

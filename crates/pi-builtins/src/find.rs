@@ -5034,7 +5034,7 @@ pub mod matchers {
 			// The list is input held: past the limit the read fails.
 			let mut source = crate::stdio::Source::open(&host.vfs(), &host.resolve(mode))
 				.await
-				.map_err(|e| format!("cannot open '{}' for reading: {}", mode, e))?;
+				.map_err(|e| format!("cannot open '{mode}' for reading: {e}"))?;
 			source
 				.read_to_end(&mut buffer)
 				.await
@@ -5609,7 +5609,10 @@ impl AsyncUtility for Find {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use std::{fs, path::PathBuf};
 

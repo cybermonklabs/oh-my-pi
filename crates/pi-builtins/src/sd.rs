@@ -404,7 +404,10 @@ fn stdout_failed(host: &mut Host, err: &io::Error) -> i32 {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use std::fs;
 

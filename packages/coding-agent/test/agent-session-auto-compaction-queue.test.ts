@@ -264,6 +264,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 			compactingDuringAbort = session.isCompacting;
 			abortEntered.resolve();
 			await releaseAbort.promise;
+			return [];
 		});
 
 		const compactPromise = session.compact();
@@ -363,6 +364,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; attribution?: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -490,6 +492,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
 
@@ -528,6 +531,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; content?: unknown; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -586,6 +590,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; customType?: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -649,6 +654,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; customType?: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -719,6 +725,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -770,6 +777,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -829,6 +837,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -892,6 +901,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -933,6 +943,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
 		(globalThis as typeof globalThis & { __ompManualCompactCancel?: boolean }).__ompManualCompactCancel = true;
@@ -972,6 +983,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -1047,6 +1059,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		const prompted: { role: string; synthetic?: boolean }[][] = [];
 		vi.spyOn(session.agent, "prompt").mockImplementation(async message => {
@@ -1132,6 +1145,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];
@@ -1193,6 +1207,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		type Dispatched = { role: string; customType?: string; synthetic?: boolean };
 		const prompted: Dispatched[][] = [];

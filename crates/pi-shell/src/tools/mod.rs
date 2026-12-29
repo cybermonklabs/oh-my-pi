@@ -32,7 +32,8 @@
 
 #![deny(
 	clippy::disallowed_methods,
-	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer (clippy.toml)"
+	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer \
+	          (clippy.toml)"
 )]
 
 mod extra;

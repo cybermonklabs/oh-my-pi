@@ -30,30 +30,30 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{
 	BinaryDetection, Encoding, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch,
 };
-use tokio::{
-	io::{AsyncReadExt, AsyncWriteExt},
-	process::{Child, ChildStdout},
-	task::JoinHandle,
-};
-
-use crate::grep::{
-	RecordFormat, SEARCH_HEAP_LIMIT, bound_terminator, check_run,
-	describe_search_error, exit_status, for_each_nonempty_match, line_text,
-};
-use crate::host::{AsyncUtility, Host, StdoutFile, forward_slash_display};
-use crate::stdio;
-
 use ignore::{
 	Match,
 	overrides::{Override, OverrideBuilder},
 	types::{Types, TypesBuilder},
 };
 use pi_walker::{
-	Detail, FileType,
-	exec,
+	Detail, FileType, exec,
 	grep::{Engine, pcre2_jit_enabled},
 	ignore::{Match as RuleMatch, Rules},
 	walk,
+};
+use tokio::{
+	io::{AsyncReadExt, AsyncWriteExt},
+	process::{Child, ChildStdout},
+	task::JoinHandle,
+};
+
+use crate::{
+	grep::{
+		RecordFormat, SEARCH_HEAP_LIMIT, bound_terminator, check_run, describe_search_error,
+		exit_status, for_each_nonempty_match, line_text,
+	},
+	host::{AsyncUtility, Host, StdoutFile, forward_slash_display},
+	stdio,
 };
 
 #[derive(Parser, Debug)]
@@ -2380,7 +2380,10 @@ impl AsyncUtility for Rg {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use super::*;
 	use crate::{

@@ -115,27 +115,25 @@ describe("dispatchRpcInputFrame", () => {
 		await flushMicrotasks();
 		expect(outputs).toHaveLength(0);
 
-		// Now dispatch abort_bash. It must run serially (not backgrounded)
-		// and resolve after handleCommand completes.
+		// Now dispatch abort_bash. It waits up to 5 s for the runs it stops, so it runs beside the
+		// serial tail too (BACKGROUND_COMMANDS): it returns at once, its handler runs while bash
+		// is still pending, and its answer is an output frame.
 		const abortAwait = dispatchRpcInputFrame({ id: "a1", type: "abort_bash" }, deps);
-		expect(abortAwait).toBeInstanceOf(Promise);
-		await abortAwait;
+		expect(abortAwait).toBeUndefined();
+		await flushMicrotasks();
+		await flushMicrotasks();
 
 		expect(abortBashCalled).toBe(true);
-		expect(outputs[0]).toEqual({
+		expect(outputs).toHaveLength(2);
+		expect(outputs).toContainEqual({
 			id: "a1",
 			type: "response",
 			command: "abort_bash",
 			success: true,
 		});
-
-		// The background bash response arrives after abort_bash.
-		await flushMicrotasks();
-		expect(outputs).toHaveLength(2);
-		const bashFrame = outputs[1] as RpcResponse;
-		expect(bashFrame.command).toBe("bash");
-		expect(bashFrame.success).toBe(true);
-		if (bashFrame.command === "bash" && bashFrame.success) {
+		const bashFrame = outputs.find(frame => (frame as RpcResponse).command === "bash") as RpcResponse | undefined;
+		expect(bashFrame?.success).toBe(true);
+		if (bashFrame?.command === "bash" && bashFrame.success) {
 			expect(bashFrame.data.cancelled).toBe(true);
 			expect(bashFrame.data.exitCode).toBe(-1);
 		}

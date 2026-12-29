@@ -107,7 +107,19 @@ rust_test(
     crate = ":pi-shell",
     data = glob(["src/testkit/fixtures/**"]),
     edition = "2024",
-    env = {"LIBTEST_BOUND_RUN_BUDGET": "400"},
+    env = select({
+        # Cargo.toml `[profile.dev.package."*"]` builds the crates the
+        # workspace depends on at opt-level 2; fastbuild builds them at 0.
+        # A read_runaway row whose run spends its time in such a crate
+        # (regex, jaq) then outlasts its bound, and skips itself here
+        # (read_runaway_kit.rs, skips_for_unoptimized_dependencies;
+        # .github/sami/rust-test-known-skips.txt).
+        "//bazel:fastbuild": {
+            "LIBTEST_BOUND_RUN_BUDGET": "400",
+            "PI_SHELL_TEST_DEPENDENCIES_UNOPTIMIZED": "1",
+        },
+        "//conditions:default": {"LIBTEST_BOUND_RUN_BUDGET": "400"},
+    }),
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     rustc_flags = select({
         # Cargo.toml `[profile.dev.package.pi-shell]`: the bash engine's
@@ -213,6 +225,43 @@ _RUN_BUDGETS = {
     "zle_hist_pty": "300",
 }
 
+# The tests whose rows read 256 MiB one byte at a time, each from a target of
+# its own below with timeout "eternal" (3,600 s). .config/nextest.toml gives
+# each such row its bound and names the runs it comes from. As for the long
+# tests above, Bazel's timeout must be at least max(2L, L + B) s, for L the
+# binary's longest correct run and B its rows' bound (libtest-bound.py also
+# refuses a selected test whose bound is not below TEST_TIMEOUT). L is the
+# slow runner type's (AMD EPYC 7763, 4 CPUs), and run 52762063473 is this
+# build there (sami-checks, which builds the crates the shell depends on
+# unoptimized):
+#
+#   tests/<file>.rs           L (its run)              B        max(2L, L + B)
+#   process_input_tty         1251.2 s (52762063473)   1560 s   2811.2 s
+#   process_input_tty_flush   1071 s (52674708802)     1560 s   2631 s
+#   process_input_pin         1045.8 s (52762063473)   1560 s   2605.8 s
+#   process_input_tail        918.1 s or more (*)      1560 s   2478.1 s or more
+#   process_input_limit       820.9 s (52762063473)    1560 s   2380.9 s
+#
+# (*) In run 52762063473 its three rows ran past the 900 s at which they
+# stopped themselves then, and the binary ended at 918.1 s. Its rows run at
+# once and now stop themselves at 1500 s (KILL_AFTER), past which nextest's
+# 1,560 s bound stops them: for L = 1,560 s, max(2L, L + B) is 3,120 s, still
+# below 3,600 s.
+#
+# Each target asks for the CPUs its rows keep busy at once (tag cpu:N), so
+# Bazel starts no other test on them: a terminal row keeps 1.3 to 1.6 CPUs
+# busy and two run at once in each terminal binary, a pipe row one CPU and
+# three run at once in process_input_pin and process_input_tail. So two
+# terminal targets never run at once on fewer than six CPUs, where four
+# terminal rows at once took 1.37 to 1.41 times as long (run 52674708802).
+_HEAVY_INTEGRATION_TESTS = {
+    "process_input_tty": ["cpu:3"],
+    "process_input_tty_flush": ["cpu:3"],
+    "process_input_pin": ["cpu:3"],
+    "process_input_tail": ["cpu:3"],
+    "process_input_limit": [],
+}
+
 rust_test_suite(
     name = "pi-shell_integration_tests",
     srcs = glob(
@@ -223,7 +272,10 @@ rust_test_suite(
             # Their own targets below.
             "tests/vfork_child.rs",
             "tests/zsh_computil_args_pty.rs",
-        ] + ["tests/" + f + ".rs" for f in _LONG_INTEGRATION_TESTS],
+        ] + ["tests/" + f + ".rs" for f in _LONG_INTEGRATION_TESTS] + [
+            "tests/" + f + ".rs"
+            for f in _HEAVY_INTEGRATION_TESTS
+        ],
     ),
     aliases = aliases(),
     data = _INTEGRATION_DATA,
@@ -304,6 +356,25 @@ rust_test(
         deps = _INTEGRATION_DEPS,
     )
     for f in _LONG_INTEGRATION_TESTS
+]
+
+[
+    rust_test(
+        name = "pi-shell_integration_tests_tests/" + f + "_test",
+        timeout = "eternal",
+        srcs = ["tests/" + f + ".rs"] + _INTEGRATION_SHARED_SRCS,
+        aliases = aliases(),
+        crate_name = "pi_shell_integration_tests_tests_" + f + "_test",
+        crate_root = "tests/" + f + ".rs",
+        data = _INTEGRATION_DATA,
+        edition = "2024",
+        proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
+        rustc_env = _INTEGRATION_RUSTC_ENV,
+        rustc_flags = _INTEGRATION_RUSTC_FLAGS,
+        tags = tags,
+        deps = _INTEGRATION_DEPS,
+    )
+    for f, tags in _HEAVY_INTEGRATION_TESTS.items()
 ]
 
 # obash's own unit tests (src/bin/obash), which cargo runs as the bin target.

@@ -356,7 +356,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		const wait = sessions.schedulerWait;
 		const advance = wait.getMockImplementation();
 		if (!advance) throw new Error("Expected the harness to mock scheduler.wait");
-		let aborted: Promise<void> | undefined;
+		let aborted: Promise<unknown> | undefined;
 		wait.mockImplementation((delayMs, options) => {
 			// The scheduled continuation waits here once the reminder is the live tail.
 			const tail = session.agent.state.messages.at(-1);

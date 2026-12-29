@@ -218,6 +218,7 @@ it("salvages the reply its own run left in a real session's transcript", async (
 	});
 	vi.spyOn(live, "abort").mockImplementation(async () => {
 		releaseHang();
+		return [];
 	});
 	vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
 		session: live,

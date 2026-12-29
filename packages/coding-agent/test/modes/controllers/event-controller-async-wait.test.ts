@@ -72,7 +72,7 @@ function makeWaitingContext(jobIds: string[]) {
 	let pending = true;
 	const running = [...jobIds];
 	const settled = Promise.withResolvers<void>();
-	const abort = vi.fn(async (_options?: { reason?: string }) => {});
+	const abort = vi.fn(async (_options?: { reason?: string }) => []);
 	const suppressAutoResumeUntilPrompt = vi.fn(() => {});
 	const ctx = createInteractiveModeContext({
 		sessionManager: { getSessionName: () => "test-session" },

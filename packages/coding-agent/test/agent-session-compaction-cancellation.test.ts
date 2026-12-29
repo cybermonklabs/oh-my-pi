@@ -372,6 +372,7 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 		session.agent.state.isStreaming = true;
 		vi.spyOn(session, "abort").mockImplementation(async () => {
 			session.agent.state.isStreaming = false;
+			return [];
 		});
 		vi.spyOn(session.agent, "replaceMessages").mockImplementationOnce(() => {
 			throw new Error("post-append bookkeeping failed");

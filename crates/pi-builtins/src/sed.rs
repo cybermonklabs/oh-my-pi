@@ -13,585 +13,593 @@
 // file that was distributed with this source code.
 
 pub mod command {
-// Definitions for the compiled code data structures
-//
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Diomidis Spinellis
-//
-// This file is part of the uutils sed package.
-// It is licensed under the MIT License.
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// Definitions for the compiled code data structures
+	//
+	// SPDX-License-Identifier: MIT
+	// Copyright (c) 2025 Diomidis Spinellis
+	//
+	// This file is part of the uutils sed package.
+	// It is licensed under the MIT License.
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-use std::path::PathBuf; // For file descriptors and equivalent
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+	use std::path::PathBuf; // For file descriptors and equivalent
+	use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use crate::{host::ShellPaths, sed::error_handling::SedResult};
+	use crate::{
+		host::ShellPaths,
+		sed::{
+			error_handling::{ScriptLocation, SedResult, runtime_error},
+			fast_regex::{Captures, Match, Regex},
+			named_writer::NamedWriter,
+			script_char_provider::ScriptCharProvider,
+			script_line_provider::ScriptLineProvider,
+		},
+	};
 
-use crate::sed::{
-	error_handling::{ScriptLocation, runtime_error},
-	fast_regex::{Captures, Match, Regex},
-	named_writer::NamedWriter,
-	script_char_provider::ScriptCharProvider,
-	script_line_provider::ScriptLineProvider,
-};
+	#[derive(Debug, Default, Clone)]
+	#[allow(dead_code, reason = "upstream options retained for command-line compatibility")]
+	/// Compilation and processing options provided mostly through the
+	/// command-line interface
+	pub struct ProcessingContext {
+		// Command-line flags with corresponding names
+		pub all_output_files: bool,
+		pub debug:            bool,
+		pub regex_extended:   bool,
+		pub follow_symlinks:  bool,
+		pub in_place:         bool,
+		pub in_place_suffix:  Option<String>,
+		pub length:           usize,
+		pub quiet:            bool,
+		pub posix:            bool,
+		pub separate:         bool,
+		pub sandbox:          bool,
+		pub unbuffered:       bool,
+		pub null_data:        bool,
+		/// Resolves paths embedded in scripts (`r`, `w`, `s///w`, `-f`) the way
+		/// the shell would open them, and supplies the filesystem that every
+		/// sed file access (including `-i`) goes through.
+		pub paths:            ShellPaths,
 
-#[derive(Debug, Default, Clone)]
-#[allow(dead_code, reason = "upstream options retained for command-line compatibility")]
-/// Compilation and processing options provided mostly through the
-/// command-line interface
-pub struct ProcessingContext {
-	// Command-line flags with corresponding names
-	pub all_output_files: bool,
-	pub debug:            bool,
-	pub regex_extended:   bool,
-	pub follow_symlinks:  bool,
-	pub in_place:         bool,
-	pub in_place_suffix:  Option<String>,
-	pub length:           usize,
-	pub quiet:            bool,
-	pub posix:            bool,
-	pub separate:         bool,
-	pub sandbox:          bool,
-	pub unbuffered:       bool,
-	pub null_data:        bool,
-	/// Resolves paths embedded in scripts (`r`, `w`, `s///w`, `-f`) the way
-	/// the shell would open them, and supplies the filesystem that every
-	/// sed file access (including `-i`) goes through.
-	pub paths:            ShellPaths,
-
-	// Other context
-	/// Currently processed input file name (not script) in quoted form
-	pub input_name:           String,
-	/// Current input line number
-	pub line_number:          usize,
-	/// True if this is the last address of a range
-	pub last_address:         bool,
-	/// True if the line read is the last line
-	pub last_line:            bool,
-	/// True if the file is the last file of the ones specified
-	pub last_file:            bool,
-	/// Stop processing further input.
-	pub stop_processing:      bool,
-	/// Previously compiled RE, saved for reuse when specifying an empty RE.
-	/// Shared, never cloned: a cloned `Regex` starts with an empty match cache.
-	pub saved_regex:          Option<Rc<Regex>>,
-	/// Modification of input processing action
-	// This is required to avoid doubly borrowing the reader in the 'N'
-	// command.
-	pub input_action: Option<InputAction>,
-	/// Hold space
-	pub hold:                 StringSpace,
-	/// Bytes of the current input file held whole in memory (a regular file
-	/// read up front), counted with the spaces against the held-input limit.
-	pub input_held:           usize,
-	/// Nesting of { } at compile time
-	pub parsed_block_nesting: usize,
-	/// Command associated with each label
-	pub label_to_command_map: HashMap<String, Rc<RefCell<Command>>>,
-	/// Commands with a (latchable and resetable) address range
-	pub range_commands:       Vec<Rc<RefCell<Command>>>,
-	/// True if a substitution was made as specified in the t command
-	pub substitution_made:    bool,
-	/// Elements to append at the end of each command processing cycle
-	pub append_elements:      Vec<AppendElement>,
-}
-
-#[derive(Clone, Debug)]
-/// Elements that shall be appended at the end of each command processing cycle
-pub enum AppendElement {
-	Text(Rc<str>), // The specified text string
-	Path(PathBuf), // The contents of the specified file path
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-/// A space mirroring IOChunk, but only with a String
-pub struct StringSpace {
-	pub content:     String, // Line content without newline
-	pub has_newline: bool,   // True if \n-terminated
-}
-
-#[derive(Debug)]
-/// Types of address specifications that precede commands
-pub enum Address {
-	Re(Option<Rc<Regex>>), // Line that matches (optional) regex
-	Line(usize),       // Specific line
-	RelLine(usize),    // Relative line
-	Last,              // Last line
-	StepMatch(usize),  // Lines matching specified step from first
-	StepEnd(usize),    // Range ending at specified step from first
-}
-
-#[derive(Debug)]
-/// A single part of an RE replacement
-pub enum ReplacementPart {
-	Literal(String), // Normal text
-	WholeMatch,      // &
-	Group(u32),      // \1 to \9
-}
-
-// The maximum value allowed in regex quantifier
-pub const RE_DUP_MAX: usize = 32767;
-
-/// Regex modes (BRE or ERE)
-#[derive(Copy, Clone, Debug)]
-pub enum RegexMode {
-	Basic,
-	Extended,
-}
-
-#[derive(Debug)]
-/// All specified replacements for an RE
-pub struct ReplacementTemplate {
-	pub parts:            Vec<ReplacementPart>,
-	pub max_group_number: usize, // Highest used group number (e.g. 8 for \8)
-}
-
-impl Default for ReplacementTemplate {
-	/// Create an empty template.
-	fn default() -> Self {
-		ReplacementTemplate::new(Vec::new())
+		// Other context
+		/// Currently processed input file name (not script) in quoted form
+		pub input_name:           String,
+		/// Current input line number
+		pub line_number:          usize,
+		/// True if this is the last address of a range
+		pub last_address:         bool,
+		/// True if the line read is the last line
+		pub last_line:            bool,
+		/// True if the file is the last file of the ones specified
+		pub last_file:            bool,
+		/// Stop processing further input.
+		pub stop_processing:      bool,
+		/// Previously compiled RE, saved for reuse when specifying an empty RE.
+		/// Shared, never cloned: a cloned `Regex` starts with an empty match
+		/// cache.
+		pub saved_regex:          Option<Rc<Regex>>,
+		/// Modification of input processing action
+		// This is required to avoid doubly borrowing the reader in the 'N'
+		// command.
+		pub input_action: Option<InputAction>,
+		/// Hold space
+		pub hold:                 StringSpace,
+		/// Bytes of the current input file held whole in memory (a regular file
+		/// read up front), counted with the spaces against the held-input limit.
+		pub input_held:           usize,
+		/// Nesting of { } at compile time
+		pub parsed_block_nesting: usize,
+		/// Command associated with each label
+		pub label_to_command_map: HashMap<String, Rc<RefCell<Command>>>,
+		/// Commands with a (latchable and resetable) address range
+		pub range_commands:       Vec<Rc<RefCell<Command>>>,
+		/// True if a substitution was made as specified in the t command
+		pub substitution_made:    bool,
+		/// Elements to append at the end of each command processing cycle
+		pub append_elements:      Vec<AppendElement>,
 	}
-}
 
-impl ReplacementTemplate {
-	/// Construct from the parts
-	pub fn new(parts: Vec<ReplacementPart>) -> Self {
-		let max_group_number = parts
-			.iter()
-			.filter_map(|part| match part {
-				ReplacementPart::Group(n) => Some(*n),
-				_ => None,
+	#[derive(Clone, Debug)]
+	/// Elements that shall be appended at the end of each command processing
+	/// cycle
+	pub enum AppendElement {
+		Text(Rc<str>), // The specified text string
+		Path(PathBuf), // The contents of the specified file path
+	}
+
+	#[derive(Clone, Debug, Default, PartialEq, Eq)]
+	/// A space mirroring `IOChunk`, but only with a String
+	pub struct StringSpace {
+		pub content:     String, // Line content without newline
+		pub has_newline: bool,   // True if \n-terminated
+	}
+
+	#[derive(Debug)]
+	/// Types of address specifications that precede commands
+	pub enum Address {
+		Re(Option<Rc<Regex>>), // Line that matches (optional) regex
+		Line(usize),           // Specific line
+		RelLine(usize),        // Relative line
+		Last,                  // Last line
+		StepMatch(usize),      // Lines matching specified step from first
+		StepEnd(usize),        // Range ending at specified step from first
+	}
+
+	#[derive(Debug)]
+	/// A single part of an RE replacement
+	pub enum ReplacementPart {
+		Literal(String), // Normal text
+		WholeMatch,      // &
+		Group(u32),      // \1 to \9
+	}
+
+	// The maximum value allowed in regex quantifier
+	pub const RE_DUP_MAX: usize = 32767;
+
+	/// Regex modes (BRE or ERE)
+	#[derive(Copy, Clone, Debug)]
+	pub enum RegexMode {
+		Basic,
+		Extended,
+	}
+
+	#[derive(Debug)]
+	/// All specified replacements for an RE
+	pub struct ReplacementTemplate {
+		pub parts:            Vec<ReplacementPart>,
+		pub max_group_number: usize, // Highest used group number (e.g. 8 for \8)
+	}
+
+	impl Default for ReplacementTemplate {
+		/// Create an empty template.
+		fn default() -> Self {
+			Self::new(Vec::new())
+		}
+	}
+
+	impl ReplacementTemplate {
+		/// Construct from the parts
+		pub fn new(parts: Vec<ReplacementPart>) -> Self {
+			let max_group_number = parts
+				.iter()
+				.filter_map(|part| match part {
+					ReplacementPart::Group(n) => Some(*n),
+					_ => None,
+				})
+				.max()
+				.unwrap_or(0);
+
+			Self { parts, max_group_number: max_group_number.try_into().unwrap() }
+		}
+
+		/// Apply the template to the given RE captures.
+		/// Example:
+		/// `let result = regex.replace_all(input, |caps: &Captures| {
+		///    template.apply_captures(&command, caps) });`
+		/// Returns an error if a backreference in the template was not matched by
+		/// the RE.
+		pub fn apply_captures(&self, command: &Command, caps: &Captures) -> SedResult<String> {
+			let mut result = String::new();
+
+			// Invalid group numbers may end here through (unkown at compile time)
+			// reused REs.
+			if self.max_group_number > caps.len() - 1 {
+				return runtime_error(
+					&command.location,
+					format!("invalid reference \\{} on command's RHS", self.max_group_number),
+				);
+			}
+
+			for part in &self.parts {
+				match part {
+					ReplacementPart::Literal(s) => result.push_str(s),
+
+					ReplacementPart::WholeMatch => {
+						result.push_str(caps.get(0)?.map_or_default(|m| m.as_str()));
+					},
+
+					ReplacementPart::Group(n) => {
+						let i: usize = (*n).try_into().unwrap();
+						result.push_str(caps.get(i)?.map_or_default(|m| m.as_str()));
+					},
+				}
+			}
+
+			Ok(result)
+		}
+
+		/// The length of [`Self::apply_captures`]' result, without building it.
+		pub fn len_captures(&self, caps: &Captures) -> SedResult<usize> {
+			let mut len = 0usize;
+			for part in &self.parts {
+				len = len.saturating_add(match part {
+					ReplacementPart::Literal(s) => s.len(),
+					ReplacementPart::WholeMatch => caps.get(0)?.map_or(0, |m| m.as_str().len()),
+					ReplacementPart::Group(n) => {
+						let i: usize = (*n).try_into().unwrap();
+						if i < caps.len() {
+							caps.get(i)?.map_or(0, |m| m.as_str().len())
+						} else {
+							0
+						}
+					},
+				});
+			}
+			Ok(len)
+		}
+
+		/// The length of [`Self::apply_match`]'s result, without building it.
+		pub fn len_match(&self, m: &Match) -> usize {
+			self.parts.iter().fold(0usize, |len, part| {
+				len.saturating_add(match part {
+					ReplacementPart::Literal(s) => s.len(),
+					ReplacementPart::WholeMatch => m.as_str().len(),
+					ReplacementPart::Group(_) => 0,
+				})
 			})
-			.max()
-			.unwrap_or(0);
-
-		Self { parts, max_group_number: max_group_number.try_into().unwrap() }
-	}
-
-	/// Apply the template to the given RE captures.
-	/// Example:
-	/// let result = regex.replace_all(input, |caps: &Captures| {
-	///    template.apply_captures(&command, caps) });
-	/// Returns an error if a backreference in the template was not matched by
-	/// the RE.
-	pub fn apply_captures(&self, command: &Command, caps: &Captures) -> SedResult<String> {
-		let mut result = String::new();
-
-		// Invalid group numbers may end here through (unkown at compile time)
-		// reused REs.
-		if self.max_group_number > caps.len() - 1 {
-			return runtime_error(
-				&command.location,
-				format!("invalid reference \\{} on command's RHS", self.max_group_number),
-			);
 		}
 
-		for part in &self.parts {
-			match part {
-				ReplacementPart::Literal(s) => result.push_str(s),
+		/// Apply the template to the given RE single match.
+		pub fn apply_match(&self, m: &Match) -> String {
+			let mut result = String::new();
 
-				ReplacementPart::WholeMatch => {
-					result.push_str(caps.get(0)?.map_or_default(|m| m.as_str()));
-				},
+			for part in &self.parts {
+				match part {
+					ReplacementPart::Literal(s) => result.push_str(s),
 
-				ReplacementPart::Group(n) => {
-					let i: usize = (*n).try_into().unwrap();
-					result.push_str(caps.get(i)?.map_or_default(|m| m.as_str()));
-				},
+					ReplacementPart::WholeMatch => result.push_str(m.as_str()),
+
+					ReplacementPart::Group(_) => {
+						panic!("unexpected Regex group replacement")
+					},
+				}
+			}
+			result
+		}
+	}
+
+	#[derive(Debug, Default)]
+	/// Substitution command
+	pub struct Substitution {
+		pub regex:       Option<Rc<Regex>>,   // Regular expression
+		pub replacement: ReplacementTemplate, // Specified broken-down replacement
+		pub occurrence:  usize,               // Which occurrence to substitute
+		pub print_flag:  bool,                // True if 'p' flag
+		pub ignore_case: bool,                // True if 'I' flag
+		pub execute:     bool,                // True if 'e' flag (GNU extension)
+		pub multiline:   bool,                // True if 'm' or 'M' flag (GNU extension)
+		pub write_file:  Option<Rc<RefCell<NamedWriter>>>, // Writer to file if 'w' flag is used
+	}
+
+	/// The block of the first and most common Unicode characters:
+	/// ASCII, Latin Extended, Greek, Curillic, Coptic, Arabic, etc.
+	/// It comprises all UCS-2 characters.  We use a fast lookup array for these.
+	const COMMON_UNICODE: usize = 2048;
+
+	#[derive(Debug)]
+	/// Transliteration command (y)
+	pub struct Transliteration {
+		fast: [char; COMMON_UNICODE],
+		slow: HashMap<char, char>,
+	}
+
+	impl Default for Transliteration {
+		/// Create a new Transliteration with identity mapping for the fast-path.
+		fn default() -> Self {
+			let mut fast = ['\0'; COMMON_UNICODE];
+			for (i, slot) in fast.iter_mut().enumerate() {
+				*slot = char::from_u32(i as u32).unwrap_or('\0');
+			}
+			Self { fast, slow: HashMap::new() }
+		}
+	}
+
+	impl Transliteration {
+		/// Create through character mappings from `source` to `target`.
+		pub fn from_strings(source: &str, target: &str) -> Self {
+			let mut result = Self::default();
+			for (from, to) in source.chars().zip(target.chars()) {
+				result.insert(from, to);
+			}
+			result
+		}
+
+		/// Set a transliteration mapping from one character to another.
+		fn insert(&mut self, from: char, to: char) {
+			let cp = from as usize;
+			if cp < COMMON_UNICODE {
+				self.fast[cp] = to;
+			} else {
+				self.slow.insert(from, to);
 			}
 		}
 
-		Ok(result)
-	}
-
-	/// The length of [`Self::apply_captures`]' result, without building it.
-	pub fn len_captures(&self, caps: &Captures) -> SedResult<usize> {
-		let mut len = 0usize;
-		for part in &self.parts {
-			len = len.saturating_add(match part {
-				ReplacementPart::Literal(s) => s.len(),
-				ReplacementPart::WholeMatch => caps.get(0)?.map_or(0, |m| m.as_str().len()),
-				ReplacementPart::Group(n) => {
-					let i: usize = (*n).try_into().unwrap();
-					if i < caps.len() { caps.get(i)?.map_or(0, |m| m.as_str().len()) } else { 0 }
-				},
-			});
-		}
-		Ok(len)
-	}
-
-	/// The length of [`Self::apply_match`]'s result, without building it.
-	pub fn len_match(&self, m: &Match) -> usize {
-		self.parts.iter().fold(0usize, |len, part| {
-			len.saturating_add(match part {
-				ReplacementPart::Literal(s) => s.len(),
-				ReplacementPart::WholeMatch => m.as_str().len(),
-				ReplacementPart::Group(_) => 0,
-			})
-		})
-	}
-
-	/// Apply the template to the given RE single match.
-	pub fn apply_match(&self, m: &Match) -> String {
-		let mut result = String::new();
-
-		for part in &self.parts {
-			match part {
-				ReplacementPart::Literal(s) => result.push_str(s),
-
-				ReplacementPart::WholeMatch => result.push_str(m.as_str()),
-
-				ReplacementPart::Group(_) => {
-					panic!("unexpected Regex group replacement")
-				},
+		/// Look up a character transliteration.
+		pub fn lookup(&self, ch: char) -> char {
+			let cp = ch as usize;
+			if cp < COMMON_UNICODE {
+				self.fast[cp]
+			} else {
+				self.slow.get(&ch).copied().unwrap_or(ch)
 			}
 		}
-		result
-	}
-}
-
-#[derive(Debug, Default)]
-/// Substitution command
-pub struct Substitution {
-	pub regex:       Option<Rc<Regex>>,   // Regular expression
-	pub replacement: ReplacementTemplate, // Specified broken-down replacement
-	pub occurrence:  usize,               // Which occurrence to substitute
-	pub print_flag:  bool,                // True if 'p' flag
-	pub ignore_case: bool,                // True if 'I' flag
-	pub execute:     bool,                // True if 'e' flag (GNU extension)
-	pub multiline:   bool,                // True if 'm' or 'M' flag (GNU extension)
-	pub write_file:  Option<Rc<RefCell<NamedWriter>>>, // Writer to file if 'w' flag is used
-}
-
-/// The block of the first and most common Unicode characters:
-/// ASCII, Latin Extended, Greek, Curillic, Coptic, Arabic, etc.
-/// It comprises all UCS-2 characters.  We use a fast lookup array for these.
-const COMMON_UNICODE: usize = 2048;
-
-#[derive(Debug)]
-/// Transliteration command (y)
-pub struct Transliteration {
-	fast: [char; COMMON_UNICODE],
-	slow: HashMap<char, char>,
-}
-
-impl Default for Transliteration {
-	/// Create a new Transliteration with identity mapping for the fast-path.
-	fn default() -> Self {
-		let mut fast = ['\0'; COMMON_UNICODE];
-		for (i, slot) in fast.iter_mut().enumerate() {
-			*slot = char::from_u32(i as u32).unwrap_or('\0');
-		}
-		Self { fast, slow: HashMap::new() }
-	}
-}
-
-impl Transliteration {
-	/// Create through character mappings from `source` to `target`.
-	pub fn from_strings(source: &str, target: &str) -> Self {
-		let mut result = Self::default();
-		for (from, to) in source.chars().zip(target.chars()) {
-			result.insert(from, to);
-		}
-		result
 	}
 
-	/// Set a transliteration mapping from one character to another.
-	fn insert(&mut self, from: char, to: char) {
-		let cp = from as usize;
-		if cp < COMMON_UNICODE {
-			self.fast[cp] = to;
-		} else {
-			self.slow.insert(from, to);
-		}
+	#[derive(Debug)]
+	/// An internally compiled command.
+	pub struct Command {
+		pub code:       char,                      // Command code
+		pub addr1:      Option<Address>,           // Start address
+		pub addr2:      Option<Address>,           // End address
+		pub non_select: bool,                      // True if '!'
+		pub start_line: Option<usize>,             // Start line number (or None if unlatched)
+		pub data:       CommandData,               // Command-specific data
+		pub next:       Option<Rc<RefCell<Self>>>, // Pointer to next command
+		pub location:   ScriptLocation,            // Command's definition location
 	}
 
-	/// Look up a character transliteration.
-	pub fn lookup(&self, ch: char) -> char {
-		let cp = ch as usize;
-		if cp < COMMON_UNICODE {
-			self.fast[cp]
-		} else {
-			self.slow.get(&ch).copied().unwrap_or(ch)
-		}
-	}
-}
-
-#[derive(Debug)]
-/// An internally compiled command.
-pub struct Command {
-	pub code:       char,                         // Command code
-	pub addr1:      Option<Address>,              // Start address
-	pub addr2:      Option<Address>,              // End address
-	pub non_select: bool,                         // True if '!'
-	pub start_line: Option<usize>,                // Start line number (or None if unlatched)
-	pub data:       CommandData,                  // Command-specific data
-	pub next:       Option<Rc<RefCell<Command>>>, // Pointer to next command
-	pub location:   ScriptLocation,               // Command's definition location
-}
-
-impl Default for Command {
-	fn default() -> Self {
-		Command {
-			code:       '_',
-			addr1:      None,
-			addr2:      None,
-			non_select: false,
-			start_line: None,
-			data:       CommandData::None,
-			next:       None,
-			location:   ScriptLocation::default(),
-		}
-	}
-}
-
-impl Command {
-	/// Construct with position information from the given providers.
-	pub fn at_position(lines: &ScriptLineProvider, line: &ScriptCharProvider) -> Self {
-		Command { location: ScriptLocation::at_position(lines, line), ..Default::default() }
-	}
-}
-
-#[derive(Debug)]
-/// Command-specific data
-/// After parsing, t, b Label elements are converted into BranchTarget ones.
-pub enum CommandData {
-	None,
-	BranchTarget(Option<Rc<RefCell<Command>>>), // Commands for 'b', 't', '{'
-	Label(Option<String>),                      // Label name for 'b', 't', ':'
-	Path(PathBuf),                              // File path for 'r'
-	NamedWriter(Rc<RefCell<NamedWriter>>),      // File output for 'w'
-	Number(usize),                              // Number for 'l', 'q', 'Q' (GNU)
-	Substitution(Box<Substitution>),            // Substitute command 's'
-	Text(Rc<str>),                              // Text for 'a', 'c', 'i'
-	Transliteration(Box<Transliteration>),      // Transliteration command 'y'
-}
-
-#[derive(Debug, Clone)]
-/// Action to execute after reading a new input line
-pub struct InputAction {
-	/// Next command to execute (rather than commands from start)
-	pub next_command: Option<Rc<RefCell<Command>>>,
-	/// Data to prepend to the read contents
-	pub prepend:      String,
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::sed::fast_io::IOChunk;
-
-	// Return the captures for the RE applied to the specified string
-	fn caps_for<'a>(re: &str, chunk: &'a mut IOChunk) -> Captures<'a> {
-		Regex::new(re)
-			.unwrap()
-			.captures(chunk)
-			.unwrap()
-			.expect("captures")
-	}
-
-	#[test]
-	// s/foo//
-	fn test_empty_template() {
-		let template = ReplacementTemplate::default();
-		let input = &mut IOChunk::new_from_str("foo");
-		let caps = caps_for("foo", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "");
-	}
-
-	#[test]
-	// s/abc/hello/
-	fn test_literal_only() {
-		let template = ReplacementTemplate::new(vec![ReplacementPart::Literal("hello".into())]);
-		let input = &mut IOChunk::new_from_str("abc");
-		let caps = caps_for("abc", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "hello");
-	}
-
-	#[test]
-	// s/foo\d+/got: &/
-	fn test_whole_match() {
-		let template = ReplacementTemplate::new(vec![
-			ReplacementPart::Literal("got: ".into()),
-			ReplacementPart::WholeMatch,
-		]);
-		let input = &mut IOChunk::new_from_str("foo42");
-		let caps = caps_for(r"foo\d+", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "got: foo42");
-	}
-
-	#[test]
-	// s/foo(\d+)/number: \1/
-	fn test_backreference() {
-		let template = ReplacementTemplate::new(vec![
-			ReplacementPart::Literal("number: ".into()),
-			ReplacementPart::Group(1),
-		]);
-		let input = &mut IOChunk::new_from_str("foo42");
-		let caps = caps_for(r"foo(\d+)", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "number: 42");
-	}
-
-	#[test]
-	// s/(\w+):(\d+)/key: \1, value: \2/
-	fn test_multiple_parts() {
-		let template = ReplacementTemplate::new(vec![
-			ReplacementPart::Literal("key: ".into()),
-			ReplacementPart::Group(1),
-			ReplacementPart::Literal(", value: ".into()),
-			ReplacementPart::Group(2),
-		]);
-		let input = &mut IOChunk::new_from_str("x:123");
-		let caps = caps_for(r"(\w+):(\d+)", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
-		assert_eq!(result, "key: x, value: 123");
-	}
-
-	#[test]
-	// s/(\w+):(\d+)/key: \1, value: \3/
-	fn test_invalid_group() {
-		let template = ReplacementTemplate::new(vec![
-			ReplacementPart::Literal("key: ".into()),
-			ReplacementPart::Group(1),
-			ReplacementPart::Literal(", value: ".into()),
-			ReplacementPart::Group(3),
-		]);
-		let input = &mut IOChunk::new_from_str("x:123");
-		let caps = caps_for(r"(\w+):(\d+)", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps);
-		assert!(result.is_err());
-
-		let msg = result.unwrap_err().to_string();
-		assert!(msg.contains("invalid reference \\3"));
-	}
-
-	// max_group_number
-	#[test]
-	fn test_max_group_number_with_groups() {
-		let template = ReplacementTemplate::new(vec![
-			ReplacementPart::Literal("a".into()),
-			ReplacementPart::Group(2),
-			ReplacementPart::WholeMatch,
-			ReplacementPart::Group(5),
-			ReplacementPart::Literal("z".into()),
-		]);
-		assert_eq!(template.max_group_number, 5);
-	}
-
-	#[test]
-	fn test_max_group_number_without_groups() {
-		let template = ReplacementTemplate::new(vec![
-			ReplacementPart::Literal("no".into()),
-			ReplacementPart::WholeMatch,
-			ReplacementPart::Literal("groups".into()),
-		]);
-		assert_eq!(template.max_group_number, 0);
-	}
-
-	// Transliteration
-	// Creation and internal functions
-	#[test]
-	fn test_identity_lookup_fast_path() {
-		let t = Transliteration::default();
-		assert_eq!(t.lookup('A'), 'A');
-		assert_eq!(t.lookup('z'), 'z');
-		assert_eq!(t.lookup('\u{07FF}'), '\u{07FF}'); // highest 2-byte UTF-8 char
-	}
-
-	#[test]
-	fn test_identity_lookup_slow_path() {
-		let t = Transliteration::default();
-		assert_eq!(t.lookup('\u{0800}'), '\u{0800}'); // just outside fast path
-		assert_eq!(t.lookup('\u{1F600}'), '\u{1F600}'); // 😀
-	}
-
-	#[test]
-	fn test_insert_and_lookup_fast_path() {
-		let mut t = Transliteration::default();
-		t.insert('a', 'α');
-		t.insert('b', 'β');
-		assert_eq!(t.lookup('a'), 'α');
-		assert_eq!(t.lookup('b'), 'β');
-		assert_eq!(t.lookup('c'), 'c'); // unchanged
-	}
-
-	#[test]
-	fn test_insert_and_lookup_slow_path() {
-		let mut t = Transliteration::default();
-		t.insert('🦀', 'c'); // U+1F980 Crab emoji -> 'c'
-		assert_eq!(t.lookup('🦀'), 'c');
-		assert_eq!(t.lookup('🦁'), '🦁'); // unchanged
-	}
-
-	#[test]
-	fn test_overwrite_mapping() {
-		let mut t = Transliteration::default();
-		t.insert('x', '1');
-		assert_eq!(t.lookup('x'), '1');
-		t.insert('x', '2');
-		assert_eq!(t.lookup('x'), '2');
-	}
-
-	#[test]
-	fn test_all_fast_path_mapped_to_space() {
-		let mut t = Transliteration::default();
-		for cp in 0..COMMON_UNICODE {
-			if let Some(ch) = char::from_u32(cp as u32) {
-				t.insert(ch, ' ');
+	impl Default for Command {
+		fn default() -> Self {
+			Self {
+				code:       '_',
+				addr1:      None,
+				addr2:      None,
+				non_select: false,
+				start_line: None,
+				data:       CommandData::None,
+				next:       None,
+				location:   ScriptLocation::default(),
 			}
 		}
-		assert_eq!(t.lookup('A'), ' ');
-		assert_eq!(t.lookup('\u{07FF}'), ' ');
 	}
 
-	// from_strings
-	#[test]
-	fn test_basic_transliteration() {
-		let t = Transliteration::from_strings("abcδ", "1234");
-
-		assert_eq!(t.lookup('a'), '1');
-		assert_eq!(t.lookup('b'), '2');
-		assert_eq!(t.lookup('c'), '3');
-		assert_eq!(t.lookup('δ'), '4');
-		assert_eq!(t.lookup('e'), 'e'); // not mapped, fallback
+	impl Command {
+		/// Construct with position information from the given providers.
+		pub fn at_position(lines: &ScriptLineProvider, line: &ScriptCharProvider) -> Self {
+			Self { location: ScriptLocation::at_position(lines, line), ..Default::default() }
+		}
 	}
 
-	#[test]
-	fn test_unicode_slow_path() {
-		let source = "é漢🦀";
-		let target = "e文c";
-		let t = Transliteration::from_strings(source, target);
-
-		assert_eq!(t.lookup('é'), 'e');
-		assert_eq!(t.lookup('漢'), '文');
-		assert_eq!(t.lookup('🦀'), 'c');
-		assert_eq!(t.lookup('x'), 'x'); // fast fallback
-		assert_eq!(t.lookup('文'), '文'); // slow fallback
+	#[derive(Debug)]
+	/// Command-specific data
+	/// After parsing, t, b Label elements are converted into `BranchTarget`
+	/// ones.
+	pub enum CommandData {
+		None,
+		BranchTarget(Option<Rc<RefCell<Command>>>), // Commands for 'b', 't', '{'
+		Label(Option<String>),                      // Label name for 'b', 't', ':'
+		Path(PathBuf),                              // File path for 'r'
+		NamedWriter(Rc<RefCell<NamedWriter>>),      // File output for 'w'
+		Number(usize),                              // Number for 'l', 'q', 'Q' (GNU)
+		Substitution(Box<Substitution>),            // Substitute command 's'
+		Text(Rc<str>),                              // Text for 'a', 'c', 'i'
+		Transliteration(Box<Transliteration>),      // Transliteration command 'y'
 	}
 
-	#[test]
-	fn test_overwrite_fast_path() {
-		let t = Transliteration::from_strings("aa", "12");
-		assert_eq!(t.lookup('a'), '2'); // last mapping wins
+	#[derive(Debug, Clone)]
+	/// Action to execute after reading a new input line
+	pub struct InputAction {
+		/// Next command to execute (rather than commands from start)
+		pub next_command: Option<Rc<RefCell<Command>>>,
+		/// Data to prepend to the read contents
+		pub prepend:      String,
 	}
-}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+		use crate::sed::fast_io::IOChunk;
+
+		// Return the captures for the RE applied to the specified string
+		fn caps_for<'a>(re: &str, chunk: &'a mut IOChunk) -> Captures<'a> {
+			Regex::new(re)
+				.unwrap()
+				.captures(chunk)
+				.unwrap()
+				.expect("captures")
+		}
+
+		#[test]
+		// s/foo//
+		fn test_empty_template() {
+			let template = ReplacementTemplate::default();
+			let input = &mut IOChunk::new_from_str("foo");
+			let caps = caps_for("foo", input);
+			let cmd = Command::default();
+
+			let result = template.apply_captures(&cmd, &caps).unwrap();
+			assert_eq!(result, "");
+		}
+
+		#[test]
+		// s/abc/hello/
+		fn test_literal_only() {
+			let template = ReplacementTemplate::new(vec![ReplacementPart::Literal("hello".into())]);
+			let input = &mut IOChunk::new_from_str("abc");
+			let caps = caps_for("abc", input);
+			let cmd = Command::default();
+
+			let result = template.apply_captures(&cmd, &caps).unwrap();
+			assert_eq!(result, "hello");
+		}
+
+		#[test]
+		// s/foo\d+/got: &/
+		fn test_whole_match() {
+			let template = ReplacementTemplate::new(vec![
+				ReplacementPart::Literal("got: ".into()),
+				ReplacementPart::WholeMatch,
+			]);
+			let input = &mut IOChunk::new_from_str("foo42");
+			let caps = caps_for(r"foo\d+", input);
+			let cmd = Command::default();
+
+			let result = template.apply_captures(&cmd, &caps).unwrap();
+			assert_eq!(result, "got: foo42");
+		}
+
+		#[test]
+		// s/foo(\d+)/number: \1/
+		fn test_backreference() {
+			let template = ReplacementTemplate::new(vec![
+				ReplacementPart::Literal("number: ".into()),
+				ReplacementPart::Group(1),
+			]);
+			let input = &mut IOChunk::new_from_str("foo42");
+			let caps = caps_for(r"foo(\d+)", input);
+			let cmd = Command::default();
+
+			let result = template.apply_captures(&cmd, &caps).unwrap();
+			assert_eq!(result, "number: 42");
+		}
+
+		#[test]
+		// s/(\w+):(\d+)/key: \1, value: \2/
+		fn test_multiple_parts() {
+			let template = ReplacementTemplate::new(vec![
+				ReplacementPart::Literal("key: ".into()),
+				ReplacementPart::Group(1),
+				ReplacementPart::Literal(", value: ".into()),
+				ReplacementPart::Group(2),
+			]);
+			let input = &mut IOChunk::new_from_str("x:123");
+			let caps = caps_for(r"(\w+):(\d+)", input);
+			let cmd = Command::default();
+
+			let result = template.apply_captures(&cmd, &caps).unwrap();
+			assert_eq!(result, "key: x, value: 123");
+		}
+
+		#[test]
+		// s/(\w+):(\d+)/key: \1, value: \3/
+		fn test_invalid_group() {
+			let template = ReplacementTemplate::new(vec![
+				ReplacementPart::Literal("key: ".into()),
+				ReplacementPart::Group(1),
+				ReplacementPart::Literal(", value: ".into()),
+				ReplacementPart::Group(3),
+			]);
+			let input = &mut IOChunk::new_from_str("x:123");
+			let caps = caps_for(r"(\w+):(\d+)", input);
+			let cmd = Command::default();
+
+			let result = template.apply_captures(&cmd, &caps);
+			assert!(result.is_err());
+
+			let msg = result.unwrap_err().to_string();
+			assert!(msg.contains("invalid reference \\3"));
+		}
+
+		// max_group_number
+		#[test]
+		fn test_max_group_number_with_groups() {
+			let template = ReplacementTemplate::new(vec![
+				ReplacementPart::Literal("a".into()),
+				ReplacementPart::Group(2),
+				ReplacementPart::WholeMatch,
+				ReplacementPart::Group(5),
+				ReplacementPart::Literal("z".into()),
+			]);
+			assert_eq!(template.max_group_number, 5);
+		}
+
+		#[test]
+		fn test_max_group_number_without_groups() {
+			let template = ReplacementTemplate::new(vec![
+				ReplacementPart::Literal("no".into()),
+				ReplacementPart::WholeMatch,
+				ReplacementPart::Literal("groups".into()),
+			]);
+			assert_eq!(template.max_group_number, 0);
+		}
+
+		// Transliteration
+		// Creation and internal functions
+		#[test]
+		fn test_identity_lookup_fast_path() {
+			let t = Transliteration::default();
+			assert_eq!(t.lookup('A'), 'A');
+			assert_eq!(t.lookup('z'), 'z');
+			assert_eq!(t.lookup('\u{07FF}'), '\u{07FF}'); // highest 2-byte UTF-8 char
+		}
+
+		#[test]
+		fn test_identity_lookup_slow_path() {
+			let t = Transliteration::default();
+			assert_eq!(t.lookup('\u{0800}'), '\u{0800}'); // just outside fast path
+			assert_eq!(t.lookup('\u{1F600}'), '\u{1F600}'); // 😀
+		}
+
+		#[test]
+		fn test_insert_and_lookup_fast_path() {
+			let mut t = Transliteration::default();
+			t.insert('a', 'α');
+			t.insert('b', 'β');
+			assert_eq!(t.lookup('a'), 'α');
+			assert_eq!(t.lookup('b'), 'β');
+			assert_eq!(t.lookup('c'), 'c'); // unchanged
+		}
+
+		#[test]
+		fn test_insert_and_lookup_slow_path() {
+			let mut t = Transliteration::default();
+			t.insert('🦀', 'c'); // U+1F980 Crab emoji -> 'c'
+			assert_eq!(t.lookup('🦀'), 'c');
+			assert_eq!(t.lookup('🦁'), '🦁'); // unchanged
+		}
+
+		#[test]
+		fn test_overwrite_mapping() {
+			let mut t = Transliteration::default();
+			t.insert('x', '1');
+			assert_eq!(t.lookup('x'), '1');
+			t.insert('x', '2');
+			assert_eq!(t.lookup('x'), '2');
+		}
+
+		#[test]
+		fn test_all_fast_path_mapped_to_space() {
+			let mut t = Transliteration::default();
+			for cp in 0..COMMON_UNICODE {
+				if let Some(ch) = char::from_u32(cp as u32) {
+					t.insert(ch, ' ');
+				}
+			}
+			assert_eq!(t.lookup('A'), ' ');
+			assert_eq!(t.lookup('\u{07FF}'), ' ');
+		}
+
+		// from_strings
+		#[test]
+		fn test_basic_transliteration() {
+			let t = Transliteration::from_strings("abcδ", "1234");
+
+			assert_eq!(t.lookup('a'), '1');
+			assert_eq!(t.lookup('b'), '2');
+			assert_eq!(t.lookup('c'), '3');
+			assert_eq!(t.lookup('δ'), '4');
+			assert_eq!(t.lookup('e'), 'e'); // not mapped, fallback
+		}
+
+		#[test]
+		fn test_unicode_slow_path() {
+			let source = "é漢🦀";
+			let target = "e文c";
+			let t = Transliteration::from_strings(source, target);
+
+			assert_eq!(t.lookup('é'), 'e');
+			assert_eq!(t.lookup('漢'), '文');
+			assert_eq!(t.lookup('🦀'), 'c');
+			assert_eq!(t.lookup('x'), 'x'); // fast fallback
+			assert_eq!(t.lookup('文'), '文'); // slow fallback
+		}
+
+		#[test]
+		fn test_overwrite_fast_path() {
+			let t = Transliteration::from_strings("aa", "12");
+			assert_eq!(t.lookup('a'), '2'); // last mapping wins
+		}
+	}
 }
 pub mod compiler {
 // Compile the scripts into the internal representation of commands
@@ -5092,1550 +5100,1593 @@ pub fn input_runtime_error<T>(
 }
 }
 pub mod fast_io {
-// Zero-copy line-based I/O
-//
-// Abstractions that allow file lines to be processed and output
-// straight from an owned in-memory copy of the input file.  By
-// coalescing output requests a single write can be issued for adjacent
-// input lines, bypassing per-line copies into owned strings.
-// Search for "main" to see a usage example.
-//
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Diomidis Spinellis
-//
-// This file is part of the uutils sed package.
-// It is licensed under the MIT License.
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// Zero-copy line-based I/O
+	//
+	// Abstractions that allow file lines to be processed and output
+	// straight from an owned in-memory copy of the input file.  By
+	// coalescing output requests a single write can be issued for adjacent
+	// input lines, bypassing per-line copies into owned strings.
+	// Search for "main" to see a usage example.
+	//
+	// SPDX-License-Identifier: MIT
+	// Copyright (c) 2025 Diomidis Spinellis
+	//
+	// This file is part of the uutils sed package.
+	// It is licensed under the MIT License.
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-#[cfg(not(unix))]
-use std::marker::PhantomData;
-use std::{
-	cell::Cell,
-	io::{self, BufRead, BufReader, BufWriter, Read, Write},
-	path::{Path, PathBuf},
-	str,
-};
-
-#[cfg(unix)]
-use memchr::memchr;
-use pi_vfs::BlockingFs;
-use crate::{host::Host, sed::error_handling::SedError};
-
-// Define two cursors for iterating over lines:
-// - SliceLineCursor over a file read whole into memory,
-// - ReadLineCursor based on BufReader.
-
-/// Cursor for zero-copy iteration over an in-memory file snapshot.
-#[cfg(unix)]
-pub struct SliceLineCursor<'a> {
-	data: &'a [u8], // Snapshot data
-	pos:  usize,    // Position within the data
-}
-
-#[cfg(unix)]
-/// Represents the get_line return: one line plus whether it was the last.
-pub struct NextSliceLine<'a> {
-	pub content:   &'a [u8],
-	pub full_span: &'a [u8],
-}
-
-#[cfg(unix)]
-impl<'a> SliceLineCursor<'a> {
-	fn new(data: &'a [u8]) -> Self {
-		Self { data, pos: 0 }
-	}
-
-	/// Return the next line, if available, or None.
-	fn get_line(&mut self) -> io::Result<Option<NextSliceLine<'a>>> {
-		if self.pos >= self.data.len() {
-			return Ok(None);
-		}
-
-		let start = self.pos;
-
-		let mut end = if let Some(pos) = memchr(b'\n', &self.data[start..]) {
-			pos + start
-		} else {
-			self.data.len()
-		};
-
-		if end < self.data.len() {
-			end += 1; // include \n in full span
-		}
-
-		self.pos = end;
-		let full_span = &self.data[start..end];
-		let content = if full_span.ends_with(b"\n") {
-			&full_span[..full_span.len() - 1]
-		} else {
-			full_span
-		};
-
-		Ok(Some(NextSliceLine { content, full_span }))
-	}
-
-	/// Return true if the previously returned line was the last one.
-	fn last_line(&mut self) -> io::Result<bool> {
-		Ok(self.pos >= self.data.len())
-	}
-}
-
-/// Buffered line reader from any BufRead input.
-pub struct ReadLineCursor {
-	reader: Box<dyn BufRead>,
-	buffer: String,
-}
-
-impl ReadLineCursor {
-	/// Construct from anything that implements `Read`.
-	fn new<R: Read + 'static>(r: R) -> Self {
-		let buf = BufReader::new(r);
-		Self { reader: Box::new(buf), buffer: String::new() }
-	}
-
-
-	/// If a line is available, return it and its \n termination. The line
-	/// is input held beside `beside` bytes sed holds already: past the limit
-	/// together the read fails.
-	fn get_line(&mut self, beside: usize) -> io::Result<Option<(String, bool)>> {
-		self.buffer.clear();
-		// read_line *includes* the '\n' if present
-		let bytes_read = crate::held::read_line_beside(&mut *self.reader, &mut self.buffer, beside)?;
-		if bytes_read == 0 {
-			return Ok(None);
-		}
-		// O(1) check whether it ended in '\n'
-		let has_newline = self.buffer.ends_with('\n');
-		// strip it if you don’t want to expose it to the caller
-		if has_newline { self.buffer.pop(); }
-		let line = std::mem::take(&mut self.buffer);
-		Ok(Some((line, has_newline)))
-	}
-
-	/// Return true if the previously returned line was the last one.
-	fn last_line(&mut self) -> io::Result<bool> {
-		// FIXME(rust-lang#86423): Replace with BufRead::has_data_left()
-		// when/if method becomes stable.
-		Ok(self.reader.fill_buf()?.is_empty())
-	}
-}
-
-/// A chunk of data that is input and can be output, often very efficiently
-#[derive(Debug, PartialEq, Eq)]
-pub struct IOChunk<'a> {
-	utf8_verified: Cell<bool>, // True if the contents are valid UTF-8
-	content:       IOChunkContent<'a>,
-}
-
-impl<'a> IOChunk<'a> {
-	/// Construct an IOChunk from the given content
-	fn from_content(content: IOChunkContent<'a>) -> Self {
-		Self { utf8_verified: Cell::new(false), content }
-	}
-
-	/// Clear the object's contents, converting it into Owned if needed.
-	pub fn clear(&mut self) {
-		self.utf8_verified.set(true);
-		match &mut self.content {
-			IOChunkContent::Owned { content, has_newline, .. } => {
-				content.clear();
-				*has_newline = false;
-			},
-			#[cfg(unix)]
-			_ => {
-				self.content = IOChunkContent::new_owned(String::new(), false);
-			},
-		}
-	}
-
-	/// Return true if the content is empty.
-	pub fn is_empty(&self) -> bool {
-		self.content.len() == 0
-	}
-
-	/// The bytes this chunk holds of its own: none for a line served from an
-	/// input file held whole ([`ProcessingContext::input_held`] counts it).
-	pub fn held_len(&self) -> usize {
-		match &self.content {
-			IOChunkContent::Owned { content, .. } => content.len(),
-			#[cfg(unix)]
-			IOChunkContent::SliceInput { .. } => 0,
-		}
-	}
-
-	/// Return true if the content ends with a newline.
-	pub fn is_newline_terminated(&self) -> bool {
-		match &self.content {
-			IOChunkContent::Owned { has_newline, .. } => *has_newline,
-			#[cfg(unix)]
-			IOChunkContent::SliceInput { full_span, .. } => {
-				if let Some(&last) = full_span.last() {
-					last == b'\n'
-				} else {
-					false
-				}
-			},
-		}
-	}
-
-	#[cfg(test)]
-	/// Create an Owned newline-terminated IOChunk from a string.
-	pub fn new_from_str(s: &str) -> Self {
-		IOChunk {
-			content:       IOChunkContent::new_owned(s.to_string(), true),
-			utf8_verified: Cell::new(false),
-		}
-	}
-
-	/// Set the object's contents to the specified string.
-	/// Convert it into Owned if needed.
-	pub fn set_to_string(&mut self, new_content: String, add_newline: bool) {
-		self.utf8_verified.set(true);
-		match &mut self.content {
-			IOChunkContent::Owned { content, has_newline, .. } => {
-				*content = new_content;
-				*has_newline = add_newline;
-			},
-			#[cfg(unix)]
-			_ => {
-				self.content = IOChunkContent::new_owned(new_content, add_newline);
-			},
-		}
-	}
-
-	/// Return the content as a str.
-	pub fn as_str(&self) -> Result<&str, SedError> {
-		match &self.content {
-			#[cfg(unix)]
-			IOChunkContent::SliceInput { content, .. } => {
-				if self.utf8_verified.get() {
-					// Use cached result
-					Ok(unsafe { self.content.as_str_unchecked() })
-				} else {
-					let result = str::from_utf8(content);
-					self.utf8_verified.set(true);
-					result.map_err(|e| SedError::new(2, e.to_string()))
-				}
-			},
-			IOChunkContent::Owned { content, .. } => Ok(content),
-		}
-	}
-
-	/// Return the raw byte content (always safe).
-	pub fn as_bytes(&self) -> &[u8] {
-		match &self.content {
-			#[cfg(unix)]
-			IOChunkContent::SliceInput { content, .. } => content,
-			IOChunkContent::Owned { content, .. } => content.as_bytes(),
-		}
-	}
-
-	/// Convert content to the Owned variant if it's not already.
-	/// Fails if the conversion to UTF-8 fails.
-	pub fn ensure_owned(&mut self) -> Result<(), SedError> {
-		match &self.content {
-			IOChunkContent::Owned { .. } => Ok(()), // already owned
-			#[cfg(unix)]
-			IOChunkContent::SliceInput { content, full_span, .. } => match std::str::from_utf8(content) {
-				Ok(valid_str) => {
-					let has_newline = full_span.last().copied() == Some(b'\n');
-					self.content = IOChunkContent::new_owned(valid_str.to_string(), has_newline);
-					self.utf8_verified.set(true);
-					Ok(())
-				},
-				Err(e) => Err(SedError::new(2, e.to_string())),
-			},
-		}
-	}
-
-	/// Return mutable access to the content and has_newline fields.
-	pub fn fields_mut(&mut self) -> Result<(&mut String, &mut bool), SedError> {
-		self.ensure_owned()?;
-
-		match &mut self.content {
-			IOChunkContent::Owned { content, has_newline, .. } => Ok((content, has_newline)),
-			#[allow(unreachable_patterns)]
-			_ => unreachable!("ensure_owned should convert to Owned"),
-		}
-	}
-}
-
-/// Data to be written to a file. It can come from an in-memory input
-/// snapshot, in which case it is tracked to allow coalescing
-/// and bypassing BufWriter, or it can be other data from the process's
-/// memory space.
-#[derive(Debug, PartialEq, Eq)]
-enum IOChunkContent<'a> {
-	#[cfg(unix)]
-	SliceInput {
-		content:   &'a [u8], // Line without newline
-		full_span: &'a [u8], // Line including original newline, if any
-	},
-	Owned {
-		content:     String, // Line content without newline
-		has_newline: bool,   // True if \n-terminated
-		#[cfg(not(unix))]
-		_phantom:    PhantomData<&'a ()>, // Silence E0392 warning
-	},
-}
-
-impl IOChunkContent<'_> {
-	/// Construct a new Owned chunk.
-	pub fn new_owned(content: String, has_newline: bool) -> Self {
-		#[cfg(unix)]
-		return IOChunkContent::Owned { content, has_newline };
-
-		#[cfg(not(unix))]
-		return IOChunkContent::Owned {
-			content,
-			has_newline,
-			// Avoid E0063 missing _phantom initialization errors
-			_phantom: std::marker::PhantomData,
-		};
-	}
-
-	#[cfg(unix)]
-	unsafe fn as_str_unchecked(&self) -> &str {
-		match self {
-			IOChunkContent::SliceInput { content, .. } => unsafe {
-				std::str::from_utf8_unchecked(content)
-			},
-			IOChunkContent::Owned { content, .. } => content,
-		}
-	}
-
-	/// Return the content's length (in bytes or characters).
-	pub fn len(&self) -> usize {
-		match self {
-			#[cfg(unix)]
-			IOChunkContent::SliceInput { content, .. } => content.len(),
-
-			IOChunkContent::Owned { content, .. } => content.len(),
-		}
-	}
-}
-
-// upstream's FastCopy (raw-fd metadata
-// driving write(2)/copy_file_range(2) output fast paths) is removed, because
-// the output writer is a plain `Write` handle without a file descriptor.
-
-/// Unified reader: regular host files are read whole into memory and served
-/// zero-copy; everything else streams through a buffered reader.
-pub enum LineReader<'a> {
-	#[cfg(unix)]
-	SliceInput {
-		_data:  Vec<u8>, // Owns the bytes `cursor` borrows
-		cursor: SliceLineCursor<'a>,
-	},
-	ReadInput(ReadLineCursor),
 	#[cfg(not(unix))]
-	_Phantom(std::marker::PhantomData<&'a ()>),
-}
-
-/// Return a LineReader that uses the ReadInput method fot the specified file.
-fn line_reader_read_input(file: impl Read + 'static) -> io::Result<LineReader<'static>> {
-	let boxed: Box<dyn Read> = Box::new(file);
-	let reader = BufReader::new(boxed);
-	Ok(LineReader::ReadInput(ReadLineCursor::new(reader)))
-}
-
-/// Return a LineReader that serves all of `file`, read into memory up front
-/// (input held: past the limit the read fails).
-#[cfg(unix)]
-fn line_reader_slice_input(mut file: impl Read) -> io::Result<LineReader<'static>> {
-	let mut data = Vec::new();
-	crate::held::read_to_end(&mut file, &mut data)?;
-	// SAFETY: the heap buffer of `data` is never mutated or reallocated, and it
-	// lives in the same variant as the cursor borrowing it.
-	let slice: &'static [u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
-	Ok(LineReader::SliceInput { _data: data, cursor: SliceLineCursor::new(slice) })
-}
-
-impl<'a> LineReader<'a> {
-	/// Open the specified file for line input.
-	// Use "-" to read from the standard input.
-	pub fn open_with_host(path: &PathBuf, host: &mut Host) -> io::Result<Self> {
-		if path.as_os_str() == "-" {
-			// read the context stdin.
-			let boxed: Box<dyn Read> = Box::new(host.stdin.file().clone());
-			let reader = BufReader::new(boxed);
-			return Ok(LineReader::ReadInput(ReadLineCursor::new(reader)));
-		}
-
-		// input file operands resolve
-		// against the shell working directory.
-		let file = host.fs().open(host.resolve(path))?;
-
-		// Regular host files are read whole, never memory-mapped: sed runs in
-		// the host process, where truncating a mapped file under it raises
-		// SIGBUS and kills the host. Provider files, non-regular host files
-		// (pipes, process substitution) and files larger than a quarter of
-		// the input held in memory stream: a file held whole counts against
-		// the limit with the spaces ([`ProcessingContext::input_held`]), and
-		// a quarter leaves the spaces the rest.
-		#[cfg(unix)]
-		if file.native().is_some()
-			&& file
-				.metadata()
-				.is_ok_and(|meta| meta.is_file() && meta.len() <= (crate::held::input_max() / 4) as u64)
-		{
-			return line_reader_slice_input(file);
-		}
-
-		line_reader_read_input(file)
-	}
-
-	/// Opens a file directly for unit tests.
-	#[cfg(test)]
-	pub fn open(path: &PathBuf) -> io::Result<Self> {
-		let (mut host, _) = Host::for_test("sed", "", ".");
-		Self::open_with_host(path, &mut host)
-	}
-
-	/// Open the specified file to read as a stream.
-	#[cfg(test)]
-	pub fn open_stream(path: &PathBuf) -> io::Result<Self> {
-		let file = std::fs::File::open(path)?;
-		line_reader_read_input(file)
-	}
-
-	/// The bytes of the input held whole in memory (a regular file read up
-	/// front); 0 for a stream.
-	pub fn held(&self) -> usize {
-		match self {
-			#[cfg(unix)]
-			LineReader::SliceInput { _data, .. } => _data.len(),
-			LineReader::ReadInput(_) => 0,
-			#[cfg(not(unix))]
-			LineReader::_Phantom(_) => 0,
-		}
-	}
-
-	/// Return the next line, if available.
-	#[cfg(test)]
-	pub fn get_line(&mut self) -> io::Result<Option<IOChunk<'a>>> {
-		self.get_line_beside(0)
-	}
-
-	/// Return the next line, if available: a line read from a stream is held
-	/// beside `beside` bytes sed holds already, and past the limit together
-	/// the read fails.
-	pub fn get_line_beside(&mut self, beside: usize) -> io::Result<Option<IOChunk<'a>>> {
-		match self {
-			#[cfg(unix)]
-			LineReader::SliceInput { cursor, .. } => {
-				if let Some(NextSliceLine { content, full_span }) = cursor.get_line()? {
-					let chunk = IOChunk::from_content(IOChunkContent::SliceInput { content, full_span });
-
-					Ok(Some(chunk))
-				} else {
-					Ok(None)
-				}
-			},
-
-			LineReader::ReadInput(cursor) => {
-				if let Some((line, _has_newline)) = cursor.get_line(beside)? {
-					let chunk = IOChunk::from_content(IOChunkContent::new_owned(line, _has_newline));
-					Ok(Some(chunk))
-				} else {
-					Ok(None)
-				}
-			},
-
-			#[cfg(not(unix))]
-			LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
-		}
-	}
-
-	/// Return true if the previously returned line was the last one.
-	pub fn last_line(&mut self) -> io::Result<bool> {
-		match self {
-			#[cfg(unix)]
-			LineReader::SliceInput { cursor, .. } => cursor.last_line(),
-
-			LineReader::ReadInput(cursor) => cursor.last_line(),
-
-			#[cfg(not(unix))]
-			LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
-		}
-	}
-}
-
-// output goes to plain `Write` handles
-// (the context stdout has no raw fd), so upstream's `Write + AsRawFd` bound
-// is reduced to `Write` on every platform.
-pub trait OutputWrite: Write {}
-impl<T: Write> OutputWrite for T {}
-
-/// A pending output span of contiguous lines from an input snapshot.
-#[cfg(unix)]
-#[derive(Clone)]
-struct SliceOutput {
-	out_ptr: *const u8, // Start of the output data chunk
-	len:     usize,     // Output data chunk size
-}
-
-/// Abstraction for outputting data, potentially from an input snapshot.
-/// Adjacent snapshot lines are coalesced and written with a single
-/// write of the original bytes.
-/// All other output is buffered and writen via BufWriter.
-pub struct OutputBuffer {
-	out:               BufWriter<Box<dyn OutputWrite + 'static>>, // Where to write
-	line_buffered:     bool, // Flush completed lines for non-file stdout
-	#[cfg(unix)]
-	max_pending_write: usize,                        /* Max bytes to keep before
-	                                                               * flushing */
-	#[cfg(unix)]
-	slice_chunk:       Option<SliceOutput>, // Chunk to write
-	// True when the last write didn't end with \n; the \n is deferred so
-	// that commands like `p` don't emit a spurious newline under -n.
-	pending_newline:   bool,
-	#[cfg(test)]
-	low_level_flushes: usize, // Number of system call flushes
-}
-
-/// Threshold above which a coalesced snapshot flush counts as a low-level flush
-/// in tests (formerly the direct-write threshold of the removed fd path).
-#[cfg(all(unix, test))]
-const MIN_DIRECT_WRITE: usize = 4 * 1024;
-
-/// Maximum size of a pending write buffer for non-files (likely pipes)
-// Once more than the specified bytes accumulate, issue a write.
-// This is set to the common size of Linux pipe buffer to maximize
-// throughput and liveness across the pipeline.
-#[cfg(unix)]
-const MAX_PENDING_WRITE_NON_FILE: usize = 64 * 1024;
-
-impl OutputBuffer {
-	#[cfg(not(unix))]
-	pub fn new(w: Box<dyn OutputWrite + 'static>, line_buffered: bool) -> Self {
-		Self {
-			out: BufWriter::new(w),
-			line_buffered,
-			pending_newline: false,
-			#[cfg(test)]
-			low_level_flushes: 0,
-		}
-	}
-
-	#[cfg(unix)]
-	pub fn new(w: Box<dyn OutputWrite + 'static>, line_buffered: bool) -> Self {
-		Self {
-			out: BufWriter::new(w),
-			line_buffered,
-			max_pending_write: if line_buffered {
-				MAX_PENDING_WRITE_NON_FILE
-			} else {
-				usize::MAX
-			},
-			slice_chunk: None,
-			pending_newline: false,
-			#[cfg(test)]
-			low_level_flushes: 0,
-		}
-	}
-
-	/// Schedule the specified String or &str for eventual output
-	pub fn write_str<S: Into<String>>(&mut self, s: S) -> io::Result<()> {
-		let mut s = s.into();
-		let has_newline = s.ends_with('\n');
-		if has_newline {
-			s.truncate(s.len() - 1);
-		}
-		self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(s, has_newline)))
-	}
-
-	/// Copy the specified file, opened through `fs`, to the output.
-	pub fn copy_file(&mut self, fs: &BlockingFs, path: &Path) -> io::Result<()> {
-		// Flush snapshot writes, if any.
-		#[cfg(unix)]
-		{
-			self.flush_slice(WriteRange::Complete)?;
-		}
-
-		let Ok(file) = fs.open(path) else {
-			// Per POSIX, if the file can't be read treat it as empty.
-			return Ok(());
-		};
-
-		let mut reader = BufReader::new(file);
-		if self.line_buffered {
-			let mut buf = [0; 8 * 1024];
-			loop {
-				let len = reader.read(&mut buf)?;
-				if len == 0 {
-					break;
-				}
-				self.out.write_all(&buf[..len])?;
-				if buf[..len].contains(&b'\n') {
-					self.flush_completed_line()?;
-				}
-			}
-		} else {
-			io::copy(&mut reader, &mut self.out)?;
-		}
-		Ok(())
-	}
-
-	/// Flush output through a completed line when writing to a non-file stdout.
-	fn flush_completed_line(&mut self) -> io::Result<()> {
-		if self.line_buffered {
-			#[cfg(test)]
-			{
-				self.low_level_flushes += 1;
-			}
-			self.out.flush()?;
-		}
-		Ok(())
-	}
-}
-
-/// Implementation of the std::io::Write trait
-impl Write for OutputBuffer {
-	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-		let s =
-			std::str::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-		self.write_str(s)?;
-		Ok(buf.len())
-	}
-
-	fn flush(&mut self) -> io::Result<()> {
-		self.flush()
-	}
-}
-
-#[cfg(unix)]
-#[derive(Debug, PartialEq)]
-enum WriteRange {
-	Complete, // Write all specified data.
-	Blocks,   // Finish write on a block boundary (to help alignment).
-	None,     // No writing is needed.
-}
-
-#[cfg(unix)]
-impl OutputBuffer {
-	/// Schedule the specified output chunk for eventual output
-	pub fn write_chunk(&mut self, new_chunk: &IOChunk) -> io::Result<()> {
-		if new_chunk.is_empty() && !new_chunk.is_newline_terminated() {
-			return Ok(());
-		}
-
-		if self.pending_newline {
-			self.flush_slice(WriteRange::Complete)?;
-			self.out.write_all(b"\n")?;
-			self.pending_newline = false;
-			self.flush_completed_line()?;
-		}
-
-		match &new_chunk.content {
-			IOChunkContent::SliceInput { full_span, .. } => {
-				let new_ptr = full_span.as_ptr();
-				let new_len = full_span.len();
-
-				// Set whether a flush is needed and whether the
-				// slice_chunk needs to be reset to the new input.
-				// This avoids calling slice_chunk (which borrows self)
-				// when old_chunk is already borrowed.
-				let (flush_action, reset) = if let Some(old_chunk) = self.slice_chunk.as_mut() {
-					// Coalesce if adjacent.
-					if unsafe { old_chunk.out_ptr.add(old_chunk.len) } == new_ptr {
-						// Coalesce.
-						old_chunk.len += new_len;
-						if old_chunk.len > self.max_pending_write {
-							// Too much data; flush some full blocks.
-							(WriteRange::Blocks, false)
-						} else {
-							(WriteRange::None, false)
-						}
-					} else {
-						// Not contiguous
-						(WriteRange::Complete, true)
-					}
-				} else {
-					// No chunk yet; start a new one.
-					(WriteRange::None, true)
-				};
-
-				if flush_action != WriteRange::None {
-					self.flush_slice(flush_action)?;
-				}
-				if reset {
-					self.slice_chunk = Some(SliceOutput { out_ptr: new_ptr, len: new_len });
-				}
-				self.pending_newline = !new_chunk.is_newline_terminated();
-			},
-
-			IOChunkContent::Owned { content, has_newline, .. } => {
-				self.flush_slice(WriteRange::Complete)?;
-				self.out.write_all(content.as_bytes())?;
-				if *has_newline {
-					self.out.write_all(b"\n")?;
-				}
-				self.pending_newline = !has_newline;
-			},
-		}
-
-		if self.line_buffered && new_chunk.is_newline_terminated() {
-			// Snapshot output reaches the BufWriter only here; file-backed
-			// output is block-buffered, so this cannot affect its fast path.
-			self.flush_slice(WriteRange::Complete)?;
-			self.flush_completed_line()?;
-		}
-		Ok(())
-	}
-
-	/// Flush any pending snapshot data.
-	// the raw-fd write(2) and
-	// copy_file_range(2) fast paths are removed; the coalesced snapshot span is
-	// written through the buffered writer. `cover` block alignment is thus
-	// irrelevant and every flush writes the complete pending span.
-	#[cfg(unix)]
-	fn flush_slice(&mut self, _cover: WriteRange) -> io::Result<()> {
-		if let Some(chunk) = self.slice_chunk.as_mut() {
-			#[cfg(test)]
-			if chunk.len >= MIN_DIRECT_WRITE {
-				self.low_level_flushes += 1;
-			}
-			let slice = unsafe { std::slice::from_raw_parts(chunk.out_ptr, chunk.len) };
-			self.out.write_all(slice)?;
-			let written = slice.len();
-			chunk.len -= written;
-			unsafe { chunk.out_ptr = chunk.out_ptr.add(written) };
-		}
-		Ok(())
-	}
-
-	/// Write a deferred newline if the last output didn't end with one.
-	pub fn flush_pending_newline(&mut self) -> io::Result<()> {
-		if self.pending_newline {
-			self.flush_slice(WriteRange::Complete)?;
-			self.out.write_all(b"\n")?;
-			self.pending_newline = false;
-			self.flush_completed_line()?;
-		}
-		Ok(())
-	}
-
-	/// Flush everything: pending snapshot and buffered data.
-	pub fn flush(&mut self) -> io::Result<()> {
-		self.flush_slice(WriteRange::Complete)?; // flush snapshot if any
-		self.out.flush() // then flush buffered data
-	}
-}
-
-#[cfg(not(unix))]
-impl OutputBuffer {
-	/// Schedule the specified output chunk for eventual output
-	pub fn write_chunk(&mut self, chunk: &IOChunk) -> io::Result<()> {
-		if chunk.is_empty() && !chunk.is_newline_terminated() {
-			return Ok(());
-		}
-
-		if self.pending_newline {
-			self.out.write_all(b"\n")?;
-			self.pending_newline = false;
-			self.flush_completed_line()?;
-		}
-
-		match &chunk.content {
-			IOChunkContent::Owned { content, has_newline, .. } => {
-				self.out.write_all(content.as_bytes())?;
-				if *has_newline {
-					self.out.write_all(b"\n")?;
-				}
-				self.pending_newline = !has_newline;
-				if *has_newline {
-					self.flush_completed_line()?;
-				}
-				Ok(())
-			},
-		}
-	}
-
-	/// Write a deferred newline if the last output didn't end with one.
-	pub fn flush_pending_newline(&mut self) -> io::Result<()> {
-		if self.pending_newline {
-			self.out.write_all(b"\n")?;
-			self.pending_newline = false;
-			self.flush_completed_line()?;
-		}
-		Ok(())
-	}
-
-	/// Flush everything: pending snapshot and buffered data.
-	pub fn flush(&mut self) -> io::Result<()> {
-		self.out.flush() // then flush buffered data
-	}
-}
-
-#[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
-mod tests {
-	use std::fs::File;
-	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	use std::io::{self, Write};
+	use std::marker::PhantomData;
 	use std::{
-		fs,
-		io::{Seek, SeekFrom},
+		cell::Cell,
+		io::{self, BufRead, BufReader, BufWriter, Read, Write},
+		path::{Path, PathBuf},
+		str,
 	};
 
-	use tempfile::{NamedTempFile, tempfile};
-
-	use super::*;
-
-	/// Helper: produce a 4k-byte Vec of `'.'`s ending in `'\n'`.
 	#[cfg(unix)]
-	fn make_dot_line_4k() -> Vec<u8> {
-		let mut buf = Vec::with_capacity(4096);
-		buf.extend(std::iter::repeat_n(b'.', 4095));
-		buf.push(b'\n');
-		buf
+	use memchr::memchr;
+	use pi_vfs::BlockingFs;
+
+	use crate::{host::Host, sed::error_handling::SedError};
+
+	// Define two cursors for iterating over lines:
+	// - SliceLineCursor over a file read whole into memory,
+	// - ReadLineCursor based on BufReader.
+
+	/// Cursor for zero-copy iteration over an in-memory file snapshot.
+	#[cfg(unix)]
+	pub struct SliceLineCursor<'a> {
+		data: &'a [u8], // Snapshot data
+		pos:  usize,    // Position within the data
 	}
 
 	#[cfg(unix)]
-	pub fn new_content_slice_input<'a>(content: &'a [u8], full_span: &'a [u8]) -> IOChunkContent<'a> {
-		IOChunkContent::SliceInput { content, full_span }
+	/// Represents the `get_line` return: one line plus whether it was the last.
+	pub struct NextSliceLine<'a> {
+		pub content:   &'a [u8],
+		pub full_span: &'a [u8],
 	}
 
-	#[test]
-	fn test_owned_line_output() -> io::Result<()> {
-		let tmp = NamedTempFile::new()?;
-		{
-			let file = tmp.reopen()?;
-			let mut out = OutputBuffer::new(Box::new(file), false);
-			out.write_str("foo\n")?;
-			out.write_str("bar\n")?;
+	#[cfg(unix)]
+	impl<'a> SliceLineCursor<'a> {
+		const fn new(data: &'a [u8]) -> Self {
+			Self { data, pos: 0 }
+		}
+
+		/// Return the next line, if available, or None.
+		fn get_line(&mut self) -> Option<NextSliceLine<'a>> {
+			if self.pos >= self.data.len() {
+				return None;
+			}
+
+			let start = self.pos;
+
+			let mut end = if let Some(pos) = memchr(b'\n', &self.data[start..]) {
+				pos + start
+			} else {
+				self.data.len()
+			};
+
+			if end < self.data.len() {
+				end += 1; // include \n in full span
+			}
+
+			self.pos = end;
+			let full_span = &self.data[start..end];
+			let content = if full_span.ends_with(b"\n") {
+				&full_span[..full_span.len() - 1]
+			} else {
+				full_span
+			};
+
+			Some(NextSliceLine { content, full_span })
+		}
+
+		/// Return true if the previously returned line was the last one.
+		const fn last_line(&self) -> bool {
+			self.pos >= self.data.len()
+		}
+	}
+
+	/// Buffered line reader from any `BufRead` input.
+	pub struct ReadLineCursor {
+		reader: Box<dyn BufRead>,
+		buffer: String,
+	}
+
+	impl ReadLineCursor {
+		/// Construct from anything that implements `Read`.
+		fn new<R: Read + 'static>(r: R) -> Self {
+			let buf = BufReader::new(r);
+			Self { reader: Box::new(buf), buffer: String::new() }
+		}
+
+		/// If a line is available, return it and its \n termination. The line
+		/// is input held beside `beside` bytes sed holds already: past the limit
+		/// together the read fails.
+		fn get_line(&mut self, beside: usize) -> io::Result<Option<(String, bool)>> {
+			self.buffer.clear();
+			// read_line *includes* the '\n' if present
+			let bytes_read =
+				crate::held::read_line_beside(&mut *self.reader, &mut self.buffer, beside)?;
+			if bytes_read == 0 {
+				return Ok(None);
+			}
+			// O(1) check whether it ended in '\n'
+			let has_newline = self.buffer.ends_with('\n');
+			// strip it if you don’t want to expose it to the caller
+			if has_newline {
+				self.buffer.pop();
+			}
+			let line = std::mem::take(&mut self.buffer);
+			Ok(Some((line, has_newline)))
+		}
+
+		/// Return true if the previously returned line was the last one.
+		fn last_line(&mut self) -> io::Result<bool> {
+			// FIXME(rust-lang#86423): Replace with BufRead::has_data_left()
+			// when/if method becomes stable.
+			Ok(self.reader.fill_buf()?.is_empty())
+		}
+	}
+
+	/// A chunk of data that is input and can be output, often very efficiently
+	#[derive(Debug, PartialEq, Eq)]
+	pub struct IOChunk<'a> {
+		utf8_verified: Cell<bool>, // True if the contents are valid UTF-8
+		content:       IOChunkContent<'a>,
+	}
+
+	impl<'a> IOChunk<'a> {
+		/// Construct an `IOChunk` from the given content
+		const fn from_content(content: IOChunkContent<'a>) -> Self {
+			Self { utf8_verified: Cell::new(false), content }
+		}
+
+		/// Clear the object's contents, converting it into Owned if needed.
+		pub fn clear(&mut self) {
+			self.utf8_verified.set(true);
+			match &mut self.content {
+				IOChunkContent::Owned { content, has_newline, .. } => {
+					content.clear();
+					*has_newline = false;
+				},
+				#[cfg(unix)]
+				_ => {
+					self.content = IOChunkContent::new_owned(String::new(), false);
+				},
+			}
+		}
+
+		/// Return true if the content is empty.
+		pub const fn is_empty(&self) -> bool {
+			self.content.len() == 0
+		}
+
+		/// The bytes this chunk holds of its own: none for a line served from an
+		/// input file held whole ([`ProcessingContext::input_held`] counts it).
+		pub const fn held_len(&self) -> usize {
+			match &self.content {
+				IOChunkContent::Owned { content, .. } => content.len(),
+				#[cfg(unix)]
+				IOChunkContent::SliceInput { .. } => 0,
+			}
+		}
+
+		/// Return true if the content ends with a newline.
+		pub const fn is_newline_terminated(&self) -> bool {
+			match &self.content {
+				IOChunkContent::Owned { has_newline, .. } => *has_newline,
+				#[cfg(unix)]
+				IOChunkContent::SliceInput { full_span, .. } => {
+					if let Some(&last) = full_span.last() {
+						last == b'\n'
+					} else {
+						false
+					}
+				},
+			}
+		}
+
+		#[cfg(test)]
+		/// Create an Owned newline-terminated `IOChunk` from a string.
+		pub fn new_from_str(s: &str) -> Self {
+			IOChunk {
+				content:       IOChunkContent::new_owned(s.to_string(), true),
+				utf8_verified: Cell::new(false),
+			}
+		}
+
+		/// Set the object's contents to the specified string.
+		/// Convert it into Owned if needed.
+		pub fn set_to_string(&mut self, new_content: String, add_newline: bool) {
+			self.utf8_verified.set(true);
+			match &mut self.content {
+				IOChunkContent::Owned { content, has_newline, .. } => {
+					*content = new_content;
+					*has_newline = add_newline;
+				},
+				#[cfg(unix)]
+				_ => {
+					self.content = IOChunkContent::new_owned(new_content, add_newline);
+				},
+			}
+		}
+
+		/// Return the content as a str.
+		pub fn as_str(&self) -> Result<&str, SedError> {
+			match &self.content {
+				#[cfg(unix)]
+				IOChunkContent::SliceInput { content, .. } => {
+					if self.utf8_verified.get() {
+						// SAFETY: `utf8_verified` is set for slice content only once
+						// `str::from_utf8` accepted it, just below.
+						Ok(unsafe { self.content.as_str_unchecked() })
+					} else {
+						let result = str::from_utf8(content);
+						if result.is_ok() {
+							self.utf8_verified.set(true);
+						}
+						result.map_err(|e| SedError::new(2, e.to_string()))
+					}
+				},
+				IOChunkContent::Owned { content, .. } => Ok(content),
+			}
+		}
+
+		/// Return the raw byte content (always safe).
+		pub const fn as_bytes(&self) -> &[u8] {
+			match &self.content {
+				#[cfg(unix)]
+				IOChunkContent::SliceInput { content, .. } => content,
+				IOChunkContent::Owned { content, .. } => content.as_bytes(),
+			}
+		}
+
+		/// Convert content to the Owned variant if it's not already.
+		/// Fails if the conversion to UTF-8 fails.
+		pub fn ensure_owned(&mut self) -> Result<(), SedError> {
+			match &self.content {
+				IOChunkContent::Owned { .. } => Ok(()), // already owned
+				#[cfg(unix)]
+				IOChunkContent::SliceInput { content, full_span, .. } => match std::str::from_utf8(content) {
+					Ok(valid_str) => {
+						let has_newline = full_span.last().copied() == Some(b'\n');
+						self.content = IOChunkContent::new_owned(valid_str.to_string(), has_newline);
+						self.utf8_verified.set(true);
+						Ok(())
+					},
+					Err(e) => Err(SedError::new(2, e.to_string())),
+				},
+			}
+		}
+
+		/// Return mutable access to the content and `has_newline` fields.
+		pub fn fields_mut(&mut self) -> Result<(&mut String, &mut bool), SedError> {
+			self.ensure_owned()?;
+
+			match &mut self.content {
+				IOChunkContent::Owned { content, has_newline, .. } => Ok((content, has_newline)),
+				#[allow(unreachable_patterns, reason = "off Unix the content is always owned")]
+				_ => unreachable!("ensure_owned should convert to Owned"),
+			}
+		}
+	}
+
+	/// Data to be written to a file. It can come from an in-memory input
+	/// snapshot, in which case it is tracked to allow coalescing
+	/// and bypassing `BufWriter`, or it can be other data from the process's
+	/// memory space.
+	#[derive(Debug, PartialEq, Eq)]
+	enum IOChunkContent<'a> {
+		#[cfg(unix)]
+		SliceInput {
+			content:   &'a [u8], // Line without newline
+			full_span: &'a [u8], // Line including original newline, if any
+		},
+		Owned {
+			content:     String, // Line content without newline
+			has_newline: bool,   // True if \n-terminated
+			#[cfg(not(unix))]
+			_phantom:    PhantomData<&'a ()>, // Silence E0392 warning
+		},
+	}
+
+	impl IOChunkContent<'_> {
+		/// Construct a new Owned chunk.
+		pub const fn new_owned(content: String, has_newline: bool) -> Self {
+			#[cfg(unix)]
+			return IOChunkContent::Owned { content, has_newline };
+
+			#[cfg(not(unix))]
+			return IOChunkContent::Owned {
+				content,
+				has_newline,
+				// Avoid E0063 missing _phantom initialization errors
+				_phantom: std::marker::PhantomData,
+			};
+		}
+
+		#[cfg(unix)]
+		unsafe fn as_str_unchecked(&self) -> &str {
+			match self {
+				// SAFETY: the caller checked that `content` is UTF-8, as this
+				// function requires.
+				IOChunkContent::SliceInput { content, .. } => unsafe {
+					std::str::from_utf8_unchecked(content)
+				},
+				IOChunkContent::Owned { content, .. } => content,
+			}
+		}
+
+		/// Return the content's length (in bytes or characters).
+		pub const fn len(&self) -> usize {
+			match self {
+				#[cfg(unix)]
+				IOChunkContent::SliceInput { content, .. } => content.len(),
+
+				IOChunkContent::Owned { content, .. } => content.len(),
+			}
+		}
+	}
+
+	// upstream's FastCopy (raw-fd metadata
+	// driving write(2)/copy_file_range(2) output fast paths) is removed, because
+	// the output writer is a plain `Write` handle without a file descriptor.
+
+	/// Unified reader: regular host files are read whole into memory and served
+	/// zero-copy; everything else streams through a buffered reader.
+	pub enum LineReader<'a> {
+		#[cfg(unix)]
+		SliceInput {
+			_data:  Vec<u8>, // Owns the bytes `cursor` borrows
+			cursor: SliceLineCursor<'a>,
+		},
+		ReadInput(ReadLineCursor),
+		#[cfg(not(unix))]
+		_Phantom(std::marker::PhantomData<&'a ()>),
+	}
+
+	/// Return a `LineReader` that uses the `ReadInput` method fot the specified
+	/// file.
+	fn line_reader_read_input(file: impl Read + 'static) -> LineReader<'static> {
+		let boxed: Box<dyn Read> = Box::new(file);
+		let reader = BufReader::new(boxed);
+		LineReader::ReadInput(ReadLineCursor::new(reader))
+	}
+
+	/// Return a `LineReader` that serves all of `file`, read into memory up
+	/// front (input held: past the limit the read fails).
+	#[cfg(unix)]
+	fn line_reader_slice_input(mut file: impl Read) -> io::Result<LineReader<'static>> {
+		let mut data = Vec::new();
+		crate::held::read_to_end(&mut file, &mut data)?;
+		// SAFETY: the heap buffer of `data` is never mutated or reallocated, and
+		// it lives in the same variant as the cursor borrowing it.
+		let slice: &'static [u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
+		Ok(LineReader::SliceInput { _data: data, cursor: SliceLineCursor::new(slice) })
+	}
+
+	impl<'a> LineReader<'a> {
+		/// Open the specified file for line input.
+		// Use "-" to read from the standard input.
+		pub fn open_with_host(path: &PathBuf, host: &Host) -> io::Result<Self> {
+			if path.as_os_str() == "-" {
+				// read the context stdin.
+				let boxed: Box<dyn Read> = Box::new(host.stdin.file().clone());
+				let reader = BufReader::new(boxed);
+				return Ok(LineReader::ReadInput(ReadLineCursor::new(reader)));
+			}
+
+			// input file operands resolve
+			// against the shell working directory.
+			let file = host.fs().open(host.resolve(path))?;
+
+			// Regular host files are read whole, never memory-mapped: sed runs in
+			// the host process, where truncating a mapped file under it raises
+			// SIGBUS and kills the host. Provider files, non-regular host files
+			// (pipes, process substitution) and files larger than a quarter of
+			// the input held in memory stream: a file held whole counts against
+			// the limit with the spaces ([`ProcessingContext::input_held`]), and
+			// a quarter leaves the spaces the rest.
+			#[cfg(unix)]
+			if file.native().is_some()
+				&& file.metadata().is_ok_and(|meta| {
+					meta.is_file() && meta.len() <= (crate::held::input_max() / 4) as u64
+				}) {
+				return line_reader_slice_input(file);
+			}
+
+			Ok(line_reader_read_input(file))
+		}
+
+		/// Opens a file directly for unit tests.
+		#[cfg(test)]
+		pub fn open(path: &PathBuf) -> io::Result<Self> {
+			let (host, _) = Host::for_test("sed", "", ".");
+			Self::open_with_host(path, &host)
+		}
+
+		/// Open the specified file to read as a stream.
+		#[cfg(test)]
+		pub fn open_stream(path: &PathBuf) -> io::Result<Self> {
+			let file = std::fs::File::open(path)?;
+			Ok(line_reader_read_input(file))
+		}
+
+		/// The bytes of the input held whole in memory (a regular file read up
+		/// front); 0 for a stream.
+		pub const fn held(&self) -> usize {
+			match self {
+				#[cfg(unix)]
+				LineReader::SliceInput { _data: data, .. } => data.len(),
+				LineReader::ReadInput(_) => 0,
+				#[cfg(not(unix))]
+				LineReader::_Phantom(_) => 0,
+			}
+		}
+
+		/// Return the next line, if available.
+		#[cfg(test)]
+		pub fn get_line(&mut self) -> io::Result<Option<IOChunk<'a>>> {
+			self.get_line_beside(0)
+		}
+
+		/// Return the next line, if available: a line read from a stream is held
+		/// beside `beside` bytes sed holds already, and past the limit together
+		/// the read fails.
+		pub fn get_line_beside(&mut self, beside: usize) -> io::Result<Option<IOChunk<'a>>> {
+			match self {
+				#[cfg(unix)]
+				LineReader::SliceInput { cursor, .. } => {
+					if let Some(NextSliceLine { content, full_span }) = cursor.get_line() {
+						let chunk =
+							IOChunk::from_content(IOChunkContent::SliceInput { content, full_span });
+
+						Ok(Some(chunk))
+					} else {
+						Ok(None)
+					}
+				},
+
+				LineReader::ReadInput(cursor) => {
+					if let Some((line, has_newline)) = cursor.get_line(beside)? {
+						let chunk = IOChunk::from_content(IOChunkContent::new_owned(line, has_newline));
+						Ok(Some(chunk))
+					} else {
+						Ok(None)
+					}
+				},
+
+				#[cfg(not(unix))]
+				LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
+			}
+		}
+
+		/// Return true if the previously returned line was the last one.
+		pub fn last_line(&mut self) -> io::Result<bool> {
+			match self {
+				#[cfg(unix)]
+				LineReader::SliceInput { cursor, .. } => Ok(cursor.last_line()),
+
+				LineReader::ReadInput(cursor) => cursor.last_line(),
+
+				#[cfg(not(unix))]
+				LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
+			}
+		}
+	}
+
+	// output goes to plain `Write` handles
+	// (the context stdout has no raw fd), so upstream's `Write + AsRawFd` bound
+	// is reduced to `Write` on every platform.
+	pub trait OutputWrite: Write {}
+	impl<T: Write> OutputWrite for T {}
+
+	/// A pending output span of contiguous lines from an input snapshot.
+	#[cfg(unix)]
+	#[derive(Clone)]
+	struct SliceOutput {
+		out_ptr: *const u8, // Start of the output data chunk
+		len:     usize,     // Output data chunk size
+	}
+
+	/// Abstraction for outputting data, potentially from an input snapshot.
+	/// Adjacent snapshot lines are coalesced and written with a single
+	/// write of the original bytes.
+	/// All other output is buffered and writen via `BufWriter`.
+	pub struct OutputBuffer {
+		out:               BufWriter<Box<dyn OutputWrite + 'static>>, // Where to write
+		line_buffered:     bool,                                      /* Flush completed lines for
+		                                                               * non-file stdout */
+		#[cfg(unix)]
+		max_pending_write: usize, /* Max bytes to keep before
+		                           * flushing */
+		#[cfg(unix)]
+		slice_chunk:       Option<SliceOutput>, // Chunk to write
+		// True when the last write didn't end with \n; the \n is deferred so
+		// that commands like `p` don't emit a spurious newline under -n.
+		pending_newline:   bool,
+		#[cfg(test)]
+		low_level_flushes: usize, // Number of system call flushes
+	}
+
+	/// Threshold above which a coalesced snapshot flush counts as a low-level
+	/// flush in tests (formerly the direct-write threshold of the removed fd
+	/// path).
+	#[cfg(all(unix, test))]
+	const MIN_DIRECT_WRITE: usize = 4 * 1024;
+
+	/// Maximum size of a pending write buffer for non-files (likely pipes)
+	// Once more than the specified bytes accumulate, issue a write.
+	// This is set to the common size of Linux pipe buffer to maximize
+	// throughput and liveness across the pipeline.
+	#[cfg(unix)]
+	const MAX_PENDING_WRITE_NON_FILE: usize = 64 * 1024;
+
+	impl OutputBuffer {
+		#[cfg(not(unix))]
+		pub fn new(w: Box<dyn OutputWrite + 'static>, line_buffered: bool) -> Self {
+			Self {
+				out: BufWriter::new(w),
+				line_buffered,
+				pending_newline: false,
+				#[cfg(test)]
+				low_level_flushes: 0,
+			}
+		}
+
+		#[cfg(unix)]
+		pub fn new(w: Box<dyn OutputWrite + 'static>, line_buffered: bool) -> Self {
+			Self {
+				out: BufWriter::new(w),
+				line_buffered,
+				max_pending_write: if line_buffered {
+					MAX_PENDING_WRITE_NON_FILE
+				} else {
+					usize::MAX
+				},
+				slice_chunk: None,
+				pending_newline: false,
+				#[cfg(test)]
+				low_level_flushes: 0,
+			}
+		}
+
+		/// Schedule the specified String or &str for eventual output
+		pub fn write_str<S: Into<String>>(&mut self, s: S) -> io::Result<()> {
+			let mut s = s.into();
+			let has_newline = s.ends_with('\n');
+			if has_newline {
+				s.truncate(s.len() - 1);
+			}
+			self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(s, has_newline)))
+		}
+
+		/// Copy the specified file, opened through `fs`, to the output.
+		pub fn copy_file(&mut self, fs: &BlockingFs, path: &Path) -> io::Result<()> {
+			// Flush snapshot writes, if any.
+			#[cfg(unix)]
+			{
+				self.flush_slice(WriteRange::Complete)?;
+			}
+
+			let Ok(file) = fs.open(path) else {
+				// Per POSIX, if the file can't be read treat it as empty.
+				return Ok(());
+			};
+
+			let mut reader = BufReader::new(file);
+			if self.line_buffered {
+				let mut buf = [0; 8 * 1024];
+				loop {
+					let len = reader.read(&mut buf)?;
+					if len == 0 {
+						break;
+					}
+					self.out.write_all(&buf[..len])?;
+					if buf[..len].contains(&b'\n') {
+						self.flush_completed_line()?;
+					}
+				}
+			} else {
+				io::copy(&mut reader, &mut self.out)?;
+			}
+			Ok(())
+		}
+
+		/// Flush output through a completed line when writing to a non-file
+		/// stdout.
+		fn flush_completed_line(&mut self) -> io::Result<()> {
+			if self.line_buffered {
+				#[cfg(test)]
+				{
+					self.low_level_flushes += 1;
+				}
+				self.out.flush()?;
+			}
+			Ok(())
+		}
+	}
+
+	/// Implementation of the `std::io::Write` trait
+	impl Write for OutputBuffer {
+		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+			let s =
+				std::str::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+			self.write_str(s)?;
+			Ok(buf.len())
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			self.flush()
+		}
+	}
+
+	#[cfg(unix)]
+	#[derive(Debug, PartialEq)]
+	enum WriteRange {
+		Complete, // Write all specified data.
+		Blocks,   // Finish write on a block boundary (to help alignment).
+		None,     // No writing is needed.
+	}
+
+	#[cfg(unix)]
+	impl OutputBuffer {
+		/// Schedule the specified output chunk for eventual output
+		pub fn write_chunk(&mut self, new_chunk: &IOChunk) -> io::Result<()> {
+			if new_chunk.is_empty() && !new_chunk.is_newline_terminated() {
+				return Ok(());
+			}
+
+			if self.pending_newline {
+				self.flush_slice(WriteRange::Complete)?;
+				self.out.write_all(b"\n")?;
+				self.pending_newline = false;
+				self.flush_completed_line()?;
+			}
+
+			match &new_chunk.content {
+				IOChunkContent::SliceInput { full_span, .. } => {
+					let new_ptr = full_span.as_ptr();
+					let new_len = full_span.len();
+
+					// Set whether a flush is needed and whether the
+					// slice_chunk needs to be reset to the new input.
+					// This avoids calling slice_chunk (which borrows self)
+					// when old_chunk is already borrowed.
+					let (flush_action, reset) = if let Some(old_chunk) = self.slice_chunk.as_mut() {
+						// Coalesce if adjacent.
+						// SAFETY: `old_chunk` spans bytes of the input held whole,
+						// which lives until `InPlace::end` flushes the span, so one
+						// past its end is in that allocation or one past it.
+						if unsafe { old_chunk.out_ptr.add(old_chunk.len) } == new_ptr {
+							// Coalesce.
+							old_chunk.len += new_len;
+							if old_chunk.len > self.max_pending_write {
+								// Too much data; flush some full blocks.
+								(WriteRange::Blocks, false)
+							} else {
+								(WriteRange::None, false)
+							}
+						} else {
+							// Not contiguous
+							(WriteRange::Complete, true)
+						}
+					} else {
+						// No chunk yet; start a new one.
+						(WriteRange::None, true)
+					};
+
+					if flush_action != WriteRange::None {
+						self.flush_slice(flush_action)?;
+					}
+					if reset {
+						self.slice_chunk = Some(SliceOutput { out_ptr: new_ptr, len: new_len });
+					}
+					self.pending_newline = !new_chunk.is_newline_terminated();
+				},
+
+				IOChunkContent::Owned { content, has_newline, .. } => {
+					self.flush_slice(WriteRange::Complete)?;
+					self.out.write_all(content.as_bytes())?;
+					if *has_newline {
+						self.out.write_all(b"\n")?;
+					}
+					self.pending_newline = !has_newline;
+				},
+			}
+
+			if self.line_buffered && new_chunk.is_newline_terminated() {
+				// Snapshot output reaches the BufWriter only here; file-backed
+				// output is block-buffered, so this cannot affect its fast path.
+				self.flush_slice(WriteRange::Complete)?;
+				self.flush_completed_line()?;
+			}
+			Ok(())
+		}
+
+		/// Flush any pending snapshot data.
+		// the raw-fd write(2) and
+		// copy_file_range(2) fast paths are removed; the coalesced snapshot span is
+		// written through the buffered writer. `cover` block alignment is thus
+		// irrelevant and every flush writes the complete pending span.
+		#[cfg(unix)]
+		fn flush_slice(&mut self, _cover: WriteRange) -> io::Result<()> {
+			if let Some(chunk) = self.slice_chunk.as_mut() {
+				#[cfg(test)]
+				if chunk.len >= MIN_DIRECT_WRITE {
+					self.low_level_flushes += 1;
+				}
+				// SAFETY: the pending span is `len` bytes of the input held whole,
+				// which nothing writes and which lives until `InPlace::end` flushes
+				// the span.
+				let slice = unsafe { std::slice::from_raw_parts(chunk.out_ptr, chunk.len) };
+				self.out.write_all(slice)?;
+				let written = slice.len();
+				chunk.len -= written;
+				// SAFETY: `written` is the span's length, so the pointer moves to
+				// one past the span's end.
+				unsafe { chunk.out_ptr = chunk.out_ptr.add(written) };
+			}
+			Ok(())
+		}
+
+		/// Write a deferred newline if the last output didn't end with one.
+		pub fn flush_pending_newline(&mut self) -> io::Result<()> {
+			if self.pending_newline {
+				self.flush_slice(WriteRange::Complete)?;
+				self.out.write_all(b"\n")?;
+				self.pending_newline = false;
+				self.flush_completed_line()?;
+			}
+			Ok(())
+		}
+
+		/// Flush everything: pending snapshot and buffered data.
+		pub fn flush(&mut self) -> io::Result<()> {
+			self.flush_slice(WriteRange::Complete)?; // flush snapshot if any
+			self.out.flush() // then flush buffered data
+		}
+	}
+
+	#[cfg(not(unix))]
+	impl OutputBuffer {
+		/// Schedule the specified output chunk for eventual output
+		pub fn write_chunk(&mut self, chunk: &IOChunk) -> io::Result<()> {
+			if chunk.is_empty() && !chunk.is_newline_terminated() {
+				return Ok(());
+			}
+
+			if self.pending_newline {
+				self.out.write_all(b"\n")?;
+				self.pending_newline = false;
+				self.flush_completed_line()?;
+			}
+
+			match &chunk.content {
+				IOChunkContent::Owned { content, has_newline, .. } => {
+					self.out.write_all(content.as_bytes())?;
+					if *has_newline {
+						self.out.write_all(b"\n")?;
+					}
+					self.pending_newline = !has_newline;
+					if *has_newline {
+						self.flush_completed_line()?;
+					}
+					Ok(())
+				},
+			}
+		}
+
+		/// Write a deferred newline if the last output didn't end with one.
+		pub fn flush_pending_newline(&mut self) -> io::Result<()> {
+			if self.pending_newline {
+				self.out.write_all(b"\n")?;
+				self.pending_newline = false;
+				self.flush_completed_line()?;
+			}
+			Ok(())
+		}
+
+		/// Flush everything: pending snapshot and buffered data.
+		pub fn flush(&mut self) -> io::Result<()> {
+			self.out.flush() // then flush buffered data
+		}
+	}
+
+	#[cfg(test)]
+	#[allow(
+		clippy::disallowed_methods,
+		reason = "test code reads its own fixtures and child output, no command input"
+	)]
+	mod tests {
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		use std::io::{self, Write};
+		use std::{
+			fs,
+			fs::File,
+			io::{Seek, SeekFrom},
+		};
+
+		use tempfile::{NamedTempFile, tempfile};
+
+		use super::*;
+
+		/// Helper: produce a 4k-byte Vec of `'.'`s ending in `'\n'`.
+		#[cfg(unix)]
+		fn make_dot_line_4k() -> Vec<u8> {
+			let mut buf = Vec::with_capacity(4096);
+			buf.extend(std::iter::repeat_n(b'.', 4095));
+			buf.push(b'\n');
+			buf
+		}
+
+		#[cfg(unix)]
+		pub fn new_content_slice_input<'a>(
+			content: &'a [u8],
+			full_span: &'a [u8],
+		) -> IOChunkContent<'a> {
+			IOChunkContent::SliceInput { content, full_span }
+		}
+
+		#[test]
+		fn test_owned_line_output() -> io::Result<()> {
+			let tmp = NamedTempFile::new()?;
+			{
+				let file = tmp.reopen()?;
+				let mut out = OutputBuffer::new(Box::new(file), false);
+				out.write_str("foo\n")?;
+				out.write_str("bar\n")?;
+				out.flush()?;
+				assert_eq!(out.low_level_flushes, 0);
+			} // File closes here as it leaves the scope
+
+			let contents = fs::read(tmp.path())?;
+			assert_eq!(contents.as_slice(), b"foo\nbar\n");
+			Ok(())
+		}
+
+		#[test]
+		#[cfg(unix)]
+		fn test_slice_line_output_single() -> io::Result<()> {
+			use std::{fs, io::Write};
+
+			use tempfile::NamedTempFile;
+
+			// Prepare the input buffer: two lines in one contiguous snapshot
+			let slice_data = b"line one\nline two\n";
+
+			// Write that into a temp file
+			let mut input = NamedTempFile::new()?;
+			input.write_all(slice_data)?;
+			input.flush()?;
+			let input_path = input.path().to_path_buf();
+
+			// Open the reader on that file
+			let mut reader = LineReader::open(&input_path)?;
+
+			// Prepare an output temp file and wrap it in our OutputBuffer
+			let output = NamedTempFile::new()?;
+			let output_path = output.path().to_path_buf();
+			let out_file = std::fs::File::create(&output_path)?;
+			let mut out = OutputBuffer::new(Box::new(Box::new(out_file)), false);
+
+			// Drain reader → writer
+			while let Some(chunk) = reader.get_line()? {
+				out.write_chunk(&chunk)?;
+			}
+			out.flush()?;
+
+			assert_eq!(out.low_level_flushes, 0);
+
+			let written = fs::read(&output_path)?;
+			assert_eq!(written.as_slice(), slice_data);
+
+			Ok(())
+		}
+
+		#[test]
+		#[cfg(unix)]
+		fn test_mixed_output_order_preserved() -> io::Result<()> {
+			use std::{fs, fs::File, io::Write};
+
+			use tempfile::NamedTempFile;
+
+			// Prepare an input file containing two lines: "zero\none\n"
+			let data = b"zero\none\n";
+			let mut input = NamedTempFile::new()?;
+			input.write_all(data)?;
+			input.flush()?;
+			let input_path = input.path().to_path_buf();
+			let mut reader = LineReader::open(&input_path)?;
+
+			// Prepare an empty output file
+			let output = NamedTempFile::new()?;
+			let output_path = output.path().to_path_buf();
+			let out_file = File::create(&output_path)?;
+			let mut out = OutputBuffer::new(Box::new(out_file), false);
+
+			// Read the first snapshot line ("zero\n") and write it
+			if let Some(chunk) = reader.get_line()? {
+				out.write_chunk(&chunk)?;
+			}
+
+			// Write an owned line ("middle\n")
+			out.write_str("middle\n")?;
+
+			// Read the second snapshot line ("one\n") and write it
+			if let Some(chunk) = reader.get_line()? {
+				out.write_chunk(&chunk)?;
+			}
+
+			out.flush()?;
+
+			// Since all writes are small (<4K), we expect zero zero copy syscalls
+			assert_eq!(out.low_level_flushes, 0);
+
+			// Read both files back and compare
+			let expected = {
+				let mut v = Vec::new();
+				v.extend_from_slice(b"zero\n");
+				v.extend_from_slice(b"middle\n");
+				v.extend_from_slice(b"one\n");
+				v
+			};
+			let actual = fs::read(&output_path)?;
+			assert_eq!(actual, expected);
+
+			Ok(())
+		}
+
+		#[test]
+		#[cfg(unix)]
+		fn test_large_file_zero_copy() -> io::Result<()> {
+			// Create and fill the input temp file:
+			let mut input = NamedTempFile::new()?;
+			write!(input, "first line\nsecond line\n")?;
+			let dot_line = make_dot_line_4k();
+			input.write_all(&dot_line)?;
+			input.flush()?;
+			let input_path = input.path().to_path_buf();
+
+			// Open reader on input file:
+			let mut reader = LineReader::open(&input_path)?;
+
+			// Create the output temp file (empty):
+			let output = NamedTempFile::new()?;
+			let output_path = output.path().to_path_buf();
+			let out_file = File::create(&output_path)?;
+
+			// Wrap it in your OutputBuffer and run the loop:
+			let mut out = OutputBuffer::new(Box::new(out_file), false);
+			let mut nline = 0;
+			while let Some(chunk) = reader.get_line()? {
+				out.write_chunk(&chunk)?;
+				nline += 1;
+			}
+			assert_eq!(nline, 3);
+
+			out.flush()?;
+			assert_eq!(out.low_level_flushes, 1);
+
+			// Verify that files match:
+			let expected = fs::read(&input_path)?;
+			let actual = fs::read(&output_path)?;
+			assert_eq!(actual, expected);
+			Ok(())
+		}
+
+		#[test]
+		#[cfg(unix)]
+		fn test_large_file_zero_copy_unterminated() -> io::Result<()> {
+			// Create and fill the input temp file:
+			let mut input = NamedTempFile::new()?;
+			write!(input, "first line\nsecond line\n")?;
+			let dot_line = make_dot_line_4k();
+			input.write_all(&dot_line)?;
+			write!(input, "last line (unterminated)")?;
+			input.flush()?;
+			let input_path = input.path().to_path_buf();
+
+			// Open reader on input file:
+			let mut reader = LineReader::open(&input_path)?;
+
+			// Create the output temp file (empty):
+			let output = NamedTempFile::new()?;
+			let output_path = output.path().to_path_buf();
+			let out_file = File::create(&output_path)?;
+
+			// Wrap it in your OutputBuffer and run the loop:
+			let mut out = OutputBuffer::new(Box::new(out_file), false);
+			let mut nline = 0;
+			while let Some(chunk) = reader.get_line()? {
+				out.write_chunk(&chunk)?;
+				nline += 1;
+			}
+			assert_eq!(nline, 4);
+
+			out.flush()?;
+			assert_eq!(out.low_level_flushes, 1);
+
+			// Verify that files match:
+			let expected = fs::read(&input_path)?;
+			let actual = fs::read(&output_path)?;
+			assert_eq!(actual, expected);
+			Ok(())
+		}
+
+		#[test]
+		fn test_small_file_unterminated() -> io::Result<()> {
+			// Create and fill the input temp file:
+			let mut input = NamedTempFile::new()?;
+			write!(input, "first line\nsecond line\nlast line (unterminated)")?;
+			input.flush()?;
+			let input_path = input.path().to_path_buf();
+
+			// Open reader on input file:
+			let mut reader = LineReader::open(&input_path)?;
+
+			// Create the output temp file (empty):
+			let output = NamedTempFile::new()?;
+			let output_path = output.path().to_path_buf();
+			let out_file = File::create(&output_path)?;
+
+			// Wrap it in your OutputBuffer and run the loop:
+			let mut out = OutputBuffer::new(Box::new(out_file), false);
+			let mut nline = 0;
+			while let Some(chunk) = reader.get_line()? {
+				out.write_chunk(&chunk)?;
+				nline += 1;
+			}
+			assert_eq!(nline, 3);
+
 			out.flush()?;
 			assert_eq!(out.low_level_flushes, 0);
-		} // File closes here as it leaves the scope
 
-		let contents = fs::read(tmp.path())?;
-		assert_eq!(contents.as_slice(), b"foo\nbar\n");
-		Ok(())
-	}
-
-	#[test]
-	#[cfg(unix)]
-	fn test_slice_line_output_single() -> io::Result<()> {
-		use std::{fs, io::Write};
-
-		use tempfile::NamedTempFile;
-
-		// Prepare the input buffer: two lines in one contiguous snapshot
-		let slice_data = b"line one\nline two\n";
-
-		// Write that into a temp file
-		let mut input = NamedTempFile::new()?;
-		input.write_all(slice_data)?;
-		input.flush()?;
-		let input_path = input.path().to_path_buf();
-
-		// Open the reader on that file
-		let mut reader = LineReader::open(&input_path)?;
-
-		// Prepare an output temp file and wrap it in our OutputBuffer
-		let output = NamedTempFile::new()?;
-		let output_path = output.path().to_path_buf();
-		let out_file = std::fs::File::create(&output_path)?;
-		let mut out = OutputBuffer::new(Box::new(Box::new(out_file)), false);
-
-		// Drain reader → writer
-		while let Some(chunk) = reader.get_line()? {
-			out.write_chunk(&chunk)?;
-		}
-		out.flush()?;
-
-		assert_eq!(out.low_level_flushes, 0);
-
-		let written = fs::read(&output_path)?;
-		assert_eq!(written.as_slice(), slice_data);
-
-		Ok(())
-	}
-
-	#[test]
-	#[cfg(unix)]
-	fn test_mixed_output_order_preserved() -> io::Result<()> {
-		use std::{fs, fs::File, io::Write};
-
-		use tempfile::NamedTempFile;
-
-		// Prepare an input file containing two lines: "zero\none\n"
-		let data = b"zero\none\n";
-		let mut input = NamedTempFile::new()?;
-		input.write_all(data)?;
-		input.flush()?;
-		let input_path = input.path().to_path_buf();
-		let mut reader = LineReader::open(&input_path)?;
-
-		// Prepare an empty output file
-		let output = NamedTempFile::new()?;
-		let output_path = output.path().to_path_buf();
-		let out_file = File::create(&output_path)?;
-		let mut out = OutputBuffer::new(Box::new(out_file), false);
-
-		// Read the first snapshot line ("zero\n") and write it
-		if let Some(chunk) = reader.get_line()? {
-			out.write_chunk(&chunk)?;
+			// Verify that files match:
+			let expected = fs::read(&input_path)?;
+			let actual = fs::read(&output_path)?;
+			assert_eq!(actual, expected);
+			Ok(())
 		}
 
-		// Write an owned line ("middle\n")
-		out.write_str("middle\n")?;
+		#[test]
+		fn test_small_file_unterminated_stream() -> io::Result<()> {
+			// Create and fill the input temp file:
+			let mut input = NamedTempFile::new()?;
+			write!(input, "first line\nsecond line\nlast line (unterminated)")?;
+			input.flush()?;
+			let input_path = input.path().to_path_buf();
 
-		// Read the second snapshot line ("one\n") and write it
-		if let Some(chunk) = reader.get_line()? {
-			out.write_chunk(&chunk)?;
+			// Open reader on input file:
+			let mut reader = LineReader::open_stream(&input_path)?;
+
+			// Create the output temp file (empty):
+			let output = NamedTempFile::new()?;
+			let output_path = output.path().to_path_buf();
+			let out_file = File::create(&output_path)?;
+
+			// Wrap it in your OutputBuffer and run the loop:
+			let mut out = OutputBuffer::new(Box::new(out_file), false);
+			let mut nline = 0;
+			while let Some(chunk) = reader.get_line()? {
+				out.write_chunk(&chunk)?;
+				nline += 1;
+			}
+			assert_eq!(nline, 3);
+
+			out.flush()?;
+			assert_eq!(out.low_level_flushes, 0);
+
+			// Verify that files match:
+			let expected = fs::read(&input_path)?;
+			let actual = fs::read(&output_path)?;
+			assert_eq!(actual, expected);
+			Ok(())
 		}
 
-		out.flush()?;
+		#[test]
+		fn test_stream_read() -> std::io::Result<()> {
+			// Create temporary file with known contents
+			let mut tmp = NamedTempFile::new()?;
+			write!(tmp, "first line\nsecond line\nlast line\n")?;
+			tmp.flush()?;
 
-		// Since all writes are small (<4K), we expect zero zero copy syscalls
-		assert_eq!(out.low_level_flushes, 0);
+			let path = tmp.path().to_path_buf();
+			let mut reader = LineReader::open_stream(&path)?;
 
-		// Read both files back and compare
-		let expected = {
-			let mut v = Vec::new();
-			v.extend_from_slice(b"zero\n");
-			v.extend_from_slice(b"middle\n");
-			v.extend_from_slice(b"one\n");
-			v
-		};
-		let actual = fs::read(&output_path)?;
-		assert_eq!(actual, expected);
+			// Verify the reader's operation
+			if let Some(IOChunk {
+				content: IOChunkContent::Owned { content, has_newline, .. },
+				utf8_verified,
+				..
+			}) = reader.get_line()?
+			{
+				assert_eq!(content, "first line");
+				assert_eq!(content.len(), 10);
+				assert!(has_newline);
+				assert!(!utf8_verified.get());
+				assert!(!reader.last_line().unwrap());
+			} else {
+				panic!("Expected IOChunkContent::Owned");
+			}
 
-		Ok(())
-	}
+			if let Some(IOChunk {
+				content: IOChunkContent::Owned { content, has_newline, .. }, ..
+			}) = reader.get_line()?
+			{
+				assert_eq!(content, "second line");
+				assert!(has_newline);
+				assert!(!reader.last_line().unwrap());
+			} else {
+				panic!("Expected IOChunkContent::Owned");
+			}
 
-	#[test]
-	#[cfg(unix)]
-	fn test_large_file_zero_copy() -> io::Result<()> {
-		// Create and fill the input temp file:
-		let mut input = NamedTempFile::new()?;
-		write!(input, "first line\nsecond line\n")?;
-		let dot_line = make_dot_line_4k();
-		input.write_all(&dot_line)?;
-		input.flush()?;
-		let input_path = input.path().to_path_buf();
+			if let Some(content) = reader.get_line()? {
+				assert_eq!(content.as_str().unwrap(), "last line");
+				assert!(reader.last_line().unwrap());
+			} else {
+				panic!("Expected IOChunk");
+			}
 
-		// Open reader on input file:
-		let mut reader = LineReader::open(&input_path)?;
+			assert_eq!(reader.get_line()?, None);
 
-		// Create the output temp file (empty):
-		let output = NamedTempFile::new()?;
-		let output_path = output.path().to_path_buf();
-		let out_file = File::create(&output_path)?;
-
-		// Wrap it in your OutputBuffer and run the loop:
-		let mut out = OutputBuffer::new(Box::new(out_file), false);
-		let mut nline = 0;
-		while let Some(chunk) = reader.get_line()? {
-			out.write_chunk(&chunk)?;
-			nline += 1;
-		}
-		assert_eq!(nline, 3);
-
-		out.flush()?;
-		assert_eq!(out.low_level_flushes, 1);
-
-		// Verify that files match:
-		let expected = fs::read(&input_path)?;
-		let actual = fs::read(&output_path)?;
-		assert_eq!(actual, expected);
-		Ok(())
-	}
-
-	#[test]
-	#[cfg(unix)]
-	fn test_large_file_zero_copy_unterminated() -> io::Result<()> {
-		// Create and fill the input temp file:
-		let mut input = NamedTempFile::new()?;
-		write!(input, "first line\nsecond line\n")?;
-		let dot_line = make_dot_line_4k();
-		input.write_all(&dot_line)?;
-		write!(input, "last line (unterminated)")?;
-		input.flush()?;
-		let input_path = input.path().to_path_buf();
-
-		// Open reader on input file:
-		let mut reader = LineReader::open(&input_path)?;
-
-		// Create the output temp file (empty):
-		let output = NamedTempFile::new()?;
-		let output_path = output.path().to_path_buf();
-		let out_file = File::create(&output_path)?;
-
-		// Wrap it in your OutputBuffer and run the loop:
-		let mut out = OutputBuffer::new(Box::new(out_file), false);
-		let mut nline = 0;
-		while let Some(chunk) = reader.get_line()? {
-			out.write_chunk(&chunk)?;
-			nline += 1;
-		}
-		assert_eq!(nline, 4);
-
-		out.flush()?;
-		assert_eq!(out.low_level_flushes, 1);
-
-		// Verify that files match:
-		let expected = fs::read(&input_path)?;
-		let actual = fs::read(&output_path)?;
-		assert_eq!(actual, expected);
-		Ok(())
-	}
-
-	#[test]
-	fn test_small_file_unterminated() -> io::Result<()> {
-		// Create and fill the input temp file:
-		let mut input = NamedTempFile::new()?;
-		write!(input, "first line\nsecond line\nlast line (unterminated)")?;
-		input.flush()?;
-		let input_path = input.path().to_path_buf();
-
-		// Open reader on input file:
-		let mut reader = LineReader::open(&input_path)?;
-
-		// Create the output temp file (empty):
-		let output = NamedTempFile::new()?;
-		let output_path = output.path().to_path_buf();
-		let out_file = File::create(&output_path)?;
-
-		// Wrap it in your OutputBuffer and run the loop:
-		let mut out = OutputBuffer::new(Box::new(out_file), false);
-		let mut nline = 0;
-		while let Some(chunk) = reader.get_line()? {
-			out.write_chunk(&chunk)?;
-			nline += 1;
-		}
-		assert_eq!(nline, 3);
-
-		out.flush()?;
-		assert_eq!(out.low_level_flushes, 0);
-
-		// Verify that files match:
-		let expected = fs::read(&input_path)?;
-		let actual = fs::read(&output_path)?;
-		assert_eq!(actual, expected);
-		Ok(())
-	}
-
-	#[test]
-	fn test_small_file_unterminated_stream() -> io::Result<()> {
-		// Create and fill the input temp file:
-		let mut input = NamedTempFile::new()?;
-		write!(input, "first line\nsecond line\nlast line (unterminated)")?;
-		input.flush()?;
-		let input_path = input.path().to_path_buf();
-
-		// Open reader on input file:
-		let mut reader = LineReader::open_stream(&input_path)?;
-
-		// Create the output temp file (empty):
-		let output = NamedTempFile::new()?;
-		let output_path = output.path().to_path_buf();
-		let out_file = File::create(&output_path)?;
-
-		// Wrap it in your OutputBuffer and run the loop:
-		let mut out = OutputBuffer::new(Box::new(out_file), false);
-		let mut nline = 0;
-		while let Some(chunk) = reader.get_line()? {
-			out.write_chunk(&chunk)?;
-			nline += 1;
-		}
-		assert_eq!(nline, 3);
-
-		out.flush()?;
-		assert_eq!(out.low_level_flushes, 0);
-
-		// Verify that files match:
-		let expected = fs::read(&input_path)?;
-		let actual = fs::read(&output_path)?;
-		assert_eq!(actual, expected);
-		Ok(())
-	}
-
-	#[test]
-	fn test_stream_read() -> std::io::Result<()> {
-		// Create temporary file with known contents
-		let mut tmp = NamedTempFile::new()?;
-		write!(tmp, "first line\nsecond line\nlast line\n")?;
-		tmp.flush()?;
-
-		let path = tmp.path().to_path_buf();
-		let mut reader = LineReader::open_stream(&path)?;
-
-		// Verify the reader's operation
-		if let Some(IOChunk {
-			content: IOChunkContent::Owned { content, has_newline, .. },
-			utf8_verified,
-			..
-		}) = reader.get_line()?
-		{
-			assert_eq!(content, "first line");
-			assert_eq!(content.len(), 10);
-			assert!(has_newline);
-			assert!(!utf8_verified.get());
-			assert!(!reader.last_line().unwrap());
-		} else {
-			panic!("Expected IOChunkContent::Owned");
+			Ok(())
 		}
 
-		if let Some(IOChunk { content: IOChunkContent::Owned { content, has_newline, .. }, .. }) =
-			reader.get_line()?
-		{
-			assert_eq!(content, "second line");
-			assert!(has_newline);
-			assert!(!reader.last_line().unwrap());
-		} else {
-			panic!("Expected IOChunkContent::Owned");
+		#[test]
+		#[cfg(unix)]
+		fn test_slice_read() -> std::io::Result<()> {
+			// Create temporary file with known contents
+			let mut tmp = NamedTempFile::new()?;
+			write!(tmp, "first line\nsecond line\nlast line\n")?;
+			tmp.flush()?;
+
+			let path = tmp.path().to_path_buf();
+			let mut reader = LineReader::open(&path)?;
+
+			// Verify the reader's operation
+			if let Some(IOChunk {
+				content: IOChunkContent::SliceInput { content, full_span, .. },
+				utf8_verified,
+				..
+			}) = reader.get_line()?
+			{
+				assert_eq!(content, b"first line");
+				assert_eq!(content.len(), 10);
+				assert_eq!(full_span, b"first line\n");
+				assert!(!utf8_verified.get());
+				assert!(!reader.last_line().unwrap());
+			} else {
+				panic!("Expected IOChunkContent::SliceInput");
+			}
+
+			if let Some(IOChunk {
+				content: IOChunkContent::SliceInput { content, full_span, .. },
+				utf8_verified,
+				..
+			}) = reader.get_line()?
+			{
+				assert_eq!(content, b"second line");
+				assert_eq!(full_span, b"second line\n");
+				assert!(!utf8_verified.get());
+				assert!(!reader.last_line().unwrap());
+			} else {
+				panic!("Expected IOChunkContent::SliceInput");
+			}
+
+			if let Some(content) = reader.get_line()? {
+				assert_eq!(content.as_bytes(), b"last line");
+				assert_eq!(content.as_str().unwrap(), "last line");
+				assert!(content.utf8_verified.get());
+				assert!(reader.last_line().unwrap());
+				// Cached version
+				assert_eq!(content.as_str().unwrap(), "last line");
+			} else {
+				panic!("Expected IOChunk");
+			}
+
+			assert_eq!(reader.get_line()?, None);
+
+			Ok(())
 		}
 
-		if let Some(content) = reader.get_line()? {
-			assert_eq!(content.as_str().unwrap(), "last line");
-			assert!(reader.last_line().unwrap());
-		} else {
-			panic!("Expected IOChunk");
+		/// A slice line that is not UTF-8 fails `as_str` each time it is asked:
+		/// a failed check leaves it unverified, so no later call reads it as
+		/// `str` unchecked.
+		#[test]
+		#[cfg(unix)]
+		fn a_slice_line_that_is_not_utf8_fails_as_str_each_time() {
+			let chunk = IOChunk::from_content(IOChunkContent::SliceInput {
+				content:   b"a\xffb",
+				full_span: b"a\xffb\n",
+			});
+			assert!(chunk.as_str().is_err());
+			assert!(!chunk.utf8_verified.get());
+			assert!(chunk.as_str().is_err(), "the second call read the line as UTF-8");
 		}
 
-		assert_eq!(reader.get_line()?, None);
+		/// Truncating an input file after sed opened it must not fault the host
+		/// process; the reader keeps serving the bytes captured at open. Unix
+		/// only: the snapshot is the `SliceInput` path; Windows always streams.
+		#[test]
+		#[cfg(unix)]
+		fn test_file_truncated_after_open() -> io::Result<()> {
+			let mut tmp = NamedTempFile::new()?;
+			for _ in 0..4 {
+				tmp.write_all(&[b'.'; 4095])?;
+				tmp.write_all(b"\n")?;
+			}
+			tmp.flush()?;
+			let mut reader = LineReader::open(&tmp.path().to_path_buf())?;
+			tmp.as_file().set_len(0)?;
 
-		Ok(())
-	}
-
-	#[test]
-	#[cfg(unix)]
-	fn test_slice_read() -> std::io::Result<()> {
-		// Create temporary file with known contents
-		let mut tmp = NamedTempFile::new()?;
-		write!(tmp, "first line\nsecond line\nlast line\n")?;
-		tmp.flush()?;
-
-		let path = tmp.path().to_path_buf();
-		let mut reader = LineReader::open(&path)?;
-
-		// Verify the reader's operation
-		if let Some(IOChunk {
-			content: IOChunkContent::SliceInput { content, full_span, .. },
-			utf8_verified,
-			..
-		}) = reader.get_line()?
-		{
-			assert_eq!(content, b"first line");
-			assert_eq!(content.len(), 10);
-			assert_eq!(full_span, b"first line\n");
-			assert!(!utf8_verified.get());
-			assert!(!reader.last_line().unwrap());
-		} else {
-			panic!("Expected IOChunkContent::SliceInput");
+			let mut lines = 0;
+			while let Some(chunk) = reader.get_line()? {
+				assert_eq!(chunk.as_bytes(), [b'.'; 4095]);
+				lines += 1;
+			}
+			assert_eq!(lines, 4);
+			Ok(())
 		}
 
-		if let Some(IOChunk {
-			content: IOChunkContent::SliceInput { content, full_span, .. },
-			utf8_verified,
-			..
-		}) = reader.get_line()?
-		{
-			assert_eq!(content, b"second line");
-			assert_eq!(full_span, b"second line\n");
-			assert!(!utf8_verified.get());
-			assert!(!reader.last_line().unwrap());
-		} else {
-			panic!("Expected IOChunkContent::SliceInput");
+		// is_newline_terminated, is_empty
+		#[test]
+		fn test_owned_newline_terminated_non_empty() {
+			let chunk = IOChunk::from_content(IOChunkContent::new_owned("line".to_string(), true));
+			assert!(chunk.is_newline_terminated());
+			assert!(!chunk.is_empty());
 		}
 
-		if let Some(content) = reader.get_line()? {
-			assert_eq!(content.as_bytes(), b"last line");
-			assert_eq!(content.as_str().unwrap(), "last line");
-			assert!(content.utf8_verified.get());
-			assert!(reader.last_line().unwrap());
-			// Cached version
-			assert_eq!(content.as_str().unwrap(), "last line");
-		} else {
-			panic!("Expected IOChunk");
+		#[test]
+		fn test_owned_newline_terminated_empty() {
+			let chunk = IOChunk::from_content(IOChunkContent::new_owned(String::new(), true));
+			assert!(chunk.is_newline_terminated());
+			assert!(chunk.is_empty());
 		}
 
-		assert_eq!(reader.get_line()?, None);
-
-		Ok(())
-	}
-
-	/// Truncating an input file after sed opened it must not fault the host
-	/// process; the reader keeps serving the bytes captured at open. Unix only:
-	/// the snapshot is the `SliceInput` path; Windows always streams.
-	#[test]
-	#[cfg(unix)]
-	fn test_file_truncated_after_open() -> io::Result<()> {
-		let mut tmp = NamedTempFile::new()?;
-		for _ in 0..4 {
-			tmp.write_all(&[b'.'; 4095])?;
-			tmp.write_all(b"\n")?;
+		#[test]
+		fn test_owned_not_newline_terminated() {
+			let chunk = IOChunk::from_content(IOChunkContent::new_owned("line".to_string(), false));
+			assert!(!chunk.is_newline_terminated());
 		}
-		tmp.flush()?;
-		let mut reader = LineReader::open(&tmp.path().to_path_buf())?;
-		tmp.as_file().set_len(0)?;
 
-		let mut lines = 0;
-		while let Some(chunk) = reader.get_line()? {
-			assert_eq!(chunk.as_bytes(), [b'.'; 4095]);
-			lines += 1;
+		#[cfg(unix)]
+		#[test]
+		fn test_slice_newline_terminated() {
+			let content = b"line";
+			let full_span = b"line\n";
+			let chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
+			assert!(chunk.is_newline_terminated());
 		}
-		assert_eq!(lines, 4);
-		Ok(())
-	}
 
-	// is_newline_terminated, is_empty
-	#[test]
-	fn test_owned_newline_terminated_non_empty() {
-		let chunk = IOChunk::from_content(IOChunkContent::new_owned("line".to_string(), true));
-		assert!(chunk.is_newline_terminated());
-		assert!(!chunk.is_empty());
-	}
-
-	#[test]
-	fn test_owned_newline_terminated_empty() {
-		let chunk = IOChunk::from_content(IOChunkContent::new_owned(String::new(), true));
-		assert!(chunk.is_newline_terminated());
-		assert!(chunk.is_empty());
-	}
-
-	#[test]
-	fn test_owned_not_newline_terminated() {
-		let chunk = IOChunk::from_content(IOChunkContent::new_owned("line".to_string(), false));
-		assert!(!chunk.is_newline_terminated());
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn test_slice_newline_terminated() {
-		let content = b"line";
-		let full_span = b"line\n";
-		let chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
-		assert!(chunk.is_newline_terminated());
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn test_slice_not_newline_terminated() {
-		let content = b"line";
-		let full_span = b"line";
-		let chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
-		assert!(!chunk.is_newline_terminated());
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn test_slice_empty() {
-		let content = b"";
-		let full_span = b"";
-		let chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
-		assert!(!chunk.is_newline_terminated());
-	}
-
-	// ensure_owned()
-	#[test]
-	fn test_ensure_owned_on_owned() {
-		let mut chunk =
-			IOChunk::from_content(IOChunkContent::new_owned("already owned".to_string(), true));
-
-		let result = chunk.ensure_owned();
-		assert!(result.is_ok());
-
-		// Content must be unchanged
-		match &chunk.content {
-			IOChunkContent::Owned { content, has_newline, .. } => {
-				assert_eq!(content, "already owned");
-				assert!(*has_newline);
-			},
-			#[cfg(unix)]
-			_ => panic!("Expected Owned variant"),
+		#[cfg(unix)]
+		#[test]
+		fn test_slice_not_newline_terminated() {
+			let content = b"line";
+			let full_span = b"line";
+			let chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
+			assert!(!chunk.is_newline_terminated());
 		}
-	}
 
-	#[cfg(unix)]
-	#[test]
-	fn test_ensure_owned_on_slice_valid_utf8() {
-		let content = b"slice string";
-		let full_span = b"slice string\n";
-
-		let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
-
-		let result = chunk.ensure_owned();
-		assert!(result.is_ok());
-
-		match &chunk.content {
-			IOChunkContent::Owned { content, has_newline, .. } => {
-				assert_eq!(content, "slice string");
-				assert!(*has_newline);
-			},
-			_ => panic!("Expected Owned variant after ensure_owned"),
+		#[cfg(unix)]
+		#[test]
+		fn test_slice_empty() {
+			let content = b"";
+			let full_span = b"";
+			let chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
+			assert!(!chunk.is_newline_terminated());
 		}
-	}
 
-	#[cfg(unix)]
-	#[test]
-	fn test_ensure_owned_on_slice_valid_utf8_no_newline() {
-		let content = b"no newline";
-		let full_span = b"no newline";
+		// ensure_owned()
+		#[test]
+		fn test_ensure_owned_on_owned() {
+			let mut chunk =
+				IOChunk::from_content(IOChunkContent::new_owned("already owned".to_string(), true));
 
-		let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
+			let result = chunk.ensure_owned();
+			assert!(result.is_ok());
 
-		let result = chunk.ensure_owned();
-		assert!(result.is_ok());
-
-		match &chunk.content {
-			IOChunkContent::Owned { content, has_newline, .. } => {
-				assert_eq!(content, "no newline");
-				assert!(!*has_newline);
-			},
-			_ => panic!("Expected Owned variant after ensure_owned"),
+			// Content must be unchanged
+			match &chunk.content {
+				IOChunkContent::Owned { content, has_newline, .. } => {
+					assert_eq!(content, "already owned");
+					assert!(*has_newline);
+				},
+				#[cfg(unix)]
+				_ => panic!("Expected Owned variant"),
+			}
 		}
-	}
 
-	#[cfg(unix)]
-	#[test]
-	fn test_ensure_owned_on_slice_invalid_utf8() {
-		let content = b"bad\xFFutf8";
-		let full_span = b"bad\xFFutf8\n";
+		#[cfg(unix)]
+		#[test]
+		fn test_ensure_owned_on_slice_valid_utf8() {
+			let content = b"slice string";
+			let full_span = b"slice string\n";
 
-		let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
+			let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
 
-		let result = chunk.ensure_owned();
-		assert!(result.is_err());
-		let err_msg = format!("{}", result.unwrap_err());
-		assert!(err_msg.contains("invalid utf-8"), "Unexpected error message: {}", err_msg);
-	}
+			let result = chunk.ensure_owned();
+			assert!(result.is_ok());
 
-	// fields_mut
-	#[test]
-	fn test_fields_mut_on_owned() {
-		let mut chunk = IOChunk::from_content(IOChunkContent::new_owned("hello".to_string(), false));
+			match &chunk.content {
+				IOChunkContent::Owned { content, has_newline, .. } => {
+					assert_eq!(content, "slice string");
+					assert!(*has_newline);
+				},
+				_ => panic!("Expected Owned variant after ensure_owned"),
+			}
+		}
 
-		let (s, _) = chunk.fields_mut().unwrap();
-		s.push_str(" world");
+		#[cfg(unix)]
+		#[test]
+		fn test_ensure_owned_on_slice_valid_utf8_no_newline() {
+			let content = b"no newline";
+			let full_span = b"no newline";
 
-		assert_eq!(chunk.as_str().unwrap(), "hello world");
-	}
+			let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
 
-	#[cfg(unix)]
-	#[test]
-	fn test_fields_mut_on_slice_input_valid_utf8() {
-		let content = b"foo";
-		let full_span = b"foo\n";
-		let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
+			let result = chunk.ensure_owned();
+			assert!(result.is_ok());
 
-		{
+			match &chunk.content {
+				IOChunkContent::Owned { content, has_newline, .. } => {
+					assert_eq!(content, "no newline");
+					assert!(!*has_newline);
+				},
+				_ => panic!("Expected Owned variant after ensure_owned"),
+			}
+		}
+
+		#[cfg(unix)]
+		#[test]
+		fn test_ensure_owned_on_slice_invalid_utf8() {
+			let content = b"bad\xFFutf8";
+			let full_span = b"bad\xFFutf8\n";
+
+			let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
+
+			let result = chunk.ensure_owned();
+			assert!(result.is_err());
+			let err_msg = format!("{}", result.unwrap_err());
+			assert!(err_msg.contains("invalid utf-8"), "Unexpected error message: {err_msg}");
+		}
+
+		// fields_mut
+		#[test]
+		fn test_fields_mut_on_owned() {
+			let mut chunk =
+				IOChunk::from_content(IOChunkContent::new_owned("hello".to_string(), false));
+
 			let (s, _) = chunk.fields_mut().unwrap();
-			s.push_str("bar");
+			s.push_str(" world");
+
+			assert_eq!(chunk.as_str().unwrap(), "hello world");
 		}
 
-		assert_eq!(chunk.as_str().unwrap(), "foobar");
-	}
+		#[cfg(unix)]
+		#[test]
+		fn test_fields_mut_on_slice_input_valid_utf8() {
+			let content = b"foo";
+			let full_span = b"foo\n";
+			let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
 
-	#[cfg(unix)]
-	#[test]
-	fn test_fields_mut_on_utf8_multibyte() {
-		let content = "Ζωντανά!".as_bytes();
-		let full_span = "Ζωντανά!\n".as_bytes();
-		let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
+			{
+				let (s, _) = chunk.fields_mut().unwrap();
+				s.push_str("bar");
+			}
 
-		let (s, _) = chunk.fields_mut().unwrap();
-		s.push_str(" Δεδομένα");
+			assert_eq!(chunk.as_str().unwrap(), "foobar");
+		}
 
-		assert_eq!(chunk.as_str().unwrap(), "Ζωντανά! Δεδομένα");
-	}
+		#[cfg(unix)]
+		#[test]
+		fn test_fields_mut_on_utf8_multibyte() {
+			let content = "Ζωντανά!".as_bytes();
+			let full_span = "Ζωντανά!\n".as_bytes();
+			let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
 
-	#[cfg(unix)]
-	#[test]
-	fn test_fields_mut_invalid_utf8() {
-		let content = b"abc\xFF"; // invalid UTF-8
-		let full_span = b"abc\xFF\n";
-		let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
+			let (s, _) = chunk.fields_mut().unwrap();
+			s.push_str(" Δεδομένα");
 
-		let result = chunk.fields_mut();
-		assert!(result.is_err());
-		assert!(format!("{}", result.unwrap_err()).contains("invalid utf-8"));
-	}
+			assert_eq!(chunk.as_str().unwrap(), "Ζωντανά! Δεδομένα");
+		}
 
-	///////////////////////////////
-	// Unit tests for write_chunk()
-	///////////////////////////////
+		#[cfg(unix)]
+		#[test]
+		fn test_fields_mut_invalid_utf8() {
+			let content = b"abc\xFF"; // invalid UTF-8
+			let full_span = b"abc\xFF\n";
+			let mut chunk = IOChunk::from_content(new_content_slice_input(content, full_span));
 
-	fn new_for_test() -> (OutputBuffer, std::fs::File) {
-		let file = tempfile().unwrap();
-		let buf = OutputBuffer {
-			out: BufWriter::new(Box::new(file.try_clone().unwrap())),
-			line_buffered: false,
-			#[cfg(unix)]
-			max_pending_write: 8,
-			#[cfg(unix)]
-			slice_chunk: None,
-			pending_newline: false,
-			low_level_flushes: 0,
-		};
-		(buf, file)
-	}
+			let result = chunk.fields_mut();
+			assert!(result.is_err());
+			assert!(format!("{}", result.unwrap_err()).contains("invalid utf-8"));
+		}
 
-	#[cfg(unix)]
-	fn make_slice_chunk(bytes: &'static [u8]) -> IOChunk<'static> {
-		IOChunk {
-			utf8_verified: Cell::new(true),
-			content:       IOChunkContent::SliceInput { content: bytes, full_span: bytes },
+		///////////////////////////////
+		// Unit tests for write_chunk()
+		///////////////////////////////
+
+		fn new_for_test() -> (OutputBuffer, std::fs::File) {
+			let file = tempfile().unwrap();
+			let buf = OutputBuffer {
+				out: BufWriter::new(Box::new(file.try_clone().unwrap())),
+				line_buffered: false,
+				#[cfg(unix)]
+				max_pending_write: 8,
+				#[cfg(unix)]
+				slice_chunk: None,
+				pending_newline: false,
+				low_level_flushes: 0,
+			};
+			(buf, file)
+		}
+
+		#[cfg(unix)]
+		fn make_slice_chunk(bytes: &'static [u8]) -> IOChunk<'static> {
+			IOChunk {
+				utf8_verified: Cell::new(true),
+				content:       IOChunkContent::SliceInput { content: bytes, full_span: bytes },
+			}
+		}
+
+		fn make_owned_chunk(s: &str, has_nl: bool) -> IOChunk<'_> {
+			IOChunk {
+				utf8_verified: Cell::new(true),
+				content:       IOChunkContent::Owned {
+					content:                    s.to_string(),
+					has_newline:                has_nl,
+					#[cfg(not(unix))]
+					_phantom:                   std::marker::PhantomData,
+				},
+			}
+		}
+
+		#[cfg(unix)]
+		#[test]
+		fn slice_new_chunk_single() {
+			let (mut outbuf, _file) = new_for_test(); // OutputBuffer
+
+			let c1 = make_slice_chunk(b"abc");
+
+			outbuf.write_chunk(&c1).unwrap();
+
+			assert_eq!(outbuf.slice_chunk.as_ref().unwrap().len, 3);
+		}
+
+		#[cfg(unix)]
+		#[test]
+		fn slice_new_chunk_and_coalesce() {
+			let (mut outbuf, _file) = new_for_test(); // OutputBuffer
+
+			let backing = b"abc\nefg\n"; // contiguous buffer, newline-terminated lines
+			let c1 = make_slice_chunk(&backing[0..4]); // "abc\n"
+			let c2 = make_slice_chunk(&backing[4..8]); // "efg\n"
+
+			outbuf.write_chunk(&c1).unwrap();
+			outbuf.write_chunk(&c2).unwrap();
+
+			assert_eq!(outbuf.slice_chunk.as_ref().unwrap().len, 8);
+		}
+
+		#[test]
+		#[cfg(unix)]
+		fn slice_not_contiguous_triggers_flush() {
+			let (mut buf, _file) = new_for_test();
+			let backing = b"abcdefghi";
+			let c1 = make_slice_chunk(&backing[0..4]); // "abcd"
+			// Guaranteed non-coalescable.  Surprisingly, on macOS
+			// passing two strings resulted in coalescible data.
+			let c2 = make_slice_chunk(&backing[5..9]); // "fghi"
+
+			buf.write_chunk(&c1).unwrap();
+			assert_eq!(buf.slice_chunk.as_ref().unwrap().len, 4);
+			buf.write_chunk(&c2).unwrap();
+			// No coalescing
+			assert_eq!(buf.slice_chunk.as_ref().unwrap().len, 4);
+		}
+
+		#[test]
+		#[cfg(unix)]
+		fn slice_coalesce_and_flush_blocks() {
+			let (mut buf, _file) = new_for_test();
+			buf.max_pending_write = 4;
+			let backing = b"abcde\nfgh\n"; // contiguous newline-terminated lines
+			let c1 = make_slice_chunk(&backing[0..6]); // "abcde\n"
+			let c2 = make_slice_chunk(&backing[6..10]); // "fgh\n"
+
+			buf.write_chunk(&c1).unwrap();
+			buf.write_chunk(&c2).unwrap();
+			// After a flush triggered by exceeding max_pending_write
+			assert_eq!(buf.slice_chunk.as_ref().unwrap().len, 0);
+		}
+
+		#[test]
+		fn owned_without_newline() {
+			let (mut buf, mut file) = new_for_test();
+			let chunk = make_owned_chunk("hello", false);
+			buf.write_chunk(&chunk).unwrap();
+
+			buf.out.flush().unwrap();
+			file.seek(SeekFrom::Start(0)).unwrap();
+			let mut out = String::new();
+			file.read_to_string(&mut out).unwrap();
+
+			assert_eq!(out, "hello");
+		}
+
+		#[test]
+		fn owned_with_newline() {
+			let (mut buf, mut file) = new_for_test();
+			let chunk = make_owned_chunk("world", true);
+			buf.write_chunk(&chunk).unwrap();
+
+			buf.out.flush().unwrap();
+			file.seek(SeekFrom::Start(0)).unwrap();
+			let mut out = String::new();
+			file.read_to_string(&mut out).unwrap();
+
+			assert_eq!(out, "world\n");
+		}
+
+		// pending_newline is injected between two no-newline chunks
+		#[test]
+		fn pending_newline_injected_between_chunks() {
+			let (mut buf, mut file) = new_for_test();
+			buf.write_chunk(&make_owned_chunk("first", false)).unwrap();
+			buf.write_chunk(&make_owned_chunk("second", true)).unwrap();
+			buf.out.flush().unwrap();
+			file.seek(SeekFrom::Start(0)).unwrap();
+			let mut out = String::new();
+			file.read_to_string(&mut out).unwrap();
+			assert_eq!(out, "first\nsecond\n");
+		}
+
+		// flush_pending_newline emits the deferred newline
+		#[test]
+		fn flush_pending_newline_emits_newline() {
+			let (mut buf, mut file) = new_for_test();
+			buf.write_chunk(&make_owned_chunk("foo", false)).unwrap();
+			assert!(buf.pending_newline);
+			buf.flush_pending_newline().unwrap();
+			assert!(!buf.pending_newline);
+			buf.out.flush().unwrap();
+			file.seek(SeekFrom::Start(0)).unwrap();
+			let mut out = String::new();
+			file.read_to_string(&mut out).unwrap();
+			assert_eq!(out, "foo\n");
+		}
+
+		// write_str strips trailing newline and sets pending_newline correctly
+		#[test]
+		fn write_str_with_trailing_newline() {
+			let (mut buf, mut file) = new_for_test();
+			buf.write_str("bar\n").unwrap();
+			assert!(!buf.pending_newline);
+			buf.out.flush().unwrap();
+			file.seek(SeekFrom::Start(0)).unwrap();
+			let mut out = String::new();
+			file.read_to_string(&mut out).unwrap();
+			assert_eq!(out, "bar\n");
+		}
+
+		#[test]
+		fn write_str_without_trailing_newline() {
+			let (mut buf, mut file) = new_for_test();
+			buf.write_str("baz").unwrap();
+			assert!(buf.pending_newline);
+			buf.flush_pending_newline().unwrap();
+			buf.out.flush().unwrap();
+			file.seek(SeekFrom::Start(0)).unwrap();
+			let mut out = String::new();
+			file.read_to_string(&mut out).unwrap();
+			assert_eq!(out, "baz\n");
 		}
 	}
-
-	fn make_owned_chunk(s: &str, has_nl: bool) -> IOChunk<'_> {
-		IOChunk {
-			utf8_verified: Cell::new(true),
-			content:       IOChunkContent::Owned {
-				content:                    s.to_string(),
-				has_newline:                has_nl,
-				#[cfg(not(unix))]
-				_phantom:                   std::marker::PhantomData,
-			},
-		}
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn slice_new_chunk_single() {
-		let (mut outbuf, _file) = new_for_test(); // OutputBuffer
-
-		let c1 = make_slice_chunk(b"abc");
-
-		outbuf.write_chunk(&c1).unwrap();
-
-		assert_eq!(outbuf.slice_chunk.as_ref().unwrap().len, 3);
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn slice_new_chunk_and_coalesce() {
-		let (mut outbuf, _file) = new_for_test(); // OutputBuffer
-
-		let backing = b"abc\nefg\n"; // contiguous buffer, newline-terminated lines
-		let c1 = make_slice_chunk(&backing[0..4]); // "abc\n"
-		let c2 = make_slice_chunk(&backing[4..8]); // "efg\n"
-
-		outbuf.write_chunk(&c1).unwrap();
-		outbuf.write_chunk(&c2).unwrap();
-
-		assert_eq!(outbuf.slice_chunk.as_ref().unwrap().len, 8);
-	}
-
-	#[test]
-	#[cfg(unix)]
-	fn slice_not_contiguous_triggers_flush() {
-		let (mut buf, _file) = new_for_test();
-		let backing = b"abcdefghi";
-		let c1 = make_slice_chunk(&backing[0..4]); // "abcd"
-		// Guaranteed non-coalescable.  Surprisingly, on macOS
-		// passing two strings resulted in coalescible data.
-		let c2 = make_slice_chunk(&backing[5..9]); // "fghi"
-
-		buf.write_chunk(&c1).unwrap();
-		assert_eq!(buf.slice_chunk.as_ref().unwrap().len, 4);
-		buf.write_chunk(&c2).unwrap();
-		// No coalescing
-		assert_eq!(buf.slice_chunk.as_ref().unwrap().len, 4);
-	}
-
-	#[test]
-	#[cfg(unix)]
-	fn slice_coalesce_and_flush_blocks() {
-		let (mut buf, _file) = new_for_test();
-		buf.max_pending_write = 4;
-		let backing = b"abcde\nfgh\n"; // contiguous newline-terminated lines
-		let c1 = make_slice_chunk(&backing[0..6]); // "abcde\n"
-		let c2 = make_slice_chunk(&backing[6..10]); // "fgh\n"
-
-		buf.write_chunk(&c1).unwrap();
-		buf.write_chunk(&c2).unwrap();
-		// After a flush triggered by exceeding max_pending_write
-		assert_eq!(buf.slice_chunk.as_ref().unwrap().len, 0);
-	}
-
-	#[test]
-	fn owned_without_newline() {
-		let (mut buf, mut file) = new_for_test();
-		let chunk = make_owned_chunk("hello", false);
-		buf.write_chunk(&chunk).unwrap();
-
-		buf.out.flush().unwrap();
-		file.seek(SeekFrom::Start(0)).unwrap();
-		let mut out = String::new();
-		file.read_to_string(&mut out).unwrap();
-
-		assert_eq!(out, "hello");
-	}
-
-	#[test]
-	fn owned_with_newline() {
-		let (mut buf, mut file) = new_for_test();
-		let chunk = make_owned_chunk("world", true);
-		buf.write_chunk(&chunk).unwrap();
-
-		buf.out.flush().unwrap();
-		file.seek(SeekFrom::Start(0)).unwrap();
-		let mut out = String::new();
-		file.read_to_string(&mut out).unwrap();
-
-		assert_eq!(out, "world\n");
-	}
-
-	// pending_newline is injected between two no-newline chunks
-	#[test]
-	fn pending_newline_injected_between_chunks() {
-		let (mut buf, mut file) = new_for_test();
-		buf.write_chunk(&make_owned_chunk("first", false)).unwrap();
-		buf.write_chunk(&make_owned_chunk("second", true)).unwrap();
-		buf.out.flush().unwrap();
-		file.seek(SeekFrom::Start(0)).unwrap();
-		let mut out = String::new();
-		file.read_to_string(&mut out).unwrap();
-		assert_eq!(out, "first\nsecond\n");
-	}
-
-	// flush_pending_newline emits the deferred newline
-	#[test]
-	fn flush_pending_newline_emits_newline() {
-		let (mut buf, mut file) = new_for_test();
-		buf.write_chunk(&make_owned_chunk("foo", false)).unwrap();
-		assert!(buf.pending_newline);
-		buf.flush_pending_newline().unwrap();
-		assert!(!buf.pending_newline);
-		buf.out.flush().unwrap();
-		file.seek(SeekFrom::Start(0)).unwrap();
-		let mut out = String::new();
-		file.read_to_string(&mut out).unwrap();
-		assert_eq!(out, "foo\n");
-	}
-
-	// write_str strips trailing newline and sets pending_newline correctly
-	#[test]
-	fn write_str_with_trailing_newline() {
-		let (mut buf, mut file) = new_for_test();
-		buf.write_str("bar\n").unwrap();
-		assert!(!buf.pending_newline);
-		buf.out.flush().unwrap();
-		file.seek(SeekFrom::Start(0)).unwrap();
-		let mut out = String::new();
-		file.read_to_string(&mut out).unwrap();
-		assert_eq!(out, "bar\n");
-	}
-
-	#[test]
-	fn write_str_without_trailing_newline() {
-		let (mut buf, mut file) = new_for_test();
-		buf.write_str("baz").unwrap();
-		assert!(buf.pending_newline);
-		buf.flush_pending_newline().unwrap();
-		buf.out.flush().unwrap();
-		file.seek(SeekFrom::Start(0)).unwrap();
-		let mut out = String::new();
-		file.read_to_string(&mut out).unwrap();
-		assert_eq!(out, "baz\n");
-	}
-}
 }
 pub mod fast_regex {
 // A unified interface to byte and fancy Regex
@@ -7334,381 +7385,399 @@ mod tests {
 }
 }
 pub mod in_place {
-// Support for in-place editing
-//
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Diomidis Spinellis
-//
-// This file is part of the uutils sed package.
-// It is licensed under the MIT License.
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// Support for in-place editing
+	//
+	// SPDX-License-Identifier: MIT
+	// Copyright (c) 2025 Diomidis Spinellis
+	//
+	// This file is part of the uutils sed package.
+	// It is licensed under the MIT License.
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-use std::{
-	io,
-	path::{Path, PathBuf},
-};
+	use std::{
+		io,
+		path::{Path, PathBuf},
+	};
 
-#[cfg(unix)]
-use pi_vfs::Permissions;
-use pi_vfs::{BlockingFs, File, TempOptions};
-use uucore::display::Quotable;
+	#[cfg(unix)]
+	use pi_vfs::Permissions;
+	use pi_vfs::{BlockingFs, File, TempOptions};
+	use uucore::display::Quotable;
 
-use crate::openfile::OpenFile;
-use crate::sed::{
-	command::ProcessingContext,
-	error_handling::{IoContext, SedError, SedResult},
-	fast_io::OutputBuffer,
-};
+	use crate::{
+		openfile::OpenFile,
+		sed::{
+			command::ProcessingContext,
+			error_handling::{IoContext, SedError, SedResult},
+			fast_io::OutputBuffer,
+		},
+	};
 
-/// Sibling file receiving in-place output, created through the injected
-/// filesystem and removed through it unless renamed over its target.
-pub struct TempFile {
-	fs:        BlockingFs,
-	path:      PathBuf,
-	/// Kept to close explicitly; the output buffer writes through a clone.
-	file:      Option<File>,
-	persisted: bool,
-}
-
-impl TempFile {
-	/// Creates a uniquely named file (`create_new`, mode 0600) in `dir`.
-	fn create_in(fs: &BlockingFs, dir: &Path) -> io::Result<Self> {
-		let (path, file) = fs.create_temp(dir, &TempOptions::new())?;
-		Ok(Self { fs: fs.clone(), path, file: Some(file), persisted: false })
+	/// Sibling file receiving in-place output, created through the injected
+	/// filesystem and removed through it unless renamed over its target.
+	pub struct TempFile {
+		fs:        BlockingFs,
+		path:      PathBuf,
+		/// Kept to close explicitly; the output buffer writes through a clone.
+		file:      Option<File>,
+		persisted: bool,
 	}
 
-	/// Closes the handle, surfacing errors a provider defers to close.
-	fn close(&mut self) -> io::Result<()> {
-		self.file.take().map_or(Ok(()), File::close)
-	}
-
-	/// Renames the file over `target`; on failure it is removed on drop.
-	fn persist(&mut self, target: &Path) -> io::Result<()> {
-		self.fs.rename(&self.path, target)?;
-		self.persisted = true;
-		Ok(())
-	}
-}
-
-impl Drop for TempFile {
-	fn drop(&mut self) {
-		if self.persisted {
-			return;
+	impl TempFile {
+		/// Creates a uniquely named file (`create_new`, mode 0600) in `dir`.
+		fn create_in(fs: &BlockingFs, dir: &Path) -> io::Result<Self> {
+			let (path, file) = fs.create_temp(dir, &TempOptions::new())?;
+			Ok(Self { fs: fs.clone(), path, file: Some(file), persisted: false })
 		}
-		// Close before removing: an open handle can block removal (Windows),
-		// and dropping a virtual handle would close it asynchronously.
-		// Cleanup after an already reported failure; nothing to add.
-		let _ = self.close();
-		// Same provider without cancellation: an aborted edit must still
-		// remove its temporary file.
-		let _ = self.fs.for_cleanup().remove_file(&self.path);
-	}
-}
 
-/// Context for in-place editing
-// `output` precedes `temp_file` so on drop the output's handle closes
-// before an unpersisted temporary file is removed.
-pub struct InPlace {
-	stdout:              OpenFile,
-	/// Whether stdout is a regular file (block-buffered) rather than a pipe
-	/// or stream (line-buffered); classified once by the host.
-	stdout_is_file:      bool,
-	fs:                  BlockingFs,
-	pub output:          OutputBuffer,
-	pub in_place:        bool,
-	pub in_place_suffix: Option<String>,
-	pub follow_symlinks: bool,
-	pub temp_file:       Option<TempFile>,
-	pub original_path:   Option<PathBuf>,
-}
+		/// Closes the handle, surfacing errors a provider defers to close.
+		fn close(&mut self) -> io::Result<()> {
+			self.file.take().map_or(Ok(()), File::close)
+		}
 
-impl InPlace {
-	/// Create an in-place editing engine based on ProcessingContext.
-	/// Depending on its settings it may or may not perform in-place
-	/// editing, backup the original file, or follow symlinks.
-	pub fn new_with_stdout(context: ProcessingContext, stdout: OpenFile, stdout_is_file: bool) -> Self {
-		Self {
-			output: stdout_output(&stdout, stdout_is_file),
-			stdout,
-			stdout_is_file,
-			fs: context.paths.fs().clone(),
-			in_place: context.in_place,
-			in_place_suffix: context.in_place_suffix,
-			follow_symlinks: context.follow_symlinks,
-			temp_file: None,
-			original_path: None,
+		/// Renames the file over `target`; on failure it is removed on drop.
+		fn persist(&mut self, target: &Path) -> io::Result<()> {
+			self.fs.rename(&self.path, target)?;
+			self.persisted = true;
+			Ok(())
 		}
 	}
 
-	/// Creates an editing engine backed by an in-memory output for unit tests.
-	#[cfg(test)]
-	pub fn new(context: ProcessingContext) -> Self {
-		let (host, _) = crate::host::Host::for_test("sed", "", ".");
-		Self::new_with_stdout(context, host.stdout_clone(), host.stdout_is_regular_file())
+	impl Drop for TempFile {
+		fn drop(&mut self) {
+			if self.persisted {
+				return;
+			}
+			// Close before removing: an open handle can block removal (Windows),
+			// and dropping a virtual handle would close it asynchronously.
+			// Cleanup after an already reported failure; nothing to add.
+			let _ = self.close();
+			// Same provider without cancellation: an aborted edit must still
+			// remove its temporary file.
+			let _ = self.fs.for_cleanup().remove_file(&self.path);
+		}
 	}
 
-	/// Return an OutputBuffer for outputting the edits to the specified file.
-	/// The file may be a symbolic link, which will be processed according
-	/// to the context specification.
-	pub fn begin(&mut self, file_name: &Path) -> SedResult<&mut OutputBuffer> {
-		let resolved = if self.follow_symlinks {
-			self.fs
-				.canonicalize(file_name)
-				.map_err_context(|| format!("resolving symlink {}", file_name.quote()))?
-		} else {
-			file_name.to_path_buf()
-		};
-		self.begin_resolved(&resolved)
+	/// Context for in-place editing
+	// `output` precedes `temp_file` so on drop the output's handle closes
+	// before an unpersisted temporary file is removed.
+	pub struct InPlace {
+		stdout:              OpenFile,
+		/// Whether stdout is a regular file (block-buffered) rather than a pipe
+		/// or stream (line-buffered); classified once by the host.
+		stdout_is_file:      bool,
+		fs:                  BlockingFs,
+		pub output:          OutputBuffer,
+		pub enabled:         bool,
+		pub backup_suffix:   Option<String>,
+		pub follow_symlinks: bool,
+		pub temp_file:       Option<TempFile>,
+		pub original_path:   Option<PathBuf>,
 	}
 
-	/// Return an OutputBuffer for outputting the edits to the specified file.
-	/// The passed file name should have resolved symbolic links according
-	/// to the context settings.
-	fn begin_resolved(&mut self, file_name: &Path) -> SedResult<&mut OutputBuffer> {
-		if !self.in_place {
-			self.output = stdout_output(&self.stdout, self.stdout_is_file);
-			return Ok(&mut self.output);
-		}
-
-		let metadata = self.fs.metadata(file_name).map_err_context(|| {
-			format!("error Reading metadata of {} for in-place edit", file_name.quote())
-		})?;
-
-		if !metadata.is_file() {
-			return Err(SedError::new(
-				2,
-				format!("cannot in-place edit non-regular file {}", file_name.quote()),
-			));
-		}
-
-		// URL-aware: the parent of `local://out` is `local://`, not `local:`.
-		let dir = pi_vfs::parent_path(file_name).unwrap_or_else(|| Path::new("."));
-		let temp_file = TempFile::create_in(&self.fs, dir)
-			.map_err_context(|| format!("error creating temporary file in {}", dir.quote()))?;
-
-		// TODO: On Unix use fchown(metadata.{uid,dig}) and fchmod(mode)
-		// on let fd = temp_file.as_file().as_raw_fd() when uucore::libc
-		// support them.
-		#[cfg(unix)]
-		{
-			let mode = metadata.mode() & 0o7777;
-			self.fs.set_permissions(&temp_file.path, Permissions::from_mode(mode))?;
-		}
-
-		let writer = temp_file.file.as_ref().expect("temporary file open").try_clone()?;
-		self.output = OutputBuffer::new(Box::new(writer), false);
-		self.temp_file = Some(temp_file);
-		self.original_path = Some(file_name.to_path_buf());
-
-		Ok(&mut self.output)
-	}
-
-	/// Finish (potentially in-place) editing.
-	pub fn end(&mut self) -> SedResult<()> {
-		self.output.flush()?;
-
-		if !self.in_place {
-			return Ok(());
-		}
-
-		let orig = self.original_path.take().expect("original_path unset");
-		// Every early return below drops `temp`, removing the temporary file.
-		let mut temp = self.temp_file.take().expect("temp_file unset");
-
-		// Release the output's handle, then close the last one to surface
-		// deferred write errors before the file replaces the original.
-		self.output = stdout_output(&self.stdout, self.stdout_is_file);
-		temp.close()
-			.map_err_context(|| format!("error writing temporary file {}", temp.path.quote()))?;
-
-		// Backup original if suffix is provided
-		if let Some(suffix) = &self.in_place_suffix {
-			let file_name = pi_vfs::file_name(&orig).expect("Missing file name for backup");
-			let mut backup_name = file_name.to_os_string();
-			backup_name.push(suffix);
-			let backup_path = pi_vfs::with_file_name(&orig, backup_name);
-
-			#[cfg(windows)]
-			// Try to remove to ensure the rename won't fail on Windows.
-			let _ = self.fs.remove_file(&backup_path);
-
-			self.fs.rename(&orig, &backup_path).map_err_context(|| {
-				format!("error backing up {} to {}", orig.quote(), backup_path.quote())
-			})?;
-		} else {
-			#[cfg(windows)]
-			// On Windows delete the original file for temp.persist to work
-			if self.fs.exists(&orig) {
-				self.fs.remove_file(&orig).map_err_context(|| {
-					format!("error removing original input file {}", orig.quote())
-				})?;
+	impl InPlace {
+		/// Create an in-place editing engine based on `ProcessingContext`.
+		/// Depending on its settings it may or may not perform in-place
+		/// editing, backup the original file, or follow symlinks.
+		pub fn new_with_stdout(
+			context: ProcessingContext,
+			stdout: OpenFile,
+			stdout_is_file: bool,
+		) -> Self {
+			Self {
+				output: stdout_output(&stdout, stdout_is_file),
+				stdout,
+				stdout_is_file,
+				fs: context.paths.fs().clone(),
+				enabled: context.in_place,
+				backup_suffix: context.in_place_suffix,
+				follow_symlinks: context.follow_symlinks,
+				temp_file: None,
+				original_path: None,
 			}
 		}
 
-		// Atomically replace the original
-		temp.persist(&orig).map_err_context(|| {
-			format!("error persisting temporary file {} to {}", temp.path.quote(), orig.quote())
-		})
-	}
-}
+		/// Creates an editing engine backed by an in-memory output for unit
+		/// tests.
+		#[cfg(test)]
+		pub fn new(context: ProcessingContext) -> Self {
+			let (host, _) = crate::host::Host::for_test("sed", "", ".");
+			Self::new_with_stdout(context, host.stdout_clone(), host.stdout_is_regular_file())
+		}
 
-/// Sed's standard output, line-buffered unless it is a regular file.
-fn stdout_output(stdout: &OpenFile, stdout_is_file: bool) -> OutputBuffer {
-	OutputBuffer::new(Box::new(stdout.clone()), !stdout_is_file)
-}
+		/// Return an `OutputBuffer` for outputting the edits to the specified
+		/// file. The file may be a symbolic link, which will be processed
+		/// according to the context specification.
+		pub fn begin(&mut self, file_name: &Path) -> SedResult<&mut OutputBuffer> {
+			let resolved = if self.follow_symlinks {
+				self
+					.fs
+					.canonicalize(file_name)
+					.map_err_context(|| format!("resolving symlink {}", file_name.quote()))?
+			} else {
+				file_name.to_path_buf()
+			};
+			self.begin_resolved(&resolved)
+		}
 
-#[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
-mod tests {
-	use std::path::PathBuf;
+		/// Return an `OutputBuffer` for outputting the edits to the specified
+		/// file. The passed file name should have resolved symbolic links
+		/// according to the context settings.
+		fn begin_resolved(&mut self, file_name: &Path) -> SedResult<&mut OutputBuffer> {
+			if !self.enabled {
+				self.output = stdout_output(&self.stdout, self.stdout_is_file);
+				return Ok(&mut self.output);
+			}
 
-	use tempfile::TempDir;
+			let metadata = self.fs.metadata(file_name).map_err_context(|| {
+				format!("error Reading metadata of {} for in-place edit", file_name.quote())
+			})?;
 
-	use super::*;
+			if !metadata.is_file() {
+				return Err(SedError::new(
+					2,
+					format!("cannot in-place edit non-regular file {}", file_name.quote()),
+				));
+			}
 
-	// Minimal stand-in for the assert_fs fixture API used by these
-	// upstream tests, so tempfile (already a dependency) suffices.
-	struct ChildPath(PathBuf);
-	impl ChildPath {
-		fn path(&self) -> &Path {
-			&self.0
+			// URL-aware: the parent of `local://out` is `local://`, not `local:`.
+			let dir = pi_vfs::parent_path(file_name).unwrap_or_else(|| Path::new("."));
+			let temp_file = TempFile::create_in(&self.fs, dir)
+				.map_err_context(|| format!("error creating temporary file in {}", dir.quote()))?;
+
+			// TODO: On Unix use fchown(metadata.{uid,dig}) and fchmod(mode)
+			// on let fd = temp_file.as_file().as_raw_fd() when uucore::libc
+			// support them.
+			#[cfg(unix)]
+			{
+				let mode = metadata.mode() & 0o7777;
+				self
+					.fs
+					.set_permissions(&temp_file.path, Permissions::from_mode(mode))?;
+			}
+
+			let writer = temp_file
+				.file
+				.as_ref()
+				.expect("temporary file open")
+				.try_clone()?;
+			self.output = OutputBuffer::new(Box::new(writer), false);
+			self.temp_file = Some(temp_file);
+			self.original_path = Some(file_name.to_path_buf());
+
+			Ok(&mut self.output)
+		}
+
+		/// Finish (potentially in-place) editing.
+		pub fn end(&mut self) -> SedResult<()> {
+			self.output.flush()?;
+
+			if !self.enabled {
+				return Ok(());
+			}
+
+			let orig = self.original_path.take().expect("original_path unset");
+			// Every early return below drops `temp`, removing the temporary file.
+			let mut temp = self.temp_file.take().expect("temp_file unset");
+
+			// Release the output's handle, then close the last one to surface
+			// deferred write errors before the file replaces the original.
+			self.output = stdout_output(&self.stdout, self.stdout_is_file);
+			temp
+				.close()
+				.map_err_context(|| format!("error writing temporary file {}", temp.path.quote()))?;
+
+			// Backup original if suffix is provided
+			if let Some(suffix) = &self.backup_suffix {
+				let file_name = pi_vfs::file_name(&orig).expect("Missing file name for backup");
+				let mut backup_name = file_name.to_os_string();
+				backup_name.push(suffix);
+				let backup_path = pi_vfs::with_file_name(&orig, backup_name);
+
+				#[cfg(windows)]
+				// Try to remove to ensure the rename won't fail on Windows.
+				let _ = self.fs.remove_file(&backup_path);
+
+				self.fs.rename(&orig, &backup_path).map_err_context(|| {
+					format!("error backing up {} to {}", orig.quote(), backup_path.quote())
+				})?;
+			} else {
+				#[cfg(windows)]
+				// On Windows delete the original file for temp.persist to work
+				if self.fs.exists(&orig) {
+					self.fs.remove_file(&orig).map_err_context(|| {
+						format!("error removing original input file {}", orig.quote())
+					})?;
+				}
+			}
+
+			// Atomically replace the original
+			temp.persist(&orig).map_err_context(|| {
+				format!("error persisting temporary file {} to {}", temp.path.quote(), orig.quote())
+			})
 		}
 	}
-	trait PathChild {
-		fn child(&self, name: &str) -> ChildPath;
+
+	/// Sed's standard output, line-buffered unless it is a regular file.
+	fn stdout_output(stdout: &OpenFile, stdout_is_file: bool) -> OutputBuffer {
+		OutputBuffer::new(Box::new(stdout.clone()), !stdout_is_file)
 	}
-	impl PathChild for TempDir {
-		fn child(&self, name: &str) -> ChildPath {
-			ChildPath(self.path().join(name))
+
+	#[cfg(test)]
+	#[allow(
+		clippy::disallowed_methods,
+		reason = "test code reads its own fixtures and child output, no command input"
+	)]
+	mod tests {
+		use std::path::PathBuf;
+
+		use tempfile::TempDir;
+
+		use super::*;
+
+		// Minimal stand-in for the assert_fs fixture API used by these
+		// upstream tests, so tempfile (already a dependency) suffices.
+		struct ChildPath(PathBuf);
+		impl ChildPath {
+			fn path(&self) -> &Path {
+				&self.0
+			}
+		}
+		trait PathChild {
+			fn child(&self, name: &str) -> ChildPath;
+		}
+		impl PathChild for TempDir {
+			fn child(&self, name: &str) -> ChildPath {
+				ChildPath(self.path().join(name))
+			}
+		}
+		use std::{
+			fs,
+			io::{Read, Write},
+			path::Path,
+		};
+
+		fn minimal_context() -> ProcessingContext {
+			ProcessingContext {
+				in_place: false,
+				in_place_suffix: None,
+				follow_symlinks: false,
+				// fill in default values for the rest as needed
+				..Default::default()
+			}
+		}
+
+		fn write_original(file: &Path, content: &str) {
+			fs::write(file, content).unwrap();
+		}
+
+		fn read_file(file: &Path) -> String {
+			let mut contents = String::new();
+			fs::File::open(file)
+				.unwrap()
+				.read_to_string(&mut contents)
+				.unwrap();
+			contents
+		}
+
+		#[test]
+		fn test_in_place_editing() {
+			let temp = TempDir::new().unwrap();
+			let file = temp.child("file.txt");
+			write_original(file.path(), "original\n");
+
+			let mut ctx = minimal_context();
+			ctx.in_place = true;
+
+			let mut inplace = InPlace::new(ctx);
+			let buf = inplace.begin(file.path()).unwrap();
+			writeln!(buf, "updated").unwrap();
+			inplace.end().unwrap();
+
+			assert_eq!(read_file(file.path()), "updated\n");
+		}
+
+		#[test]
+		fn test_in_place_backup() {
+			let temp = TempDir::new().unwrap();
+			let file = temp.child("file.txt");
+			let backup = temp.child("file.txt.bak");
+			write_original(file.path(), "original\n");
+
+			let mut ctx = minimal_context();
+			ctx.in_place = true;
+			ctx.in_place_suffix = Some(".bak".to_string());
+
+			let mut inplace = InPlace::new(ctx);
+			let buf = inplace.begin(file.path()).unwrap();
+			writeln!(buf, "new content").unwrap();
+			inplace.end().unwrap();
+
+			assert_eq!(read_file(file.path()), "new content\n");
+			assert_eq!(read_file(backup.path()), "original\n");
+		}
+
+		#[cfg(unix)]
+		#[test]
+		fn test_symlink_follow_true() {
+			let temp = TempDir::new().unwrap();
+			let real = temp.child("target.txt");
+			let link = temp.child("link.txt");
+
+			write_original(real.path(), "real\n");
+			std::os::unix::fs::symlink(real.path(), link.path()).unwrap();
+
+			let mut ctx = minimal_context();
+			ctx.in_place = true;
+			ctx.follow_symlinks = true;
+
+			let mut inplace = InPlace::new(ctx);
+			let buf = inplace.begin(link.path()).unwrap();
+			writeln!(buf, "changed").unwrap();
+			inplace.end().unwrap();
+
+			assert_eq!(read_file(real.path()), "changed\n");
+			assert!(link.path().exists()); // Symlink still exists
+		}
+
+		#[cfg(unix)]
+		#[test]
+		fn test_symlink_follow_false() {
+			let temp = TempDir::new().unwrap();
+			let real = temp.child("target.txt");
+			let link = temp.child("link.txt");
+
+			write_original(real.path(), "real\n");
+			std::os::unix::fs::symlink(real.path(), link.path()).unwrap();
+
+			let mut ctx = minimal_context();
+			ctx.in_place = true;
+			ctx.follow_symlinks = false;
+
+			let mut inplace = InPlace::new(ctx);
+			let buf = inplace.begin(link.path()).unwrap();
+			writeln!(buf, "linked").unwrap();
+			inplace.end().unwrap();
+
+			// real file should remain untouched
+			assert_eq!(read_file(real.path()), "real\n");
+
+			// link (symlink path) now contains the new content
+			let contents = read_file(link.path());
+			assert_eq!(contents, "linked\n");
+		}
+
+		#[test]
+		fn test_no_in_place_outputs_to_stdout() {
+			let mut ctx = minimal_context();
+			ctx.in_place = false;
+
+			let mut inplace = InPlace::new(ctx);
+			let _buf = inplace.begin(Path::new("fake.txt")).unwrap();
+			assert!(inplace.end().is_ok());
 		}
 	}
-	use std::{
-		fs,
-		io::{Read, Write},
-		path::Path,
-	};
-
-	fn minimal_context() -> ProcessingContext {
-		ProcessingContext {
-			in_place: false,
-			in_place_suffix: None,
-			follow_symlinks: false,
-			// fill in default values for the rest as needed
-			..Default::default()
-		}
-	}
-
-	fn write_original(file: &Path, content: &str) {
-		fs::write(file, content).unwrap();
-	}
-
-	fn read_file(file: &Path) -> String {
-		let mut contents = String::new();
-		fs::File::open(file)
-			.unwrap()
-			.read_to_string(&mut contents)
-			.unwrap();
-		contents
-	}
-
-	#[test]
-	fn test_in_place_editing() {
-		let temp = TempDir::new().unwrap();
-		let file = temp.child("file.txt");
-		write_original(file.path(), "original\n");
-
-		let mut ctx = minimal_context();
-		ctx.in_place = true;
-
-		let mut inplace = InPlace::new(ctx);
-		let buf = inplace.begin(file.path()).unwrap();
-		writeln!(buf, "updated").unwrap();
-		inplace.end().unwrap();
-
-		assert_eq!(read_file(file.path()), "updated\n");
-	}
-
-	#[test]
-	fn test_in_place_backup() {
-		let temp = TempDir::new().unwrap();
-		let file = temp.child("file.txt");
-		let backup = temp.child("file.txt.bak");
-		write_original(file.path(), "original\n");
-
-		let mut ctx = minimal_context();
-		ctx.in_place = true;
-		ctx.in_place_suffix = Some(".bak".to_string());
-
-		let mut inplace = InPlace::new(ctx);
-		let buf = inplace.begin(file.path()).unwrap();
-		writeln!(buf, "new content").unwrap();
-		inplace.end().unwrap();
-
-		assert_eq!(read_file(file.path()), "new content\n");
-		assert_eq!(read_file(backup.path()), "original\n");
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn test_symlink_follow_true() {
-		let temp = TempDir::new().unwrap();
-		let real = temp.child("target.txt");
-		let link = temp.child("link.txt");
-
-		write_original(real.path(), "real\n");
-		std::os::unix::fs::symlink(real.path(), link.path()).unwrap();
-
-		let mut ctx = minimal_context();
-		ctx.in_place = true;
-		ctx.follow_symlinks = true;
-
-		let mut inplace = InPlace::new(ctx);
-		let buf = inplace.begin(link.path()).unwrap();
-		writeln!(buf, "changed").unwrap();
-		inplace.end().unwrap();
-
-		assert_eq!(read_file(real.path()), "changed\n");
-		assert!(link.path().exists()); // Symlink still exists
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn test_symlink_follow_false() {
-		let temp = TempDir::new().unwrap();
-		let real = temp.child("target.txt");
-		let link = temp.child("link.txt");
-
-		write_original(real.path(), "real\n");
-		std::os::unix::fs::symlink(real.path(), link.path()).unwrap();
-
-		let mut ctx = minimal_context();
-		ctx.in_place = true;
-		ctx.follow_symlinks = false;
-
-		let mut inplace = InPlace::new(ctx);
-		let buf = inplace.begin(link.path()).unwrap();
-		writeln!(buf, "linked").unwrap();
-		inplace.end().unwrap();
-
-		// real file should remain untouched
-		assert_eq!(read_file(real.path()), "real\n");
-
-		// link (symlink path) now contains the new content
-		let contents = read_file(link.path());
-		assert_eq!(contents, "linked\n");
-	}
-
-	#[test]
-	fn test_no_in_place_outputs_to_stdout() {
-		let mut ctx = minimal_context();
-		ctx.in_place = false;
-
-		let mut inplace = InPlace::new(ctx);
-		let _buf = inplace.begin(Path::new("fake.txt")).unwrap();
-		assert!(inplace.end().is_ok());
-	}
-}
 }
 pub mod named_writer {
 // An abstraction for output files created on entry and flushed on exit
@@ -7868,1002 +7937,1064 @@ pub fn reset() {
 }
 }
 pub mod processor {
-// Process the files with the compiled scripts
-//
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Diomidis Spinellis
-//
-// This file is part of the uutils sed package.
-// It is licensed under the MIT License.
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	// Process the files with the compiled scripts
+	//
+	// SPDX-License-Identifier: MIT
+	// Copyright (c) 2025 Diomidis Spinellis
+	//
+	// This file is part of the uutils sed package.
+	// It is licensed under the MIT License.
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-use std::{borrow::Cow, cell::RefCell, io, path::PathBuf, process::Command as ProcessCommand, rc::Rc};
-
-use pi_vfs::BlockingFs;
-use uucore::display::Quotable;
-
-use crate::host::Host;
-use crate::sed::error_handling::{IoContext, SedError, SedResult};
-
-use crate::sed::{
-	command::{
-		Address, AppendElement, Command, CommandData, InputAction, ProcessingContext, Transliteration,
-	},
-	error_handling::{ScriptLocation, input_runtime_error},
-	fast_io::{IOChunk, LineReader, OutputBuffer},
-	fast_regex::Regex,
-	in_place::InPlace,
-	named_writer,
-};
-
-/// Return the specified command variant or panic.
-// Example: let path = extract_variant!(command, Path);
-macro_rules! extract_variant {
-	($cmd:expr, $variant:ident) => {
-		match &$cmd.data {
-			CommandData::$variant(inner) => inner,
-			_ => panic!(concat!("Expected ", stringify!($variant), " command data")),
-		}
+	use std::{
+		borrow::Cow, cell::RefCell, io, path::PathBuf, process::Command as ProcessCommand, rc::Rc,
 	};
-}
 
-/// Return true if the passed address matches the current I/O context.
-fn match_address(
-	addr: &Address,
-	reader: &mut LineReader,
-	pattern: &mut IOChunk,
-	context: &mut ProcessingContext,
-	location: &ScriptLocation,
-) -> SedResult<bool> {
-	match addr {
-		Address::Re(re) => {
-			let regex = re_or_saved_re(re.as_ref(), context, location)?;
-			match regex.is_match(pattern) {
-				Ok(result) => Ok(result),
-				Err(e) => input_runtime_error(location, context, e.to_string()),
-			}
+	use pi_vfs::BlockingFs;
+	use uucore::display::Quotable;
+
+	use crate::{
+		host::Host,
+		sed::{
+			command::{
+				Address, AppendElement, Command, CommandData, InputAction, ProcessingContext,
+				Transliteration,
+			},
+			error_handling::{IoContext, ScriptLocation, SedError, SedResult, input_runtime_error},
+			fast_io::{IOChunk, LineReader, OutputBuffer},
+			fast_regex::Regex,
+			in_place::InPlace,
+			named_writer,
 		},
+	};
 
-		Address::Line(lineno) => Ok(context.line_number == *lineno),
-
-		// Recognize "$" as the last line of last file. This is consistent
-		// with the original 7th Research Edition implementation:
-		// https://github.com/dspinellis/unix-history-repo/blob/Research-V7/usr/src/cmd/sed/sed1.c#L665
-		// The FreeBSD version checked for subsequent empty files, but this
-		// can lead to destructive reads (e.g. from named pipes),
-		// and is probably an overkill.
-		Address::Last => Ok(reader.last_line()? && (context.last_file || context.separate)),
-
-		_ => panic!("invalid address type in match_address"),
-	}
-}
-
-#[allow(dead_code)]
-/// Return true if the command applies to the given pattern.
-fn applies(
-	command: &mut Command,
-	reader: &mut LineReader,
-	pattern: &mut IOChunk,
-	context: &mut ProcessingContext,
-) -> SedResult<bool> {
-	let linenum = context.line_number;
-
-	let result = if command.addr1.is_none() && command.addr2.is_none() {
-		// No address
-		Ok(true)
-	} else if let Some(addr2) = &command.addr2 {
-		// Two addresses
-		if let Some(start) = command.start_line {
-			// Range is already latched active.
-			match addr2 {
-				Address::RelLine(n) => {
-					if linenum - start > *n {
-						command.start_line = None;
-						Ok(false)
-					} else {
-						Ok(true)
-					}
-				},
-				Address::Line(n) => {
-					// Special case: already ended
-					if linenum > *n {
-						command.start_line = None;
-						Ok(false)
-					} else {
-						Ok(true)
-					}
-				},
-				Address::StepMatch(step) => Ok((linenum - start).is_multiple_of(*step)),
-				Address::StepEnd(step) => {
-					// Inclusive end on multiple of step
-					if linenum.is_multiple_of(*step) {
-						command.start_line = None;
-					}
-					Ok(true)
-				},
-				_ => {
-					if match_address(addr2, reader, pattern, context, &command.location)? {
-						command.start_line = None;
-						context.last_address = true;
-					}
-					Ok(true)
-				},
+	/// Return the specified command variant or panic.
+	// Example: let path = extract_variant!(command, Path);
+	macro_rules! extract_variant {
+		($cmd:expr, $variant:ident) => {
+			match &$cmd.data {
+				CommandData::$variant(inner) => inner,
+				_ => panic!(concat!("Expected ", stringify!($variant), " command data")),
 			}
-		} else if let Some(addr1) = &command.addr1 {
-			// See if latch must start.
-			if match_address(addr1, reader, pattern, context, &command.location)? {
+		};
+	}
+
+	/// Return true if the passed address matches the current I/O context.
+	fn match_address(
+		addr: &Address,
+		reader: &mut LineReader,
+		pattern: &mut IOChunk,
+		context: &mut ProcessingContext,
+		location: &ScriptLocation,
+	) -> SedResult<bool> {
+		match addr {
+			Address::Re(re) => {
+				let regex = re_or_saved_re(re.as_ref(), context, location)?;
+				match regex.is_match(pattern) {
+					Ok(result) => Ok(result),
+					Err(e) => input_runtime_error(location, context, e.to_string()),
+				}
+			},
+
+			Address::Line(lineno) => Ok(context.line_number == *lineno),
+
+			// Recognize "$" as the last line of last file. This is consistent
+			// with the original 7th Research Edition implementation:
+			// https://github.com/dspinellis/unix-history-repo/blob/Research-V7/usr/src/cmd/sed/sed1.c#L665
+			// The FreeBSD version checked for subsequent empty files, but this
+			// can lead to destructive reads (e.g. from named pipes),
+			// and is probably an overkill.
+			Address::Last => Ok(reader.last_line()? && (context.last_file || context.separate)),
+
+			_ => panic!("invalid address type in match_address"),
+		}
+	}
+
+	#[allow(dead_code, reason = "kept from uutils sed; nothing here calls it")]
+	/// Return true if the command applies to the given pattern.
+	fn applies(
+		command: &mut Command,
+		reader: &mut LineReader,
+		pattern: &mut IOChunk,
+		context: &mut ProcessingContext,
+	) -> SedResult<bool> {
+		let linenum = context.line_number;
+
+		let result = if command.addr1.is_none() && command.addr2.is_none() {
+			// No address
+			Ok(true)
+		} else if let Some(addr2) = &command.addr2 {
+			// Two addresses
+			if let Some(start) = command.start_line {
+				// Range is already latched active.
 				match addr2 {
-					Address::Line(n) if linenum >= *n => {
-						context.last_address = true;
+					Address::RelLine(n) => {
+						if linenum - start > *n {
+							command.start_line = None;
+							Ok(false)
+						} else {
+							Ok(true)
+						}
 					},
-					Address::RelLine(n) if *n == 0 => {
-						context.last_address = true;
+					Address::Line(n) => {
+						// Special case: already ended
+						if linenum > *n {
+							command.start_line = None;
+							Ok(false)
+						} else {
+							Ok(true)
+						}
+					},
+					Address::StepMatch(step) => Ok((linenum - start).is_multiple_of(*step)),
+					Address::StepEnd(step) => {
+						// Inclusive end on multiple of step
+						if linenum.is_multiple_of(*step) {
+							command.start_line = None;
+						}
+						Ok(true)
 					},
 					_ => {
-						command.start_line = Some(linenum);
+						if match_address(addr2, reader, pattern, context, &command.location)? {
+							command.start_line = None;
+							context.last_address = true;
+						}
+						Ok(true)
 					},
 				}
-				Ok(true)
+			} else if let Some(addr1) = &command.addr1 {
+				// See if latch must start.
+				if match_address(addr1, reader, pattern, context, &command.location)? {
+					match addr2 {
+						Address::Line(n) if linenum >= *n => {
+							context.last_address = true;
+						},
+						Address::RelLine(n) if *n == 0 => {
+							context.last_address = true;
+						},
+						_ => {
+							command.start_line = Some(linenum);
+						},
+					}
+					Ok(true)
+				} else {
+					Ok(false)
+				}
 			} else {
 				Ok(false)
 			}
+		} else if let Some(addr1) = &command.addr1 {
+			// Single address
+			Ok(match_address(addr1, reader, pattern, context, &command.location)?)
 		} else {
-			Ok(false)
-		}
-	} else if let Some(addr1) = &command.addr1 {
-		// Single address
-		Ok(match_address(addr1, reader, pattern, context, &command.location)?)
-	} else {
-		// All allowed cases have been covered by the above logic.
-		panic!("impossible address combination");
-	};
-
-	if command.non_select {
-		result.map(|v| !v)
-	} else {
-		result
-	}
-}
-
-/// Write the specified chunk to the output for a given processing context.
-fn write_chunk(
-	output: &mut OutputBuffer,
-	context: &ProcessingContext,
-	chunk: &IOChunk,
-) -> std::io::Result<()> {
-	output.write_chunk(chunk)?;
-
-	if context.unbuffered {
-		output.flush()?;
-	}
-
-	Ok(())
-}
-
-/// Return a reference to the current or the saved RE if the RE is None.
-/// Update the saved RE to RE.
-fn re_or_saved_re<'a>(
-	regex: Option<&Rc<Regex>>,
-	context: &'a mut ProcessingContext,
-	location: &ScriptLocation,
-) -> SedResult<&'a Regex> {
-	if let Some(re) = regex {
-		// Share the compiled RE rather than cloning it: a cloned `Regex` gets a
-		// fresh, empty match cache, so every line would rebuild it from scratch.
-		if !context.saved_regex.as_ref().is_some_and(|saved| Rc::ptr_eq(saved, re)) {
-			context.saved_regex = Some(Rc::clone(re));
-		}
-		// Return a reference into context.saved_regex.
-		Ok(context.saved_regex.as_deref().unwrap())
-	} else if let Some(saved_re) = context.saved_regex.as_deref() {
-		// We already have one: just borrow it.
-		Ok(saved_re)
-	} else {
-		input_runtime_error(location, context, "no previous regular expression")
-	}
-}
-
-#[cfg(unix)]
-fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
-	let mut c = ProcessCommand::new("sh");
-	c.arg("-c").arg(cmd);
-	// `stdout_held` captures the child's stdio instead of inheriting the TUI's.
-	c.current_dir(host.native_cwd()?);
-	c.env_clear().envs(host.env());
-	// On Linux `sh` gets the OOM adjustment of tool processes.
-	crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
-	Ok(c)
-}
-
-#[cfg(windows)]
-fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
-	let mut c = ProcessCommand::new("cmd.exe");
-	c.arg("/C").arg(cmd);
-	c.current_dir(host.native_cwd()?);
-	c.env_clear().envs(host.env());
-	Ok(c)
-}
-
-// Fallback if the target OS is neither Windows nor UNIX-like
-#[cfg(not(any(unix, windows)))]
-fn shell_command(_cmd: &str, _host: &Host) -> io::Result<ProcessCommand> {
-	Err(pi_vfs::unsupported("the 'e' substitute flag requires a platform shell"))
-}
-
-/// Runs `command` as `Command::output` does (no stdin, stderr not shown)
-/// and returns its standard output, which becomes the pattern space: input
-/// held, so past [`crate::held::input_max`] bytes the child is killed and
-/// the run fails with [`crate::held::TooLong`].
-fn stdout_held(mut command: ProcessCommand) -> io::Result<Vec<u8>> {
-	use std::process::Stdio;
-	let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-	let mut bytes = Vec::new();
-	let read = match child.stdout.take() {
-		Some(mut stdout) => crate::held::read_to_end(&mut stdout, &mut bytes),
-		None => Ok(0),
-	};
-	if read.is_err() {
-		let _ = child.kill();
-	}
-	child.wait()?;
-	read.map(|_| bytes)
-}
-
-/// Perform the specified RE replacement in the provided pattern space.
-fn substitute(
-	pattern: &mut IOChunk,
-	command: &Command,
-	context: &mut ProcessingContext,
-	output: &mut OutputBuffer,
-	host: &mut Host,
-) -> SedResult<()> {
-	let sub = extract_variant!(command, Substitution);
-
-	let mut count = 0;
-	let mut last_end = 0;
-	let mut result = String::new();
-	let mut replaced = false;
-
-	let mut text: Option<&str> = None;
-
-	// Everything sed holds counts against one limit: the result is charged
-	// against the room left beside the pattern space, the hold space and the
-	// input held whole, before each append. `:a;s/.*/&&/;ba` fails once the
-	// old pattern space and its double no longer fit together.
-	let room = room(held_beside(pattern.held_len(), context));
-	let mut too_long = false;
-
-	let regex = re_or_saved_re(sub.regex.as_ref(), context, &command.location)?;
-
-	// The following let block allows a common input_runtime_error to be
-	// called once in all cases, and most importantly, to finish the regex
-	// mutable borrowing of context, so as to reuse context in the error call.
-	let subst_result = match (sub.occurrence, sub.replacement.max_group_number) {
-		(1, 0) => {
-			// Example: s/foo/bar/: find() is enough.
-			match regex.find(pattern) {
-				Err(e) => Err(e),
-				Ok(Some(m)) => {
-					text = Some(pattern.as_str()?);
-					let whole = text.unwrap().len() - (m.end() - m.start()) + sub.replacement.len_match(&m);
-					if grow_within(&mut result, whole, room) {
-						result.push_str(&text.unwrap()[last_end..m.start()]);
-						let replacement = sub.replacement.apply_match(&m);
-						result.push_str(&replacement);
-						replaced = true;
-						last_end = m.end();
-					} else {
-						too_long = true;
-					}
-					Ok(())
-				},
-				Ok(None) => Ok(()), // No match
-			}
-		},
-
-		(1, _) => {
-			// Example: s/\(.\)\(.\)/\2\1/: captures() is enough.
-			match regex.captures(pattern) {
-				Err(e) => Err(e),
-				Ok(Some(caps)) => {
-					let m = caps.get(0)?.unwrap();
-					text = Some(pattern.as_str()?);
-					let whole = text.unwrap().len() - (m.end() - m.start()) + sub.replacement.len_captures(&caps)?;
-					if grow_within(&mut result, whole, room) {
-						result.push_str(&text.unwrap()[last_end..m.start()]);
-						let replacement = sub.replacement.apply_captures(command, &caps)?;
-						result.push_str(&replacement);
-						replaced = true;
-						last_end = m.end();
-					} else {
-						too_long = true;
-					}
-					Ok(())
-				},
-				Ok(None) => Ok(()), // No match
-			}
-		},
-
-		(..) => {
-			// Example: s/(.)(.)/\2\1/3: captures_iter() is needed.
-			// Iterate over multiple captures of the RE in the pattern.
-			'captures: {
-				for caps_result in regex.captures_iter(pattern)? {
-					let caps = match caps_result {
-						Ok(caps) => caps,
-						Err(e) => break 'captures Err(e),
-					};
-					count += 1;
-
-					let m = caps.get(0)?.unwrap();
-
-					// Always write the unmatched text before this match.
-					if text.is_none() {
-						text = Some(pattern.as_str()?);
-					}
-					let target = sub.occurrence == 0 || count == sub.occurrence;
-					let added = if target { sub.replacement.len_captures(&caps)? } else { m.as_str().len() };
-					if !grow_within(&mut result, (m.start() - last_end) + added, room) {
-						too_long = true;
-						break 'captures Ok(());
-					}
-					result.push_str(&text.unwrap()[last_end..m.start()]);
-
-					if target {
-						let replacement = sub.replacement.apply_captures(command, &caps)?;
-						result.push_str(&replacement);
-						replaced = true;
-					} else {
-						// Not the target match — leave the match unchanged.
-						result.push_str(m.as_str());
-					}
-
-					last_end = m.end();
-
-					// Early exit if only a specific occurrence,
-					// (likely 1) needed replacing.
-					if count == sub.occurrence {
-						break 'captures Ok(());
-					}
-				}
-				break 'captures Ok(());
-			}
-		},
-	};
-
-	// Handle errors.
-	if let Err(e) = subst_result {
-		return input_runtime_error(&command.location, context, e.to_string());
-	}
-
-	if too_long || (replaced && !grow_within(&mut result, text.map_or(0, str::len) - last_end, room)) {
-		return Err(space_error(context));
-	}
-
-	// Handle substitution success.
-	if replaced {
-		result.push_str(&text.unwrap()[last_end..]);
-
-		pattern.set_to_string(result, pattern.is_newline_terminated());
-
-		// Execute the pattern space as a shell command if the 'e' flag is set
-		if sub.execute {
-			let cmd_str = pattern.as_str()?.to_string();
-			let output_bytes = shell_command(&cmd_str, host).and_then(stdout_held).map_err(|e| {
-				input_runtime_error::<()>(
-					&command.location,
-					context,
-					format!("failed to execute shell command: {e}"),
-				)
-				.unwrap_err()
-			})?;
-			let mut shell_out = String::from_utf8_lossy_owned(output_bytes);
-			if shell_out.ends_with("\r\n") {
-				// On windows, both return carriage and newline characters are used
-				shell_out.truncate(shell_out.len() - 2);
-			} else if shell_out.ends_with('\n') {
-				// Strip the trailing newline, as GNU sed does
-				shell_out.pop();
-			}
-			pattern.set_to_string(shell_out, pattern.is_newline_terminated());
-		}
-
-		// `p` and `w` write the pattern space before the check after each
-		// command: check first, so no pattern space past the limit is written
-		// (the output of the `e` flag's command can pass it beside the hold
-		// space). GNU sed fails as it reads that output, before either write
-		// (sed 4.9 sed/execute.c:1156 `str_append`, :1176-1179).
-		if sub.print_flag || sub.write_file.is_some() {
-			check_held(pattern.held_len(), context.hold.content.len(), context)?;
-		}
-		if sub.print_flag {
-			write_chunk(output, context, pattern)?;
-		}
-
-		// Write to file if needed.
-		if let Some(writer) = &sub.write_file {
-			writer.borrow_mut().write_line(pattern.as_str()?, output, context.in_place, host)?;
-		}
-		context.substitution_made = true;
-	}
-
-	Ok(())
-}
-
-/// Apply the specified transliteration in the provided pattern space.
-/// `y`: the result is built only when a character changes, at its exact
-/// length, which is charged against the room left beside what sed holds
-/// ([`room`]): past it the named error, before anything is allocated.
-fn transliterate(pattern: &mut IOChunk, trans: &Transliteration, context: &ProcessingContext) -> SedResult<()> {
-	let room = room(held_beside(pattern.held_len(), context));
-	let text = pattern.as_str()?;
-	let mut len = 0usize;
-	let mut replaced = false;
-	for ch in text.chars() {
-		let mapped = trans.lookup(ch);
-		replaced |= mapped != ch;
-		len = len.saturating_add(mapped.len_utf8());
-	}
-	if !replaced {
-		return Ok(());
-	}
-	let mut result = String::new();
-	reserve_within(&mut result, len, room, context)?;
-	result.extend(text.chars().map(|ch| trans.lookup(ch)));
-	pattern.set_to_string(result, pattern.is_newline_terminated());
-	Ok(())
-}
-
-/// Output any data queued for output at the end of the cycle.
-fn flush_appends(output: &mut OutputBuffer, context: &mut ProcessingContext) -> SedResult<()> {
-	for elem in &context.append_elements {
-		match elem {
-			AppendElement::Text(text) => {
-				output.write_str(&**text)?;
-			},
-			AppendElement::Path(path) => {
-				output.copy_file(context.paths.fs(), path)?;
-			},
-		}
-	}
-	context.append_elements.clear();
-	Ok(())
-}
-
-/// List the passed pattern space in unambiguous form.
-fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResult<()> {
-	// Special case for an empty pattern space
-	if line.is_empty() {
-		if line.is_newline_terminated() {
-			output.write_str("$\n")?;
-		}
-		return Ok(());
-	}
-
-	let line = line.as_str()?;
-	let mut buff = String::new();
-	let mut line_width = 0;
-
-	for ch in line.chars() {
-		if ch == '\n' {
-			buff.push_str("$\n");
-			output.write_str(&buff)?;
-			line_width = 0;
-			continue;
-		}
-
-		let mut char_buff = [0u8; 1];
-		let out_str: Cow<str> = match ch {
-			'\x07' => Cow::Borrowed(r"\a"),
-			'\x08' => Cow::Borrowed(r"\b"),
-			'\x0b' => Cow::Borrowed(r"\v"),
-			'\x0c' => Cow::Borrowed(r"\f"),
-			'\\' => Cow::Borrowed(r"\\"),
-			'\r' => Cow::Borrowed(r"\r"),
-			'\t' => Cow::Borrowed(r"\t"),
-			c if c.is_ascii_control() => Cow::Owned(format!("\\{:03o}", ch as u8)),
-			c if c == ' ' || c.is_ascii_graphic() => Cow::Borrowed(ch.encode_utf8(&mut char_buff)),
-			c if (c as u32) <= 0xffff => Cow::Owned(format!("\\u{:04X}", c as u32)),
-			_ => Cow::Owned(format!("\\U{:08X}", ch as u32)),
+			// All allowed cases have been covered by the above logic.
+			panic!("impossible address combination");
 		};
 
-		// See if folding is required before adding out_str and terminator.
-		let out_len = out_str.len();
-		if line_width + out_len + 1 > max_width {
-			buff.push_str("\\\n");
-			output.write_str(&buff)?;
-			line_width = 0;
-			buff.clear();
-		}
-		buff.push_str(out_str.as_ref());
-		line_width += out_len;
-	}
-
-	if !buff.is_empty() {
-		buff.push_str("$\n");
-		output.write_str(buff)?;
-	}
-	Ok(())
-}
-
-/// Handle address 0 read at the beginning of each file.
-fn process_address_0(
-	commands: Option<Rc<RefCell<Command>>>,
-	output: &mut OutputBuffer,
-	fs: &BlockingFs,
-) -> SedResult<()> {
-	// Prescan for zero-address which must produce output
-	// before any input line is read.
-	{
-		let mut current = commands;
-		while let Some(cmd_rc) = current {
-			let next = {
-				let cmd = cmd_rc.borrow();
-
-				if cmd.code == 'r' && matches!(cmd.addr1, Some(Address::Line(0))) && cmd.addr2.is_none()
-				{
-					let path = extract_variant!(cmd, Path);
-					output.copy_file(fs, path)?;
-				}
-
-				cmd.next.clone()
-			};
-			current = next;
-		}
-	}
-	Ok(())
-}
-
-/// GNU sed's exit status for a failed read, a line too long for its buffer
-/// among them. GNU sed 4.9: sed/utils.h:25 `EXIT_PANIC = 4`; sed/utils.c:86
-/// `panic` ends in `exit (EXIT_PANIC)`; sed/utils.c:258-259 `ck_getdelim`
-/// calls `panic (_("read error on %s: %s"), ...)` on `ferror`; glibc 2.39
-/// libio/iogetdelim.c:107-110 sets that error when `getdelim` cannot grow
-/// its buffer for a line; doc/sed.texi:512-514 "4 An I/O error".
-const EXIT_PANIC: i32 = 4;
-
-/// GNU sed's exit status when a command cannot grow the pattern or hold
-/// space. GNU sed 4.9: sed/execute.c:153 `resize_line` grows a space with
-/// `REALLOC` (basicdefs.h:36, `xnrealloc`), whose failure calls `xalloc_die`
-/// (lib/xmalloc.c:85-86), which exits with `exit_failure`
-/// (lib/xalloc-die.c:34), `EXIT_FAILURE` (lib/exitfail.c:24), 1.
-const EXIT_SPACE: i32 = 1;
-
-/// The error of a command that would grow the pattern and hold spaces past
-/// the held-input limit, named for the input it was reading, with GNU sed's
-/// status for a space it cannot grow ([`EXIT_SPACE`]).
-fn space_error(context: &ProcessingContext) -> SedError {
-	let error = crate::held::TooLong { limit: crate::held::input_max() };
-	SedError::new(EXIT_SPACE, format!("{}: {error}", context.input_name))
-}
-
-/// Everything sed holds at one time counts against one limit,
-/// [`crate::held::input_max`]: the pattern and hold spaces, the input file
-/// held whole ([`ProcessingContext::input_held`]), and the text a command
-/// builds (`s`, `y`, `G`, `H`, `N`, `g`, `h`). This is the room a command
-/// has for what it builds while `held` bytes are held beside it.
-fn room(held: usize) -> usize {
-	crate::held::input_max().saturating_sub(held)
-}
-
-/// What sed holds beside a command's result: `pattern` bytes of the
-/// pattern space's own, the hold space and the input held whole.
-fn held_beside(pattern: usize, context: &ProcessingContext) -> usize {
-	pattern.saturating_add(context.hold.content.len()).saturating_add(context.input_held)
-}
-
-/// Makes room in `text`, which a command builds, for `more` bytes: its
-/// length and its capacity are charged against `room`. The capacity grows
-/// geometrically but never past `room`; false, with nothing allocated, once
-/// the length would pass it.
-fn grow_within(text: &mut String, more: usize, room: usize) -> bool {
-	let need = text.len().saturating_add(more);
-	if need > room {
-		return false;
-	}
-	if need > text.capacity() {
-		let capacity = need.max(text.capacity().saturating_mul(2)).min(room);
-		text.reserve_exact(capacity - text.len());
-	}
-	true
-}
-
-/// [`grow_within`], failing with the named error past `room`.
-fn reserve_within(text: &mut String, more: usize, room: usize, context: &ProcessingContext) -> SedResult<()> {
-	if grow_within(text, more, room) { Ok(()) } else { Err(space_error(context)) }
-}
-
-/// Fails once sed holds more than the limit after a command: the pattern
-/// space's own bytes, `hold` and the input held whole.
-fn check_held(pattern: usize, hold: usize, context: &ProcessingContext) -> SedResult<()> {
-	let held = pattern.saturating_add(hold).saturating_add(context.input_held);
-	if held > crate::held::input_max() { Err(space_error(context)) } else { Ok(()) }
-}
-
-#[allow(clippy::cognitive_complexity)]
-/// Process a single input file
-fn process_file(
-	commands: Option<Rc<RefCell<Command>>>,
-	reader: &mut LineReader,
-	output: &mut OutputBuffer,
-	context: &mut ProcessingContext,
-	host: &mut Host,
-) -> SedResult<()> {
-	process_address_0(commands.clone(), output, context.paths.fs())?;
-
-	// Loop over the input lines as pattern space.
-	// A failed read, a line past the held-input limit among them, is GNU
-	// sed's `panic ("read error on %s: %s")`.
-	// A line read from a stream is held beside the hold space and the lines
-	// an `N` holds.
-	'lines: while let Some(mut pattern) = reader
-		.get_line_beside(
-			context.hold.content.len() + context.input_action.as_ref().map_or(0, |action| action.prepend.len()),
-		)
-		.map_err(|error| SedError::new(EXIT_PANIC, format!("read error on {}: {error}", context.input_name)))?
-	{
-		// snapshot-backed input never
-		// touches the (cancel-aware) stdin reader, so poll the host cancel
-		// flag here to keep long file runs abortable.
-		if host.is_cancelled() {
-			break;
-		}
-		context.line_number += 1;
-		context.substitution_made = false;
-		// Set the script command from which to start.
-		let mut current: Option<Rc<RefCell<Command>>> =
-			if let Some(action) = context.input_action.take() {
-				// Continue processing the `N` command: the lines held grow
-				// against the room beside the line read, the hold space and
-				// the input held.
-				let room = room(held_beside(pattern.held_len(), context));
-				let current_line = pattern.as_str()?;
-				let mut combined_lines = action.prepend;
-				reserve_within(&mut combined_lines, 1 + current_line.len(), room, context)?;
-				combined_lines.push('\n');
-				combined_lines.push_str(current_line);
-
-				pattern.set_to_string(combined_lines, pattern.is_newline_terminated());
-				action.next_command
-			} else {
-				// Start from the script top.
-				commands.clone()
-			};
-
-		// Loop over script commands.
-		while let Some(command_rc) = current.take() {
-			let mut command = command_rc.borrow_mut();
-
-			if !applies(&mut command, reader, &mut pattern, context)? {
-				// Advance to next command
-				current.clone_from(&command.next);
-				continue;
-			}
-
-			match command.code {
-				'{' => {
-					// Block begin; start processing the enclosed ones.
-					let body = extract_variant!(command, BranchTarget);
-					current.clone_from(body);
-					continue;
-				},
-				'}' => {
-					// Block end: continue with the block's patched next.
-				},
-				'a' => {
-					// Write the text to standard output at a later point.
-					let text = extract_variant!(command, Text);
-					context
-						.append_elements
-						.push(AppendElement::Text(text.clone()));
-				},
-				'b' => {
-					// Branch to the specified label or end if none is given.
-					let target = extract_variant!(command, BranchTarget);
-					if target.is_some() {
-						// New command to execute
-						current.clone_from(target);
-						continue;
-					}
-					// Branch to the end of the script.
-					break;
-				},
-				'c' => {
-					// At range end replace pattern space with text and
-					// start the next cycle.
-					pattern.clear();
-					if command.addr2.is_none() || context.last_address || reader.last_line()? {
-						let text = extract_variant!(command, Text);
-						output.write_str(text.as_ref())?;
-					}
-					break;
-				},
-				'd' => {
-					// Delete the pattern space and start the next cycle.
-					pattern.clear();
-					break;
-				},
-				'D' => {
-					// Delete up to \n and start a new cycle without new input.
-					if let Some(pos) = pattern.as_str()?.find('\n') {
-						let (s, _) = pattern.fields_mut()?;
-						s.drain(..=pos);
-						current.clone_from(&commands);
-						continue;
-					}
-					// Same as d
-					pattern.clear();
-					break;
-				},
-				'g' => {
-					// Replace pattern with the contents of the hold space, in the
-					// pattern buffer emptied first: the copy is charged against
-					// the room beside the hold space and the input held.
-					pattern.clear();
-					let room = room(held_beside(0, context));
-					let (pat_content, pat_has_newline) = pattern.fields_mut()?;
-					reserve_within(pat_content, context.hold.content.len(), room, context)?;
-					pat_content.push_str(&context.hold.content);
-					*pat_has_newline = context.hold.has_newline;
-				},
-				'G' => {
-					// Append to pattern \n followed by hold space contents: the
-					// pattern space grows against the room beside the hold space
-					// and the input held.
-					let room = room(held_beside(0, context));
-					let (pat_content, pat_has_newline) = pattern.fields_mut()?;
-					reserve_within(pat_content, 1 + context.hold.content.len(), room, context)?;
-					pat_content.push('\n');
-					pat_content.push_str(&context.hold.content);
-					*pat_has_newline = context.hold.has_newline;
-				},
-				'h' => {
-					// Replace hold with the contents of the pattern space, reusing
-					// the hold buffer: the copy is charged against the room beside
-					// the pattern space and the input held.
-					context.hold.content.clear();
-					let room = room(held_beside(pattern.held_len(), context));
-					let content = pattern.as_str()?;
-					let mut hold = std::mem::take(&mut context.hold.content);
-					let grown = reserve_within(&mut hold, content.len(), room, context);
-					context.hold.content = hold;
-					grown?;
-					context.hold.content.push_str(content);
-					context.hold.has_newline = pattern.is_newline_terminated();
-				},
-				'H' => {
-					// Append to hold \n followed by pattern space contents: the
-					// hold space grows against the room beside the pattern space
-					// and the input held.
-					let room = room(pattern.held_len().saturating_add(context.input_held));
-					let content = pattern.as_str()?;
-					let mut hold = std::mem::take(&mut context.hold.content);
-					let grown = reserve_within(&mut hold, 1 + content.len(), room, context);
-					context.hold.content = hold;
-					grown?;
-					context.hold.content.push('\n');
-					context.hold.content.push_str(content);
-					context.hold.has_newline = pattern.is_newline_terminated();
-				},
-				'i' => {
-					// Write text to standard output.
-					let text = extract_variant!(command, Text);
-					output.write_str(text.as_ref())?;
-				},
-				'l' => {
-					let width = *extract_variant!(command, Number);
-					list(output, &pattern, width)?;
-				},
-				'n' => {
-					break;
-				},
-				'N' => {
-					flush_appends(output, context)?;
-					// Append to pattern `\n` and the next line
-					// Rather than reading input here, which would result
-					// in a double borrow on reader, modify the action
-					// to perform when the next line is read. This cycle's
-					// `pattern` is discarded, so move its buffer instead of
-					// copying the accumulated pattern space each time.
-					context.input_action = Some(InputAction {
-						next_command: command.next.clone(),
-						prepend:      std::mem::take(pattern.fields_mut()?.0),
-					});
-					continue 'lines;
-				},
-				'p' => {
-					write_chunk(output, context, &pattern)?;
-				},
-				'P' => {
-					let line = pattern.as_str()?;
-					if let Some(pos) = line.find('\n') {
-						output.write_str(&line[..=pos])?;
-					} else {
-						write_chunk(output, context, &pattern)?;
-					}
-				},
-				'q' => {
-					// Quit after printing the pattern space.
-					host.fail(*extract_variant!(command, Number) as i32);
-					context.stop_processing = true;
-					break;
-				},
-				'Q' => {
-					// Quit immediatelly.
-					host.fail(*extract_variant!(command, Number) as i32);
-					context.stop_processing = true;
-					context.quiet = true;
-					break;
-				},
-				'r' => {
-					// Copy the file to standard output at a later point.
-					let path = extract_variant!(command, Path);
-					context
-						.append_elements
-						.push(AppendElement::Path(path.clone()));
-				},
-				's' => {
-					substitute(&mut pattern, &command, context, output, host)?;
-				},
-				't' if !context.substitution_made => { /* Do nothing. */ },
-				't' => {
-					// Branch to the specified label or end if none is given
-					// if a substitution was made since last cycle or t.
-					let target = extract_variant!(command, BranchTarget);
-					context.substitution_made = false;
-					if target.is_some() {
-						// New command to execute
-						current.clone_from(target);
-						continue;
-					}
-					// Branch to the end of the script.
-					break;
-				},
-				'w' => {
-					// Append the pattern space to the specified file.
-					let writer = extract_variant!(command, NamedWriter);
-					writer.borrow_mut().write_line(pattern.as_str()?, output, context.in_place, host)?;
-				},
-				'x' => {
-					// Exchange the contents of the pattern and hold spaces.
-					let (pat_content, pat_has_newline) = pattern.fields_mut()?;
-
-					// Swap newline if hold space is logically non-empty.
-					if !context.hold.content.is_empty() || context.hold.has_newline {
-						std::mem::swap(pat_has_newline, &mut context.hold.has_newline);
-					}
-					std::mem::swap(pat_content, &mut context.hold.content);
-				},
-				'y' => {
-					let trans = extract_variant!(command, Transliteration);
-					transliterate(&mut pattern, trans, context)?;
-				},
-				'z' => {
-					// Clear the pattern contents, but preserve newline state
-					// so automatic printing still emits an empty record.
-					let (pat_content, _) = pattern.fields_mut()?;
-					pat_content.clear();
-				},
-				':' => {
-					// Branch target; do nothing.
-				},
-				'=' => {
-					// Output current line number.
-					output.write_str(format!("{}\n", context.line_number))?;
-				},
-				// The compilation should supply only valid codes.
-				_ => panic!("invalid command code"),
-			} // match
-			// No command leaves the spaces past the limit together.
-			check_held(pattern.held_len(), context.hold.content.len(), context)?;
-			// Advance to next command.
-			current.clone_from(&command.next);
-		}
-
-		if !context.quiet {
-			write_chunk(output, context, &pattern)?;
-		}
-
-		flush_appends(output, context)?;
-
-		if context.stop_processing {
-			output.flush_pending_newline()?;
-			break;
+		if command.non_select {
+			result.map(|v| !v)
+		} else {
+			result
 		}
 	}
 
-	// Handle any N command remains.
-	if context.separate
-		&& !context.quiet
-		&& let Some(action) = context.input_action.take()
-	{
-		let mut pending = action.prepend;
-		pending.push('\n');
-		output.write_str(pending)?;
+	/// Write the specified chunk to the output for a given processing context.
+	fn write_chunk(
+		output: &mut OutputBuffer,
+		context: &ProcessingContext,
+		chunk: &IOChunk,
+	) -> std::io::Result<()> {
+		output.write_chunk(chunk)?;
+
 		if context.unbuffered {
 			output.flush()?;
 		}
+
+		Ok(())
 	}
 
-	Ok(())
-}
-
-/// Mark all address ranges non-active (and 0-starting ones as active).
-fn reset_latched_address_ranges(range_commands: &mut [Rc<RefCell<Command>>]) {
-	for cmd_rc in range_commands.iter() {
-		let mut cmd = cmd_rc.borrow_mut();
-
-		cmd.start_line =
-            // Check for address-spec line 0 pre-latch extension.
-            if let Some(addr1) = &cmd.addr1 && matches!(addr1, Address::Line(0)) {
-                Some(0)
-            } else {
-                None
-            };
+	/// Return a reference to the current or the saved RE if the RE is None.
+	/// Update the saved RE to RE.
+	fn re_or_saved_re<'a>(
+		regex: Option<&Rc<Regex>>,
+		context: &'a mut ProcessingContext,
+		location: &ScriptLocation,
+	) -> SedResult<&'a Regex> {
+		if let Some(re) = regex {
+			// Share the compiled RE rather than cloning it: a cloned `Regex` gets
+			// a fresh, empty match cache, so every line would rebuild it from
+			// scratch.
+			if !context
+				.saved_regex
+				.as_ref()
+				.is_some_and(|saved| Rc::ptr_eq(saved, re))
+			{
+				context.saved_regex = Some(Rc::clone(re));
+			}
+			// Return a reference into context.saved_regex.
+			Ok(context.saved_regex.as_deref().unwrap())
+		} else if let Some(saved_re) = context.saved_regex.as_deref() {
+			// We already have one: just borrow it.
+			Ok(saved_re)
+		} else {
+			input_runtime_error(location, context, "no previous regular expression")
+		}
 	}
-}
 
-/// Process all input files
-pub fn process_all_files(
-	commands: Option<Rc<RefCell<Command>>>,
-	files: Vec<PathBuf>,
-	context: &mut ProcessingContext,
-	host: &mut Host,
-) -> SedResult<()> {
-	// the context streams are never a
-	// terminal, so upstream's stdout-tty check for auto-unbuffered output is
-	// dropped; `-u` alone controls flushing.
+	#[cfg(unix)]
+	fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
+		let mut c = ProcessCommand::new("sh");
+		c.arg("-c").arg(cmd);
+		// `stdout_held` captures the child's stdio instead of inheriting the
+		// TUI's.
+		c.current_dir(host.native_cwd()?);
+		c.env_clear().envs(host.env());
+		// On Linux `sh` gets the OOM adjustment of tool processes.
+		crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
+		Ok(c)
+	}
 
-	let mut in_place =
-		InPlace::new_with_stdout(context.clone(), host.stdout_clone(), host.stdout_is_regular_file());
-	let last_file_index = files.len() - 1;
+	#[cfg(windows)]
+	fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
+		let mut c = ProcessCommand::new("cmd.exe");
+		c.arg("/C").arg(cmd);
+		c.current_dir(host.native_cwd()?);
+		c.env_clear().envs(host.env());
+		Ok(c)
+	}
 
-	for (index, path) in files.iter().enumerate() {
-		context.last_file = index == last_file_index;
-		let mut reader = LineReader::open_with_host(path, host)
-			.map_err_context(|| format!("error opening input file {}", path.quote()))?;
-		let resolved_path = host.resolve(path);
-		let output = in_place.begin(&resolved_path)?;
+	// Fallback if the target OS is neither Windows nor UNIX-like
+	#[cfg(not(any(unix, windows)))]
+	fn shell_command(_cmd: &str, _host: &Host) -> io::Result<ProcessCommand> {
+		Err(pi_vfs::unsupported("the 'e' substitute flag requires a platform shell"))
+	}
 
-		if context.separate || index == 0 {
-			context.line_number = 0;
-			reset_latched_address_ranges(&mut context.range_commands);
+	/// Runs `command` as `Command::output` does (no stdin, stderr not shown)
+	/// and returns its standard output, which becomes the pattern space: input
+	/// held, so past [`crate::held::input_max`] bytes the child is killed and
+	/// the run fails with [`crate::held::TooLong`].
+	fn stdout_held(mut command: ProcessCommand) -> io::Result<Vec<u8>> {
+		use std::process::Stdio;
+		let mut child = command
+			.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::null())
+			.spawn()?;
+		let mut bytes = Vec::new();
+		let read = match child.stdout.take() {
+			Some(mut stdout) => crate::held::read_to_end(&mut stdout, &mut bytes),
+			None => Ok(0),
+		};
+		if read.is_err() {
+			let _ = child.kill();
+		}
+		child.wait()?;
+		read.map(|_| bytes)
+	}
 
-			// Reset hold space for separate file processing
-			context.hold.content.clear();
-			context.hold.has_newline = true;
+	/// Perform the specified RE replacement in the provided pattern space.
+	fn substitute(
+		pattern: &mut IOChunk,
+		command: &Command,
+		context: &mut ProcessingContext,
+		output: &mut OutputBuffer,
+		host: &mut Host,
+	) -> SedResult<()> {
+		let sub = extract_variant!(command, Substitution);
+
+		let mut count = 0;
+		let mut last_end = 0;
+		let mut result = String::new();
+		let mut replaced = false;
+
+		let mut text: Option<&str> = None;
+
+		// Everything sed holds counts against one limit: the result is charged
+		// against the room left beside the pattern space, the hold space and the
+		// input held whole, before each append. `:a;s/.*/&&/;ba` fails once the
+		// old pattern space and its double no longer fit together.
+		let room = room(held_beside(pattern.held_len(), context));
+		let mut too_long = false;
+
+		let regex = re_or_saved_re(sub.regex.as_ref(), context, &command.location)?;
+
+		// The following let block allows a common input_runtime_error to be
+		// called once in all cases, and most importantly, to finish the regex
+		// mutable borrowing of context, so as to reuse context in the error call.
+		let subst_result = match (sub.occurrence, sub.replacement.max_group_number) {
+			(1, 0) => {
+				// Example: s/foo/bar/: find() is enough.
+				match regex.find(pattern) {
+					Err(e) => Err(e),
+					Ok(Some(m)) => {
+						text = Some(pattern.as_str()?);
+						let whole =
+							text.unwrap().len() - (m.end() - m.start()) + sub.replacement.len_match(&m);
+						if grow_within(&mut result, whole, room) {
+							result.push_str(&text.unwrap()[last_end..m.start()]);
+							let replacement = sub.replacement.apply_match(&m);
+							result.push_str(&replacement);
+							replaced = true;
+							last_end = m.end();
+						} else {
+							too_long = true;
+						}
+						Ok(())
+					},
+					Ok(None) => Ok(()), // No match
+				}
+			},
+
+			(1, _) => {
+				// Example: s/\(.\)\(.\)/\2\1/: captures() is enough.
+				match regex.captures(pattern) {
+					Err(e) => Err(e),
+					Ok(Some(caps)) => {
+						let m = caps.get(0)?.unwrap();
+						text = Some(pattern.as_str()?);
+						let whole = text.unwrap().len() - (m.end() - m.start())
+							+ sub.replacement.len_captures(&caps)?;
+						if grow_within(&mut result, whole, room) {
+							result.push_str(&text.unwrap()[last_end..m.start()]);
+							let replacement = sub.replacement.apply_captures(command, &caps)?;
+							result.push_str(&replacement);
+							replaced = true;
+							last_end = m.end();
+						} else {
+							too_long = true;
+						}
+						Ok(())
+					},
+					Ok(None) => Ok(()), // No match
+				}
+			},
+
+			(..) => {
+				// Example: s/(.)(.)/\2\1/3: captures_iter() is needed.
+				// Iterate over multiple captures of the RE in the pattern.
+				'captures: {
+					for caps_result in regex.captures_iter(pattern)? {
+						let caps = match caps_result {
+							Ok(caps) => caps,
+							Err(e) => break 'captures Err(e),
+						};
+						count += 1;
+
+						let m = caps.get(0)?.unwrap();
+
+						// Always write the unmatched text before this match.
+						if text.is_none() {
+							text = Some(pattern.as_str()?);
+						}
+						let target = sub.occurrence == 0 || count == sub.occurrence;
+						let added = if target {
+							sub.replacement.len_captures(&caps)?
+						} else {
+							m.as_str().len()
+						};
+						if !grow_within(&mut result, (m.start() - last_end) + added, room) {
+							too_long = true;
+							break 'captures Ok(());
+						}
+						result.push_str(&text.unwrap()[last_end..m.start()]);
+
+						if target {
+							let replacement = sub.replacement.apply_captures(command, &caps)?;
+							result.push_str(&replacement);
+							replaced = true;
+						} else {
+							// Not the target match — leave the match unchanged.
+							result.push_str(m.as_str());
+						}
+
+						last_end = m.end();
+
+						// Early exit if only a specific occurrence,
+						// (likely 1) needed replacing.
+						if count == sub.occurrence {
+							break 'captures Ok(());
+						}
+					}
+					break 'captures Ok(());
+				}
+			},
+		};
+
+		// Handle errors.
+		if let Err(e) = subst_result {
+			return input_runtime_error(&command.location, context, e.to_string());
 		}
 
-		context.input_name = path.quote().to_string();
-		context.input_held = reader.held();
-		check_held(0, context.hold.content.len(), context)?;
-		process_file(commands.clone(), &mut reader, output, context, host)?;
-		context.input_held = 0;
+		if too_long
+			|| (replaced && !grow_within(&mut result, text.map_or(0, str::len) - last_end, room))
+		{
+			return Err(space_error(context));
+		}
+
+		// Handle substitution success.
+		if replaced {
+			result.push_str(&text.unwrap()[last_end..]);
+
+			pattern.set_to_string(result, pattern.is_newline_terminated());
+
+			// Execute the pattern space as a shell command if the 'e' flag is set
+			if sub.execute {
+				let cmd_str = pattern.as_str()?.to_string();
+				let output_bytes = shell_command(&cmd_str, host)
+					.and_then(stdout_held)
+					.map_err(|e| {
+						input_runtime_error::<()>(
+							&command.location,
+							context,
+							format!("failed to execute shell command: {e}"),
+						)
+						.unwrap_err()
+					})?;
+				let mut shell_out = String::from_utf8_lossy_owned(output_bytes);
+				if shell_out.ends_with("\r\n") {
+					// On windows, both return carriage and newline characters are
+					// used
+					shell_out.truncate(shell_out.len() - 2);
+				} else if shell_out.ends_with('\n') {
+					// Strip the trailing newline, as GNU sed does
+					shell_out.pop();
+				}
+				pattern.set_to_string(shell_out, pattern.is_newline_terminated());
+			}
+
+			// `p` and `w` write the pattern space before the check after each
+			// command: check first, so no pattern space past the limit is written
+			// (the output of the `e` flag's command can pass it beside the hold
+			// space). GNU sed fails as it reads that output, before either write
+			// (sed 4.9 sed/execute.c:1156 `str_append`, :1176-1179).
+			if sub.print_flag || sub.write_file.is_some() {
+				check_held(pattern.held_len(), context.hold.content.len(), context)?;
+			}
+			if sub.print_flag {
+				write_chunk(output, context, pattern)?;
+			}
+
+			// Write to file if needed.
+			if let Some(writer) = &sub.write_file {
+				writer
+					.borrow_mut()
+					.write_line(pattern.as_str()?, output, context.in_place, host)?;
+			}
+			context.substitution_made = true;
+		}
+
+		Ok(())
+	}
+
+	/// Apply the specified transliteration in the provided pattern space.
+	/// `y`: the result is built only when a character changes, at its exact
+	/// length, which is charged against the room left beside what sed holds
+	/// ([`room`]): past it the named error, before anything is allocated.
+	fn transliterate(
+		pattern: &mut IOChunk,
+		trans: &Transliteration,
+		context: &ProcessingContext,
+	) -> SedResult<()> {
+		let room = room(held_beside(pattern.held_len(), context));
+		let text = pattern.as_str()?;
+		let mut len = 0usize;
+		let mut replaced = false;
+		for ch in text.chars() {
+			let mapped = trans.lookup(ch);
+			replaced |= mapped != ch;
+			len = len.saturating_add(mapped.len_utf8());
+		}
+		if !replaced {
+			return Ok(());
+		}
+		let mut result = String::new();
+		reserve_within(&mut result, len, room, context)?;
+		result.extend(text.chars().map(|ch| trans.lookup(ch)));
+		pattern.set_to_string(result, pattern.is_newline_terminated());
+		Ok(())
+	}
+
+	/// Output any data queued for output at the end of the cycle.
+	fn flush_appends(output: &mut OutputBuffer, context: &mut ProcessingContext) -> SedResult<()> {
+		for elem in &context.append_elements {
+			match elem {
+				AppendElement::Text(text) => {
+					output.write_str(&**text)?;
+				},
+				AppendElement::Path(path) => {
+					output.copy_file(context.paths.fs(), path)?;
+				},
+			}
+		}
+		context.append_elements.clear();
+		Ok(())
+	}
+
+	/// List the passed pattern space in unambiguous form.
+	fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResult<()> {
+		// Special case for an empty pattern space
+		if line.is_empty() {
+			if line.is_newline_terminated() {
+				output.write_str("$\n")?;
+			}
+			return Ok(());
+		}
+
+		let line = line.as_str()?;
+		let mut buff = String::new();
+		let mut line_width = 0;
+
+		for ch in line.chars() {
+			if ch == '\n' {
+				buff.push_str("$\n");
+				output.write_str(&buff)?;
+				line_width = 0;
+				continue;
+			}
+
+			let mut char_buff = [0u8; 1];
+			let out_str: Cow<str> = match ch {
+				'\x07' => Cow::Borrowed(r"\a"),
+				'\x08' => Cow::Borrowed(r"\b"),
+				'\x0b' => Cow::Borrowed(r"\v"),
+				'\x0c' => Cow::Borrowed(r"\f"),
+				'\\' => Cow::Borrowed(r"\\"),
+				'\r' => Cow::Borrowed(r"\r"),
+				'\t' => Cow::Borrowed(r"\t"),
+				c if c.is_ascii_control() => Cow::Owned(format!("\\{:03o}", ch as u8)),
+				c if c == ' ' || c.is_ascii_graphic() => Cow::Borrowed(ch.encode_utf8(&mut char_buff)),
+				c if (c as u32) <= 0xffff => Cow::Owned(format!("\\u{:04X}", c as u32)),
+				_ => Cow::Owned(format!("\\U{:08X}", ch as u32)),
+			};
+
+			// See if folding is required before adding out_str and terminator.
+			let out_len = out_str.len();
+			if line_width + out_len + 1 > max_width {
+				buff.push_str("\\\n");
+				output.write_str(&buff)?;
+				line_width = 0;
+				buff.clear();
+			}
+			buff.push_str(out_str.as_ref());
+			line_width += out_len;
+		}
+
+		if !buff.is_empty() {
+			buff.push_str("$\n");
+			output.write_str(buff)?;
+		}
+		Ok(())
+	}
+
+	/// Handle address 0 read at the beginning of each file.
+	fn process_address_0(
+		commands: Option<Rc<RefCell<Command>>>,
+		output: &mut OutputBuffer,
+		fs: &BlockingFs,
+	) -> SedResult<()> {
+		// Prescan for zero-address which must produce output
+		// before any input line is read.
+		{
+			let mut current = commands;
+			while let Some(cmd_rc) = current {
+				let next = {
+					let cmd = cmd_rc.borrow();
+
+					if cmd.code == 'r'
+						&& matches!(cmd.addr1, Some(Address::Line(0)))
+						&& cmd.addr2.is_none()
+					{
+						let path = extract_variant!(cmd, Path);
+						output.copy_file(fs, path)?;
+					}
+
+					cmd.next.clone()
+				};
+				current = next;
+			}
+		}
+		Ok(())
+	}
+
+	/// GNU sed's exit status for a failed read, a line too long for its buffer
+	/// among them. GNU sed 4.9: sed/utils.h:25 `EXIT_PANIC = 4`; sed/utils.c:86
+	/// `panic` ends in `exit (EXIT_PANIC)`; sed/utils.c:258-259 `ck_getdelim`
+	/// calls `panic (_("read error on %s: %s"), ...)` on `ferror`; glibc 2.39
+	/// libio/iogetdelim.c:107-110 sets that error when `getdelim` cannot grow
+	/// its buffer for a line; doc/sed.texi:512-514 "4 An I/O error".
+	const EXIT_PANIC: i32 = 4;
+
+	/// GNU sed's exit status when a command cannot grow the pattern or hold
+	/// space. GNU sed 4.9: sed/execute.c:153 `resize_line` grows a space with
+	/// `REALLOC` (basicdefs.h:36, `xnrealloc`), whose failure calls `xalloc_die`
+	/// (lib/xmalloc.c:85-86), which exits with `exit_failure`
+	/// (lib/xalloc-die.c:34), `EXIT_FAILURE` (lib/exitfail.c:24), 1.
+	const EXIT_SPACE: i32 = 1;
+
+	/// The error of a command that would grow the pattern and hold spaces past
+	/// the held-input limit, named for the input it was reading, with GNU sed's
+	/// status for a space it cannot grow ([`EXIT_SPACE`]).
+	fn space_error(context: &ProcessingContext) -> SedError {
+		let error = crate::held::TooLong { limit: crate::held::input_max() };
+		SedError::new(EXIT_SPACE, format!("{}: {error}", context.input_name))
+	}
+
+	/// Everything sed holds at one time counts against one limit,
+	/// [`crate::held::input_max`]: the pattern and hold spaces, the input file
+	/// held whole ([`ProcessingContext::input_held`]), and the text a command
+	/// builds (`s`, `y`, `G`, `H`, `N`, `g`, `h`). This is the room a command
+	/// has for what it builds while `held` bytes are held beside it.
+	fn room(held: usize) -> usize {
+		crate::held::input_max().saturating_sub(held)
+	}
+
+	/// What sed holds beside a command's result: `pattern` bytes of the
+	/// pattern space's own, the hold space and the input held whole.
+	const fn held_beside(pattern: usize, context: &ProcessingContext) -> usize {
+		pattern
+			.saturating_add(context.hold.content.len())
+			.saturating_add(context.input_held)
+	}
+
+	/// Makes room in `text`, which a command builds, for `more` bytes: its
+	/// length and its capacity are charged against `room`. The capacity grows
+	/// geometrically but never past `room`; false, with nothing allocated, once
+	/// the length would pass it.
+	fn grow_within(text: &mut String, more: usize, room: usize) -> bool {
+		let need = text.len().saturating_add(more);
+		if need > room {
+			return false;
+		}
+		if need > text.capacity() {
+			let capacity = need.max(text.capacity().saturating_mul(2)).min(room);
+			text.reserve_exact(capacity - text.len());
+		}
+		true
+	}
+
+	/// [`grow_within`], failing with the named error past `room`.
+	fn reserve_within(
+		text: &mut String,
+		more: usize,
+		room: usize,
+		context: &ProcessingContext,
+	) -> SedResult<()> {
+		if grow_within(text, more, room) {
+			Ok(())
+		} else {
+			Err(space_error(context))
+		}
+	}
+
+	/// Fails once sed holds more than the limit after a command: the pattern
+	/// space's own bytes, `hold` and the input held whole.
+	fn check_held(pattern: usize, hold: usize, context: &ProcessingContext) -> SedResult<()> {
+		let held = pattern
+			.saturating_add(hold)
+			.saturating_add(context.input_held);
+		if held > crate::held::input_max() {
+			Err(space_error(context))
+		} else {
+			Ok(())
+		}
+	}
+
+	#[allow(clippy::cognitive_complexity, reason = "one match over every sed command")]
+	/// Process a single input file
+	fn process_file(
+		commands: Option<Rc<RefCell<Command>>>,
+		reader: &mut LineReader,
+		output: &mut OutputBuffer,
+		context: &mut ProcessingContext,
+		host: &mut Host,
+	) -> SedResult<()> {
+		process_address_0(commands.clone(), output, context.paths.fs())?;
+
+		// Loop over the input lines as pattern space.
+		// A failed read, a line past the held-input limit among them, is GNU
+		// sed's `panic ("read error on %s: %s")`.
+		// A line read from a stream is held beside the hold space and the lines
+		// an `N` holds.
+		'lines: while let Some(mut pattern) = reader
+			.get_line_beside(
+				context.hold.content.len()
+					+ context
+						.input_action
+						.as_ref()
+						.map_or(0, |action| action.prepend.len()),
+			)
+			.map_err(|error| {
+				SedError::new(EXIT_PANIC, format!("read error on {}: {error}", context.input_name))
+			})? {
+			// snapshot-backed input never
+			// touches the (cancel-aware) stdin reader, so poll the host cancel
+			// flag here to keep long file runs abortable.
+			if host.is_cancelled() {
+				break;
+			}
+			context.line_number += 1;
+			context.substitution_made = false;
+			// Set the script command from which to start.
+			let mut current: Option<Rc<RefCell<Command>>> =
+				if let Some(action) = context.input_action.take() {
+					// Continue processing the `N` command: the lines held grow
+					// against the room beside the line read, the hold space and
+					// the input held.
+					let room = room(held_beside(pattern.held_len(), context));
+					let current_line = pattern.as_str()?;
+					let mut combined_lines = action.prepend;
+					reserve_within(&mut combined_lines, 1 + current_line.len(), room, context)?;
+					combined_lines.push('\n');
+					combined_lines.push_str(current_line);
+
+					pattern.set_to_string(combined_lines, pattern.is_newline_terminated());
+					action.next_command
+				} else {
+					// Start from the script top.
+					commands.clone()
+				};
+
+			// Loop over script commands.
+			while let Some(command_rc) = current.take() {
+				let mut command = command_rc.borrow_mut();
+
+				if !applies(&mut command, reader, &mut pattern, context)? {
+					// Advance to next command
+					current.clone_from(&command.next);
+					continue;
+				}
+
+				match command.code {
+					'{' => {
+						// Block begin; start processing the enclosed ones.
+						let body = extract_variant!(command, BranchTarget);
+						current.clone_from(body);
+						continue;
+					},
+					'}' => {
+						// Block end: continue with the block's patched next.
+					},
+					'a' => {
+						// Write the text to standard output at a later point.
+						let text = extract_variant!(command, Text);
+						context
+							.append_elements
+							.push(AppendElement::Text(text.clone()));
+					},
+					'b' => {
+						// Branch to the specified label or end if none is given.
+						let target = extract_variant!(command, BranchTarget);
+						if target.is_some() {
+							// New command to execute
+							current.clone_from(target);
+							continue;
+						}
+						// Branch to the end of the script.
+						break;
+					},
+					'c' => {
+						// At range end replace pattern space with text and
+						// start the next cycle.
+						pattern.clear();
+						if command.addr2.is_none() || context.last_address || reader.last_line()? {
+							let text = extract_variant!(command, Text);
+							output.write_str(text.as_ref())?;
+						}
+						break;
+					},
+					'd' => {
+						// Delete the pattern space and start the next cycle.
+						pattern.clear();
+						break;
+					},
+					'D' => {
+						// Delete up to \n and start a new cycle without new input.
+						if let Some(pos) = pattern.as_str()?.find('\n') {
+							let (s, _) = pattern.fields_mut()?;
+							s.drain(..=pos);
+							current.clone_from(&commands);
+							continue;
+						}
+						// Same as d
+						pattern.clear();
+						break;
+					},
+					'g' => {
+						// Replace pattern with the contents of the hold space, in the
+						// pattern buffer emptied first: the copy is charged against
+						// the room beside the hold space and the input held.
+						pattern.clear();
+						let room = room(held_beside(0, context));
+						let (pat_content, pat_has_newline) = pattern.fields_mut()?;
+						reserve_within(pat_content, context.hold.content.len(), room, context)?;
+						pat_content.push_str(&context.hold.content);
+						*pat_has_newline = context.hold.has_newline;
+					},
+					'G' => {
+						// Append to pattern \n followed by hold space contents: the
+						// pattern space grows against the room beside the hold space
+						// and the input held.
+						let room = room(held_beside(0, context));
+						let (pat_content, pat_has_newline) = pattern.fields_mut()?;
+						reserve_within(pat_content, 1 + context.hold.content.len(), room, context)?;
+						pat_content.push('\n');
+						pat_content.push_str(&context.hold.content);
+						*pat_has_newline = context.hold.has_newline;
+					},
+					'h' => {
+						// Replace hold with the contents of the pattern space,
+						// reusing the hold buffer: the copy is charged against the
+						// room beside the pattern space and the input held.
+						context.hold.content.clear();
+						let room = room(held_beside(pattern.held_len(), context));
+						let content = pattern.as_str()?;
+						let mut hold = std::mem::take(&mut context.hold.content);
+						let grown = reserve_within(&mut hold, content.len(), room, context);
+						context.hold.content = hold;
+						grown?;
+						context.hold.content.push_str(content);
+						context.hold.has_newline = pattern.is_newline_terminated();
+					},
+					'H' => {
+						// Append to hold \n followed by pattern space contents: the
+						// hold space grows against the room beside the pattern space
+						// and the input held.
+						let room = room(pattern.held_len().saturating_add(context.input_held));
+						let content = pattern.as_str()?;
+						let mut hold = std::mem::take(&mut context.hold.content);
+						let grown = reserve_within(&mut hold, 1 + content.len(), room, context);
+						context.hold.content = hold;
+						grown?;
+						context.hold.content.push('\n');
+						context.hold.content.push_str(content);
+						context.hold.has_newline = pattern.is_newline_terminated();
+					},
+					'i' => {
+						// Write text to standard output.
+						let text = extract_variant!(command, Text);
+						output.write_str(text.as_ref())?;
+					},
+					'l' => {
+						let width = *extract_variant!(command, Number);
+						list(output, &pattern, width)?;
+					},
+					'n' => {
+						break;
+					},
+					'N' => {
+						flush_appends(output, context)?;
+						// Append to pattern `\n` and the next line
+						// Rather than reading input here, which would result
+						// in a double borrow on reader, modify the action
+						// to perform when the next line is read. This cycle's
+						// `pattern` is discarded, so move its buffer instead of
+						// copying the accumulated pattern space each time.
+						context.input_action = Some(InputAction {
+							next_command: command.next.clone(),
+							prepend:      std::mem::take(pattern.fields_mut()?.0),
+						});
+						continue 'lines;
+					},
+					'p' => {
+						write_chunk(output, context, &pattern)?;
+					},
+					'P' => {
+						let line = pattern.as_str()?;
+						if let Some(pos) = line.find('\n') {
+							output.write_str(&line[..=pos])?;
+						} else {
+							write_chunk(output, context, &pattern)?;
+						}
+					},
+					'q' => {
+						// Quit after printing the pattern space.
+						host.fail(*extract_variant!(command, Number) as i32);
+						context.stop_processing = true;
+						break;
+					},
+					'Q' => {
+						// Quit immediatelly.
+						host.fail(*extract_variant!(command, Number) as i32);
+						context.stop_processing = true;
+						context.quiet = true;
+						break;
+					},
+					'r' => {
+						// Copy the file to standard output at a later point.
+						let path = extract_variant!(command, Path);
+						context
+							.append_elements
+							.push(AppendElement::Path(path.clone()));
+					},
+					's' => {
+						substitute(&mut pattern, &command, context, output, host)?;
+					},
+					't' if !context.substitution_made => { /* Do nothing. */ },
+					't' => {
+						// Branch to the specified label or end if none is given
+						// if a substitution was made since last cycle or t.
+						let target = extract_variant!(command, BranchTarget);
+						context.substitution_made = false;
+						if target.is_some() {
+							// New command to execute
+							current.clone_from(target);
+							continue;
+						}
+						// Branch to the end of the script.
+						break;
+					},
+					'w' => {
+						// Append the pattern space to the specified file.
+						let writer = extract_variant!(command, NamedWriter);
+						writer.borrow_mut().write_line(
+							pattern.as_str()?,
+							output,
+							context.in_place,
+							host,
+						)?;
+					},
+					'x' => {
+						// Exchange the contents of the pattern and hold spaces.
+						let (pat_content, pat_has_newline) = pattern.fields_mut()?;
+
+						// Swap newline if hold space is logically non-empty.
+						if !context.hold.content.is_empty() || context.hold.has_newline {
+							std::mem::swap(pat_has_newline, &mut context.hold.has_newline);
+						}
+						std::mem::swap(pat_content, &mut context.hold.content);
+					},
+					'y' => {
+						let trans = extract_variant!(command, Transliteration);
+						transliterate(&mut pattern, trans, context)?;
+					},
+					'z' => {
+						// Clear the pattern contents, but preserve newline state
+						// so automatic printing still emits an empty record.
+						let (pat_content, _) = pattern.fields_mut()?;
+						pat_content.clear();
+					},
+					':' => {
+						// Branch target; do nothing.
+					},
+					'=' => {
+						// Output current line number.
+						output.write_str(format!("{}\n", context.line_number))?;
+					},
+					// The compilation should supply only valid codes.
+					_ => panic!("invalid command code"),
+				} // match
+				// No command leaves the spaces past the limit together.
+				check_held(pattern.held_len(), context.hold.content.len(), context)?;
+				// Advance to next command.
+				current.clone_from(&command.next);
+			}
+
+			if !context.quiet {
+				write_chunk(output, context, &pattern)?;
+			}
+
+			flush_appends(output, context)?;
+
+			if context.stop_processing {
+				output.flush_pending_newline()?;
+				break;
+			}
+		}
 
 		// Handle any N command remains.
-		if context.last_file
-			&& !context.separate
+		if context.separate
 			&& !context.quiet
 			&& let Some(action) = context.input_action.take()
 		{
 			let mut pending = action.prepend;
 			pending.push('\n');
 			output.write_str(pending)?;
+			if context.unbuffered {
+				output.flush()?;
+			}
 		}
 
-		in_place.end()?;
+		Ok(())
+	}
 
-		if context.stop_processing {
-			break;
+	/// Mark all address ranges non-active (and 0-starting ones as active).
+	fn reset_latched_address_ranges(range_commands: &[Rc<RefCell<Command>>]) {
+		for cmd_rc in range_commands {
+			let mut cmd = cmd_rc.borrow_mut();
+
+			cmd.start_line =
+            // Check for address-spec line 0 pre-latch extension.
+            if let Some(addr1) = &cmd.addr1 && matches!(addr1, Address::Line(0)) {
+                Some(0)
+            } else {
+                None
+            };
 		}
 	}
 
-	// Flush all output files
-	named_writer::flush_all()?;
+	/// Process all input files
+	pub fn process_all_files(
+		commands: Option<Rc<RefCell<Command>>>,
+		files: Vec<PathBuf>,
+		context: &mut ProcessingContext,
+		host: &mut Host,
+	) -> SedResult<()> {
+		// the context streams are never a
+		// terminal, so upstream's stdout-tty check for auto-unbuffered output is
+		// dropped; `-u` alone controls flushing.
 
-	Ok(())
-}
+		let mut in_place = InPlace::new_with_stdout(
+			context.clone(),
+			host.stdout_clone(),
+			host.stdout_is_regular_file(),
+		);
+		let last_file_index = files.len() - 1;
+
+		for (index, path) in files.iter().enumerate() {
+			context.last_file = index == last_file_index;
+			let mut reader = LineReader::open_with_host(path, host)
+				.map_err_context(|| format!("error opening input file {}", path.quote()))?;
+			let resolved_path = host.resolve(path);
+			let output = in_place.begin(&resolved_path)?;
+
+			if context.separate || index == 0 {
+				context.line_number = 0;
+				reset_latched_address_ranges(&context.range_commands);
+
+				// Reset hold space for separate file processing
+				context.hold.content.clear();
+				context.hold.has_newline = true;
+			}
+
+			context.input_name = path.quote().to_string();
+			context.input_held = reader.held();
+			check_held(0, context.hold.content.len(), context)?;
+			process_file(commands.clone(), &mut reader, output, context, host)?;
+			context.input_held = 0;
+
+			// Handle any N command remains.
+			if context.last_file
+				&& !context.separate
+				&& !context.quiet
+				&& let Some(action) = context.input_action.take()
+			{
+				let mut pending = action.prepend;
+				pending.push('\n');
+				output.write_str(pending)?;
+			}
+
+			in_place.end()?;
+
+			if context.stop_processing {
+				break;
+			}
+		}
+
+		// Flush all output files
+		named_writer::flush_all()?;
+
+		Ok(())
+	}
 }
 pub mod script_char_provider {
 // Provide the script contents character by character
@@ -9007,323 +9138,332 @@ mod tests {
 }
 }
 pub mod script_line_provider {
-//! Provide the script contents line by line
-//
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Diomidis Spinellis
-//
-// This file is part of the uutils sed package.
-// It is licensed under the MIT License.
-// For the full copyright and license information, please view the LICENSE
-// file that was distributed with this source code.
+	//! Provide the script contents line by line
+	//
+	// SPDX-License-Identifier: MIT
+	// Copyright (c) 2025 Diomidis Spinellis
+	//
+	// This file is part of the uutils sed package.
+	// It is licensed under the MIT License.
+	// For the full copyright and license information, please view the LICENSE
+	// file that was distributed with this source code.
 
-use std::{
-	fmt,
-	io::{BufRead, BufReader},
-	path::PathBuf,
-};
+	use std::{
+		fmt,
+		io::{BufRead, BufReader},
+		path::PathBuf,
+	};
 
-use uucore::display::Quotable;
+	use uucore::display::Quotable;
 
-use crate::openfile::OpenFile;
-use crate::{host::ShellPaths, sed::error_handling::{IoContext, SedResult}};
+	use crate::{
+		host::ShellPaths,
+		openfile::OpenFile,
+		sed::error_handling::{IoContext, SedResult},
+	};
 
-#[derive(Debug, PartialEq)]
-/// The specification of a script: through a string or a file
-pub enum ScriptValue {
-	StringVal(String),
-	PathVal(PathBuf),
-}
-
-/// The provider of script lines across all specified scripts
-/// Scripts can be specified to sed as files or as strings.
-pub struct ScriptLineProvider {
-	sources: Vec<ScriptValue>,
-	state:   State,
-	stdin:   Option<OpenFile>,
-	paths:   ShellPaths,
-}
-
-/// Encapsulation of the script line provider's state
-enum State {
-	NotStarted, // Processing has not yet started
-	Active {
-		index:       usize,
-		reader:      Box<dyn BufRead>, // Object on which read_line is called
-		input_name:  String,           // Input description (path or script string)
-		line_number: usize,            // Current line number
-	},
-	Done, // All scripts have been processed
-}
-
-impl ScriptLineProvider {
-	/// Construct the script provider from the specified script sources
-	#[cfg(test)]
-	pub fn new(sources: Vec<ScriptValue>) -> Self {
-		Self { sources, state: State::NotStarted, stdin: None, paths: ShellPaths::default() }
+	#[derive(Debug, PartialEq, Eq)]
+	/// The specification of a script: through a string or a file
+	pub enum ScriptValue {
+		StringVal(String),
+		PathVal(PathBuf),
 	}
 
-	/// Constructs a provider with the builtin stdin stream.
-	pub fn with_stdin(sources: Vec<ScriptValue>, stdin: OpenFile, paths: ShellPaths) -> Self {
-		Self { sources, state: State::NotStarted, stdin: Some(stdin), paths }
+	/// The provider of script lines across all specified scripts
+	/// Scripts can be specified to sed as files or as strings.
+	pub struct ScriptLineProvider {
+		sources: Vec<ScriptValue>,
+		state:   State,
+		stdin:   Option<OpenFile>,
+		paths:   ShellPaths,
 	}
 
-	/// Return the currently processed script line number.
-	pub fn get_line_number(&self) -> usize {
-		match &self.state {
-			State::Active { line_number, .. } => *line_number,
-			_ => 0,
+	/// Encapsulation of the script line provider's state
+	enum State {
+		NotStarted, // Processing has not yet started
+		Active {
+			index:       usize,
+			reader:      Box<dyn BufRead>, // Object on which read_line is called
+			input_name:  String,           // Input description (path or script string)
+			line_number: usize,            // Current line number
+		},
+		Done, // All scripts have been processed
+	}
+
+	impl ScriptLineProvider {
+		/// Construct the script provider from the specified script sources
+		#[cfg(test)]
+		pub fn new(sources: Vec<ScriptValue>) -> Self {
+			Self { sources, state: State::NotStarted, stdin: None, paths: ShellPaths::default() }
 		}
-	}
 
-	/// Return the currently processed script descriptive name.
-	pub fn get_input_name(&self) -> &str {
-		match &self.state {
-			State::Active { input_name, .. } => input_name.as_str(),
-			_ => "",
+		/// Constructs a provider with the builtin stdin stream.
+		pub const fn with_stdin(
+			sources: Vec<ScriptValue>,
+			stdin: OpenFile,
+			paths: ShellPaths,
+		) -> Self {
+			Self { sources, state: State::NotStarted, stdin: Some(stdin), paths }
 		}
-	}
 
-	/// Return the next script line to process across all scripts.
-	pub fn next_line(&mut self) -> SedResult<Option<String>> {
-		let mut line = String::new();
+		/// Return the currently processed script line number.
+		pub const fn get_line_number(&self) -> usize {
+			match &self.state {
+				State::Active { line_number, .. } => *line_number,
+				_ => 0,
+			}
+		}
 
-		loop {
-			let advance = match &mut self.state {
-				State::NotStarted => Some(0),
-				State::Active { index, reader, line_number, .. } => {
-					line.clear();
-					// A script line is input held: past the limit the read fails.
-					let bytes = crate::held::read_line(reader, &mut line)?;
-					if bytes == 0 {
-						Some(*index + 1) // finished reading this source
-					} else {
-						*line_number += 1;
-						// Remove trailing newline
-						if line.ends_with('\n') {
-							line.pop();
+		/// Return the currently processed script descriptive name.
+		pub const fn get_input_name(&self) -> &str {
+			match &self.state {
+				State::Active { input_name, .. } => input_name.as_str(),
+				_ => "",
+			}
+		}
+
+		/// Return the next script line to process across all scripts.
+		pub fn next_line(&mut self) -> SedResult<Option<String>> {
+			let mut line = String::new();
+
+			loop {
+				let advance = match &mut self.state {
+					State::NotStarted => Some(0),
+					State::Active { index, reader, line_number, .. } => {
+						line.clear();
+						// A script line is input held: past the limit the read fails.
+						let bytes = crate::held::read_line(reader, &mut line)?;
+						if bytes == 0 {
+							Some(*index + 1) // finished reading this source
+						} else {
+							*line_number += 1;
+							// Remove trailing newline
+							if line.ends_with('\n') {
+								line.pop();
+							}
+							return Ok(Some(line));
 						}
-						return Ok(Some(line));
+					},
+					State::Done => {
+						return Ok(None);
+					},
+				};
+
+				if let Some(next_index) = advance {
+					self.advance_source(next_index)?;
+				}
+			}
+		}
+
+		// Move to the next available script source.
+		fn advance_source(&mut self, next_index: usize) -> SedResult<()> {
+			if next_index >= self.sources.len() {
+				self.state = State::Done;
+				return Ok(());
+			}
+
+			match &self.sources[next_index] {
+				ScriptValue::StringVal(s) => {
+					let cursor = std::io::Cursor::new(s.clone());
+					self.state = State::Active {
+						index:       next_index,
+						reader:      Box::new(BufReader::new(cursor)),
+						input_name:  format!("<script argument {}>", next_index + 1),
+						line_number: 0,
+					};
+				},
+				ScriptValue::PathVal(p) => {
+					if p.to_string_lossy() == "-" {
+						self.state = State::Active {
+							index:       next_index,
+							reader:      Box::new(BufReader::new(
+								self.stdin.as_ref().expect("stdin stream missing").clone(),
+							)),
+							input_name:  "<stdin>".to_string(),
+							line_number: 0,
+						};
+					} else {
+						let file = self
+							.paths
+							.fs()
+							.open(self.paths.resolve(p))
+							.map_err_context(|| format!("error opening script file {}", p.quote()))?;
+						self.state = State::Active {
+							index:       next_index,
+							reader:      Box::new(BufReader::new(file)),
+							input_name:  p.to_string_lossy().to_string(),
+							line_number: 0,
+						};
 					}
 				},
-				State::Done => {
-					return Ok(None);
-				},
-			};
+			}
 
-			if let Some(next_index) = advance {
-				self.advance_source(next_index)?;
+			Ok(())
+		}
+	}
+
+	impl fmt::Debug for State {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			match self {
+				Self::NotStarted => f.debug_struct("NotStarted").finish(),
+				Self::Done => f.debug_struct("Done").finish(),
+				Self::Active { index, input_name, line_number, .. } => f
+					.debug_struct("Active")
+					.field("index", index)
+					.field("input_name", input_name)
+					.field("line_number", line_number)
+					.finish_non_exhaustive(),
 			}
 		}
 	}
 
-	// Move to the next available script source.
-	fn advance_source(&mut self, next_index: usize) -> SedResult<()> {
-		if next_index >= self.sources.len() {
-			self.state = State::Done;
-			return Ok(());
-		}
-
-		match &self.sources[next_index] {
-			ScriptValue::StringVal(s) => {
-				let cursor = std::io::Cursor::new(s.clone());
-				self.state = State::Active {
-					index:       next_index,
-					reader:      Box::new(BufReader::new(cursor)),
-					input_name:  format!("<script argument {}>", next_index + 1),
-					line_number: 0,
-				};
-			},
-			ScriptValue::PathVal(p) => {
-				if p.to_string_lossy() == "-" {
-					self.state = State::Active {
-						index:       next_index,
-						reader:      Box::new(BufReader::new(self.stdin.as_ref().expect("stdin stream missing").clone())),
-						input_name:  "<stdin>".to_string(),
-						line_number: 0,
-					};
-				} else {
-					let file = self
-						.paths
-						.fs()
-						.open(self.paths.resolve(p))
-						.map_err_context(|| format!("error opening script file {}", p.quote()))?;
-					self.state = State::Active {
-						index:       next_index,
-						reader:      Box::new(BufReader::new(file)),
-						input_name:  p.to_string_lossy().to_string(),
-						line_number: 0,
-					};
-				}
-			},
-		}
-
-		Ok(())
-	}
-}
-
-impl fmt::Debug for State {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			State::NotStarted => f.debug_struct("NotStarted").finish(),
-			State::Done => f.debug_struct("Done").finish(),
-			State::Active { index, input_name, line_number, .. } => f
-				.debug_struct("Active")
-				.field("index", index)
-				.field("input_name", input_name)
-				.field("line_number", line_number)
-				.finish_non_exhaustive(),
+	#[cfg(test)]
+	impl ScriptLineProvider {
+		pub fn with_active_state(input_name: &str, line_number: usize) -> Self {
+			Self {
+				sources: vec![],
+				stdin:   None,
+				paths:   ShellPaths::default(),
+				state:   State::Active {
+					input_name: input_name.to_string(),
+					line_number,
+					index: 0,
+					reader: Box::new(BufReader::new(std::io::Cursor::new(Vec::<u8>::new()))),
+				},
+			}
 		}
 	}
-}
 
-#[cfg(test)]
-impl ScriptLineProvider {
-	pub fn with_active_state(input_name: &str, line_number: usize) -> Self {
-		Self {
-			sources: vec![],
-			stdin: None,
-			paths: ShellPaths::default(),
-			state:   State::Active {
-				input_name: input_name.to_string(),
-				line_number,
-				index: 0,
-				reader: Box::new(BufReader::new(std::io::Cursor::new(Vec::<u8>::new()))),
-			},
+	#[cfg(test)]
+	mod tests {
+		use std::io::Write;
+
+		use tempfile::NamedTempFile;
+
+		use super::*;
+
+		#[test]
+		fn test_string_source() {
+			let input = vec![
+				ScriptValue::StringVal("line one\nline two\n".to_string()),
+				ScriptValue::StringVal("line three".to_string()),
+			];
+			let mut provider = ScriptLineProvider::new(input);
+
+			let mut lines = Vec::new();
+			while let Some(line) = provider.next_line().unwrap() {
+				lines.push(line.trim_end().to_string());
+			}
+
+			assert_eq!(lines, vec!["line one", "line two", "line three"]);
+		}
+
+		#[test]
+		fn test_file_source() {
+			let mut temp_file = NamedTempFile::new().unwrap();
+			writeln!(temp_file, "file line 1").unwrap();
+			writeln!(temp_file, "file line 2").unwrap();
+
+			let input = vec![ScriptValue::PathVal(temp_file.path().to_path_buf())];
+			let mut provider = ScriptLineProvider::new(input);
+
+			let mut lines = Vec::new();
+			while let Some(line) = provider.next_line().unwrap() {
+				lines.push(line.trim_end().to_string());
+			}
+
+			assert_eq!(lines, vec!["file line 1", "file line 2"]);
+		}
+
+		#[cfg(windows)]
+		#[test]
+		fn test_file_source_resolves_msys_drive_alias() {
+			let mut temp_file = NamedTempFile::new().unwrap();
+			writeln!(temp_file, "aliased line 1").unwrap();
+			writeln!(temp_file, "aliased line 2").unwrap();
+
+			let native = temp_file.path().to_string_lossy().replace('\\', "/");
+			let (drive, tail) = native
+				.split_once(":/")
+				.unwrap_or_else(|| panic!("expected drive-qualified temp path, got {native:?}"));
+			let alias = format!("/{}/{}", drive.to_ascii_lowercase(), tail);
+
+			let input = vec![ScriptValue::PathVal(PathBuf::from(alias))];
+			let mut provider = ScriptLineProvider::new(input);
+
+			let mut lines = Vec::new();
+			while let Some(line) = provider.next_line().unwrap() {
+				lines.push(line.trim_end().to_string());
+			}
+
+			assert_eq!(lines, vec!["aliased line 1", "aliased line 2"]);
+		}
+
+		#[test]
+		fn test_mixed_source() {
+			let mut temp_file = NamedTempFile::new().unwrap();
+			writeln!(temp_file, "file line 1").unwrap();
+			writeln!(temp_file, "file line 2").unwrap();
+			let temp_file2 = NamedTempFile::new().unwrap();
+
+			let input = vec![
+				ScriptValue::PathVal(temp_file.path().to_path_buf()),
+				ScriptValue::StringVal("script line 1".to_string()),
+				ScriptValue::PathVal(temp_file.path().to_path_buf()),
+				ScriptValue::StringVal(String::new()),
+				ScriptValue::PathVal(temp_file2.path().to_path_buf()),
+				ScriptValue::StringVal("other script line 1".to_string()),
+			];
+			let mut provider = ScriptLineProvider::new(input);
+
+			let mut lines = Vec::new();
+			while let Some(line) = provider.next_line().unwrap() {
+				lines.push(line.trim_end().to_string());
+			}
+
+			assert_eq!(lines, vec![
+				"file line 1",
+				"file line 2",
+				"script line 1",
+				"file line 1",
+				"file line 2",
+				"other script line 1",
+			]);
+		}
+
+		#[test]
+		fn test_getters() {
+			let input = vec![
+				ScriptValue::StringVal("l1\nl2\n".to_string()),
+				ScriptValue::StringVal("l3".to_string()),
+			];
+			let mut provider = ScriptLineProvider::new(input);
+
+			if let Some(line) = provider.next_line().unwrap() {
+				assert_eq!(line.trim(), "l1");
+				assert_eq!(provider.get_line_number(), 1);
+				assert_eq!(provider.get_input_name(), "<script argument 1>");
+			} else {
+				panic!("Expected a line");
+			}
+
+			if let Some(line) = provider.next_line().unwrap() {
+				assert_eq!(line.trim(), "l2");
+				assert_eq!(provider.get_line_number(), 2);
+				assert_eq!(provider.get_input_name(), "<script argument 1>");
+			} else {
+				panic!("Expected a line");
+			}
+
+			if let Some(line) = provider.next_line().unwrap() {
+				assert_eq!(line.trim(), "l3");
+				assert_eq!(provider.get_line_number(), 1);
+				assert_eq!(provider.get_input_name(), "<script argument 2>");
+			} else {
+				panic!("Expected a line");
+			}
 		}
 	}
-}
-
-#[cfg(test)]
-mod tests {
-	use std::io::Write;
-
-	use tempfile::NamedTempFile;
-
-	use super::*;
-
-	#[test]
-	fn test_string_source() {
-		let input = vec![
-			ScriptValue::StringVal("line one\nline two\n".to_string()),
-			ScriptValue::StringVal("line three".to_string()),
-		];
-		let mut provider = ScriptLineProvider::new(input);
-
-		let mut lines = Vec::new();
-		while let Some(line) = provider.next_line().unwrap() {
-			lines.push(line.trim_end().to_string());
-		}
-
-		assert_eq!(lines, vec!["line one", "line two", "line three"]);
-	}
-
-	#[test]
-	fn test_file_source() {
-		let mut temp_file = NamedTempFile::new().unwrap();
-		writeln!(temp_file, "file line 1").unwrap();
-		writeln!(temp_file, "file line 2").unwrap();
-
-		let input = vec![ScriptValue::PathVal(temp_file.path().to_path_buf())];
-		let mut provider = ScriptLineProvider::new(input);
-
-		let mut lines = Vec::new();
-		while let Some(line) = provider.next_line().unwrap() {
-			lines.push(line.trim_end().to_string());
-		}
-
-		assert_eq!(lines, vec!["file line 1", "file line 2"]);
-	}
-
-	#[cfg(windows)]
-	#[test]
-	fn test_file_source_resolves_msys_drive_alias() {
-		let mut temp_file = NamedTempFile::new().unwrap();
-		writeln!(temp_file, "aliased line 1").unwrap();
-		writeln!(temp_file, "aliased line 2").unwrap();
-
-		let native = temp_file.path().to_string_lossy().replace('\\', "/");
-		let (drive, tail) = native
-			.split_once(":/")
-			.unwrap_or_else(|| panic!("expected drive-qualified temp path, got {native:?}"));
-		let alias = format!("/{}/{}", drive.to_ascii_lowercase(), tail);
-
-		let input = vec![ScriptValue::PathVal(PathBuf::from(alias))];
-		let mut provider = ScriptLineProvider::new(input);
-
-		let mut lines = Vec::new();
-		while let Some(line) = provider.next_line().unwrap() {
-			lines.push(line.trim_end().to_string());
-		}
-
-		assert_eq!(lines, vec!["aliased line 1", "aliased line 2"]);
-	}
-
-	#[test]
-	fn test_mixed_source() {
-		let mut temp_file = NamedTempFile::new().unwrap();
-		writeln!(temp_file, "file line 1").unwrap();
-		writeln!(temp_file, "file line 2").unwrap();
-		let temp_file2 = NamedTempFile::new().unwrap();
-
-		let input = vec![
-			ScriptValue::PathVal(temp_file.path().to_path_buf()),
-			ScriptValue::StringVal("script line 1".to_string()),
-			ScriptValue::PathVal(temp_file.path().to_path_buf()),
-			ScriptValue::StringVal(String::new()),
-			ScriptValue::PathVal(temp_file2.path().to_path_buf()),
-			ScriptValue::StringVal("other script line 1".to_string()),
-		];
-		let mut provider = ScriptLineProvider::new(input);
-
-		let mut lines = Vec::new();
-		while let Some(line) = provider.next_line().unwrap() {
-			lines.push(line.trim_end().to_string());
-		}
-
-		assert_eq!(lines, vec![
-			"file line 1",
-			"file line 2",
-			"script line 1",
-			"file line 1",
-			"file line 2",
-			"other script line 1",
-		]);
-	}
-
-	#[test]
-	fn test_getters() {
-		let input = vec![
-			ScriptValue::StringVal("l1\nl2\n".to_string()),
-			ScriptValue::StringVal("l3".to_string()),
-		];
-		let mut provider = ScriptLineProvider::new(input);
-
-		if let Some(line) = provider.next_line().unwrap() {
-			assert_eq!(line.trim(), "l1");
-			assert_eq!(provider.get_line_number(), 1);
-			assert_eq!(provider.get_input_name(), "<script argument 1>");
-		} else {
-			panic!("Expected a line");
-		}
-
-		if let Some(line) = provider.next_line().unwrap() {
-			assert_eq!(line.trim(), "l2");
-			assert_eq!(provider.get_line_number(), 2);
-			assert_eq!(provider.get_input_name(), "<script argument 1>");
-		} else {
-			panic!("Expected a line");
-		}
-
-		if let Some(line) = provider.next_line().unwrap() {
-			assert_eq!(line.trim(), "l3");
-			assert_eq!(provider.get_line_number(), 1);
-			assert_eq!(provider.get_input_name(), "<script argument 2>");
-		} else {
-			panic!("Expected a line");
-		}
-	}
-}
 }
 
 use std::{collections::HashMap, ffi::OsString, io::Write, path::PathBuf};
@@ -9620,7 +9760,10 @@ impl Utility for Sed {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use super::*; // Allows access to private functions/items in this module
 
@@ -9985,7 +10128,6 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(dir.path().join("file.txt")).unwrap(), "y marks\n");
 	}
 
-
 	#[test]
 	fn builtin_resolves_script_and_write_paths() {
 		let dir = tempfile::tempdir().unwrap();
@@ -10017,7 +10159,11 @@ mod tests {
 		for script in [":a;N;ba", "H;$!d;x", "G;h"] {
 			let (code, capture) = run(&[script], &many);
 			assert_eq!(code, 1, "{script}: {}", capture.err());
-			assert!(capture.err().contains("input longer than 16 bytes"), "{script}: {}", capture.err());
+			assert!(
+				capture.err().contains("input longer than 16 bytes"),
+				"{script}: {}",
+				capture.err()
+			);
 		}
 		let dir = tempfile::tempdir().unwrap();
 		std::fs::write(dir.path().join("big"), &many).unwrap();
@@ -10042,12 +10188,20 @@ mod tests {
 	fn a_command_growing_the_spaces_past_the_limit_fails_with_the_named_error() {
 		let _limit = crate::held::TestLimit::set(64);
 		let run = |args: &[&str], stdin: &str| crate::host::run_util::<Sed>(args, stdin, "/");
-		let scripts = [":a;s/.*/&&/;ba", ":a;s/.*/&&/;/x{100}/!ba", ":a;s/(.*)/\\1\\1/;/x{100}/!ba", ":a;s/x/xx/g;/x{100}/!ba"];
+		let scripts = [
+			":a;s/.*/&&/;ba",
+			":a;s/.*/&&/;/x{100}/!ba",
+			":a;s/(.*)/\\1\\1/;/x{100}/!ba",
+			":a;s/x/xx/g;/x{100}/!ba",
+		];
 		for script in scripts {
 			let (code, capture) = run(&["-E", script], "x\n");
 			assert_eq!((code, capture.out().as_str()), (1, ""), "{script}: {}", capture.err());
 			let err = capture.err();
-			assert!(err.starts_with("sed: ") && err.ends_with(": input longer than 64 bytes\n"), "{script}: {err}");
+			assert!(
+				err.starts_with("sed: ") && err.ends_with(": input longer than 64 bytes\n"),
+				"{script}: {err}"
+			);
 			assert!(!err.contains("read error"), "{script}: {err}");
 		}
 		// Charged against the room left, before it is built: from 32 bytes
@@ -10063,16 +10217,26 @@ mod tests {
 		for script in ["y/x/y/", "y/x/\u{e9}/"] {
 			let (code, capture) = run(&[script], &("x".repeat(40) + "\n"));
 			assert_eq!((code, capture.out().as_str()), (1, ""), "{script}: {}", capture.err());
-			assert!(capture.err().ends_with("input longer than 64 bytes\n"), "{script}: {}", capture.err());
+			assert!(
+				capture.err().ends_with("input longer than 64 bytes\n"),
+				"{script}: {}",
+				capture.err()
+			);
 		}
 		let (code, capture) = run(&["y/x/\u{e9}/"], &("x".repeat(20) + "\n"));
-		assert_eq!((code, capture.out(), capture.err()), (0, "\u{e9}".repeat(20) + "\n", String::new()));
+		assert_eq!(
+			(code, capture.out(), capture.err()),
+			(0, "\u{e9}".repeat(20) + "\n", String::new())
+		);
 		// A line is read beside the hold space: 25 bytes held, then a line of
 		// 45 is a read past the limit, GNU sed's status 4 ([`EXIT_PANIC`]).
 		let (code, capture) = run(&["1h;1d"], &("x".repeat(25) + "\n" + &"y".repeat(45) + "\n"));
 		assert_eq!((code, capture.out().as_str()), (4, ""), "{}", capture.err());
 		let err = capture.err();
-		assert!(err.starts_with("sed: read error on ") && err.ends_with(": input longer than 64 bytes\n"), "{err}");
+		assert!(
+			err.starts_with("sed: read error on ") && err.ends_with(": input longer than 64 bytes\n"),
+			"{err}"
+		);
 		let (code, capture) = run(&["-E", ":a;s/.*/&&/;/x{32}/!ba"], "x\n");
 		assert_eq!((code, capture.out(), capture.err()), (0, "x".repeat(32) + "\n", String::new()));
 	}

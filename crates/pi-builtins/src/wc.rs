@@ -1333,34 +1333,30 @@ fn files0_iter(
 	err_path: OsString,
 ) -> impl Iterator<Item = InputIterItem> {
 	// One name at a time is input held: past the limit the read fails.
-	let mut iterator = Some(
-		crate::held::split(io::BufReader::new(reader), b'\0')
-			.map(move |result| match result {
-				Ok(path) if path == STDIN_REPR.as_bytes() => {
-					Ok(Input::Stdin(StdinKind::Explicit))
-				},
-				Ok(path) => {
-					#[cfg(unix)]
-					{
-						use std::os::unix::ffi::OsStringExt;
-						Ok(Input::Path(PathBuf::from(OsString::from_vec(path))))
-					}
-					#[cfg(not(unix))]
-					{
-						String::from_utf8(path)
-							.map(|path| Input::Path(PathBuf::from(path)))
-							.map_err(|error| WcError::Io {
-								context: format!("{}: read error", escape_name_wrapper(&err_path)),
-								source: io::Error::other(error),
-							})
-					}
-				},
-				Err(source) => Err(WcError::Io {
-					context: format!("{}: read error", escape_name_wrapper(&err_path)),
-					source,
-				}),
+	let mut iterator =
+		Some(crate::held::split(io::BufReader::new(reader), b'\0').map(move |result| match result {
+			Ok(path) if path == STDIN_REPR.as_bytes() => Ok(Input::Stdin(StdinKind::Explicit)),
+			Ok(path) => {
+				#[cfg(unix)]
+				{
+					use std::os::unix::ffi::OsStringExt;
+					Ok(Input::Path(PathBuf::from(OsString::from_vec(path))))
+				}
+				#[cfg(not(unix))]
+				{
+					String::from_utf8(path)
+						.map(|path| Input::Path(PathBuf::from(path)))
+						.map_err(|error| WcError::Io {
+							context: format!("{}: read error", escape_name_wrapper(&err_path)),
+							source:  io::Error::other(error),
+						})
+				}
+			},
+			Err(source) => Err(WcError::Io {
+				context: format!("{}: read error", escape_name_wrapper(&err_path)),
+				source,
 			}),
-	);
+		}));
 	iter::from_fn(move || {
 		let next = iterator.as_mut().and_then(Iterator::next);
 		if matches!(next, Some(Err(_)) | None) {

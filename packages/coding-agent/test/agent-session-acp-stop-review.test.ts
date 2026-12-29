@@ -14,10 +14,7 @@ import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 const BOUND_MS = 10_000;
 const OLDER_PROMPT = "Older task.";
-const WAITING_PROMPT = "Prompt waiting for the core.";
 const FRESH_PROMPT = "Fresh SDK task.";
-const FRESH_ANSWER = "The fresh task answered.";
-const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
 const noop = (): void => {};
 
 function requestedPrompts(mock: MockModel, from = 0): (string | undefined)[] {
@@ -133,7 +130,7 @@ describe("AgentSession Stop scope", () => {
 		});
 		const old = sdkPrompt(agent, OLDER_PROMPT);
 		void old.catch(noop);
-		let stop: Promise<void> | undefined;
+		let stop: Promise<unknown> | undefined;
 		let fresh: Promise<boolean> | undefined;
 		let steer: Promise<boolean> | undefined;
 		try {
@@ -185,5 +182,4 @@ describe("AgentSession Stop scope", () => {
 	it("ACP: keeps the new live client turn steerable when the older stop finishes", async () => {
 		expect(await steerWithOlderStop("finishes-while-live")).toEqual({ admitted: true, delivered: true });
 	});
-
 });

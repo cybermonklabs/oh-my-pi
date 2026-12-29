@@ -738,7 +738,8 @@ fn read_from(dir: &std::path::Path, term: &[u8]) -> Option<TermInfo> {
 		// `$TERMINFO` names the directory, so its entries are held as any
 		// input is: within the limit ([`pi_builtins::held`]).
 		let mut data = Vec::new();
-		if std::fs::File::open(&path).is_ok_and(|mut f| pi_builtins::held::read_to_end(&mut f, &mut data).is_ok())
+		if std::fs::File::open(&path)
+			.is_ok_and(|mut f| pi_builtins::held::read_to_end(&mut f, &mut data).is_ok())
 			&& let Some(info) = parse(&data)
 		{
 			return Some(info);

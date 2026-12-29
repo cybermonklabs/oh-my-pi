@@ -443,7 +443,7 @@ describe("collab host registry lifecycle (#6099)", () => {
 			);
 			const pendingPrompt = Promise.withResolvers<boolean>();
 			const prompt = spyOn(ctx.session, "promptCustomMessage").mockImplementation(() => pendingPrompt.promise);
-			const abort = spyOn(ctx.session, "abort").mockResolvedValue(undefined);
+			const abort = spyOn(ctx.session, "abort").mockResolvedValue([]);
 			const notice = spyOn(ctx.session, "emitNotice");
 			receive({ t: "prompt", text: "accepted before transition" }, 1);
 			expect(prompt).toHaveBeenCalledTimes(1);

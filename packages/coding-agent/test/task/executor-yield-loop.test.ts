@@ -103,6 +103,7 @@ function createMockSession(
 		},
 		abort: async () => {
 			abortCount += 1;
+			return [];
 		},
 	};
 

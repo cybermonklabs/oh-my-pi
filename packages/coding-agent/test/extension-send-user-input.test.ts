@@ -892,7 +892,7 @@ describe("pi.sendUserInput", () => {
 				: undefined;
 		let running: Promise<SendUserInputResult> | undefined;
 		let sending: Promise<SendUserInputResult> | undefined;
-		let stopping: Promise<void> | undefined;
+		let stopping: Promise<unknown> | undefined;
 		try {
 			if (imageBoundary) {
 				imageBoundary.mockImplementationOnce(async (images, options) => {
@@ -1165,7 +1165,7 @@ describe("pi.sendUserInput", () => {
 			],
 		});
 		const running = session.prompt("hold the opening request");
-		let aborting: Promise<void> | undefined;
+		let aborting: Promise<unknown> | undefined;
 		try {
 			await waitForPhase(started.promise, running, "the opening request");
 			expect(await api.sendUserInput(TARGET, { tag: TAG })).toEqual({ handled: "prompt" });
@@ -1978,7 +1978,7 @@ describe("pi.sendUserInput", () => {
 		});
 		using _nativeDialect = useNativeDialect();
 		const running = session.prompt("start a live response");
-		let aborting: Promise<void> | undefined;
+		let aborting: Promise<unknown> | undefined;
 		try {
 			await waitForPhase(opened.promise, running, "the live response");
 			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });

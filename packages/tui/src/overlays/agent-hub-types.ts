@@ -33,7 +33,9 @@ export interface AgentHubSession {
 		cost: number;
 		contextUsage?: { tokens: number; contextWindow: number } | null;
 	};
-	abort(options?: { reason?: string }): Promise<void>;
+	/** The hub only waits for the stop; what the session answers (an `AgentSession` names the
+	 * manual bash runs whose stop is not confirmed) is not read here. */
+	abort(options?: { reason?: string }): Promise<unknown>;
 }
 /** Structural view of an agent-registry record. */
 export interface AgentRecordLike {

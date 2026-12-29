@@ -118,7 +118,8 @@ fn soak_stdin(host: &mut Host) -> Result<Vec<u8>, SoakError> {
 			Ok(0) if host.is_cancelled() => return Err(SoakError::Cancelled),
 			Ok(0) => return Ok(buffer),
 			Ok(n) => {
-				crate::held::append_within(&mut buffer, &chunk[..n], limit).map_err(|err| SoakError::Io(err.into()))?;
+				crate::held::append_within(&mut buffer, &chunk[..n], limit)
+					.map_err(|err| SoakError::Io(err.into()))?;
 			},
 			Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
 			Err(err) => return Err(SoakError::Io(err)),
@@ -133,7 +134,10 @@ fn append_to(fs: &BlockingFs, target: &Path, buffer: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use std::{ffi::OsString, fs};
 

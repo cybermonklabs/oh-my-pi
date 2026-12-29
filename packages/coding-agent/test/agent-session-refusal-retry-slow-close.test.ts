@@ -380,7 +380,7 @@ describe("a classifier refusal's same-model retries while an earlier retry's clo
 			let stopAtCheck: "settled" | "pending" | undefined;
 			let writeHeldAtStop: boolean | undefined;
 			let afterRelease: "idle" | undefined;
-			let stopping: Promise<void> | undefined;
+			let stopping: Promise<unknown> | undefined;
 			try {
 				await withTimeout(outcomeHeld.promise, BOUND_MS, "Saga A's end write was not reached");
 				// Saga B: a second request of the same task, made while saga A's end still writes.

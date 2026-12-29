@@ -16,7 +16,7 @@ use std::{
 
 use super::{
 	read_runaway::{Ran, aborted_after, assert_stopped, run_bounded, run_bounded_held, shown},
-	read_runaway_kit::{assert_linear, sparse},
+	read_runaway_kit::{assert_linear, on_gvisor, sparse},
 	*,
 };
 use crate::{
@@ -31,33 +31,72 @@ const STOP: Duration = Duration::from_secs(1);
 /// owner's bound).
 const REPORT_SLACK: Duration = Duration::from_secs(1);
 
+/// `ran` of `command` reported in time after the stop at [`STOP`]: its stop
+/// was confirmed, and off gVisor it came within the owner's bound
+/// ([`REPORT_SLACK`]). A stop is confirmed when the run wound down within
+/// `CANCEL_RUN_GRACE` of it (2 s; 5 s on Windows); past that the run is
+/// dropped and its stop unconfirmed (`ShellRunResult::stop_unconfirmed`),
+/// as the fault of these rows, a part loop no stop ends, is on every
+/// kernel. Under gVisor ([`on_gvisor`]) the deadline row reported 1.705 to
+/// 1.741 s after the stop in 3 of its 6 readings, each stop confirmed
+/// (sami-checks runs 52692432385 and 52694124084), where the host rows of
+/// the same runs took at most 0.015 s: there the bound is the grace, which
+/// the confirmed stop shows.
 fn assert_reported_in_time(ran: &Ran, command: &str) {
 	eprintln!("{command}: reported after {:?}, {:?}", ran.elapsed, ran.result);
 	assert!(
-		ran.elapsed <= STOP + REPORT_SLACK,
-		"{command}: reported after {:?}, more than {REPORT_SLACK:?} after the stop at {STOP:?}: \
-		 {:?} {}",
+		!ran.result.stop_unconfirmed,
+		"{command}: no stop seen within the grace ({CANCEL_RUN_GRACE:?}): the run was dropped and \
+		 reported after {:?}: {:?} {}",
 		ran.elapsed,
 		ran.result,
 		shown(&ran.output)
 	);
+	if !on_gvisor() {
+		assert!(
+			ran.elapsed <= STOP + REPORT_SLACK,
+			"{command}: reported after {:?}, more than {REPORT_SLACK:?} after the stop at {STOP:?}: \
+			 {:?} {}",
+			ran.elapsed,
+			ran.result,
+			shown(&ran.output)
+		);
+	}
 }
 
 // ── A builtin part loop that never reads ────────────────────────────────
 
-/// `hash` asks one PATH-search probe per name: 300 000 parts in one op,
-/// none of them a read. Before, no part paced the op, so neither a cancel
-/// nor the run's deadline ended it: the run reported only when its task was
-/// dropped after `CANCEL_RUN_GRACE` (3.00 s ubuntu, 6.02 s Windows).
-const HASH_MANY: &str = "PATH=/definitely-missing; hash {1..300000} 2>/dev/null; echo after";
+/// A PATH of 16 directories that do not exist: each name of the rows below
+/// costs 16 probes, so their op of 300 000 names outlasts [`STOP`] on any
+/// runner. With one such directory the whole op ended by itself in
+/// 0.63-0.97 s on a 4-CPU Ubuntu runner (platform checks run 52525087615),
+/// before the stop at 1 s: the rows saw no cancel and failed on `after`.
+fn missing_path() -> String {
+	let sep = if cfg!(windows) { ";" } else { ":" };
+	(1..=16)
+		.map(|i| format!("/definitely-missing-{i}"))
+		.collect::<Vec<_>>()
+		.join(sep)
+}
 
-/// `type -P`, one PATH-search probe per name.
-const TYPE_MANY: &str = "PATH=/definitely-missing; type -P {1..300000} >/dev/null 2>&1; echo after";
+/// `hash` asks one PATH search per name: 300 000 parts in one op, none of
+/// them a read. Before, no part paced the op, so neither a cancel nor the
+/// run's deadline ended it: the run reported only when its task was dropped
+/// after `CANCEL_RUN_GRACE` (3.00 s ubuntu, 6.02 s Windows).
+fn hash_many() -> String {
+	format!("PATH='{}'; hash {{1..300000}} 2>/dev/null; echo after", missing_path())
+}
+
+/// `type -P`, one PATH search per name.
+fn type_many() -> String {
+	format!("PATH='{}'; type -P {{1..300000}} >/dev/null 2>&1; echo after", missing_path())
+}
 
 /// Control: the same 300 000 words expanded for a builtin that asks no
 /// probe end at once, so the time of the rows below is the part loop's.
 #[test]
 fn part_loop_control_the_words_expand_at_once() {
+	super::read_runaway_kit::alone!();
 	let command = "PATH=/definitely-missing; : {1..300000}; echo after";
 	let ran = run_bounded(command, None, CancelToken::default());
 	eprintln!("{command}: {:?}", ran.elapsed);
@@ -68,31 +107,57 @@ fn part_loop_control_the_words_expand_at_once() {
 /// Control: `hash` of a few names ends and the script goes on.
 #[test]
 fn part_loop_control_hash_of_a_few_names_ends() {
+	super::read_runaway_kit::alone!();
 	let command = "PATH=/definitely-missing; hash {1..20} 2>/dev/null; echo after";
 	let ran = run_bounded(command, None, CancelToken::default());
 	assert!(ran.output.contains("after"), "{}", shown(&ran.output));
 }
 
+/// The precondition of the rows below: their op was still running when
+/// the stop came at [`STOP`]. A run whose `after` reached the test before
+/// then finished by itself first, saw no stop, and tells nothing: it fails
+/// here, by that name, never as "the script ran on". (Each run starts
+/// after its token, so `after` seen at or past `STOP` came after the stop.)
+fn assert_running_at_the_stop(ran: &Ran, command: &str) {
+	if let Some(at) = ran.seen_at("after") {
+		assert!(
+			at >= STOP,
+			"precondition: {command} finished by itself {at:?} after its start, before the stop at \
+			 {STOP:?}, so the row saw no stop: its work is too short for this runner: {:?}",
+			ran.result
+		);
+	}
+}
+
 #[test]
 fn a_cancel_ends_hash_of_many_names() {
-	let ran = run_bounded(HASH_MANY, None, aborted_after(STOP));
-	assert_reported_in_time(&ran, HASH_MANY);
-	assert_stopped(&ran, HASH_MANY);
+	super::read_runaway_kit::alone!();
+	let command = hash_many();
+	let ran = run_bounded(&command, None, aborted_after(STOP));
+	assert_running_at_the_stop(&ran, &command);
+	assert_reported_in_time(&ran, &command);
+	assert_stopped(&ran, &command);
 }
 
 #[test]
 fn the_deadline_ends_hash_of_many_names() {
-	let ran = run_bounded(HASH_MANY, None, CancelToken::with_timeout(Some(STOP)));
+	super::read_runaway_kit::alone!();
+	let command = hash_many();
+	let ran = run_bounded(&command, None, CancelToken::with_timeout(Some(STOP)));
+	assert_running_at_the_stop(&ran, &command);
 	assert!(ran.result.timed_out, "no timeout: {:?} {}", ran.result, shown(&ran.output));
-	assert_reported_in_time(&ran, HASH_MANY);
-	assert_stopped(&ran, HASH_MANY);
+	assert_reported_in_time(&ran, &command);
+	assert_stopped(&ran, &command);
 }
 
 #[test]
 fn a_cancel_ends_type_of_many_names() {
-	let ran = run_bounded(TYPE_MANY, None, aborted_after(STOP));
-	assert_reported_in_time(&ran, TYPE_MANY);
-	assert_stopped(&ran, TYPE_MANY);
+	super::read_runaway_kit::alone!();
+	let command = type_many();
+	let ran = run_bounded(&command, None, aborted_after(STOP));
+	assert_running_at_the_stop(&ran, &command);
+	assert_reported_in_time(&ran, &command);
+	assert_stopped(&ran, &command);
 }
 
 /// `dir/names`: the names `1` to `n`, one per line.
@@ -119,6 +184,7 @@ fn assert_names_take_linear_time(command: &str) {
 
 #[test]
 fn hash_of_many_names_takes_linear_time() {
+	super::read_runaway_kit::alone!();
 	assert_names_take_linear_time(
 		"PATH=/definitely-missing; hash $(<names) 2>/dev/null; echo after",
 	);
@@ -126,6 +192,7 @@ fn hash_of_many_names_takes_linear_time() {
 
 #[test]
 fn type_of_many_names_takes_linear_time() {
+	super::read_runaway_kit::alone!();
 	assert_names_take_linear_time(
 		"PATH=/definitely-missing; type -P $(<names) >/dev/null 2>&1; echo after",
 	);
@@ -133,6 +200,7 @@ fn type_of_many_names_takes_linear_time() {
 
 #[test]
 fn command_v_of_many_names_takes_linear_time() {
+	super::read_runaway_kit::alone!();
 	assert_names_take_linear_time(
 		"PATH=/definitely-missing; command -v $(<names) >/dev/null 2>&1; echo after",
 	);
@@ -140,6 +208,7 @@ fn command_v_of_many_names_takes_linear_time() {
 
 #[test]
 fn zsh_hash_of_many_names_takes_linear_time() {
+	super::read_runaway_kit::alone!();
 	assert_names_take_linear_time(
 		"emulate zsh -c 'PATH=/definitely-missing; hash $(<names)' 2>/dev/null; echo after",
 	);
@@ -147,6 +216,7 @@ fn zsh_hash_of_many_names_takes_linear_time() {
 
 #[test]
 fn zsh_whence_of_many_names_takes_linear_time() {
+	super::read_runaway_kit::alone!();
 	assert_names_take_linear_time(
 		"emulate zsh -c 'PATH=/definitely-missing; whence -p $(<names)' >/dev/null 2>&1; echo after",
 	);
@@ -186,6 +256,7 @@ fn under_snapshots(src: &[u8]) -> (Outcome, Outcome) {
 /// that dropped the bytes a read held would print `got c`.
 #[test]
 fn a_read_held_across_a_snapshot_keeps_its_bytes() {
+	super::read_runaway_kit::alone!();
 	let src = b"{ printf ab; delay; printf 'c\\n'; } | { read x; echo \"got $x\"; }";
 	let (base, hit) = under_snapshots(src);
 	assert_eq!(String::from_utf8_lossy(&base.stdout), "got abc\n", "the run with no snapshot");
@@ -204,6 +275,7 @@ fn a_read_held_across_a_snapshot_keeps_its_bytes() {
 /// the bytes, not the count), so the read went on past `c` and took `d`.
 #[test]
 fn mapfile_n_held_across_a_snapshot_stops_at_its_last_line() {
+	super::read_runaway_kit::alone!();
 	let src = b"{ echo a; echo b; delay; echo c; echo d; } | { mapfile -t -n 3 x; echo \"${#x[@]} ${x[*]}\"; read y; echo \"rest=$y\"; }";
 	let (base, hit) = under_snapshots(src);
 	assert_eq!(
@@ -250,6 +322,15 @@ fn mapfile_n_held_across_a_snapshot_stops_at_its_last_line() {
 /// is 5 to 10 such waits, not one. On Windows the woken `run_with` task was
 /// polled on the driver's own worker thread every time, on Ubuntu on
 /// another one.
+///
+/// So the time from the cancel to the report on a loaded Windows runner is a
+/// chain of waits for a CPU whose length a 1 ms sleep beside the run does
+/// not tell: such a sleep overshot 44-99 ms in 247 of 260 loaded runs (runs
+/// 52692602895 and 52699826631), but one waiting read reported 1.575 s
+/// after the cancel while it overshot at most 2.5 ms, and the read that
+/// reported 1.400 s after it held 22.6 of the run's longest overshoots. The
+/// rows hold the owner's bound ([`REPORT_SLACK`]) off Windows, and on
+/// Windows a bound from the measured distribution ([`LOADED_SLACK`]).
 struct Loaded {
 	ran:   Ran,
 	/// When the cancel fired, from the start.
@@ -257,6 +338,29 @@ struct Loaded {
 	/// Load threads and CPUs.
 	load:  (usize, usize),
 }
+
+/// The most a run cancelled under load may take to report after its cancel
+/// fired: the owner's bound ([`REPORT_SLACK`]) off Windows. On Windows,
+/// 3 s, from 260 loaded runs on the 4-CPU runners (130 of each row, runs
+/// 52692602895 and 52699826631): the median report came 0.35 s after the
+/// cancel, 8 came past 1 s and the slowest at 1.575 s. Fitted to an
+/// exponential tail past 0.5-0.8 s, the waiting read reports past 3 s in
+/// 4e-5 to 1.6e-4 of its runs, the endless read in less than 3e-6.
+///
+/// The bound still fails a run whose cancel no thread saw (it reports at
+/// the 5 s grace) and an endless read the cancel does not end. It cannot
+/// tell a late cancel from the runner's own waits: one 1.4 s late would
+/// have passed in each of the 260 runs, and only one about 2.9 s late
+/// would have failed in each. The 1 s bound off Windows tells it.
+#[cfg(not(windows))]
+const LOADED_SLACK: Duration = REPORT_SLACK;
+#[cfg(windows)]
+const LOADED_SLACK: Duration = Duration::from_secs(3);
+
+// A run whose cancel no thread saw reports only when its task is dropped,
+// `CANCEL_RUN_GRACE` after the cancel: the slack is shorter, so a run that
+// reports within it had its cancel seen.
+const _: () = assert!(LOADED_SLACK.as_millis() < CANCEL_RUN_GRACE.as_millis());
 
 /// `command` in `cwd`, cancelled [`STOP`] after it starts while twice as
 /// many threads as CPUs spin. The load stops before this returns. It holds
@@ -307,13 +411,13 @@ fn cancel_under_load(command: &str, cwd: Option<&std::path::Path>) -> Loaded {
 	Loaded { ran, fired, load: (2 * cpus, cpus) }
 }
 
-/// The run of `loaded` reported within [`REPORT_SLACK`] of the moment its
+/// The run of `loaded` reported within [`LOADED_SLACK`] of the moment its
 /// cancel fired.
 fn assert_reported_after_the_cancel(loaded: &Loaded, command: &str) {
 	let after = loaded.ran.elapsed.saturating_sub(loaded.fired);
 	assert!(
-		after <= REPORT_SLACK,
-		"{command}: reported {after:?} after the cancel fired at {:?}, more than {REPORT_SLACK:?}: \
+		after <= LOADED_SLACK,
+		"{command}: reported {after:?} after the cancel fired at {:?}, more than {LOADED_SLACK:?}: \
 		 {:?} {}",
 		loaded.fired,
 		loaded.ran.result,
@@ -323,10 +427,12 @@ fn assert_reported_after_the_cancel(loaded: &Loaded, command: &str) {
 
 /// `read x < huge` (1 TiB of NULs, a regular file on every platform; the
 /// read drops NULs, so it holds nothing and never ends) cancelled at 1 s
-/// while twice as many threads as CPUs spin: the run reports within 1 s of
-/// the cancel and the process is idle once the load stops.
+/// while twice as many threads as CPUs spin: the run reports within
+/// [`LOADED_SLACK`] of the cancel (1 s; on Windows the bound measured there)
+/// and the process is idle once the load stops.
 #[test]
 fn a_cancel_ends_an_endless_read_under_cpu_load() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	sparse(dir.path(), "huge");
 	let command = "read x < huge; echo after";
@@ -344,6 +450,7 @@ fn a_cancel_ends_an_endless_read_under_cpu_load() {
 /// read's own.
 #[test]
 fn a_cancel_ends_a_waiting_read_under_cpu_load() {
+	super::read_runaway_kit::alone!();
 	let command = "PATH=/definitely-missing; { sleep 1000; } | read x; echo after";
 	let loaded = cancel_under_load(command, None);
 	eprintln!("load {:?}, fired {:?}", loaded.load, loaded.fired);
