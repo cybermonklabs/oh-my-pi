@@ -78,7 +78,12 @@ impl IsolationBackend for RcopyBackend {
 						"record the intent of the worktree registration: {err}"
 					))
 				})?;
-				git_worktree_add(&lower, &merged, &source.head)?;
+				if let Err(err) = git_worktree_add(&lower, &merged, &source.head) {
+					// An add dies on a half-written registration, which a git
+					// outside omp may be writing: the start hears of it now.
+					registration.tell_after_failed_add();
+					return Err(err);
+				}
 			}
 			git_checkout(&merged)?;
 			if let Some(hook) =
@@ -1062,5 +1067,60 @@ exit {exit}
 		let lower = PathBuf::from(std::env::var_os(DIRTY_SOURCE).expect("run by its parent test"));
 		let merged = lower.parent().expect("lower has a parent").join("merged");
 		RcopyBackend.start(&lower, &merged).expect("rcopy start");
+	}
+
+	/// A start whose `git worktree add` dies on a half-written registration
+	/// that no intent names, as a `git worktree add` outside omp leaves it
+	/// while it runs, says which with its failure, though the repository's
+	/// last look over its registrations was moments ago.
+	#[test]
+	fn a_start_whose_add_dies_on_a_half_written_registration_says_which() {
+		let root = TempDirGuard::new();
+		let lower = repository(&root);
+		let common = lower.join(".git");
+		let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+		let sink = std::sync::Arc::clone(&heard);
+		let hooks = crate::WaitHooks::new(
+			|| false,
+			move |message| sink.lock().unwrap().push(message.to_owned()),
+		);
+		// The repository's look, with nothing half written yet.
+		crate::with_wait_hooks(hooks.clone(), || {
+			drop(crate::lock_worktree_registrations(&common).expect("the lock"));
+		});
+		let outside = common.join("worktrees").join("outside");
+		fs::create_dir_all(&outside).expect("create the registration");
+		fs::write(outside.join("locked"), "initializing\n").expect("write locked");
+		let gitdir = root.path().join("outside").join(".git");
+		fs::write(outside.join("gitdir"), format!("{}\n", gitdir.display())).expect("write gitdir");
+		let head = git_in(&lower, &["rev-parse", "HEAD"]);
+		fs::write(outside.join("HEAD"), format!("{head}\n")).expect("write HEAD");
+		fs::write(outside.join("commondir"), "").expect("write commondir");
+		let stock = Command::new("git")
+			.arg("-C")
+			.arg(&lower)
+			.args(["worktree", "add", "--detach"])
+			.arg(root.path().join("control"))
+			.arg("HEAD")
+			.stdin(Stdio::null())
+			.output()
+			.expect("run git worktree add");
+		assert!(
+			!stock.status.success(),
+			"control: stock git worktree add did not die on the registration"
+		);
+		let merged = root.path().join("merged");
+		let started = crate::with_wait_hooks(hooks, || RcopyBackend.start(&lower, &merged));
+		assert!(started.is_err(), "the start did not fail");
+		let notices = heard.lock().unwrap().clone();
+		let told = format!(
+			"left the incomplete worktree registration {} (",
+			crate::git_process::git_spelling(&fs::canonicalize(&outside).expect("canonical"))
+				.display()
+		);
+		assert!(
+			notices.iter().any(|notice| notice.starts_with(&told)),
+			"no notice begins {told:?}: {notices:?}"
+		);
 	}
 }

@@ -896,3 +896,100 @@ describe.skipIf(process.platform === "win32")("an isolated start that fails afte
 		}).toEqual({ attempts: [failed, failed], registrationsWhileHookRan: ["1", "1"] });
 	}, 60_000);
 });
+
+describe.skipIf(process.platform !== "linux")("a dead omp writer's registration that cannot be removed", () => {
+	it("keeps the writer's intent through a start that cannot remove it, and the next start that can removes it", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		const writer = spawnProbe(probe, "start", "a", {
+			PROBE_PARTIAL: "1",
+			PROBE_REPO: probe.repo,
+			PROBE_HEAD: git(probe, "rev-parse", "HEAD"),
+		});
+		const intentFile = path.join(probe.repo, ".git", "omp-worktree-registrations.intent");
+		// The first two lines of the intent: the registration's name and its writer's pid.
+		const intentNames = async () => ((await readIfExists(intentFile)) ?? "").split("\n").slice(0, 2);
+		let pidOfGit = 0;
+		let partial = "";
+		try {
+			await waitUntil("half-written registration", () => existsSync(path.join(probe.state, "entered")), writer);
+			pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
+			const name = (await fs.readFile(path.join(probe.state, "partial-name"), "utf8")).trim();
+			partial = path.join(probe.repo, ".git", "worktrees", name);
+			const partialGitdir = (await fs.readFile(path.join(probe.state, "partial-gitdir"), "utf8")).trim();
+			const partialThere = async () => (await readIfExists(path.join(partial, "gitdir")))?.trim() === partialGitdir;
+			const writersIntent = await intentNames();
+			writer.process.kill("SIGKILL");
+			await writer.process.exited;
+			await waitUntil("git writer exit", () => !processAlive(pidOfGit));
+			// The registration's files cannot be removed while its dir is not writable (the row runs unprivileged).
+			const canary = path.join(partial, "unlink-canary");
+			await fs.writeFile(canary, "");
+			await fs.chmod(partial, 0o555);
+			const denied = await fs.unlink(canary).then(
+				() => "removed",
+				(error: NodeJS.ErrnoException) => error.code,
+			);
+			const blocked = await spawnProbe(probe, "start", "b").done;
+			const afterBlocked = { partial: await partialThere(), intent: await intentNames() };
+			await fs.chmod(partial, 0o755);
+			const next = await spawnProbe(probe, "start", "c").done;
+			expect({
+				writersIntent,
+				denied,
+				blocked: noticesOf(blocked).map(notice => notice.notice),
+				afterBlocked,
+				next: resultOf(next),
+				nextNotices: noticesOf(next).map(notice => notice.notice),
+				partialLeft: await partialThere(),
+				intentLeft: existsSync(intentFile),
+			}).toEqual({
+				writersIntent: [name, String(writer.pid)],
+				denied: "EACCES",
+				blocked: [
+					expect.stringMatching(/^cannot remove the incomplete worktree registration \S*\/worktrees\/\S+ \(/),
+				],
+				afterBlocked: { partial: true, intent: [name, String(writer.pid)] },
+				next: "ok",
+				nextNotices: [expect.stringContaining("removed the incomplete worktree registration")],
+				partialLeft: false,
+				intentLeft: false,
+			});
+		} finally {
+			await fs.writeFile(path.join(probe.state, "release"), "");
+			if (partial && existsSync(partial)) await fs.chmod(partial, 0o755);
+			// A git child that outlived omp finishes once released; the cleanup waits for it. Real time: that process
+			// is not this one's child, so no exit event reaches this process.
+			const deadline = Date.now() + 5_000;
+			while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
+		}
+	}, 60_000);
+});
+
+describe.skipIf(process.platform === "win32")("a half-written registration that git worktree add dies on", () => {
+	it("is told to each start of one omp process whose add dies on it, also when its look was not due", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		// Written by hand, as a `git worktree add` run outside omp leaves one while it registers: `commondir` still
+		// empty, which every `git worktree add` of the repository dies on.
+		const outside = path.join(probe.repo, ".git", "worktrees", "outside");
+		const outsideCheckout = path.join(root, "outside");
+		await fs.mkdir(outside, { recursive: true });
+		await fs.mkdir(outsideCheckout);
+		await fs.writeFile(path.join(outside, "locked"), "initializing\n");
+		await fs.writeFile(path.join(outside, "gitdir"), `${path.join(outsideCheckout, ".git")}\n`);
+		await fs.writeFile(path.join(outside, "HEAD"), `${git(probe, "rev-parse", "HEAD")}\n`);
+		await fs.writeFile(path.join(outside, "commondir"), "");
+		// Both starts of the pair take the lock within the look's interval: only the first one's look runs.
+		const run = await spawnProbe(probe, "pair").done;
+		// Control: stock git dies on the same registration.
+		const stock = gitIn(probe, ["worktree", "add", "--detach", path.join(root, "stock"), "HEAD"]);
+		const told = expect.stringMatching(
+			/^left the incomplete worktree registration \S*\/worktrees\/outside \(commondir is empty\) alone/,
+		);
+		const failed = expect.stringMatching(/^failed: git worktree add /);
+		const report: Record<string, unknown> = {
+			...(run.out ?? { exitCode: run.exitCode, stderr: run.stderr }),
+			stockFailed: stock.exitCode !== 0,
+		};
+		expect(report).toEqual({ results: [failed, failed], notices: [told, told], stockFailed: true });
+	}, 60_000);
+});
