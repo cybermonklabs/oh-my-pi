@@ -1,0 +1,82 @@
+name: old ports tester fork
+
+# Scratch branch infra-8609/old-ports-tester only. INFRA-8609: how long a bash tool call and omp's main loop take at
+# the start of a program while omp holds 0.5, 4 and 10 GiB of written memory, the line's program beside the
+# published one, each on a runner of its own. No row here gates anything.
+on:
+  push:
+    branches: [infra-8609/old-ports-tester]
+    paths:
+      - .github/workflows/old-ports-tester-fork.yml
+      - .github/old-ports-tester/fork/**
+
+permissions:
+  contents: read
+  actions: read
+
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  fork:
+    name: fork (${{ matrix.program }}, ${{ matrix.fill }} GiB)
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [line, published]
+        fill: ["0.5", "4", "10"]
+        include:
+          # The final head 839fae2f31e6, built as 008c961a786d (build 52441321408).
+          - { program: line, run: "52441321408", artifact: mise-linux-x64, release: "" }
+          - { program: published, run: "", artifact: "", release: v18.18.6-sami.20261226-233647 }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - name: The program
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/x"
+          if [ -n "${{ matrix.run }}" ]; then
+            gh run download "${{ matrix.run }}" -R "$GITHUB_REPOSITORY" -n "${{ matrix.artifact }}" -D "$RUNNER_TEMP/dl"
+          else
+            gh release download "${{ matrix.release }}" -R "$GITHUB_REPOSITORY" -p '*-linux-x64.tar.gz' -D "$RUNNER_TEMP/dl"
+          fi
+          tar -xzf "$RUNNER_TEMP"/dl/*-linux-x64.tar.gz -C "$RUNNER_TEMP/x"
+          OMP=$(ls "$RUNNER_TEMP"/x/*/bin/omp)
+          "$OMP" --version | tee "$RUNNER_TEMP/fork.txt"
+          echo "OMP=$OMP" >> "$GITHUB_ENV"
+      - name: "Machine: no transparent huge pages, no swap, strace"
+        run: |
+          # Every page omp writes stays a 4 KiB page in memory: no huge pages, nothing swapped out.
+          echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/defrag
+          sudo swapoff -a
+          command -v strace || { sudo apt-get update -q > /dev/null; sudo apt-get install -y -q strace > /dev/null; }
+          { nproc; free -m; swapon --show; cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/defrag; uname -r; } | tee -a "$RUNNER_TEMP/fork.txt"
+      - name: "Calls: 30 one after the other (and 1 before them), then 4 subagents with 8 each at the same time"
+        run: |
+          cd tool/.github/old-ports-tester/fork
+          mkdir -p runs
+          label="${{ matrix.program }}"
+          timeout -k 5 1500 python3 -I run.py "$OMP" "$label" "${{ matrix.fill }}" serial 31 | tee -a "$RUNNER_TEMP/fork.txt"
+          timeout -k 5 1500 python3 -I run.py "$OMP" "$label" "${{ matrix.fill }}" sub4 8 | tee -a "$RUNNER_TEMP/fork.txt"
+      - name: "Controls: a held main thread shows; which clone the bash tool uses (strace)"
+        if: matrix.fill == '4'
+        run: |
+          cd tool/.github/old-ports-tester/fork
+          FORK_BLOCK_MS=60 timeout -k 5 900 python3 -I run.py "$OMP" "${{ matrix.program }}-control" "${{ matrix.fill }}" serial 3 | tee -a "$RUNNER_TEMP/fork.txt"
+          timeout -k 5 900 python3 -I run.py "$OMP" "${{ matrix.program }}-strace" "${{ matrix.fill }}" serial 5 --strace | tee -a "$RUNNER_TEMP/fork.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: opt-fork-${{ matrix.program }}-${{ matrix.fill }}
+          path: ${{ runner.temp }}/fork.txt
+          retention-days: 14

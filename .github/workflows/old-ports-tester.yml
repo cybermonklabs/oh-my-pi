@@ -6,6 +6,9 @@ name: old ports tester
 on:
   push:
     branches: [infra-8609/old-ports-tester]
+    paths:
+      - .github/workflows/old-ports-tester.yml
+      - .github/old-ports-tester/check.py
 
 permissions:
   contents: read
