@@ -6,7 +6,7 @@
  * store says it is quiet. An operation that reserves a path before a yield keeps the position it took.
  *
  * Every session file here carries neither an id nor a timestamp: a filename-derived match is the instrument's own
- * blind spot, and two losses closed earlier hid behind it.
+ * blind spot, and these cells must not share it.
  */
 import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -15,9 +15,13 @@ import * as path from "node:path";
 import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager, setSessionWaitSaysAfterMs } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
-import { endsMeanwhile, HeldBackend } from "./held-session-backend";
-import { transcript } from "./sql-session-lease-fixture";
+import { endsMeanwhile, HeldBackend, heldClient, holdOn } from "./held-session-backend";
+import { openLeaseDb, ROW_LEASE_BACKENDS, STILL, transcript } from "./sql-session-lease-fixture";
+
+/** The line whose SQL statement is held open, so a close on a SQL store has something real to wait for. */
+const HELD_SQL_LINE = "a write that is never let go";
 
 const OWNER_ID = "01a1f000-0000-7000-8000-0000000000f1";
 const WORKER_ID = "01a1f000-0000-7000-8000-0000000000f2";
@@ -334,3 +338,74 @@ test("a close that waits says which path it waits for, how long, and how many ar
 	// The wait is over, so the store says nothing is pending.
 	expect(storage.pendingWritePaths()).toEqual([]);
 }, 60_000);
+
+// The line above is measured on a map-backed store, and the stall it exists for happened on SQL. A guarantee proved
+// only on the backend that did not have the fault is the blind instrument this member is about: so the same cell runs
+// against each row-lease backend a URL is given for, with the hold on the SQL statement itself.
+//
+// MEASURED BEFORE THE STORE SAID ITS OWN WAITS: on PostgreSQL this close produced NO line in ten seconds. It never
+// reached the three waits the manager wrapped: it stopped earlier, in `#closeLocked`'s close of the session's writer,
+// whose flush waits for the held append, and nothing there said anything. That is the case for the store, not the
+// manager, being the one that says a wait is running: a guarantee owned by three call sites held for three call
+// sites, and twelve others and every caller outside this file got nothing. The store now says it in `drain`,
+// `drainSessions` and its writer's flush, and this cell, once marked `failing`, passes on PostgreSQL.
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	(url ? test : test.skip)(
+		`a close waiting on ${adapter} says which path it waits for`,
+		async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const hold = holdOn(HELD_SQL_LINE);
+			// No claim: a refused lease would move the manager to a new id, and the id lives in the header here.
+			const storage = await db.open({ claims: false, lease: STILL, wrap: client => heldClient(client, hold) });
+			const dir = db.dir.path();
+			const file = path.join(dir, "sessions", "-project-", "current.jsonl");
+			await storage.writeText(file, transcript(OWNER_ID, "the owner", dir));
+			const owner = await SessionManager.open(file, undefined, storage, {
+				initialCwd: dir,
+				suppressBreadcrumb: true,
+			});
+			owner.appendMessage(createAssistantMessage(HELD_SQL_LINE));
+			await hold.met;
+			setSessionWaitSaysAfterMs(50);
+			const warn = vi.spyOn(logger, "warn");
+			const closing = owner.close();
+			try {
+				// Polled with real sleeps, not event-loop turns: the report is on a timer, and a turn-counting wait
+				// gives up before any timer fires. Every line in the window is collected, not the first: the close
+				// is inside the manager's own disk-work queue AND inside the store's writer at the same time, and
+				// which of the two timers fires first is a race this cell must not depend on.
+				const lines: string[] = [];
+				await Promise.race([
+					(async () => {
+						for (;;) {
+							lines.length = 0;
+							lines.push(
+								...warn.mock.calls
+									.map(call => JSON.stringify(call))
+									.filter(call => call.includes("still waiting for the session store")),
+							);
+							// Both sayers have spoken: the manager's phase and the store's own writer wait.
+							if (lines.some(line => line.includes("the drain of the writer appending to"))) return;
+							await Bun.sleep(10);
+						}
+					})(),
+					Bun.sleep(10_000).then(() => undefined),
+				]);
+				const said = lines.join("\n");
+				// The invariant first: this close waits, and it is not silent.
+				expect(said).toContain("waitedMs");
+				expect(said).toContain(file);
+				// Then the sayer that owns this wait. The close stops in `#closeLocked`'s writer close, whose flush
+				// waits for the held append; no manager wrapper covers that, so if this line is missing the store
+				// has gone quiet again even while some other phase talks.
+				expect(said).toMatch(/"wait":"the drain of the writer appending to /);
+			} finally {
+				setSessionWaitSaysAfterMs(undefined);
+				hold.open();
+				await closing.catch(() => undefined);
+				warn.mockRestore();
+			}
+		},
+		90_000,
+	);
+}
