@@ -158,7 +158,7 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 		expect(error.cause).toBeUndefined();
 	});
 
-	it("waits for manual compaction cleanup before starting a replacement prompt", async () => {
+	it("finishes manual compaction cleanup before a replacement prompt while the extension is held", async () => {
 		const started = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
 		session = await createSession("park", started.resolve, gate.promise);
@@ -170,17 +170,24 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 			.abort({ reason: USER_INTERRUPT_LABEL })
 			.then(() => session.prompt("replacement prompt"));
 
-		await Promise.resolve();
-		expect(prompt).not.toHaveBeenCalled();
-		expect(session.isCompacting).toBe(true);
+		try {
+			await Promise.resolve();
+			expect(prompt).not.toHaveBeenCalled();
+			expect(session.isCompacting).toBe(true);
 
-		gate.resolve();
-		await abortAndPrompt;
-		expect(session.isCompacting).toBe(false);
-		expect(prompt).toHaveBeenCalledWith("replacement prompt");
-
-		const error = await cancellation;
-		expect(error.cause).toBe(USER_INTERRUPT_LABEL);
+			const [error] = await withTimeout(
+				Promise.all([cancellation, abortAndPrompt]),
+				750,
+				"Abort and the replacement prompt are still waiting on the held hook",
+			);
+			expect(session.isCompacting).toBe(false);
+			expect(prompt).toHaveBeenCalledWith("replacement prompt");
+			expect(error.cause).toBe(USER_INTERRUPT_LABEL);
+			expect(session.sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+		} finally {
+			gate.resolve();
+			await Promise.allSettled([cancellation, abortAndPrompt]);
+		}
 	});
 
 	it("blocks an ordinary prompt until manual compaction cleanup resolves", async () => {

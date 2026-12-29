@@ -376,10 +376,15 @@ function recoveryOver(manager: SessionManager, messages: AgentMessage[]): TurnRe
 			appendMessage: (message: AgentMessage) => messages.push(message),
 		},
 		sessionManager: manager,
+		promptGeneration: () => 0,
+		sessionId: () => manager.getSessionId(),
 		waitForSessionMessagePersistence: () => Promise.resolve(),
 		persistedAssistantEntryId: () => undefined,
 		withBashBranchTransition: (operation: () => void) => operation(),
-		runAutoCompaction: () => Promise.resolve({ continuationScheduled: false }),
+		runAutoCompaction: async (_reason: string, _willRetry: boolean, options?: { beforeRewrite?: () => void }) => {
+			options?.beforeRewrite?.();
+			return { continuationScheduled: false };
+		},
 	} as unknown as TurnRecoveryHost;
 	return new TurnRecovery(host, { deferFallbackChainValidation: true });
 }
@@ -433,6 +438,7 @@ const DROPS: Record<
 	runRecoveryCompactionWithRollback: (manager, prompt, turn) =>
 		recoveryOver(manager, [prompt, turn]).runRecoveryCompactionWithRollback("overflow", turn, {
 			autoContinue: false,
+			postTurnOwner: { signal: manager.closeSignal, isCurrent: () => true },
 		}),
 };
 

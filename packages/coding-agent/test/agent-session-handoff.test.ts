@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ToolCall } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -19,6 +19,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { HandoffResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -26,7 +27,9 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
 	cfgCompactionEnabled,
 	cfgCompactionHandoffSaveToDisk,
+	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
+	cfgCompactionAsyncEnabled,
 	cfgCompactionThresholdPercent,
 	cfgContextPromotionEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -1660,64 +1663,693 @@ describe("AgentSession handoff", () => {
 		expect(session.isCompacting).toBe(false);
 	}, 15_000);
 
-	it("refuses a handoff when a pass that shared its history read claims first", async () => {
-		// The claim keeps another handoff and /compact out, but an automatic pass already waiting for the same
-		// read installs its controller when the read returns, ahead of this handoff: it asked for admission
-		// before the claim existed. So the handoff asks again after its read, for the other controllers and
-		// never for its own claim, and loses. One pass rewrites the history, not two.
-		await createThresholdHandoffSession(false);
-		for (let index = 0; index < 4; index += 1) {
-			sessionManager.appendMessage({
-				role: "user",
-				content: [{ type: "text", text: `shared read question ${index} ${"question ".repeat(400)}` }],
-				timestamp: Date.now(),
-			});
-			sessionManager.appendMessage({
-				role: "assistant",
-				content: [{ type: "text", text: `shared read answer ${index} ${"answer ".repeat(400)}` }],
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				stopReason: "stop",
-				usage: {
-					input: 16,
-					output: 8,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 24,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
-			});
-		}
-		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+	// Written as a literal so the regression rows also run on the parent revisions.
+	const MANUAL_WRITER_OUTCOME = { continuationScheduled: false, manualWriterOwnsSession: true } as const;
+
+	it("yields the session to a handoff that the speculation claim's abort listener starts", async () => {
+		const originalPrePrompt = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
 		let maintenance: SessionMaintenance | undefined;
-		const capture = vi
-			.spyOn(SessionMaintenance.prototype, "runIdleCompaction")
-			.mockImplementation(async function (this: SessionMaintenance) {
-				maintenance = this;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(async function (
+			this: SessionMaintenance,
+			messages: Parameters<typeof originalPrePrompt>[0],
+		) {
+			maintenance = this;
+			await originalPrePrompt.call(this, messages);
+		});
+		const mainStream = createMockModel({
+			responses: [{ content: ["seeded speculation"] }, { content: ["ordinary reply"] }],
+		});
+		const speculationStarted = Promise.withResolvers<void>();
+		const generated: string[] = [];
+		let manual: Promise<string> | undefined;
+		let aborts = 0;
+		let speculationRan = false;
+		const sideStream = createMockModel({
+			handler: async (context, options) => {
+				const last = JSON.stringify(context.messages.at(-1));
+				if (last.includes("spec-race-manual")) {
+					generated.push("manual");
+					return { content: ["## Goal\nmanual writer summary"] };
+				}
+				if (speculationRan) {
+					generated.push("automatic");
+					return { content: ["## Goal\nautomatic pass summary"] };
+				}
+				speculationRan = true;
+				generated.push("speculation");
+				const signal = options?.signal;
+				if (!signal) throw new Error("Expected the speculation's signal");
+				const aborted = Promise.withResolvers<void>();
+				signal.addEventListener(
+					"abort",
+					() => {
+						aborts += 1;
+						manual = session.handoff("spec-race-manual").then(
+							result => result?.document ?? "the handoff returned nothing",
+							(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+						);
+						aborted.resolve();
+					},
+					{ once: true },
+				);
+				speculationStarted.resolve();
+				await aborted.promise;
+				return { content: ["discarded speculation"] };
+			},
+		});
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		await session.dispose();
+		sessionManager = await SessionManager.open(sessionFile, tempDir.path());
+		session = new AgentSession({
+			agent: new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: mainStream.stream,
+				getApiKey: () => "test-key",
+				convertToLlm: compactionModule.defaultConvertToLlm,
+			}),
+			sessionManager,
+			settings: Settings.isolated({
+				"compaction.enabled": true,
+				"compaction.autoContinue": false,
+				"compaction.asyncEnabled": true,
+				"compaction.keepRecentTokens": 1,
+				"compaction.thresholdTokens": 50_000,
+				"compaction.modelThresholdsEnabled": false,
+				"compaction.methodOrder": ["handoff"],
+			}),
+			modelRegistry,
+			obfuscator,
+			sideStreamFn: sideStream.stream,
+		});
+		try {
+			await session.prompt("arm background handoff");
+			await drainMaintenance();
+			if (!maintenance) throw new Error("The prompt did not reach pre-prompt maintenance");
+			maintenance.maybeStartSpeculativeCompaction(49_000, 100_000);
+			expect(session.compactionSpeculation).toBe("running");
+			const speculationCompletion = maintenance.speculationCompletion;
+			if (!speculationCompletion) throw new Error("Expected a speculative completion");
+			await Promise.race([
+				speculationStarted.promise,
+				speculationCompletion.then(() => {
+					throw new Error("The speculation ended before it installed its abort listener");
+				}),
+			]);
+
+			const automatic = await maintenance.runAutoCompaction("threshold", false, {
+				triggerContextTokens: 60_000,
 			});
-		await session.runIdleCompaction();
-		capture.mockRestore();
-		if (!maintenance) throw new Error("Expected the session's maintenance");
-		const reading = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
-		vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
-			reading.resolve();
-			await release.promise;
+
+			expect(aborts).toBe(1);
+			if (!manual) throw new Error("The abort listener did not start the manual handoff");
+			expect(await manual).toBe("## Goal\nmanual writer summary");
+			expect(generated).toEqual(["speculation", "manual"]);
+			const compactions = sessionManager.getEntries().filter(entry => entry.type === "compaction");
+			expect(compactions).toHaveLength(1);
+			const kept = compactions[0];
+			expect(kept?.type === "compaction" ? kept.summary : undefined).toContain("manual writer summary");
+			expect(automatic).toEqual(MANUAL_WRITER_OUTCOME);
+		} finally {
+			await manual;
+		}
+	}, 15_000);
+
+	async function createWriterRaceSession(
+		responses: MockResponse[],
+		{
+			autoCompact = true,
+			route,
+			startingModel = model,
+		}: { autoCompact?: boolean; route?: Model; startingModel?: Model } = {},
+	) {
+		const seed = sessionManager
+			.getBranch()
+			.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (seed?.type !== "message" || seed.message.role !== "assistant") throw new Error("Missing seed reply");
+		await session.dispose();
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		for (let index = 0; index < 8; index += 1) {
+			const text = `earlier exchange ${index} ${"history to compact ".repeat(route ? 1200 : 30)}`;
+			sessionManager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+			sessionManager.appendMessage({ ...seed.message, content: [{ type: "text", text }], timestamp: Date.now() });
+		}
+		const mock = createMockModel({ id: model.id, provider: model.provider, responses });
+		const requests: Model[] = [];
+		const agent = new Agent({
+			initialState: { model: startingModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			getApiKey: () => "test-key",
+			convertToLlm: compactionModule.defaultConvertToLlm,
+			streamFn: (serving, context, options) => {
+				requests.push(serving);
+				return mock.stream(serving, context, options);
+			},
+		});
+		if (route) {
+			const setRouteHook = agent.setRouteHook.bind(agent);
+			vi.spyOn(agent, "setRouteHook").mockImplementation((choose, install) =>
+				setRouteHook(choose && (async () => ({ model: route })), install),
+			);
+		}
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			modelRegistry,
+			settings: Settings.isolated({
+				"compaction.enabled": autoCompact,
+				"compaction.autoContinue": false,
+				"compaction.asyncEnabled": false,
+				"compaction.keepRecentTokens": 1,
+				"compaction.methodOrder": ["soft"],
+				"compaction.thresholdTokens": 50_000,
+				"compaction.modelThresholdsEnabled": false,
+				"contextPromotion.enabled": false,
+			}),
+		});
+		events = [];
+		session.subscribe(event => {
+			events.push(event);
+		});
+		agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		return { mock, requests };
+	}
+
+	function holdManualWriter() {
+		const generating = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<string>();
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => {
+			generating.resolve();
+			return finish.promise;
+		});
+		return { generating: generating.promise, finish };
+	}
+
+	function stubAutomaticSummary(summary: string) {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+	}
+
+	function observeOverflowPass() {
+		const finished = Promise.withResolvers<void>();
+		const runAutoCompaction = SessionMaintenance.prototype.runAutoCompaction;
+		vi.spyOn(SessionMaintenance.prototype, "runAutoCompaction").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			const result = await runAutoCompaction.apply(this, args);
+			if (args[0] === "overflow") finished.resolve();
+			return result;
+		});
+		return finished.promise;
+	}
+
+	function summaries(): string[] {
+		return sessionManager.getEntries().flatMap(entry => (entry.type === "compaction" ? [entry.summary] : []));
+	}
+
+	it.each([
+		{
+			name: "installs a route with Auto-Compact off after the manual handoff makes its context fit",
+			interrupt: false,
+		},
+		{ name: "cancels route fitting without waiting for the handoff to finish", interrupt: true },
+	])(
+		"$name",
+		async ({ interrupt }) => {
+			const route = { ...model, id: "small-route", contextWindow: 16_000, maxTokens: 2_000 };
+			const { mock, requests } = await createWriterRaceSession([{ content: ["answer on small route"] }], {
+				autoCompact: false,
+				route,
+			});
+			const writer = holdManualWriter();
+			const checked = observeOverflowPass();
+			const fit = SessionMaintenance.prototype.fitContextToRoute;
+			const fitted = Promise.withResolvers<boolean>();
+			let manual: Promise<HandoffResult | undefined> | undefined;
+			vi.spyOn(SessionMaintenance.prototype, "fitContextToRoute").mockImplementation(
+				async function (this: SessionMaintenance, target, signal) {
+					manual = session.handoff("manual route winner");
+					void manual.catch(() => {});
+					await writer.generating;
+					expect(this.contextFitsModel(target)).toBe(false);
+					const result = await fit.call(this, target, signal);
+					fitted.resolve(result);
+					return result;
+				},
+			);
+			stubAutomaticSummary("automatic route summary");
+			const turn = session.prompt("Answer using the smaller route");
+			try {
+				await Promise.race([
+					checked,
+					turn.then(() => {
+						throw new Error("The turn skipped route fitting");
+					}),
+				]);
+				if (interrupt) {
+					const abort = session.abort();
+					// Once queued promise reactions have drained, the writer is still held.
+					const drained = Promise.withResolvers<void>();
+					setImmediate(drained.resolve);
+					const result = await Promise.race([fitted.promise, drained.promise]);
+					writer.finish.resolve("## Goal\nmanual route summary");
+					await Promise.all([abort, turn]);
+					expect(result).toBe(false);
+					expect(session.lastRouteStop).toBeUndefined();
+					expect(requests).toEqual([]);
+					expect(summaries()).toEqual([]);
+					return;
+				}
+				writer.finish.resolve("## Goal\nmanual route summary");
+				await turn;
+				await drainMaintenance();
+				expect(session.lastRouteStop).toBeUndefined();
+				expect(requests.map(request => request.id)).toEqual([route.id]);
+				expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain("manual route summary");
+				expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain("Answer using the smaller route");
+				expect(summaries()).toEqual(["## Goal\nmanual route summary"]);
+				expect(events.filter(event => event.type === "auto_compaction_start")).toHaveLength(0);
+			} finally {
+				writer.finish.resolve("## Goal\nmanual route summary");
+				await Promise.allSettled([turn, manual]);
+			}
+		},
+		15_000,
+	);
+
+	it.each([
+		{ name: "retries the overflowed prompt once the manual handoff makes it fit", interrupt: false },
+		{ name: "stops overflow recovery when the user interrupts the wait for a manual writer", interrupt: true },
+	])(
+		"$name",
+		async ({ interrupt }) => {
+			const errorMessage = "context_length_exceeded: Your input exceeds the context window of this model.";
+			const { mock } = await createWriterRaceSession([
+				{ stopReason: "error", errorMessage, content: [{ type: "thinking", thinking: "failed overflow turn" }] },
+				{ content: ["answer after manual handoff"] },
+			]);
+			const writer = holdManualWriter();
+			const checked = observeOverflowPass();
+			stubAutomaticSummary("automatic overflow summary");
+			const recover = TurnRecovery.prototype.runRecoveryCompactionWithRollback;
+			let manual: Promise<HandoffResult | undefined> | undefined;
+			vi.spyOn(TurnRecovery.prototype, "runRecoveryCompactionWithRollback").mockImplementation(async function (
+				this: TurnRecovery,
+				...args
+			) {
+				manual = session.handoff("manual overflow winner");
+				void manual.catch(() => {});
+				await writer.generating;
+				return recover.apply(this, args);
+			});
+
+			const turn = session.prompt("Retry this same prompt");
+			try {
+				await Promise.race([
+					checked,
+					turn.then(() => {
+						throw new Error("The turn skipped overflow recovery");
+					}),
+				]);
+				const hasFailedTurn = sessionManager
+					.getBranch()
+					.some(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "assistant" &&
+							entry.message.errorMessage === errorMessage,
+					);
+				const abort = interrupt ? session.abort() : undefined;
+				writer.finish.resolve("## Goal\nmanual overflow summary");
+				await turn;
+				await abort;
+				await drainMaintenance();
+				if (interrupt) {
+					expect(summaries()).toEqual([]);
+					expect(mock.calls).toHaveLength(1);
+					return;
+				}
+				expect(hasFailedTurn).toBe(true);
+				expect(summaries()).toEqual(["## Goal\nmanual overflow summary"]);
+				expect(mock.calls).toHaveLength(2);
+				const retry = JSON.stringify(mock.calls[1]?.context.messages);
+				expect(retry).toContain("manual overflow summary");
+				expect(retry).toContain("Retry this same prompt");
+				expect(retry).not.toContain("failed overflow turn");
+				expect(JSON.stringify(session.messages.at(-1))).toContain("answer after manual handoff");
+			} finally {
+				writer.finish.resolve("## Goal\nmanual overflow summary");
+				await Promise.allSettled([turn, manual]);
+			}
+		},
+		15_000,
+	);
+
+	it("keeps the automatic writer claimed when overflow recovery copies a journal entry", async () => {
+		const errorMessage = "context_length_exceeded: Your input exceeds the context window of this model.";
+		const { mock } = await createWriterRaceSession([
+			{ stopReason: "error", errorMessage, content: [{ type: "thinking", thinking: "failed overflow turn" }] },
+			{ content: ["answer after compaction"] },
+		]);
+		const writer = holdManualWriter();
+		const checked = observeOverflowPass();
+		const summary = "automatic summary after copying the journal tail";
+		stubAutomaticSummary(summary);
+		const marker = "journal entry after the failed turn";
+		const recover = TurnRecovery.prototype.runRecoveryCompactionWithRollback;
+		const appended = sessionManager.onEntryAppended;
+		let manual: Promise<HandoffResult | undefined | Error> | undefined;
+		let compactingAtCopy: boolean | undefined;
+		vi.spyOn(TurnRecovery.prototype, "runRecoveryCompactionWithRollback").mockImplementation(function (
+			this: TurnRecovery,
+			...args
+		) {
+			sessionManager.appendCustomEntry(marker);
+			sessionManager.onEntryAppended = entry => {
+				appended?.(entry);
+				if (entry.type !== "custom" || entry.customType !== marker || !entry.copyOf) return;
+				compactingAtCopy = session.isCompacting;
+				manual = session.handoff("handoff inside journal append").catch((error: Error) => error);
+			};
+			return recover.apply(this, args);
 		});
 
-		const automatic = maintenance.runAutoCompaction("idle", false);
-		await reading.promise;
-		const handoff = session.handoff().then(
-			result => result?.document ?? "the handoff returned nothing",
+		const turn = session.prompt("Retry with a journal entry behind the failed answer");
+		try {
+			await Promise.race([
+				checked,
+				turn.then(() => {
+					throw new Error("The turn skipped overflow recovery");
+				}),
+			]);
+			writer.finish.resolve("## Goal\nmanual summary from the journal callback");
+			await turn;
+			const outcome = await manual;
+			await drainMaintenance();
+			expect(summaries()).toEqual([summary]);
+			expect(compactingAtCopy).toBe(true);
+			expect(outcome).toEqual(new Error("Compaction already in progress"));
+			expect(mock.calls).toHaveLength(2);
+		} finally {
+			writer.finish.resolve("");
+			sessionManager.onEntryAppended = appended;
+			await Promise.allSettled([turn, manual]);
+		}
+	}, 15_000);
+
+	it("sends a single copy of the overflow prompt retained by a manual handoff", async () => {
+		for (const kind of ["custom", "user"] as const) {
+			const errorMessage = "context_length_exceeded: Your input exceeds the context window of this model.";
+			const { mock } = await createWriterRaceSession([
+				{ stopReason: "error", errorMessage, content: [{ type: "thinking", thinking: "failed overflow turn" }] },
+				{ content: ["answer after manual handoff"] },
+			]);
+			cfgCompactionKeepRecentTokens.override(session.settings, 384);
+			const writer = holdManualWriter();
+			const checked = observeOverflowPass();
+			const recover = TurnRecovery.prototype.runRecoveryCompactionWithRollback;
+			let manual: Promise<HandoffResult | undefined> | undefined;
+			vi.spyOn(TurnRecovery.prototype, "runRecoveryCompactionWithRollback").mockImplementation(async function (
+				this: TurnRecovery,
+				...args
+			) {
+				manual = session.handoff("handoff with a retained tail");
+				void manual.catch(() => {});
+				await writer.generating;
+				return recover.apply(this, args);
+			});
+
+			const request = "Retry this request retained in the journal";
+			const turn =
+				kind === "custom"
+					? session.promptCustomMessage({
+							customType: "operator-request",
+							content: request,
+							display: true,
+							attribution: "user",
+						})
+					: session.prompt(request);
+			try {
+				await checked;
+				writer.finish.resolve("## Goal\nmanual summary with a retained tail");
+				await turn;
+				await drainMaintenance();
+				expect(mock.calls).toHaveLength(2);
+				const retry = mock.calls[1]?.context.messages ?? [];
+				expect(JSON.stringify(retry)).toContain("manual summary with a retained tail");
+				expect(retry.filter(message => JSON.stringify(message.content).includes(request))).toHaveLength(1);
+			} finally {
+				writer.finish.resolve("");
+				await Promise.allSettled([turn, manual]);
+				vi.restoreAllMocks();
+			}
+		}
+	}, 15_000);
+
+	it("writes the post-turn threshold summary after the competing manual handoff is cancelled", async () => {
+		await createWriterRaceSession([{ content: ["ordinary reply"], usage: { contextTokens: 250_000 } }], {
+			startingModel: { ...model, contextWindow: 1_000_000 },
+		});
+		const writer = holdManualWriter();
+		stubAutomaticSummary("automatic threshold summary");
+		const checking = Promise.withResolvers<{
+			automaticParked: Promise<void>;
+			bothParked: Promise<void>;
+			release: () => void;
+		}>();
+		const checkCompaction = SessionMaintenance.prototype.checkCompaction;
+		let releaseHistory: (() => void) | undefined;
+		vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			const read = parkWritersOnOneRead();
+			releaseHistory = read.release;
+			checking.resolve(read);
+			return checkCompaction.apply(this, args);
+		});
+		const cancel = new AbortController();
+		const turn = session.prompt("Finish before crossing the threshold");
+		let manual: Promise<string> | undefined;
+		try {
+			const postTurnRead = await Promise.race([
+				checking.promise,
+				turn.then(() => {
+					throw new Error("The turn skipped threshold maintenance");
+				}),
+			]);
+			await postTurnRead.automaticParked;
+			manual = session.handoff("cancelled threshold writer", { signal: cancel.signal }).then(
+				() => "manual handoff completed",
+				(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+			);
+			await postTurnRead.bothParked;
+			postTurnRead.release();
+			await Promise.race([writer.generating, manual]);
+			const beforeCancellation = summaries();
+			cancel.abort();
+			writer.finish.resolve("## Goal\ncancelled threshold summary");
+			await turn;
+			await drainMaintenance();
+			expect(await manual).toBe("Handoff cancelled");
+			expect(beforeCancellation).toEqual([]);
+			expect(summaries()).toEqual(["automatic threshold summary"]);
+			expect(events.filter(event => event.type === "auto_compaction_start")).toMatchObject([
+				{ reason: "threshold" },
+			]);
+		} finally {
+			releaseHistory?.();
+			cancel.abort();
+			writer.finish.resolve("## Goal\ncancelled threshold summary");
+			await Promise.allSettled([turn, manual]);
+		}
+	}, 15_000);
+
+	it.each([
+		{
+			name: "commits the handoff when an automatic pass that shared its history read loses admission",
+			explicitRollover: false,
+		},
+		{ name: "reports the manual writer before selecting an automatic method", explicitRollover: true },
+	])(
+		"$name",
+		async ({ explicitRollover }) => {
+			await createWriterRaceSession([]);
+			cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
+			const generateHandoffSpy = vi
+				.spyOn(compactionModule, "generateHandoffFromContext")
+				.mockResolvedValue("## Goal\nContinue from here");
+			let maintenance: SessionMaintenance | undefined;
+			const capture = vi
+				.spyOn(SessionMaintenance.prototype, "runIdleCompaction")
+				.mockImplementation(async function (this: SessionMaintenance) {
+					maintenance = this;
+				});
+			await session.runIdleCompaction();
+			capture.mockRestore();
+			if (!maintenance) throw new Error("Expected the session's maintenance");
+			const reading = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+			vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+				reading.resolve();
+				await release.promise;
+			});
+
+			// With no rollover tools, an explicit request exits before the speculation claim.
+			const automatic = maintenance.runAutoCompaction(explicitRollover ? "threshold" : "idle", false, {
+				explicitNewContextRequest: explicitRollover,
+			});
+			await reading.promise;
+			const handoff = session.handoff().then(
+				result => result?.document ?? "the handoff returned nothing",
+				(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+			);
+			release.resolve();
+			const automaticResult = await automatic;
+
+			const document = await handoff;
+			expect(automaticResult).toEqual(MANUAL_WRITER_OUTCOME);
+			expect(events.filter(event => event.type === "auto_compaction_start")).toHaveLength(0);
+			expect(document).toBe("## Goal\nContinue from here");
+			expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
+			const compactions = sessionManager.getEntries().filter(entry => entry.type === "compaction");
+			expect(compactions).toHaveLength(1);
+			const kept = compactions[0];
+			expect(kept?.type === "compaction" ? kept.method : undefined).toBe("handoff");
+			expect(kept?.type === "compaction" ? kept.summary : undefined).toBe(document);
+		},
+		15_000,
+	);
+
+	/**
+	 * Park the post-turn threshold pass and a manual handoff on one `loadHistory()`.
+	 * `automaticParked` resolves when the first pass is in the read, `bothParked` when
+	 * the second one joins it, and `release` lets both resume from that one read.
+	 */
+	function parkWritersOnOneRead(): {
+		automaticParked: Promise<void>;
+		bothParked: Promise<void>;
+		release: () => void;
+		parkedReads: () => number;
+	} {
+		let parkedReads = 0;
+		let released = false;
+		const automaticParked = Promise.withResolvers<void>();
+		const bothParked = Promise.withResolvers<void>();
+		const read = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+			if (!released) {
+				parkedReads += 1;
+				if (parkedReads === 1) automaticParked.resolve();
+				if (parkedReads === 2) bothParked.resolve();
+			}
+			await read.promise;
+		});
+		return {
+			automaticParked: automaticParked.promise,
+			bothParked: bothParked.promise,
+			release: () => {
+				released = true;
+				read.resolve();
+			},
+			parkedReads: () => parkedReads,
+		};
+	}
+
+	it("commits one handoff when a threshold pass and a manual handoff share one history read", async () => {
+		// The threshold pass reads the history before it owns anything, so a manual handoff
+		// that starts while it is parked in that read passes its own ownership check and
+		// claims the session. Both resume from the one read: without writer admission the
+		// threshold pass generates a second document and commits a second entry, and one
+		// handed-off session gets two handoff compaction entries.
+		const { generateHandoffSpy } = await createThresholdHandoffSession(false);
+		// A background speculation reads the history too; this row is about the two writers.
+		cfgCompactionAsyncEnabled.set(session.settings, false);
+		const read = parkWritersOnOneRead();
+
+		const turn = session.prompt("Trigger threshold handoff");
+		await read.automaticParked;
+		const manual = session.handoff();
+		await read.bothParked;
+		read.release();
+		const document = await manual;
+		await turn;
+		await drainMaintenance();
+
+		// The instrument saw both writers in the one read, so one admitted writer is a
+		// decision and not a pass that never started.
+		expect(read.parkedReads()).toBe(2);
+		const compactions = sessionManager.getEntries().filter(entry => entry.type === "compaction");
+		expect(compactions).toHaveLength(1);
+		expect(compactions[0]).toMatchObject({ method: "handoff" });
+		expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
+		expect(events.filter(event => event.type === "auto_compaction_start")).toHaveLength(0);
+		expect(document?.document).toContain("Continue from here");
+	});
+
+	it("commits nothing when both passes sharing one history read are cancelled", async () => {
+		// Control for the row above, and it holds without the admission check too: admitting
+		// one writer must not turn a cancelled pair into a commit.
+		await createThresholdHandoffSession(false);
+		cfgCompactionAsyncEnabled.set(session.settings, false);
+		const read = parkWritersOnOneRead();
+		const generating = Promise.withResolvers<void>();
+		const finishGeneration = Promise.withResolvers<string>();
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => {
+			generating.resolve();
+			return finishGeneration.promise;
+		});
+		const cancelManual = new AbortController();
+
+		const turn = session.prompt("Trigger threshold handoff");
+		await read.automaticParked;
+		const manual = session.handoff(undefined, { signal: cancelManual.signal }).then(
+			() => "the handoff committed",
 			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
 		);
-		release.resolve();
-		await automatic;
+		await read.bothParked;
+		read.release();
+		await generating.promise;
+		// Esc reaches both writers: the manual handoff through the signal its caller holds,
+		// the automatic pass through its own abort.
+		cancelManual.abort();
+		session.abortCompaction();
+		finishGeneration.resolve("## Goal\nContinue from here");
 
-		expect(await handoff).toBe("Compaction already in progress");
+		// With writer admission the handoff holds the session and the cancellation is what it
+		// reports; without it the automatic pass claims first and the handoff is refused after
+		// its read instead. Either way the cancelled pair commits nothing, which is what this
+		// control holds fixed.
+		expect(["Handoff cancelled", "Compaction already in progress"]).toContain(await manual);
+		await turn;
+		await drainMaintenance();
+		expect(read.parkedReads()).toBe(2);
+		expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+	});
+
+	it("commits a handoff that had to read the history first", async () => {
+		// The handoff claims the session before it reads, so an admission check repeated
+		// after that read would read the handoff's own claim and refuse every handoff that
+		// starts on an unread history.
+		const generateHandoffSpy = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from here");
+		let reads = 0;
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+			reads += 1;
+		});
+
+		const result = await session.handoff();
+
+		expect(reads).toBe(1);
+		expect(result?.document).toContain("Continue from here");
+		expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
 		expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
-	}, 15_000);
+	});
 });

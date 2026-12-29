@@ -37,6 +37,7 @@ import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-cat
 import { productIdentityKeys } from "@oh-my-pi/pi-catalog/identity";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isRecord, isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -56,6 +57,7 @@ import streamStallContinueTemplate from "../prompts/system/stream-stall-continue
 import thinkingLoopRedirectTemplate from "../prompts/system/thinking-loop-redirect.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import modelFallbackNoticeTemplate from "../prompts/system/model-fallback-notice.md" with { type: "text" };
+import { transcriptEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { previewLine } from "@oh-my-pi/pi-tui/render/render-utils";
 import { escapeHarnessTags } from "./harness-tags";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
@@ -115,6 +117,7 @@ import { settleRequestCapture } from "./provider-request-capture";
 import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
+import type { PostTurnCompactionOwner } from "./session-maintenance";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import {
@@ -497,9 +500,17 @@ export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
 	automaticContinuationBlocked?: boolean;
 	historyRewritten?: boolean;
+	manualWriterOwnsSession?: boolean;
 }
 
 type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "handled-terminal";
+
+interface RecoveryCompactionOptions {
+	autoContinue: boolean;
+	triggerContextTokens?: number;
+	excludeMediaMethods?: boolean;
+	postTurnOwner: PostTurnCompactionOwner;
+}
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
@@ -606,8 +617,11 @@ export interface TurnRecoveryHost {
 			/** Skip `snapcompact` — a byte/payload-limit 413 recovery must not
 			 *  retry with an even larger, media-heavy request (#11482). */
 			excludeMediaMethods?: boolean;
+			beforeRewrite?: () => void;
+			postTurnOwner?: PostTurnCompactionOwner;
 		},
 	): Promise<RecoveryCompactionResult>;
+	awaitManualHistoryWriter(): Promise<void> | undefined;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
 	withBashBranchTransition<T>(operation: () => T): T;
 }
@@ -1515,7 +1529,7 @@ export class TurnRecovery {
 	 * may still select it until Retry's own entry marks it replaced. A no-op for a turn that did not fail, one the
 	 * live context still holds, one the session never stored, and one a `retry-replaced-turn` entry already marks.
 	 */
-	async recordDroppedTurn(message: AssistantMessage): Promise<void> {
+	async recordDroppedTurn(message: AssistantMessage, signal?: AbortSignal): Promise<void> {
 		if (message.stopReason !== "error" && message.stopReason !== "aborted") return;
 		if (
 			this.#host.agent.state.messages.some(
@@ -1524,14 +1538,20 @@ export class TurnRecovery {
 		) {
 			return;
 		}
-		await this.#recordRetryReplacedTurn(message, { dropped: true });
+		const recording = this.#recordRetryReplacedTurn(message, { dropped: true });
+		try {
+			await untilAborted(signal, recording);
+		} catch (error) {
+			if (!(error instanceof AbortError) || !signal?.aborted) throw error;
+			void recording.catch(error => logger.warn("Recording a dropped turn failed", { error: String(error) }));
+		}
 	}
 
 	/** Runs recovery compaction and restores the failed turn when no rewrite occurs. */
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: RecoveryCompactionOptions,
 	): Promise<RecoveryCompactionResult> {
 		return this.#runRecoveryCompactionWithRollback(reason, message, options);
 	}
@@ -2243,31 +2263,120 @@ export class TurnRecovery {
 	async #runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
 		assistantMessage: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+		options: RecoveryCompactionOptions,
 	): Promise<RecoveryCompactionResult> {
-		// The compactions and the turn's entry are read on the whole stored branch: the entries before the newest
-		// compaction's cut are read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
-		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-		await this.#host.waitForSessionMessagePersistence(assistantMessage);
-		const droppedEntryId = this.#discardAssistantTurn(assistantMessage);
-		const assistantEntry =
-			droppedEntryId === undefined ? undefined : this.#host.sessionManager.getEntry(droppedEntryId);
-		const result = await this.#host.runAutoCompaction(reason, true, {
-			autoContinue: options.autoContinue,
-			triggerContextTokens: options.triggerContextTokens,
+		const owner = options.postTurnOwner;
+		if (!owner.isCurrent()) return { continuationScheduled: false };
+		const generation = this.#host.promptGeneration();
+		try {
+			if (this.#host.sessionManager.isHistoryLoaded?.() === false) {
+				await untilAborted(owner.signal, () => this.#host.sessionManager.loadHistory());
+			}
+			await untilAborted(owner.signal, () => this.#host.waitForSessionMessagePersistence(assistantMessage));
+		} catch (error) {
+			if (!owner.isCurrent()) return { continuationScheduled: false };
+			throw error;
+		}
+		if (!owner.isCurrent()) return { continuationScheduled: false };
+		const branchBefore = this.#host.sessionManager.getBranch();
+		const compactionEntryBefore = getLatestCompactionEntry(branchBefore);
+		const messages = this.#host.agent.state.messages;
+		const pendingPrompt = unansweredPrompt(messages, messages.length);
+		let removed = false;
+		let assistantEntry: SessionEntry | undefined;
+		const beforeRewrite = () => {
+			if (removed || !owner.isCurrent()) return;
+			removed = true;
+			const droppedEntryId = this.#discardAssistantTurn(assistantMessage);
+			assistantEntry = droppedEntryId === undefined ? undefined : this.#host.sessionManager.getEntry(droppedEntryId);
+		};
+		const compactionOptions = {
+			...options,
 			phase: "mid_turn",
-			excludeMediaMethods: options.excludeMediaMethods,
-		});
+			beforeRewrite,
+		} as const;
+		let result = await this.#host.runAutoCompaction(reason, true, compactionOptions);
+		if (result.manualWriterOwnsSession === true) {
+			// A manual /compact drains this recovery as part of aborting its turn.
+			if (!owner.isCurrent()) return result;
+			const cleanup = this.#host.awaitManualHistoryWriter();
+			try {
+				if (cleanup) await untilAborted(owner.signal, cleanup);
+			} catch (error) {
+				if (!owner.isCurrent()) return result;
+				throw error;
+			}
+			if (!owner.isCurrent()) return result;
+			const replacement = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+			const rewritten = replacement?.id !== compactionEntryBefore?.id;
+			const promptEntry =
+				pendingPrompt &&
+				branchBefore.findLast(entry => {
+					if (entry.type !== "message" && entry.type !== "custom_message") return false;
+					const message = transcriptEntryMessage(entry);
+					if (message?.timestamp !== pendingPrompt.timestamp) return false;
+					if (
+						pendingPrompt.role === "custom" &&
+						(message.role !== "custom" ||
+							message.customType !== pendingPrompt.customType ||
+							!isUserQueuedMessage(message))
+					)
+						return false;
+					return (
+						sessionMessagePersistenceKey(message) === sessionMessagePersistenceKey(pendingPrompt) &&
+						sameMessageContent(message, pendingPrompt)
+					);
+				});
+			const promptOrigin = promptEntry?.copyOf ?? promptEntry?.id;
+			if (
+				rewritten &&
+				replacement?.method === "handoff" &&
+				pendingPrompt &&
+				(promptOrigin === undefined ||
+					!this.#host.sessionManager
+						.getBranchFromCut()
+						.some(entry => (entry.copyOf ?? entry.id) === promptOrigin)) &&
+				(pendingPrompt.role === "user" || pendingPrompt.role === "custom" || pendingPrompt.role === "developer")
+			) {
+				// The handoff cut left the original request outside the retry context.
+				this.#host.sessionManager.appendMessage(pendingPrompt);
+				if (!owner.isCurrent()) return result;
+				this.#host.agent.appendMessage(pendingPrompt);
+			}
+			const model = this.#host.model();
+			if (
+				rewritten &&
+				model &&
+				!options.excludeMediaMethods &&
+				this.#host.contextFitsModel(model, assistantMessage)
+			) {
+				// Reparenting would append a second copy of the manual writer's summary.
+				if (!owner.isCurrent()) return result;
+				this.#appendRetryReplacedEntry(assistantMessage);
+				if (!owner.isCurrent()) return result;
+				const stripped = this.#removeSelectedLeftOutTurn(this.#host.agent.state.messages, assistantMessage);
+				if (stripped) this.#host.agent.replaceMessages(stripped);
+				this.#host.scheduleAgentContinue({ source: "compaction-retry", delayMs: 100, generation });
+				return { continuationScheduled: true, historyRewritten: true };
+			}
+			result = await this.#host.runAutoCompaction(reason, true, {
+				...compactionOptions,
+				triggerContextTokens: rewritten ? this.#host.getContextUsage()?.tokens : options.triggerContextTokens,
+			});
+		}
+		if (!owner.isCurrent()) return result;
 		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
+		if (result.historyRewritten !== true && compactionEntryAfter?.id === compactionEntryBefore?.id) {
 			this.#restoreFailedAssistantTurn(assistantMessage, assistantEntry);
 		}
 		return result;
 	}
 
 	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage, assistantEntry: SessionEntry | undefined): void {
-		if (!isEmptyErrorTurn(assistantMessage)) {
+		if (
+			!isEmptyErrorTurn(assistantMessage) &&
+			!this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), assistantMessage)
+		) {
 			if (assistantEntry?.type === "message") {
 				this.#host.sessionManager.appendEntryCopies([{ ...assistantEntry, message: assistantMessage }]);
 			} else {
@@ -5255,6 +5364,9 @@ export class TurnRecovery {
 	 * a Retry replacing it) so later rebuilds never resurrect it.
 	 */
 	async #recordRetryReplacedTurn(message: AssistantMessage, options?: { dropped?: boolean }): Promise<void> {
+		const manager = this.#host.sessionManager;
+		const closeSignal = manager.closeSignal;
+		const sessionId = this.#host.sessionId();
 		try {
 			await this.#host.waitForSessionMessagePersistence(message);
 		} catch (err) {
@@ -5262,9 +5374,20 @@ export class TurnRecovery {
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
-		// The turn's entry and its marks are found on the whole stored branch: the entries before the newest
-		// compaction's cut are read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
+		if (closeSignal?.aborted || this.#host.sessionId() !== sessionId) return;
+		if (manager.isHistoryLoaded?.() === false) {
+			const persistedEntryId = this.#host.persistedAssistantEntryId(message);
+			if (options?.dropped && persistedEntryId !== undefined) {
+				// A dropped turn written since this open and its marks are already indexed.
+				const branch = manager.getLoadedBranch();
+				if (branch.some(entry => entry.id === persistedEntryId)) {
+					this.#appendRetryReplacedEntry(message, options, branch);
+					return;
+				}
+			}
+			await manager.loadHistory();
+			if (closeSignal?.aborted || this.#host.sessionId() !== sessionId) return;
+		}
 		this.#appendRetryReplacedEntry(message, options);
 	}
 
@@ -5288,8 +5411,11 @@ export class TurnRecovery {
 		);
 	}
 
-	#appendRetryReplacedEntry(message: AssistantMessage, options?: { dropped?: boolean }): void {
-		const branch = this.#host.sessionManager.getBranchView();
+	#appendRetryReplacedEntry(
+		message: AssistantMessage,
+		options?: { dropped?: boolean },
+		branch = this.#host.sessionManager.getBranchView(),
+	): void {
 		const entry = this.#assistantBranchEntry(branch, message);
 		if (!entry) return;
 		// One mark per drop: a turn an earlier entry already marks gets no second `dropped` entry.
