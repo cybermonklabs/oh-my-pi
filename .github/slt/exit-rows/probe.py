@@ -137,7 +137,7 @@ class Term:
             "models": [{"id": "m", "name": "M", "reasoning": False, "input": ["text"], "contextWindow": 10000000, "maxTokens": 1024}]}}}))
         (agent / "config.yml").write_text(json.dumps({
             "modelRoles": {"default": "fake/m"}, "retry": {"enabled": False}, "compaction": {"enabled": False},
-            "startup": {"quiet": True}}))
+            "startup": {"quiet": True, "setupWizard": False}, "setupVersion": 99}))
         path = f"{os.path.dirname(BUN)}:/usr/bin:/bin" if BUN else "/usr/bin:/bin"
         self.env = {"HOME": str(self.home), "PATH": path, "TERM": "xterm-256color", "LANG": "C.UTF-8",
                     "PS1": "SHELL-READY> ", "TMPDIR": str(self.dir / "tmp")}
@@ -296,6 +296,8 @@ def one(case, model, *, n, columns, lines, strip6n, stall, resume):
         base = t.passed()
         t.wait("omp's first frame", lambda: t.passed() > base + 200, 120)
         t.quiet(2.0)
+        if "Setup step" in t.screen():
+            raise RuntimeError(f"UNKNOWN: omp shows its setup wizard; screen: {t.screen()[-500:]!r}")
         t.keys(f"XR-LONG-ANSWER {n}", literal=True)
         t.wait("the prompt in the composer", lambda: f"XR-LONG-ANSWER {n}" in t.screen(), 30)
         done_before = len(model.long_done)
@@ -303,7 +305,7 @@ def one(case, model, *, n, columns, lines, strip6n, stall, resume):
             t.set_mode("stop")
             time.sleep(0.2)
         rec["t_enter"] = round(t.keys("Enter"), 3)
-        t.wait("the model's long answer", lambda: len(model.long_done) > done_before, 90)
+        t.wait("the model's long answer", lambda: len(model.long_done) > done_before, 45)
         rec["t_answer_sent"] = round(model.long_done[-1], 3)
         time.sleep(3)
         if not stall:
