@@ -5,8 +5,9 @@
  * that waits, and over TLS. A fixture whose server has not answered yet is stopped too. The stop knows the fixture's
  * connections by the fixture's own login: a connection of another login is not the fixture's, whatever it names
  * itself, and a connection a client of the fixture opened later, or again after the server ended one, is. A stop that
- * could not see a connection of the fixture says UNKNOWN. A failure late in a hook's bound drops its tables in what is
- * left of the bound, and a fixture whose URL Bun's SQL refuses leaves no directory.
+ * could not see a connection of the fixture says UNKNOWN, as does one whose DROP of the fixture's login the server left
+ * unanswered, naming that DROP; no error shows the login's password. A failure late in a hook's bound drops its tables
+ * in what is left of the bound, and a fixture whose URL Bun's SQL refuses leaves no directory.
  */
 import { describe, expect, it, vi } from "bun:test";
 import { existsSync } from "node:fs";
@@ -59,6 +60,16 @@ const LOCK_RECORD = process.env.OMP_TEST_SQL_MYSQL_LOCK_RECORD;
 
 function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * What `text` (an error) shows of the secret of a statement that makes a login: "masked" (`'<secret>'`, or MySQL 8's
+ * own `<secret>`), "shown" (any other quoted value after `PASSWORD` or `IDENTIFIED BY`), or "absent" when it shows no
+ * such statement, which a row reads as UNKNOWN.
+ */
+function secretIn(text: string): "masked" | "shown" | "absent" {
+	if (/\b(?:PASSWORD|IDENTIFIED BY)\s+'(?!<secret>')/i.test(text)) return "shown";
+	return /\b(?:PASSWORD|IDENTIFIED BY)\s+'?<secret>/i.test(text) ? "masked" : "absent";
 }
 
 /** `query` on a connection of its own to `url`, closed after it. */
@@ -720,12 +731,111 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						/The connection that makes its login \(connection \d+\) Query for \d+ s, "[^"]*": CREATE USER/.test(
 							cause,
 						),
+					// The CREATE USER it names carries the login's password, which no error shows.
+					secret: secretIn(cause),
 					stopped: cause.includes(STOPPED),
 					runningAfterTheHook: running,
 					loginsLeft: left,
-				}).toEqual({ ranOut: true, namesTheCreate: true, stopped: true, runningAfterTheHook: [], loginsLeft: [] });
+				}).toEqual({
+					ranOut: true,
+					namesTheCreate: true,
+					secret: "masked",
+					stopped: true,
+					runningAfterTheHook: [],
+					loginsLeft: [],
+				});
 			},
 			60_000,
+		);
+
+		// The same behind a backup lock: MySQL 8's LOCK INSTANCE FOR BACKUP, where the stop ends the CREATE USER and leaves
+		// no login. MariaDB's BACKUP STAGE BLOCK_COMMIT does not test the cancel: a CREATE USER killed behind it still
+		// writes the login's row (FLUSH TABLES WITH READ LOCK, above, leaves none), and a stop without the cancel fails
+		// the same way. There the DROP USER of the login waits for the lock, so the stop names that DROP, as UNKNOWN
+		// whether the login is gone, and the DROP lands once the lock goes.
+		it.skipIf(postgres)(
+			"stops the making of the fixture's login when the hook runs out its bound behind a backup lock: it names the CREATE USER, and ends it or names the DROP that waits",
+			async () => {
+				const serverUrl = url ?? "";
+				const [version] = await onServer(serverUrl, "SELECT VERSION() AS version");
+				const maria = /mariadb/i.test(String(version?.version ?? ""));
+				const lock = maria ? "BACKUP STAGE BLOCK_COMMIT" : "LOCK INSTANCE FOR BACKUP";
+				const logins = async (): Promise<string[]> =>
+					(
+						await onServer(
+							serverUrl,
+							"SELECT CONCAT(User, '@', Host) AS login FROM mysql.user WHERE User LIKE 'sl\\_%\\_u'",
+						)
+					).map(row => String(row.login));
+				const before = await logins();
+				const holderClient = new SQL(serverUrl, { max: 1 });
+				const holder = await holderClient.reserve();
+				const tables = new RowTables(`fixture rows (${adapter}) > a login made behind ${lock}`, 2000);
+				let cause = "";
+				let running: string[] = [];
+				try {
+					if (maria) {
+						for (const stage of ["START", "FLUSH", "BLOCK_DDL", "BLOCK_COMMIT"]) {
+							await holder.unsafe(`BACKUP STAGE ${stage}`);
+						}
+					} else {
+						await holder.unsafe("LOCK INSTANCE FOR BACKUP");
+					}
+					cause = messageOf(
+						await rejection(
+							tables.make(async open => {
+								await open(adapter, serverUrl);
+							}),
+						),
+					);
+					// Read while the lock is still held: a CREATE USER or GRANT that ran on would make the login after it.
+					running = (
+						await onServer(
+							serverUrl,
+							"SELECT ID AS id, STATE AS state, LEFT(INFO, 120) AS info FROM information_schema.PROCESSLIST " +
+								"WHERE ID <> CONNECTION_ID() AND (INFO LIKE 'CREATE USER%' OR INFO LIKE 'GRANT%')",
+						)
+					).map(row => `${row.id} "${row.state}": ${row.info}`);
+				} finally {
+					await holder.unsafe(maria ? "BACKUP STAGE END" : "UNLOCK INSTANCE").catch(() => undefined);
+					holder.release();
+					await holderClient.close({ timeout: 0 });
+				}
+				// The DROP that waited for the lock lands once it goes.
+				await until(async () => (await logins()).filter(login => !before.includes(login)).length === 0, 5000, {
+					what: "the fixture's login to be gone once the lock went",
+					pollMs: 100,
+				}).catch(() => undefined);
+				const left = (await logins()).filter(login => !before.includes(login));
+				for (const login of left) {
+					const [user, host] = login.split("@");
+					await onServer(serverUrl, `DROP USER IF EXISTS '${user}'@'${host}'`).catch(() => undefined);
+				}
+				console.log(`a login made behind ${lock}: ${cause.slice(0, 1500)} | running ${JSON.stringify(running)}`);
+				expect({
+					ranOut: cause.includes("ran out its 2000 ms bound"),
+					namesTheCreate:
+						/The connection that makes its login \(connection \d+\) Query for \d+ s, "[^"]*": CREATE USER/.test(
+							cause,
+						),
+					secret: secretIn(cause),
+					stopped: maria
+						? /UNKNOWN: whether its login \S+ is gone: the server did not answer `DROP USER IF EXISTS [^`]+` within \d+ ms/.test(
+								cause,
+							)
+						: cause.includes(STOPPED),
+					runningAfterTheHook: running,
+					loginsLeft: left,
+				}).toEqual({
+					ranOut: true,
+					namesTheCreate: true,
+					secret: "masked",
+					stopped: true,
+					runningAfterTheHook: [],
+					loginsLeft: [],
+				});
+			},
+			90_000,
 		);
 
 		// A CREATE ROLE whose answer never reaches the client may still have made the role: the stop drops it by name.
@@ -778,9 +888,17 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						expect({
 							made: lost ? result.includes(`ran out its ${boundMs} ms bound`) : result,
 							stopped: lost ? result.includes(STOPPED) : true,
+							// The hook names the CREATE ROLE the connection that makes the login ran, whose password no error shows.
+							secret: lost ? secretIn(result) : "masked",
 							rolesLeft: left.length,
 							clients: liveLeaseClients() - before,
-						}).toEqual({ made: lost ? true : "made", stopped: true, rolesLeft: 0, clients: 0 });
+						}).toEqual({
+							made: lost ? true : "made",
+							stopped: true,
+							secret: "masked",
+							rolesLeft: 0,
+							clients: 0,
+						});
 					} finally {
 						await tables.drop().catch(() => undefined);
 						if (role()) await onServer(serverUrl, `DROP ROLE IF EXISTS ${role()}`).catch(() => undefined);

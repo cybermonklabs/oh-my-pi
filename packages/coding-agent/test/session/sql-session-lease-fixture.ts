@@ -311,15 +311,30 @@ async function ownConnections(
 	return (await probe.unsafe(MYSQL_OWN, [login, [...recorded].join(",")])) as ServerRow[];
 }
 
-/** The connection that makes the fixture's login, as the server names it now: none once it has ended. */
+/**
+ * `text`, a statement as the server shows it, with the secret of each `PASSWORD '…'` or `IDENTIFIED BY '…'` masked as
+ * `'<secret>'`, also one the server cut short. The statement that makes the fixture's login carries the login's
+ * password, and what a read of the server says goes into errors, and from them into logs.
+ */
+function withoutSecret(text: unknown): unknown {
+	return typeof text === "string"
+		? text.replace(/\b(PASSWORD|IDENTIFIED BY)(\s+)'(?:[^']|'')*(?:'|$)/gi, "$1$2'<secret>'")
+		: text;
+}
+
+/**
+ * The connection that makes the fixture's login, as the server names it now: none once it has ended. The statement
+ * it shows has its secret masked ({@link withoutSecret}).
+ */
 async function makerConnection(
 	adapter: SqlSessionStorageAdapter,
 	probe: SqlClient,
 	maker: ServerId,
 ): Promise<ServerRow[]> {
-	return (await (adapter === "postgres"
+	const rows = (await (adapter === "postgres"
 		? probe.unsafe(PG_MAKER, [maker.id, maker.since ?? ""])
 		: probe.unsafe(MYSQL_MAKER, [maker.id]))) as ServerRow[];
+	return rows.map(row => ({ ...row, info: withoutSecret(row.info) }));
 }
 
 /** Cancel the statement the connection that makes the fixture's login runs: `pg_cancel_backend`, `KILL QUERY`. */
@@ -334,13 +349,42 @@ async function cancelMaker(adapter: SqlSessionStorageAdapter, probe: SqlClient, 
 }
 
 /**
- * Drop the fixture's login when it exists. A login whose `CREATE` was cancelled was never made, and needs no `DROP`:
- * while a global read lock is held, MySQL's and MariaDB's `DROP USER IF EXISTS` waits for it even for a login that
- * does not exist.
+ * Drop the fixture's login when it exists, telling `sending` each statement as it goes. A login whose `CREATE` was
+ * cancelled was never made, and needs no `DROP`: while a global read lock is held, MySQL's and MariaDB's `DROP USER IF
+ * EXISTS` waits for it even for a login that does not exist.
  */
-async function dropLogin(probe: SqlClient, login: FixtureLogin): Promise<void> {
+async function dropLogin(
+	probe: SqlClient,
+	login: FixtureLogin,
+	sending: (statement: string) => void = () => undefined,
+): Promise<void> {
+	sending(login.exists.query);
 	if (((await probe.unsafe(login.exists.query, [...login.exists.values])) as ServerRow[]).length > 0) {
+		sending(login.drop);
 		await probe.unsafe(login.drop);
+	}
+}
+
+/**
+ * {@link dropLogin} on a connection of its own, within {@link SERVER_ANSWER_MS}: what failed, or `undefined`. A
+ * server that did not answer in that time is named with the statement it left unanswered, and whether the login is
+ * gone is UNKNOWN. MariaDB's `DROP USER` waits for `BACKUP STAGE BLOCK_COMMIT`, which a `CREATE USER` killed behind
+ * it does not: that `CREATE` still writes the login's row, so the stop has a login to drop and cannot drop it.
+ */
+async function dropOnOwnConnection(dsn: string, login: FixtureLogin): Promise<string | undefined> {
+	let sent = login.exists.query;
+	try {
+		await onOwnConnection(dsn, SERVER_ANSWER_MS, probe =>
+			dropLogin(probe, login, statement => {
+				sent = statement;
+			}),
+		);
+		return undefined;
+	} catch (error) {
+		if (error instanceof ServerUnanswered) {
+			return `UNKNOWN: whether its login ${login.name} is gone: the server did not answer \`${sent}\` within ${SERVER_ANSWER_MS} ms`;
+		}
+		return `its login ${login.name} was not dropped: ${messageOf(error)}`;
 	}
 }
 
@@ -354,17 +398,21 @@ const STATEMENTS_END_MS = 10_000;
  */
 const PG_CLIENT_CHECK_MS = 1_000;
 
+/** The server did not answer {@link onOwnConnection}'s read within its bound. */
+class ServerUnanswered extends Error {
+	constructor(ms: number) {
+		super(`UNKNOWN: the server did not answer within ${ms} ms`);
+	}
+}
+
 /**
- * `read` on a connection of its own to `dsn`, outside every pool of a fixture, closed after it. It fails, as UNKNOWN,
- * when the server has not answered within `ms`.
+ * `read` on a connection of its own to `dsn`, outside every pool of a fixture, closed after it. It fails, as UNKNOWN
+ * ({@link ServerUnanswered}), when the server has not answered within `ms`.
  */
 async function onOwnConnection<T>(dsn: string, ms: number, read: (client: SqlClient) => Promise<T>): Promise<T> {
 	const client = new SQL(dsn, { max: 1 });
 	const unanswered = Promise.withResolvers<never>();
-	const timer = setTimeout(
-		() => unanswered.reject(new Error(`UNKNOWN: the server did not answer within ${ms} ms`)),
-		ms,
-	);
+	const timer = setTimeout(() => unanswered.reject(new ServerUnanswered(ms)), ms);
 	try {
 		return await Promise.race([read(client), unanswered.promise]);
 	} finally {
@@ -458,7 +506,7 @@ async function fixtureWaits(
 						const waiting =
 							row.state === "active" && row.wait_type ? `, waiting for ${row.wait_type} ${row.wait}` : "";
 						const held = row.held_by ? `; the lock is held by ${row.held_by}` : "";
-						return `PostgreSQL backend ${row.pid} (${who}) ${row.state}${waiting} for ${row.ms} ms: ${row.query}${held}`;
+						return `PostgreSQL backend ${row.pid} (${who}) ${row.state}${waiting} for ${row.ms} ms: ${withoutSecret(row.query)}${held}`;
 					})
 					.join("; ")}`;
 			}
@@ -479,7 +527,7 @@ async function fixtureWaits(
 							.join("; ");
 			const sessions = others.map(row => {
 				const trx = row.trx ? `, InnoDB transaction ${row.trx} since ${String(row.trx_started)}` : "";
-				return `${row.id} (${row.login}, ${row.command} for ${row.seconds} s${row.state ? `, "${row.state}"` : ""}${trx}${row.info ? `: ${row.info}` : ""})`;
+				return `${row.id} (${row.login}, ${row.command} for ${row.seconds} s${row.state ? `, "${row.state}"` : ""}${trx}${row.info ? `: ${withoutSecret(row.info)}` : ""})`;
 			});
 			return `${making}${statements}. ${holders} Its server's other sessions: ${sessions.join(", ") || "none"}.`;
 		});
@@ -559,11 +607,8 @@ async function stopOnServer(
 	}
 	await close();
 	if (!connected() && !maker) {
-		try {
-			await onOwnConnection(dsn, SERVER_ANSWER_MS, probe => dropLogin(probe, login));
-		} catch (error) {
-			failures.push(`its login ${login.name} was not dropped: ${messageOf(error)}`);
-		}
+		const dropped = await dropOnOwnConnection(dsn, login);
+		if (dropped) failures.push(dropped);
 		return failures;
 	}
 	let left: Array<{ id: unknown; what: unknown; info: unknown }> = [];
@@ -594,17 +639,18 @@ async function stopOnServer(
 				// Polls the server: its statements end in their own time once cancelled.
 				await Bun.sleep(100);
 			}
-			// Dropped last: a PostgreSQL backend of a dropped role no longer names its login. The login is looked for
-			// only once the connection that makes it has ended: its `CREATE` can still make it until then.
-			if (!stillMaking) {
-				await dropLogin(probe, login).catch((error: unknown) => {
-					failures.push(`its login ${login.name} was not dropped: ${messageOf(error)}`);
-				});
-			}
 			return rows;
 		});
 	} catch (error) {
 		failures.push(`UNKNOWN: whether the server still has its connections: ${messageOf(error)}`);
+		return failures;
+	}
+	// Dropped last, on a connection and within a bound of its own, so a DROP that waits is named as the DROP: a
+	// PostgreSQL backend of a dropped role no longer names its login. The login is looked for only once the connection
+	// that makes it has ended: its `CREATE` can still make it until then.
+	if (!stillMaking) {
+		const dropped = await dropOnOwnConnection(dsn, login);
+		if (dropped) failures.push(dropped);
 	}
 	if (left.length > 0) {
 		failures.push(
@@ -710,7 +756,9 @@ export interface LeaseDb extends AsyncDisposable {
 	 * never answered, and remove its directory. A fixture whose start is still under way is stopped
 	 * too. Its tables are left, and disposing it does nothing more. Rejects, naming what is left, when the server still
 	 * has one of its connections; and as UNKNOWN when more connections opened than the server named for its login on
-	 * its database, or when it could not read them: a stop that could not see a connection never says it ended it.
+	 * its database, or when it could not read them: a stop that could not see a connection never says it ended it. A
+	 * `DROP` of its login that the server does not answer is named, as UNKNOWN whether the login is gone. What the
+	 * stop says of a statement has the login's password masked.
 	 */
 	stop(): Promise<void>;
 	/** Drop the fixture's tables and close its clients; narrows AsyncDisposable's PromiseLike to Promise. */
