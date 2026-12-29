@@ -48,13 +48,16 @@ function nextTurn(actualTimer: typeof setTimeout): Promise<void> {
 	return promise;
 }
 
+// The budget of held results is the mailbox cap, so the owner that reads none of its notices reaches it: the
+// result held longest is released and its owner told, and that withdrawal takes the mailbox slot of the next
+// notice, whose own result then goes with its window. Two results of 101, and the owner read neither promise.
 test.each([
-	{ mode: "waiter", held: 0 },
-	{ mode: "session", held: 0 },
-	{ mode: "unread", held: mailboxCap },
+	{ mode: "waiter", held: 0, withdrawn: 0 },
+	{ mode: "session", held: 0, withdrawn: 0 },
+	{ mode: "unread", held: mailboxCap - 1, withdrawn: 1 },
 ])(
 	"an owner holds one result per notice it has not read, and no more than its mailbox keeps ($mode)",
-	async ({ mode, held }) => {
+	async ({ mode, held, withdrawn }) => {
 		const retentionMs = 22_013;
 		const notices = mailboxCap + 1;
 		const manager = new AsyncJobManager({ retentionMs, retainedArtifactsCleanupGraceMs: 0 });
@@ -69,8 +72,10 @@ test.each([
 		registry.register({ id: ownerId, kind: "main", displayName: ownerId, status: "idle", session: live });
 		const sent: Promise<void>[] = [];
 		const settledSends: (() => void)[] = [];
+		const withdrawals: string[] = [];
 		const send = bus.send.bind(bus);
 		vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+			if (args[0].body.includes("no longer keeps its result")) withdrawals.push(args[0].body);
 			const receipt = await send(...args);
 			if (args[0].body.includes("keeps its result")) settledSends.shift()?.();
 			return receipt;
@@ -118,10 +123,11 @@ test.each([
 			for (const fire of timers) fire();
 			const viewer = { instanceId: "owner-conversation", holdsEntry: undefined };
 			const readable = refs.filter(ref => manager.inspectResult(ref, viewer).visible);
-			expect({ readable: readable.length, rows: refs.filter(ref => manager.getJob(ref.id)).length }).toEqual({
-				readable: held,
-				rows: held,
-			});
+			expect({
+				readable: readable.length,
+				rows: refs.filter(ref => manager.getJob(ref.id)).length,
+				withdrawn: withdrawals.length,
+			}).toEqual({ readable: held, rows: held, withdrawn });
 		} finally {
 			vi.restoreAllMocks();
 			await manager.dispose();
