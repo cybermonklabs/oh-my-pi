@@ -8,21 +8,26 @@ export interface DraftImage {
 	readonly mimeType: string;
 }
 
-/** A draft image's blob id, riding on the image so its bytes are hashed and registered once. */
-const kBlob = Symbol("composer.imageBlob");
-
-interface DraftImageWithBlob extends DraftImage {
-	[kBlob]?: string;
-}
+/**
+ * A draft image's blob id, beside the image and never on it: going back to an
+ * older user message brings that message's stored image part into the composer,
+ * and a stored entry comes back deep-frozen (`session/cold-entries.ts`), where
+ * a write throws. Keyed by the part, so the bytes are hashed and registered
+ * once for each image the draft carries.
+ */
+const blobs = new WeakMap<DraftImage, string>();
 
 /**
  * The blob id of a draft image, its bytes registered so a terminal can be sent them: what the
  * chip's token in the field and the picture on its card name.
  */
 export function draftImageBlob(image: DraftImage): string | undefined {
-	const tagged = image as DraftImageWithBlob;
-	tagged[kBlob] ??= imageBlob(image);
-	return tagged[kBlob];
+	let blob = blobs.get(image);
+	if (blob === undefined) {
+		blob = imageBlob(image);
+		if (blob !== undefined) blobs.set(image, blob);
+	}
+	return blob;
 }
 
 export type PixelSize = RichTextPixelSize;

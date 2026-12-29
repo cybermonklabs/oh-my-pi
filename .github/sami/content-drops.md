@@ -1,4 +1,4 @@
-Previous release commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f
+Previous release commit: c1db6c5ade3668143b76231e034274ecd09dec5d
 
 That list begins below, under "Approved partial-content changes".
 
@@ -18,7 +18,7 @@ This release moves the fork from upstream Oh My Pi 18.18.6 to 19.4.8. The most i
 - The download is about 221 MB (176 MB before), and the installed program about 396 MB (296 MB before).
 - Windows is not supported.
 
-All changes and known limits: [release notes](https://github.com/cybermonklabs/oh-my-pi/blob/00a7a00a1b7e07734c06eecdf9506c2efc4e8eac/.github/sami/release-notes.md).
+All changes and known limits: [release notes](https://github.com/cybermonklabs/oh-my-pi/blob/acd0ecc4caaf3a701827f2f629e8e9ccd7c91951/.github/sami/release-notes.md).
 
 ## Approved partial-content changes
 
@@ -305,6 +305,8 @@ These entries describe further differences from that release.
 - **A new session that is saved in a file does not start when omp cannot write its lock directory.** The directory is `~/.omp/run/session-owners`, or `$XDG_STATE_HOME/omp/run/session-owners` with XDG paths. The published release started the session without a lock. This is upstream's rule against two programs that write one session (`packages/coding-agent/src/session/session-storage.ts`). A resumed session still starts. Sessions in SQL or Redis and `--no-session` do not use this directory. Accepted on 29 December 2026.
 
 - **Near a low limit on open files or threads, fewer programs can run at the same time.** This release records which files a program changes that a shell command starts (Linux). In the measurement, each such program took 2.1 to 2.6 free file descriptors in omp, against 1.1 to 1.6 in the published release. A program that does not fit ends with "Too many open files" or "Resource temporarily unavailable". Near the limit some programs also run without this record, and the result does not say so. The published release recorded no changed files.
+
+- **Behind a gateway whose entry has no `auth: apiKey`, the return from a long stay on another model writes the whole conversation into Anthropic's cache again.** This concerns a provider with `api: anthropic-messages` at an address other than Anthropic's own: omp then begins each request with a Claude Code billing text that changes with every prompt, so it does not recognise the part of the conversation that it marked before. With `auth: apiKey` on that provider it does. The previous release did not have this limit.
 
 ## Required disclosures of unchanged published boundaries
 

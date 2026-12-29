@@ -13,12 +13,16 @@ import type {
 export type ShellVisualizationSource = RunTrace | ShellVisualization;
 
 const kVisualization = Symbol("shellTrace.visualization");
-const kRestoredVisualization = Symbol("shellTrace.restoredVisualization");
 
 interface VisualizedShellTrace extends ShellTrace {
 	[kVisualization]?: WeakRef<RunTrace>;
-	[kRestoredVisualization]?: Promise<ShellVisualization | undefined>;
 }
+
+/**
+ * The decoded archive of a stored trace. Beside the trace, never on it: the details of an entry that was put away
+ * come back deep-frozen (`session/cold-entries.ts`), and a write to them throws.
+ */
+const restored = new WeakMap<ShellTrace, Promise<ShellVisualization | undefined>>();
 
 /**
  * Bind a live run's snapshot to the run before publishing it, so paints present the run itself. The binding
@@ -36,8 +40,7 @@ export function attachedShellVisualization(snapshot: ShellTrace): RunTrace | und
 
 /** Decode the archive once, on a native worker. Call from outside the paint path. */
 export function restoreShellVisualization(snapshot: ShellTrace): Promise<ShellVisualization | undefined> {
-	const held = snapshot as VisualizedShellTrace;
-	let visualization = held[kRestoredVisualization];
+	let visualization = restored.get(snapshot);
 	if (!visualization) {
 		visualization = ShellVisualization.restore(JSON.stringify(snapshot)).catch(error => {
 			logger.warn("Stored shell trace cannot be restored; rendering without visualization", {
@@ -45,7 +48,7 @@ export function restoreShellVisualization(snapshot: ShellTrace): Promise<ShellVi
 			});
 			return undefined;
 		});
-		Object.defineProperty(held, kRestoredVisualization, { value: visualization });
+		restored.set(snapshot, visualization);
 	}
 	return visualization;
 }

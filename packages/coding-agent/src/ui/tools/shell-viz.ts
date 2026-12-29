@@ -24,13 +24,17 @@ import {
 /** A frame's semantic data, or null while native work is pending. */
 export type ShellFrame = ShellVizPresentation | null | undefined;
 
-const kFrame = Symbol("shellViz.frame");
 interface CachedFrame {
 	readonly key: string;
 	readonly revision: number | undefined;
 	readonly read: Accessor<ShellFrame>;
 }
-type FrameOwner = (ShellTrace | RunTrace) & { [kFrame]?: CachedFrame };
+/**
+ * The frame last drawn for a run or a stored trace. Beside the trace, never on
+ * it: a stored entry that was put away comes back deep-frozen
+ * (`session/cold-entries.ts`), and a write to it throws in the paint.
+ */
+const frames = new WeakMap<ShellTrace | RunTrace, CachedFrame>();
 
 // A history rebuild can request many cards at once. Leave room for other native work.
 const frameSlots = new Semaphore(2);
@@ -68,11 +72,11 @@ export function presentShellTrace(
 	polled: boolean,
 	live: RunTrace | undefined = attachedShellVisualization(trace),
 ): ShellFrame {
-	const owner: FrameOwner = live ?? trace;
+	const owner = live ?? trace;
 	const revision = live?.version();
 	const options = shellPresentationOptions(preferences, trace, true);
 	const key = JSON.stringify(options);
-	const cached = owner[kFrame];
+	const cached = frames.get(owner);
 	if (cached?.key === key && cached.revision === revision) return cached.read();
 
 	// An actively polled RunTrace shares its lock with snapshot(). Do not leave
@@ -105,8 +109,6 @@ export function presentShellTrace(
 		read = frame;
 	}
 
-	const next = { key, revision, read };
-	if (cached) owner[kFrame] = next;
-	else Object.defineProperty(owner, kFrame, { value: next, writable: true });
+	frames.set(owner, { key, revision, read });
 	return read();
 }

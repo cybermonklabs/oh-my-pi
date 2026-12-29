@@ -500,6 +500,14 @@ describe("resolved compat detection", () => {
 		[chatSpec({ provider: "llama.cpp", id: "qwen3-coder", baseUrl: loopback }), thinkingHealer],
 		// Azure mirrors the Responses schema but is not the OpenAI host.
 		[spec("azure-openai-responses", { provider: "azure", baseUrl: "" }), { supportsObfuscationOptOut: false }],
+		// A proxy declared under the `openai` provider is not the OpenAI host: it can translate Responses
+		// to chat completions, keep `stream_options` and drop `stream`, and the call then answers 400.
+		[
+			respSpec({ provider: "openai", id: "gpt-proxied", baseUrl: "https://gateway.example.com/v1" }),
+			{ supportsObfuscationOptOut: false },
+		],
+		// The provider's own default endpoint still opts out: an empty baseUrl means api.openai.com.
+		[respSpec({ provider: "openai", id: "gpt-5", baseUrl: "" }), { supportsObfuscationOptOut: true }],
 		[
 			respSpec({ ...hosts.openrouter, id: "anthropic/claude-sonnet-4" }),
 			{ supportsObfuscationOptOut: false, wireModelIdMode: "openrouter" },
