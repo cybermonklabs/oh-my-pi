@@ -158,16 +158,201 @@ pub(crate) fn pin_index_mtime(repo: &GitRepo) {
 		.set_modified(pinned)
 		.expect("pin index mtime");
 }
+/// `path` with every symbolic link resolved, in a spelling the git binary
+/// accepts where there is one that names the same file.
+///
+/// [`std::fs::canonicalize`] on Windows answers in the verbatim `\\?\C:\…`
+/// (or `\\?\UNC\server\share\…`) form, which Git for Windows refuses as an
+/// argument ("cannot mkdir \\?\C:\…: Invalid argument"). A resolved path
+/// reaches the binary as its working directory ([`cli::run`] and the
+/// synchronous runners beside it) and, through [`git_path_text`], as text
+/// git opens, so the verbatim prefix of a disk or UNC path is removed again
+/// here — but only where the plain spelling names the same file
+/// ([`plain_spelling_git_can_open`]). Every other prefix, and every other
+/// platform, keeps `canonicalize`'s own answer.
+pub(crate) fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+	#[cfg(windows)]
+	{
+		std::fs::canonicalize(path).map(|real| plain_spelling_git_can_open(&real).unwrap_or(real))
+	}
+	#[cfg(not(windows))]
+	{
+		std::fs::canonicalize(path)
+	}
+}
+
+/// `path`'s plain spelling where that spelling names the same file, and
+/// `None` where it names another file or Win32 cannot carry it.
+///
+/// Windows opens a verbatim `\\?\…` path exactly as written and a plain one
+/// through Win32 normalization, which drops a trailing dot or space from
+/// each component and sends a reserved device name elsewhere: the directory
+/// `\\?\C:\x\checkout.` is opened by `C:\x\checkout.` as its sibling
+/// `checkout`. The plain spelling is answered only when no component is
+/// read as another name, when it is within [`PLAIN_LIMIT`] — a length
+/// `canonicalize` cannot judge, since the standard library converts a long
+/// path to the verbatim form of its own accord while git and every other
+/// Win32 caller cannot — and when both spellings reach one file.
+///
+/// That last proof is read on the deepest ancestor that is there, because a
+/// clone target and a worktree destination are named before they exist. The
+/// names below that ancestor are the ones the lexical rule above has
+/// already read, so a name Win32 would rewrite refuses the path wherever it
+/// sits; an ancestor whose plain spelling opens another file, or none at
+/// all, refuses it too.
+#[cfg(windows)]
+fn plain_spelling_git_can_open(path: &Path) -> Option<PathBuf> {
+	use std::os::windows::ffi::OsStrExt;
+
+	let plain = without_verbatim_prefix(path)?;
+	if plain.as_os_str().encode_wide().count() > PLAIN_LIMIT || win32_rewrites_a_component(path) {
+		return None;
+	}
+	let (mut verbatim_so_far, mut plain_so_far) = (path.to_path_buf(), plain.clone());
+	loop {
+		if let Ok(verbatim_names) = std::fs::canonicalize(&verbatim_so_far) {
+			return std::fs::canonicalize(&plain_so_far)
+				.is_ok_and(|plain_names| plain_names == verbatim_names)
+				.then_some(plain);
+		}
+		if !(verbatim_so_far.pop() && plain_so_far.pop()) {
+			return None;
+		}
+	}
+}
+
+/// Longest path, in UTF-16 units, that a Win32 call opens without the
+/// verbatim prefix: `MAX_PATH` is 260 and counts the terminating null, so
+/// 259 units are carried and 260 are not. This is the bound on a path
+/// given to git to open — a clone target, a registration line, a file
+/// argument.
+///
+/// A working directory is bounded lower, at `MAX_PATH - 2` (258), since
+/// the current directory keeps room for a trailing separator as well, and
+/// the verbatim prefix does not lift it: the plain length is what is read,
+/// so neither spelling of a 259-unit directory starts a process (os error
+/// 267). That costs this crate nothing, which is a measurement and not an
+/// argument: the row
+/// `no_length_answers_plain_where_only_the_verbatim_spelling_starts_a_process`
+/// holds empty the band where only the verbatim spelling would serve.
+#[cfg(windows)]
+const PLAIN_LIMIT: usize = 259;
+
+/// Whether Win32 normalization reads any component of `real` as another
+/// name: a trailing dot or space is dropped from a component, and a
+/// reserved device name, with or without an extension, is the device. A
+/// plain spelling holding one never names the file the verbatim spelling
+/// names, whatever the directory holds at the moment it is checked, so it
+/// is refused on the name alone and no second file can appear beside it in
+/// the meantime.
+#[cfg(windows)]
+fn win32_rewrites_a_component(real: &Path) -> bool {
+	const DEVICES: [&str; 22] = [
+		"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+		"COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+	];
+	real.components().skip(1).any(|part| {
+		let name = part.as_os_str().to_string_lossy();
+		if name.ends_with('.') || name.ends_with(' ') {
+			return true;
+		}
+		let stem = name.split('.').next().unwrap_or_default().trim_end();
+		DEVICES
+			.into_iter()
+			.any(|device| stem.eq_ignore_ascii_case(device))
+	})
+}
+
+/// `real` without its verbatim prefix — a disk or UNC path only — or `None`
+/// where there is no such spelling to try.
+#[cfg(windows)]
+fn without_verbatim_prefix(real: &Path) -> Option<PathBuf> {
+	use std::{
+		ffi::OsString,
+		path::{Component, Prefix},
+	};
+	let Some(Component::Prefix(prefix)) = real.components().next() else {
+		return None;
+	};
+	let head = match prefix.kind() {
+		Prefix::VerbatimDisk(letter) => OsString::from(format!("{}:\\", char::from(letter))),
+		Prefix::VerbatimUNC(server, share) => {
+			let mut plain = OsString::from(r"\\");
+			plain.push(server);
+			plain.push("\\");
+			plain.push(share);
+			plain
+		},
+		_ => return None,
+	};
+	let mut plain = PathBuf::from(head);
+	plain.extend(
+		real
+			.components()
+			.skip(1)
+			.filter(|part| !matches!(part, Component::RootDir)),
+	);
+	Some(plain)
+}
+
+/// `path` as text the git binary reads: an argument of its own, or a
+/// `gitdir:` pointer or registration line git opens later.
+///
+/// Windows: a verbatim `\\?\…` path, which git cannot open, is written in
+/// the plain spelling that names the same file
+/// ([`plain_spelling_git_can_open`]) — the rule [`real_path`] follows, held
+/// here as well because a clone target and a worktree destination reach git
+/// as text of their own, without passing through discovery. A path with no
+/// such spelling is refused by name rather than written as one that opens
+/// another file. Separators are the forward slashes git writes itself.
+#[cfg_attr(
+	not(windows),
+	allow(
+		clippy::unnecessary_wraps,
+		reason = "the Result carries the Windows refusal; one signature serves every platform"
+	)
+)]
+pub(crate) fn git_path_text(operation: &'static str, path: &Path) -> Result<String> {
+	#[cfg(not(windows))]
+	let _ = operation;
+	#[cfg(windows)]
+	let path = &{
+		let text = path.as_os_str().to_string_lossy();
+		if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+			plain_spelling_git_can_open(path).ok_or_else(|| {
+				Error::backend(
+					operation,
+					format!(
+						"{text} has no spelling git can open: a plain one would name another file, or \
+						 is past the length Win32 carries, so this path cannot be given to git"
+					),
+				)
+			})?
+		} else {
+			path.to_path_buf()
+		}
+	};
+	let text = path.to_string_lossy();
+	Ok(if cfg!(windows) {
+		text.replace('\\', "/")
+	} else {
+		text.into_owned()
+	})
+}
+
 /// Discover repository metadata for `dir` without opening gitoxide.
 ///
 /// The walk goes up `dir`'s real path, as git does: a shell reports the
 /// directory it reached through a symbolic link (`$PWD`), whose parents as
 /// spelled may lie outside the checkout the link leads into, or in another
 /// one. The repository found comes back as spelled only when the spelled
-/// walk reaches the same checkout root.
+/// walk reaches the same checkout root. The real path is one the git binary
+/// accepts ([`real_path`]): it is the answer when the spelled walk does not
+/// reach the same root, and it is the working directory of every git call
+/// the repository then makes.
 pub fn discover_info(dir: &Path) -> Result<Option<GitRepoInfo>> {
 	let spelled = std::path::absolute(dir)?;
-	let real = match std::fs::canonicalize(&spelled) {
+	let real = match real_path(&spelled) {
 		Ok(real) if real != spelled => real,
 		_ => return walk_up(spelled),
 	};
@@ -175,7 +360,7 @@ pub fn discover_info(dir: &Path) -> Result<Option<GitRepoInfo>> {
 		return Ok(None);
 	};
 	if let Ok(Some(as_spelled)) = walk_up(spelled)
-		&& std::fs::canonicalize(&as_spelled.repo_root).is_ok_and(|root| root == found.repo_root)
+		&& real_path(&as_spelled.repo_root).is_ok_and(|root| root == found.repo_root)
 	{
 		return Ok(Some(as_spelled));
 	}
@@ -634,6 +819,780 @@ mod tests {
 			info.repo_root,
 			std::path::absolute(&a).unwrap(),
 			"spelled when it is the same checkout"
+		);
+	}
+
+	/// A junction `link` to `target`, made as a user without the privilege a
+	/// directory symbolic link needs.
+	#[cfg(windows)]
+	fn junction(link: &Path, target: &Path) {
+		// Each component joined on its own: `mklink` reads the `/app` of a
+		// path spelled `projects/app` as a switch of its own.
+		let made = Command::new("cmd")
+			.args(["/C", "mklink", "/J"])
+			.arg(link)
+			.arg(target)
+			.output()
+			.unwrap();
+		assert!(
+			made.status.success(),
+			"mklink /J {} {}: {}{}",
+			link.display(),
+			target.display(),
+			String::from_utf8_lossy(&made.stdout),
+			String::from_utf8_lossy(&made.stderr)
+		);
+	}
+
+	/// A link at `link` that reaches `target`, in whichever spelling this
+	/// runner carries there. `mklink /J` normalizes a trailing dot out of
+	/// the target it stores, so a junction cannot address the directory
+	/// `checkout.` at all, and a symbolic link keeps only some spellings of
+	/// it. Each one is read back with `canonicalize` before the row uses
+	/// the link, and a runner that carries none of them stops the row as
+	/// UNKNOWN rather than let a link into the wrong directory read as a
+	/// fault of the product.
+	#[cfg(windows)]
+	fn link_reaching(link: &Path, target: &Path, relative: &str) {
+		use std::os::windows::fs::symlink_dir;
+
+		let mut tried = Vec::new();
+		for choice in [Path::new(relative), target] {
+			match symlink_dir(choice, link) {
+				Ok(()) => match fs::canonicalize(link) {
+					Ok(found) if found == target => return,
+					other => {
+						tried.push(format!("{} reached {other:?}", choice.display()));
+						fs::remove_dir(link).unwrap();
+					},
+				},
+				Err(error) => tried.push(format!("{}: {error}", choice.display())),
+			}
+		}
+		panic!("UNKNOWN: no link this runner makes reaches {}: {tried:?}", target.display());
+	}
+
+	/// Both spellings of one directory resolve to the same path, and that path
+	/// is one the git binary accepts: `std::fs::canonicalize`'s verbatim
+	/// `\\?\C:\…` answer is not. The verbatim spelling comes from
+	/// `canonicalize`, never from a `\\?\` written in front of a path that may
+	/// carry one already (a runner whose `TMP` is verbatim).
+	#[cfg(windows)]
+	#[test]
+	fn real_path_answers_in_the_spelling_git_accepts() {
+		let temp = tempfile::tempdir().unwrap();
+		run_git(temp.path(), &["init", "-q", "-b", "main"]);
+		let verbatim = fs::canonicalize(temp.path()).unwrap();
+		assert!(
+			verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"canonicalize answers the verbatim spelling: {}",
+			verbatim.display()
+		);
+		assert!(verbatim.is_dir(), "verbatim spelling reaches the directory: {}", verbatim.display());
+
+		let plain = real_path(temp.path()).unwrap();
+		assert_eq!(real_path(&verbatim).unwrap(), plain, "both spellings, one answer");
+		assert!(
+			!plain.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"verbatim answer git refuses: {}",
+			plain.display()
+		);
+		let shown = Command::new("git")
+			.current_dir(&plain)
+			.args(["rev-parse", "--show-toplevel"])
+			.output()
+			.unwrap();
+		assert!(
+			shown.status.success(),
+			"git in {}: {}",
+			plain.display(),
+			String::from_utf8_lossy(&shown.stderr)
+		);
+	}
+
+	/// Win32 drops a trailing dot, so `C:\…\checkout.` opens the sibling
+	/// `checkout`: dropping the verbatim prefix of such a path would answer
+	/// with a different directory. The control beside it is the same
+	/// directory without the dot, whose prefix must still go.
+	#[cfg(windows)]
+	#[test]
+	fn real_path_keeps_a_literal_trailing_dot_directory() {
+		let temp = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(temp.path()).unwrap();
+		let ordinary = root.join("checkout");
+		let dotted = root.join("checkout.");
+		fs::create_dir(&ordinary).unwrap();
+		fs::create_dir(&dotted).unwrap();
+		fs::write(ordinary.join("which"), "ordinary").unwrap();
+		fs::write(dotted.join("which"), "literal").unwrap();
+		assert_ne!(
+			fs::canonicalize(&dotted).unwrap(),
+			fs::canonicalize(&ordinary).unwrap(),
+			"control: two directories, not one"
+		);
+
+		let answer = real_path(&dotted).unwrap();
+		assert_eq!(
+			fs::read_to_string(answer.join("which")).unwrap(),
+			"literal",
+			"real_path answered a path that opens another directory: {}",
+			answer.display()
+		);
+		assert_eq!(fs::canonicalize(&answer).unwrap(), dotted, "answer {}", answer.display());
+
+		// The control: an ordinary name loses the prefix, so a product that
+		// never strips is caught here.
+		let plain = real_path(&ordinary).unwrap();
+		assert!(
+			!plain.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"an ordinary name keeps the verbatim prefix: {}",
+			plain.display()
+		);
+		assert_eq!(fs::read_to_string(plain.join("which")).unwrap(), "ordinary");
+	}
+
+	/// A path past the Win32 limit has no plain spelling a Win32 caller can
+	/// carry: the standard library converts a long path to the verbatim form
+	/// of its own accord, so `canonicalize` of the plain spelling would still
+	/// answer, while git and every other Win32 caller cannot use it. The
+	/// verbatim spelling is kept. (Git for Windows starts in neither spelling
+	/// past that length; that is a limit of the platform, not of this
+	/// answer.)
+	#[cfg(windows)]
+	#[test]
+	fn real_path_keeps_a_path_past_the_win32_limit() {
+		use std::os::windows::ffi::OsStrExt;
+
+		let temp = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(temp.path()).unwrap();
+		let mut deep = root.clone();
+		while deep.as_os_str().encode_wide().count() < 300 {
+			deep.push("long-directory-component");
+		}
+		fs::create_dir_all(&deep).unwrap();
+
+		let answer = real_path(&deep).unwrap();
+		assert!(
+			answer.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"a path of {} UTF-16 units lost the prefix Win32 needs it to keep: {}",
+			answer.as_os_str().encode_wide().count(),
+			answer.display()
+		);
+		assert!(answer.is_dir(), "the kept spelling still reaches the directory");
+
+		// The control: a short path under the same root loses the prefix.
+		let short = root.join("short");
+		fs::create_dir(&short).unwrap();
+		let plain = real_path(&short).unwrap();
+		assert!(
+			!plain.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"a short path kept the verbatim prefix: {}",
+			plain.display()
+		);
+	}
+
+	/// Discovery through a link into a checkout whose own name ends in a
+	/// dot: the answer must still address that checkout, not the sibling
+	/// Win32 would open without the prefix.
+	#[cfg(windows)]
+	#[test]
+	fn discovery_through_a_link_keeps_a_literal_checkouts_identity() {
+		let temp = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(temp.path()).unwrap();
+		let ordinary = root.join("checkout");
+		let staging = root.join("staging");
+		fs::create_dir(&ordinary).unwrap();
+		fs::create_dir(&staging).unwrap();
+		run_git(&ordinary, &["init", "-q", "-b", "ordinary"]);
+		run_git(&staging, &["init", "-q", "-b", "literal"]);
+		fs::create_dir(staging.join("child")).unwrap();
+		let dotted = root.join("checkout.");
+		fs::rename(&staging, &dotted).unwrap();
+		assert_eq!(
+			fs::read_to_string(ordinary.join(".git").join("HEAD"))
+				.unwrap()
+				.trim(),
+			"ref: refs/heads/ordinary",
+			"control: the sibling is a checkout of its own"
+		);
+
+		let link = root.join("link");
+		link_reaching(&link, &dotted.join("child"), r"checkout.\child");
+		let info = discover_info(&link)
+			.unwrap()
+			.expect("the checkout the link leads into");
+		assert_eq!(
+			fs::read_to_string(&info.head_path).unwrap().trim(),
+			"ref: refs/heads/literal",
+			"discovery answered {}, which opens the sibling checkout",
+			info.repo_root.display()
+		);
+		assert_eq!(fs::canonicalize(&info.repo_root).unwrap(), dotted);
+	}
+
+	/// Every row that builds a temporary directory of its own reads `TMP`,
+	/// which on a runner can already be the verbatim spelling. Each of these
+	/// rows is run again here under both spellings of one directory.
+	#[cfg(windows)]
+	#[test]
+	fn the_windows_path_rows_run_under_either_spelling_of_tmp() {
+		let temp = tempfile::tempdir().unwrap();
+		let verbatim = fs::canonicalize(temp.path()).unwrap();
+		let plain = real_path(temp.path()).unwrap();
+		assert!(verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+		assert!(!plain.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+
+		let mut failures = Vec::new();
+		for spelling in [&plain, &verbatim] {
+			for row in [
+				"git::tests::real_path_answers_in_the_spelling_git_accepts",
+				"git::tests::real_path_keeps_a_literal_trailing_dot_directory",
+				"git::open::tests::the_scopes_are_read_under_a_verbatim_temporary_root",
+				"git::open::tests::global_file_replaces_the_home_files_between_system_and_repository",
+			] {
+				let run = Command::new(std::env::current_exe().unwrap())
+					.args(["--exact", row, "--nocapture"])
+					.env("TMP", spelling)
+					.env("TEMP", spelling)
+					.output()
+					.unwrap();
+				let out = String::from_utf8_lossy(&run.stdout);
+				assert!(out.contains("running 1 test"), "no row selected for {row}: {out}");
+				if !run.status.success() {
+					failures.push(format!(
+						"{row} with TMP={}: {out}{}",
+						spelling.display(),
+						String::from_utf8_lossy(&run.stderr)
+					));
+				}
+			}
+		}
+		assert!(failures.is_empty(), "{}", failures.join("\n"));
+	}
+
+	/// A clone target and a worktree destination reach git as text of their
+	/// own. An ordinary verbatim path has a plain spelling that opens the
+	/// same directory, so it is written as that spelling, and the text git
+	/// is given must reach the directory the caller named.
+	#[cfg(windows)]
+	#[test]
+	fn git_path_text_takes_an_ordinary_verbatim_path() {
+		let temp = tempfile::tempdir().unwrap();
+		let verbatim = fs::canonicalize(temp.path()).unwrap();
+		assert!(
+			verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"canonicalize answers the verbatim spelling: {}",
+			verbatim.display()
+		);
+		fs::write(verbatim.join("which"), "the named directory").unwrap();
+
+		let written = git_path_text("git clone", &verbatim).unwrap();
+		assert!(!written.contains(r"\\?\") && !written.contains("//?/"), "{written}");
+		assert_eq!(
+			fs::read_to_string(Path::new(&written.replace('/', "\\")).join("which")).unwrap(),
+			"the named directory",
+			"the text given to git opens another directory: {written}"
+		);
+
+		// A target that is not there yet is the clone case: the proof is read
+		// on the directory it will be made in.
+		let target = verbatim.join("clone-target");
+		let named = git_path_text("git clone", &target).unwrap();
+		assert!(named.ends_with("/clone-target"), "{named}");
+		assert!(!named.contains('?'), "{named}");
+
+		// The control: a name Win32 reads as another file is still refused,
+		// wherever it sits in the path.
+		let dotted = verbatim.join("checkout.");
+		fs::create_dir(&dotted).unwrap();
+		let refused = git_path_text("git clone", &dotted).unwrap_err().to_string();
+		assert!(
+			refused.contains("checkout.") && refused.contains("cannot be given to git"),
+			"the refusal must name the path and the reason: {refused}"
+		);
+		let under = git_path_text("git worktree add", &dotted.join("inside"))
+			.unwrap_err()
+			.to_string();
+		assert!(under.contains("cannot be given to git"), "{under}");
+	}
+
+	/// `MAX_PATH` is 260 UTF-16 units and counts the terminating null, so a
+	/// plain spelling of 259 units is one Win32 carries and 260 is not. The
+	/// boundary is read on all three lengths, since an off-by-one here
+	/// either hands git a path it cannot open or keeps a verbatim one it
+	/// could have taken.
+	#[cfg(windows)]
+	#[test]
+	fn real_path_reads_the_win32_length_boundary_at_259() {
+		use std::os::windows::ffi::OsStrExt;
+
+		let temp = tempfile::tempdir().unwrap();
+		let verbatim_root = fs::canonicalize(temp.path()).unwrap();
+		let plain_root = real_path(temp.path()).unwrap();
+		assert!(
+			!plain_root
+				.as_os_str()
+				.to_string_lossy()
+				.starts_with(r"\\?\"),
+			"UNKNOWN: this runner's temporary root has no plain spelling, so no length boundary can \
+			 be built under it: {}",
+			plain_root.display()
+		);
+		let root_units = plain_root.as_os_str().encode_wide().count();
+
+		// Components that bring the plain spelling to exactly `units`: each
+		// one costs its own length and the separator before it.
+		let spelled = |units: usize| {
+			let mut left = units - root_units;
+			let mut relative = PathBuf::new();
+			while left > 201 {
+				relative.push("x".repeat(200));
+				left -= 201;
+			}
+			assert!(left >= 2, "the temporary root leaves no room for a component");
+			relative.push("x".repeat(left - 1));
+			relative
+		};
+
+		for (units, keeps_the_prefix) in [(258usize, false), (259, false), (260, true)] {
+			let relative = spelled(units);
+			let plain = plain_root.join(&relative);
+			let verbatim = verbatim_root.join(&relative);
+			assert_eq!(
+				plain.as_os_str().encode_wide().count(),
+				units,
+				"the fixture built another length: {}",
+				plain.display()
+			);
+			fs::create_dir_all(&verbatim).unwrap();
+
+			let answer = real_path(&verbatim).unwrap();
+			assert_eq!(
+				answer.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+				keeps_the_prefix,
+				"{units} units answered {}",
+				answer.display()
+			);
+			if keeps_the_prefix {
+				let refused = git_path_text("git clone", &answer).unwrap_err().to_string();
+				assert!(refused.contains("cannot be given to git"), "{refused}");
+			} else {
+				assert_eq!(answer, plain);
+				assert!(answer.is_dir(), "the plain answer reaches the directory");
+			}
+		}
+	}
+
+	/// The boundary against the binary itself: Git for Windows must open the
+	/// longest plain spelling this crate hands it, 259 UTF-16 units. The
+	/// path is given as an argument, which is how `git clone` and the
+	/// worktree registration give it, and which is the call [`PLAIN_LIMIT`]
+	/// bounds. A working directory is a different call with a lower bound
+	/// (258, the row beside this one), so this row says nothing about one.
+	/// A runner whose git cannot open the path leaves the rule unproved,
+	/// and says so.
+	#[cfg(windows)]
+	#[test]
+	fn git_opens_the_longest_plain_path_this_crate_gives_it() {
+		use std::os::windows::ffi::OsStrExt;
+
+		let temp = tempfile::tempdir().unwrap();
+		let verbatim_root = fs::canonicalize(temp.path()).unwrap();
+		let plain_root = real_path(temp.path()).unwrap();
+		run_git(&plain_root, &["init", "-q", "-b", "main"]);
+
+		// A file inside that repository whose plain spelling is 259 units.
+		let mut relative = PathBuf::new();
+		let mut left = 259 - plain_root.as_os_str().encode_wide().count();
+		while left > 201 {
+			relative.push("x".repeat(200));
+			left -= 201;
+		}
+		relative.push("x".repeat(left - 1));
+		let deep = plain_root.join(&relative);
+		assert_eq!(deep.as_os_str().encode_wide().count(), 259);
+		let verbatim = verbatim_root.join(&relative);
+		fs::create_dir_all(verbatim.parent().unwrap()).unwrap();
+		fs::write(&verbatim, "the one file\n").unwrap();
+
+		let read = |path: &Path| {
+			Command::new("git")
+				.arg("-C")
+				.arg(&plain_root)
+				.arg("hash-object")
+				.arg("--")
+				.arg(path)
+				.output()
+				.unwrap()
+		};
+		// The control: the same call on a path that names nothing must fail,
+		// so a pass below is git reading the file and not an empty answer.
+		let missing = read(&plain_root.join("nothing"));
+		assert!(!missing.status.success(), "git read a file that is not there: {missing:?}");
+
+		let shown = read(&deep);
+		assert!(
+			shown.status.success(),
+			"UNKNOWN: this runner's Git for Windows refused a 259-unit path ({}): {}",
+			shown.status,
+			String::from_utf8_lossy(&shown.stderr)
+		);
+		let id = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
+		let short = {
+			let beside = plain_root.join("beside");
+			fs::write(&beside, "the one file\n").unwrap();
+			let out = read(&beside);
+			assert!(out.status.success(), "{out:?}");
+			String::from_utf8_lossy(&out.stdout).trim().to_owned()
+		};
+		assert_eq!(id, short, "git read other bytes through the 259-unit path");
+	}
+
+	/// A short-name (8.3) alias is a second spelling of one directory, so
+	/// the answer must be the long one: the alias opens the same file, but
+	/// no path comparison of this crate's holds between the two spellings,
+	/// and a volume that stops keeping aliases loses it. The control that
+	/// can fail is the marker file read through the answer, and the row
+	/// stops with UNKNOWN where the runner keeps no alias to resolve.
+	#[cfg(windows)]
+	#[test]
+	fn real_path_answers_a_short_name_alias_as_the_long_spelling() {
+		use std::{ffi::OsString, os::windows::process::CommandExt};
+
+		let temp = tempfile::tempdir().unwrap();
+		let plain = real_path(temp.path()).unwrap();
+		fs::write(plain.join("which"), "the one directory").unwrap();
+
+		// `for %I in ("path") do @echo %~sI` is cmd's own short-name read.
+		let mut read_alias = OsString::from("for %I in (\"");
+		read_alias.push(&plain);
+		read_alias.push("\") do @echo %~sI");
+		let shown = Command::new("cmd")
+			.args(["/D", "/C"])
+			.raw_arg(read_alias)
+			.output()
+			.unwrap();
+		assert!(
+			shown.status.success(),
+			"cmd read no short name: {}",
+			String::from_utf8_lossy(&shown.stderr)
+		);
+		let alias = PathBuf::from(String::from_utf8_lossy(&shown.stdout).trim());
+		assert_ne!(
+			alias,
+			plain,
+			"UNKNOWN: this volume keeps no 8.3 alias for {}, so the row read nothing",
+			plain.display()
+		);
+		assert_eq!(
+			fs::read_to_string(alias.join("which")).unwrap(),
+			"the one directory",
+			"control: the alias reaches the directory"
+		);
+
+		let answer = real_path(&alias).unwrap();
+		assert_eq!(
+			answer,
+			plain,
+			"the alias {} answered as itself, not as the directory it names",
+			alias.display()
+		);
+		assert_eq!(
+			fs::read_to_string(answer.join("which")).unwrap(),
+			"the one directory",
+			"the answer opens another directory: {}",
+			answer.display()
+		);
+	}
+
+	/// A `subst` drive is a third spelling, and the shortest-lived one: the
+	/// letter is one process's mapping, which `subst /d` takes away. The
+	/// answer must name the directory on its own volume, and the control
+	/// that can fail reads the marker through the answer after the mapping
+	/// is gone.
+	#[cfg(windows)]
+	#[test]
+	fn real_path_answers_a_subst_drive_as_the_directory_it_names() {
+		/// Takes the mapping away, whichever assertion ends the row.
+		struct Mapping(String);
+		impl Drop for Mapping {
+			fn drop(&mut self) {
+				let _ = Command::new("subst").args([self.0.as_str(), "/d"]).output();
+			}
+		}
+
+		let temp = tempfile::tempdir().unwrap();
+		let plain = real_path(temp.path()).unwrap();
+		fs::write(plain.join("which"), "the named directory").unwrap();
+
+		let (mapping, alias) = ('P'..='Z')
+			.rev()
+			.find_map(|letter| {
+				let drive = format!("{letter}:");
+				let root = PathBuf::from(format!("{drive}\\"));
+				if root.exists() {
+					return None;
+				}
+				let made = Command::new("subst")
+					.arg(&drive)
+					.arg(&plain)
+					.output()
+					.unwrap();
+				made.status.success().then(|| (Mapping(drive), root))
+			})
+			.expect("UNKNOWN: no free drive letter for subst on this runner");
+		assert_eq!(
+			fs::read_to_string(alias.join("which")).unwrap(),
+			"the named directory",
+			"control: the drive reaches the directory"
+		);
+
+		let answer = real_path(&alias).unwrap();
+		assert_eq!(
+			answer,
+			plain,
+			"the drive {} answered as itself, not as the directory it names",
+			alias.display()
+		);
+
+		drop(mapping);
+		assert!(
+			!alias.join("which").exists(),
+			"control: the mapping is gone, so {} reaches nothing",
+			alias.display()
+		);
+		assert_eq!(
+			fs::read_to_string(answer.join("which")).unwrap(),
+			"the named directory",
+			"the answer did not outlive the mapping: {}",
+			answer.display()
+		);
+	}
+
+	/// The other Win32 bound, and why it is not [`PLAIN_LIMIT`]: a path
+	/// given to a call that opens it may be 259 units (`MAX_PATH` counts
+	/// the terminating null), but a working directory may not, because the
+	/// current directory keeps room for a trailing separator as well
+	/// (`MAX_PATH - 2`, so 258). The verbatim prefix does not lift that
+	/// bound: it is the plain length that is read, so a 262-unit verbatim
+	/// spelling of a 258-unit directory starts a process and a 263-unit one
+	/// of a 259-unit directory does not.
+	///
+	/// What matters to this crate is the band where the two disagree — the
+	/// verbatim spelling can be a working directory and the plain one
+	/// cannot — since a plain answer there would be a directory no git
+	/// could be started in. A reader measured every length from 200 to 262
+	/// units and found that band empty (platform-checks run 52555103634,
+	/// row `probe_measurement_win32_working_directory_lengths`: plain 258
+	/// starts and plain 259 does not, verbatim 262 starts and verbatim 263
+	/// does not). This row keeps it empty, and says UNKNOWN where the sweep
+	/// crosses no boundary at all.
+	#[cfg(windows)]
+	#[test]
+	fn no_length_answers_plain_where_only_the_verbatim_spelling_starts_a_process() {
+		use std::os::windows::ffi::OsStrExt;
+
+		let temp = tempfile::tempdir().unwrap();
+		let verbatim_root = fs::canonicalize(temp.path()).unwrap();
+		let plain_root = real_path(temp.path()).unwrap();
+		let root_units = plain_root.as_os_str().encode_wide().count();
+		let starts_in = |dir: &Path| {
+			Command::new("cmd")
+				.args(["/D", "/C", "exit", "0"])
+				.current_dir(dir)
+				.output()
+				.is_ok_and(|out| out.status.success())
+		};
+
+		let mut readings = Vec::new();
+		for units in [200usize, 240, 254, 258, 259, 260, 262] {
+			assert!(units > root_units + 1, "UNKNOWN: the temporary root is {root_units} units");
+			let mut left = units - root_units;
+			let mut relative = PathBuf::new();
+			while left > 201 {
+				relative.push("x".repeat(200));
+				left -= 201;
+			}
+			relative.push("x".repeat(left - 1));
+			let plain = plain_root.join(&relative);
+			let verbatim = verbatim_root.join(&relative);
+			fs::create_dir_all(&verbatim).unwrap();
+			readings.push((
+				units,
+				starts_in(&plain),
+				starts_in(&verbatim),
+				real_path(&verbatim).unwrap() == plain,
+			));
+		}
+
+		// The control: at 200 units a process starts in either spelling and
+		// the plain one is answered. A runner that starts nothing, or whose
+		// temporary root has no plain spelling, fails here rather than
+		// reading an empty band as a pass.
+		assert_eq!(
+			readings[0],
+			(200, true, true, true),
+			"control: at 200 units (plain starts, verbatim starts, plain answered); read {readings:?}"
+		);
+		assert!(
+			readings.iter().any(|&(_, plain_cwd, ..)| !plain_cwd),
+			"UNKNOWN: a process started at every length swept, so no boundary was crossed: \
+			 {readings:?}"
+		);
+		let band: Vec<_> = readings
+			.iter()
+			.filter(|&&(_, plain_cwd, verbatim_cwd, answered_plain)| {
+				verbatim_cwd && !plain_cwd && answered_plain
+			})
+			.collect();
+		assert!(
+			band.is_empty(),
+			"a plain answer that is no working directory, where the verbatim spelling is one: \
+			 {band:?}"
+		);
+		// The prefix does not lift the bound, which is what keeps that band
+		// empty: both spellings of one directory start a process, or neither
+		// does.
+		for &(units, plain_cwd, verbatim_cwd, _) in &readings {
+			assert_eq!(
+				plain_cwd, verbatim_cwd,
+				"at {units} units the two spellings of one directory differ as working directories"
+			);
+		}
+	}
+
+	/// The two aliased spellings together, which no row read separately: an
+	/// 8.3 short name inside a `subst` drive. The answer must be the long
+	/// spelling on the volume that holds the directory, so it outlives the
+	/// mapping; a reader probed this and found no defect (platform-checks
+	/// run 52556974053), and the row keeps it.
+	#[cfg(windows)]
+	#[test]
+	fn real_path_answers_a_short_name_in_a_subst_drive_as_the_directory_it_names() {
+		use std::{ffi::OsString, os::windows::process::CommandExt};
+
+		/// Takes the mapping away, whichever assertion ends the row.
+		struct Mapping(String);
+		impl Drop for Mapping {
+			fn drop(&mut self) {
+				let _ = Command::new("subst").args([self.0.as_str(), "/d"]).output();
+			}
+		}
+
+		let temp = tempfile::tempdir().unwrap();
+		let plain = real_path(temp.path()).unwrap();
+		// A name long enough that the volume keeps an 8.3 alias for it.
+		let named = plain.join("a checkout of the monorepo");
+		fs::create_dir(&named).unwrap();
+		fs::write(named.join("which"), "the named directory").unwrap();
+
+		let (mapping, drive_root) = ('P'..='Z')
+			.rev()
+			.find_map(|letter| {
+				let drive = format!("{letter}:");
+				let root = PathBuf::from(format!("{drive}\\"));
+				if root.exists() {
+					return None;
+				}
+				let made = Command::new("subst")
+					.arg(&drive)
+					.arg(&plain)
+					.output()
+					.unwrap();
+				made.status.success().then(|| (Mapping(drive), root))
+			})
+			.expect("UNKNOWN: no free drive letter for subst on this runner");
+
+		// `for %I in ("path") do @echo %~sI` is cmd's own short-name read.
+		let mut read_alias = OsString::from("for %I in (\"");
+		read_alias.push(drive_root.join("a checkout of the monorepo"));
+		read_alias.push("\") do @echo %~sI");
+		let shown = Command::new("cmd")
+			.args(["/D", "/C"])
+			.raw_arg(read_alias)
+			.output()
+			.unwrap();
+		assert!(
+			shown.status.success(),
+			"cmd read no short name: {}",
+			String::from_utf8_lossy(&shown.stderr)
+		);
+		let alias = PathBuf::from(String::from_utf8_lossy(&shown.stdout).trim());
+		assert_ne!(
+			alias,
+			drive_root.join("a checkout of the monorepo"),
+			"UNKNOWN: this volume keeps no 8.3 alias inside the drive, so the row read nothing"
+		);
+		assert_eq!(
+			fs::read_to_string(alias.join("which")).unwrap(),
+			"the named directory",
+			"control: the aliased drive path reaches the directory"
+		);
+
+		let answer = real_path(&alias).unwrap();
+		assert_eq!(
+			answer,
+			named,
+			"the short name {} in the drive answered as itself, not as the directory it names",
+			alias.display()
+		);
+
+		drop(mapping);
+		assert!(
+			!alias.join("which").exists(),
+			"control: the mapping is gone, so {} reaches nothing",
+			alias.display()
+		);
+		assert_eq!(
+			fs::read_to_string(answer.join("which")).unwrap(),
+			"the named directory",
+			"the answer did not outlive the mapping: {}",
+			answer.display()
+		);
+	}
+
+	/// A junction is Windows's `cd ~/app` through `~/app -> ~/monorepo/…`: the
+	/// spelled parents hold no `.git`, so discovery answers with the real path,
+	/// and every git call of that repository then runs in it. The answer must
+	/// be a path the git binary accepts, not `fs::canonicalize`'s verbatim one.
+	#[cfg(windows)]
+	#[test]
+	fn discovery_through_a_junction_answers_a_path_git_accepts() {
+		let temp = tempfile::tempdir().unwrap();
+		let repo = temp.path().join("monorepo");
+		let target = repo.join("projects").join("app");
+		fs::create_dir_all(&target).unwrap();
+		run_git(&repo, &["init", "-q", "-b", "main"]);
+		let link = temp.path().join("app");
+		junction(&link, &target);
+
+		let info = discover_info(&link)
+			.unwrap()
+			.expect("the checkout the junction leads into");
+		let shown = Command::new("git")
+			.current_dir(&info.repo_root)
+			.args(["rev-parse", "--show-toplevel"])
+			.output()
+			.unwrap();
+		assert!(
+			shown.status.success(),
+			"git in the discovered root {}: {}",
+			info.repo_root.display(),
+			String::from_utf8_lossy(&shown.stderr)
+		);
+		assert!(
+			!info
+				.repo_root
+				.as_os_str()
+				.to_string_lossy()
+				.starts_with(r"\\?\"),
+			"discovery answered the verbatim path git refuses: {}",
+			info.repo_root.display()
+		);
+		assert_eq!(
+			fs::canonicalize(String::from_utf8_lossy(&shown.stdout).trim()).unwrap(),
+			fs::canonicalize(&repo).unwrap(),
+			"git reached the checkout the junction leads into"
 		);
 	}
 
