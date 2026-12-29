@@ -991,6 +991,33 @@ return { boxKeys, results, flip, events: await tab.evaluate(() => window.events)
 		});
 	}, 40_000);
 
+	test("fill keeps an activation the page spent on its input, however late the zero-match watchdog looks", async () => {
+		// The watchdog's look, a Puppeteer query, requests user activation. Here it starts once the text is in the field,
+		// or after a while when the fill waits for it.
+		const html = `<!doctype html><input id="q">
+<script>
+q.addEventListener("input", () => window.open()?.close());
+q.addEventListener("keyup", () => { document.title = q.value + " active:" + navigator.userActivation.isActive; });
+</script>`;
+		const code = `const frame = page.mainFrame();
+const query = frame.$$.bind(frame);
+const typed = Promise.withResolvers();
+const looked = Promise.withResolvers();
+frame.$$ = async selector => {
+	await Promise.race([typed.promise, new Promise(resolve => setTimeout(resolve, 500))]);
+	return await query(selector).finally(looked.resolve);
+};
+const send = page.keyboard.sendCharacter.bind(page.keyboard);
+page.keyboard.sendCharacter = async text => {
+	await send(text);
+	typed.resolve();
+	await looked.promise;
+};
+await tab.fill("#q", "to base64");
+return await tab.title();`;
+		expect(await runInTab(html, code, 25)).toBe("to base64 active:false");
+	}, 40_000);
+
 	test("clearing a field with an empty fill reports the change to the page", async () => {
 		// The input listener mirrors a framework value tracker (React's): it records
 		// programmatic assignments and reports only input whose value differs from them.
