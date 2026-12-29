@@ -1823,7 +1823,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		createDictationController,
 	);
 	dictationBridge = sessionDictationBridge;
-	const stopDictationForSessionChange = async (): Promise<void> => {
+	// A session change ends the voice input the old session started (a live call, dictation): a call that went on
+	// would be capped by, and charged to, the session that replaces it, as the interactive mode's change ends it too.
+	const stopVoiceForSessionChange = async (): Promise<void> => {
+		// The bridge frees the call's slot even when its cleanup fails, so the change goes on.
+		await liveBridge.stop().catch(cause => {
+			logger.warn("Live voice failed to stop cleanly while changing sessions", { error: String(cause) });
+		});
 		const previousError = lastDictationError;
 		try {
 			await sessionDictationBridge.stop();
@@ -2516,7 +2522,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const requestedModel =
 					command.type === "switch_session" ? await resolveRequestedRpcModel(session, command) : undefined;
 				// Validation first: a refused change must not cancel the running side question.
-				await stopDictationForSessionChange();
+				await stopVoiceForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
 				let result: RpcSessionChangeResult | undefined;
@@ -2618,7 +2624,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "open_session": {
 				const requestedModel = await resolveRequestedRpcModel(session, command);
-				await stopDictationForSessionChange();
+				await stopVoiceForSessionChange();
 				const fileBeforeOpen = session.sessionFile;
 				await btw.close();
 				await goalController.beginSessionChange();
@@ -3434,7 +3440,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			{ detachesRun }: { detachesRun: boolean },
 		): Promise<T> =>
 			withSessionChange(async () => {
-				await stopDictationForSessionChange();
+				await stopVoiceForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
 				let result: T | undefined;

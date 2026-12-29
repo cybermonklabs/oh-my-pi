@@ -10216,6 +10216,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			settings: this.settings,
 			registry: this.session.modelRegistry,
 			getSessionId: () => this.session.sessionId,
+			costGate: () => this.session.costGate,
+			ledger: this.session.sessionManager,
 		});
 		return this.#sttController;
 	}
