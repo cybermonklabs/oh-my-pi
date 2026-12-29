@@ -16,7 +16,7 @@
  * {@link runBoundedProbe} spawns with stdin/stdout/stderr detached, enforces a
  * wall-clock timeout, and honors an optional AbortSignal so a turn abort tears
  * the probe down instead of leaking the subprocess. It runs as a tool process:
- * on Linux, its OOM adjustment is set before the interpreter's first instruction.
+ * on Linux, its OOM adjustment and its nice value are set before the interpreter's first instruction.
  */
 
 import { Process } from "@oh-my-pi/pi-natives";

@@ -46,15 +46,28 @@ function runAll(db: Database, statements: readonly string[]): void {
 /**
  * Installs trigger `name` from `sql` (`CREATE TRIGGER name ...`, without `IF NOT EXISTS`), replacing an
  * older definition. SQLite stores that exact text, so a current trigger is only read: an unconditional
- * `DROP TRIGGER` + `CREATE` would take the write lock on every open.
+ * `DROP TRIGGER` + `CREATE` would take the write lock on every open. The drop and the create run in
+ * one savepoint: when `initBeam` runs inside a caller's transaction and the create fails, the old
+ * trigger stays, even if the caller catches the error and commits.
  */
 function replaceTrigger(db: Database, name: string, sql: string): void {
 	const stored = db
 		.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
 		.get(name);
 	if (stored?.sql === sql) return;
-	if (stored) db.run(`DROP TRIGGER ${name}`);
-	db.run(sql);
+	db.run("SAVEPOINT mnemopi_replace_trigger");
+	try {
+		if (stored) db.run(`DROP TRIGGER ${name}`);
+		db.run(sql);
+		db.run("RELEASE mnemopi_replace_trigger");
+	} catch (error) {
+		// Some errors (SQLITE_FULL, SQLITE_IOERR, ...) already rolled the whole transaction back.
+		if (db.inTransaction) {
+			db.run("ROLLBACK TO mnemopi_replace_trigger");
+			db.run("RELEASE mnemopi_replace_trigger");
+		}
+		throw error;
+	}
 }
 
 /**

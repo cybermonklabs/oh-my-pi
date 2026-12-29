@@ -1,4 +1,4 @@
-# sami checks: the tests the release owner used to run by hand before a cut, run on every push of
+# sami checks: the tests that used to run by hand before a cut, run now on every push of
 # a release candidate. Report only: nothing here gates a release. publish reads only
 # sami-build.yml's run of the candidate, never this workflow's, and a red row here is fixed
 # forward.

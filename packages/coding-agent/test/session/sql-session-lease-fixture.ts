@@ -537,25 +537,27 @@ export interface GatedClient {
  * `client`, whose transactions (on PostgreSQL, its reserved connections)
  * pause right after (or, with `when: "before"`, right before) the statement
  * `pause` matches, until the test opens the gate: so a write transaction
- * stays open with the test choosing how long.
+ * stays open with the test choosing how long. With `bound`, only a statement
+ * with that value bound pauses.
  */
 export function gatedClient(
 	client: SqlSessionStorageClient,
 	pause: RegExp,
 	when: "before" | "after" = "after",
+	bound?: string,
 ): GatedClient {
 	let gate: PromiseWithResolvers<void> | undefined;
 	let reached = Promise.withResolvers<void>();
-	const hold = async (query: string): Promise<void> => {
-		if (!gate || !pause.test(query)) return;
+	const hold = async (query: string, values: readonly unknown[] | undefined): Promise<void> => {
+		if (!gate || !pause.test(query) || (bound !== undefined && !values?.includes(bound))) return;
 		reached.resolve();
 		await gate.promise;
 	};
 	const gated = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
-			if (when === "before") await hold(query);
+			if (when === "before") await hold(query, values);
 			const result = await executor.unsafe(query, values);
-			if (when === "after") await hold(query);
+			if (when === "after") await hold(query, values);
 			return result;
 		},
 	});

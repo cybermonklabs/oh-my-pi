@@ -1102,6 +1102,13 @@ function spawnJsWorker(sessionId?: string): JsEvalWorkerHandle {
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
+	// The Worker runs in this process, so what its cells start keeps this process's OOM adjustment and nice
+	// value. Its thread is not set to nice 19: Linux keeps a nice value per thread, and a thread starts with its
+	// creator's, so the niced thread passes 19 to the shared pools it grows. With Bun 1.4.5, a Worker that set its
+	// thread to 19 and spawned one process left 7 threads of JSC's `HeapHelper` pool at 19 after it ended; the
+	// main thread's garbage collection uses that pool too. Setting each child after its spawn would need a
+	// wrapper around every spawn function of the Worker's realm, could not reach the synchronous ones, and would
+	// serve only this path, taken when this process cannot spawn its own binary.
 	return workerFactories.spawnWorker();
 }
 
