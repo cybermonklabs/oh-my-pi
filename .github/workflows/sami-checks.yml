@@ -449,7 +449,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sc-archive
-          path: ${{ github.workspace }}/sc/up/tests.tar.zst
+          path: ${{ github.workspace }}/sc/up/
           compression-level: 0
           retention-days: 1
           if-no-files-found: error

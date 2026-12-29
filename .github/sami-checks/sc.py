@@ -4438,6 +4438,26 @@ def selftest():
     ss = ran["output"][4]
     check("summary step: a job output it cannot write is named in the step summary written before it",
           ("**Exit 0 (PASS)**" in ss, ss.rstrip().endswith("so no reader can see this pass. 2 is not the failure code.")), (True, True))
+    # A REACH refusal reaches the result: the unit reads UNKNOWN with the reason, carries no pass
+    # and no failure, and keeps under unattested what it would have said. The control is the
+    # same log with no refusal, which reads its own verdict.
+    gv_log = os.path.join(d, "gv-unreached.log")
+    open(gv_log, "w").write("".join(json.dumps(e) + chr(10) for e in (
+        {"type": "suite", "event": "started", "test_count": 2},
+        {"type": "test", "event": "started", "name": "a"},
+        {"type": "test", "event": "ok", "name": "a", "exec_time": 1.0},
+        {"type": "test", "event": "started", "name": "b"},
+        {"type": "test", "event": "failed", "name": "b", "exec_time": 1.0, "stdout": "no"},
+        {"type": "suite", "event": "failed", "passed": 1, "failed": 1, "ignored": 0, "measured": 0, "filtered_out": 0})))
+    reached = parse_libtest(gv_log, "101", 2, "gv-set-root", "pi-shell::x", "root")
+    unreached_res = parse_libtest(gv_log, "101", 2, "gv-set-root", "pi-shell::x", "root",
+                                  unreached="the kernel refused it: EACCES")
+    check("a REACH refusal makes the unit UNKNOWN and lends nothing",
+          (reached["status"], reached["failures"], unreached_res["status"], unreached_res["failures"],
+           unreached_res["tests"], unreached_res["passed"],
+           "the kernel refused it: EACCES" in unreached_res["note"],
+           unreached_res["unattested"]["failures"]),
+          ("FAIL", ["b"], "UNKNOWN", [], [], 0, True, ["b"]))
     # A unit two jobs reported is UNKNOWN.
     json.dump(result("checkts", "check:ts", "runner", "PASS", 0, 1, passed=1), open(os.path.join(res, "dup.json"), "w"))
     rc, out = summary()

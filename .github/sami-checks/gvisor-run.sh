@@ -70,10 +70,11 @@ while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$
 # text match on the list accepted partial output, malformed output and another program printing
 # the same list.
 probe=$(cd "$(dirname "$0")" && pwd)/reach-probe.py
-# The digest is taken before anything runs. A sha256sum that fails, or an answer that is not 64
-# hex digits, leaves it empty, and the probe refuses an empty expected digest instead of reading
-# "reaches" for whatever file sits at this path.
-built=$(sha256sum "$bin" 2>/dev/null | cut -d' ' -f1) || built=
+# The digest comes from the build job (build.env, written where obash was built and carried into
+# /sc/meta by gvisor.sh): hashing the path here would compare the file with itself. A record that
+# is missing, or that holds no 64-hex-digit digest, leaves it empty, and the probe then reads
+# "no expected digest" and every unit of this leg reads UNKNOWN.
+built=$(sed -n 's/^obash_sha256=//p' /sc/meta/build.env 2> /dev/null | tail -n 1)
 case $built in *[!0-9a-f]* | "") built= ;; esac
 [ "${#built}" -eq 64 ] || built=
 ns=$("${as[@]}" unshare --user --map-root-user python3 "$probe" "$bin" "$built" 2>&1 | tr '\n' ' ')
@@ -82,10 +83,10 @@ ns=$("${as[@]}" unshare --user --map-root-user python3 "$probe" "$bin" "$built" 
 # and dropped, and the row read as if the binary had been attested.
 unreached=()
 case $ns in
-	"reaches "*) echo "REACH $who: root of a user namespace $ns; directories: $dirs" ;;
+	"reaches "*) echo "REACH $who: root of a user namespace $ns; the build recorded [${built:-none}]; directories: $dirs" ;;
 	"does not reach "*)
-		echo "REACH $who: root of a user namespace $ns; directories: $dirs"
-		unreached=(--unreached "${ns#does not reach }")
+		echo "REACH $who: root of a user namespace $ns; the build recorded [${built:-none}]; directories: $dirs"
+		unreached=(--unreached "${ns#does not reach } (the build recorded [${built:-none}])")
 		echo "::warning::the REACH probe did not reach the binary: ${ns#does not reach }"
 		;;
 	*)
