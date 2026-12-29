@@ -253,11 +253,18 @@ describe("SessionManager.moveTo", () => {
 			if (file.toString() === oldFile) throw Object.assign(new Error("source removal denied"), { code: "EACCES" });
 			return unlink(file);
 		});
+		// The cross-device move removes its source with an awaited unlink: deny that one too.
+		const unlinkAsync = fs.promises.unlink.bind(fs.promises);
+		const unlinkAsyncSpy = spyOn(fs.promises, "unlink").mockImplementation(async file => {
+			if (file.toString() === oldFile) throw Object.assign(new Error("source removal denied"), { code: "EACCES" });
+			return unlinkAsync(file);
+		});
 		try {
 			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow("source removal denied");
 		} finally {
 			renameSpy.mockRestore();
 			unlinkSpy.mockRestore();
+			unlinkAsyncSpy.mockRestore();
 		}
 		expect(session.getSessionFile()).toBe(oldFile);
 		expect(getHeader(await loadEntriesFromFile(oldFile))?.cwd).toBe(cwdA);
