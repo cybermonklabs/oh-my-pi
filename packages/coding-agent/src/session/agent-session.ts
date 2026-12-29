@@ -24640,8 +24640,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<NavigateTreeResult> {
 		using _transition = this.#beginSessionTransition();
 		// An abort of the summary that has landed by a check below cancels the navigation. A check comes before each
-		// step that can write (the Bash flush appends queued output and moves the leaf; a hook can do anything; the
-		// commit) and after each await, so after an abort the navigation starts no write and commits nothing.
+		// step that can write (each append of the Bash flush, which moves the leaf; a hook can do anything; the
+		// commit), before each key read and each read of a hook's result (its getters are the extension's code), and
+		// after each await, so after an abort the navigation starts no step and commits nothing.
 		const summarySignal = summaryAbort.signal;
 		const summaryAborted = () => options.summarize === true && summarySignal.aborted;
 		// A preparation step that fails after the abort is the abort's (a history read, a Bash flush, a hook or the
@@ -24657,7 +24658,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.loadHistory().catch(unlessAborted);
 		// Before the Bash flush, which writes: an abort during the history read leaves queued Bash output queued.
 		if (summaryAborted()) return { cancelled: true, aborted: true };
-		await this.#bash.flushPending().catch(unlessAborted);
+		await this.#bash.flushPending(summaryAborted).catch(unlessAborted);
 		const oldLeafId = this.sessionManager.getLeafId();
 		if (summaryAborted()) return { cancelled: true, aborted: true };
 
@@ -24756,15 +24757,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					signal: summarySignal,
 				})
 				.catch(unlessAborted)) as SessionBeforeTreeResult | undefined;
-
-			if (result?.cancel) {
-				// A hook that answers an abort with its own cancel still reports the abort: /tree reopens its picker.
-				return summaryAborted() ? { cancelled: true, aborted: true } : { cancelled: true };
-			}
-
-			if (result?.summary && options.summarize) {
-				hookSummary = result.summary;
-				fromExtension = true;
+			// After the abort the hook's result is not read, and a getter of it that throws after the abort is the abort's.
+			if (summaryAborted()) return { cancelled: true, aborted: true };
+			try {
+				if (result?.cancel) {
+					// A hook that answers an abort with its own cancel still reports the abort: /tree reopens its picker.
+					return summaryAborted() ? { cancelled: true, aborted: true } : { cancelled: true };
+				}
+				if (summaryAborted()) return { cancelled: true, aborted: true };
+				const summary = result?.summary;
+				if (summary && options.summarize) {
+					hookSummary = summary;
+					fromExtension = true;
+				}
+			} catch (error) {
+				unlessAborted(error);
+				return { cancelled: true, aborted: true };
 			}
 		}
 
@@ -24784,6 +24792,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			if (!chosen) return { cancelled: true, aborted: true };
 			const { route: model } = chosen;
+			// The route's own key read starts only before the abort.
+			if (summaryAborted()) return { cancelled: true, aborted: true };
 			// A key read that fails after the abort (a token refresh cut off) is the abort's: no error is shown.
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId).catch((error: unknown) => {
 				if (summaryAborted()) return undefined;
@@ -24821,8 +24831,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				modifiedFiles: result.modifiedFiles || [],
 			};
 		} else if (hookSummary) {
-			summaryText = hookSummary.summary;
-			summaryDetails = hookSummary.details;
+			// The extension's getters: one that aborts ends the reads, and one that throws after the abort is the abort's.
+			try {
+				summaryText = hookSummary.summary;
+				if (summaryAborted()) return { cancelled: true, aborted: true };
+				summaryDetails = hookSummary.details;
+			} catch (error) {
+				unlessAborted(error);
+				return { cancelled: true, aborted: true };
+			}
 		}
 
 		// The last check before the commit: an abort that lands after the checks above (while a hook's summary is

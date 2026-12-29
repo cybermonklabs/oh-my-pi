@@ -196,12 +196,22 @@ export class BashRunner {
 		return this.#pendingMessages.length > 0;
 	}
 
-	/** Flushes deferred bash results without changing their captured ownership. */
-	async flushPending(): Promise<void> {
+	/**
+	 * Flushes deferred bash results without changing their captured ownership. A `stop` that answers true before an
+	 * append ends the flush there: the results not yet appended stay queued, ahead of any queued since.
+	 */
+	async flushPending(stop?: () => boolean): Promise<void> {
 		if (this.#pendingMessages.length === 0) return;
 		const pending = this.#pendingMessages;
 		this.#pendingMessages = [];
-		for (const { target, message } of pending) await this.#appendOwnedMessage(target, message);
+		for (let index = 0; index < pending.length; index++) {
+			if (stop?.()) {
+				this.#pendingMessages = [...pending.slice(index), ...this.#pendingMessages];
+				return;
+			}
+			const { target, message } = pending[index];
+			await this.#appendOwnedMessage(target, message);
+		}
 	}
 
 	/** Runs a leaf rewrite while retaining in-flight bash on its originating branch. */

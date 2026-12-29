@@ -15,7 +15,12 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
-import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import {
+	ModelRouter,
+	type RouteAnswer,
+	type RouteCandidate,
+	type RouteRequest,
+} from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -861,13 +866,16 @@ describe("an abort before the navigation's own reads and writes", () => {
 	});
 });
 
+/** What a real extension's `session_before_tree` handler returns, and which of its getters runs. */
+type RealHookKind = "cancel getter" | "details getter" | "throwing details getter" | "summary getter after an abort";
+
 /**
  * The hook rows above use a stand-in runner. These load a real extension into the real `ExtensionRunner`, which
  * catches a handler's throw but reads the handler's result: a result whose `cancel` getter throws rejects `emit`,
  * and a summary whose `details` getter runs is read after the check that follows the hook.
  */
 describe("an abort in a real extension runner's hook", () => {
-	async function runHook(kind: "cancel getter" | "details getter", abort: boolean) {
+	async function runHook(kind: RealHookKind, abort: boolean) {
 		using dir = TempDir.createSync("@omp-tree-abort-real-hook-");
 		const cwd = dir.path();
 		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
@@ -879,6 +887,16 @@ describe("an abort in a real extension runner's hook", () => {
 		const extension = await loadExtensionFromFactory(
 			pi => {
 				pi.on("session_before_tree", () => {
+					// The handler lands the abort before it returns: the result's summary getter must not run.
+					if (kind === "summary getter after an abort") {
+						if (abort) session?.abortBranchSummary();
+						return {
+							get summary(): never {
+								reads++;
+								throw new Error("the summary getter failed");
+							},
+						};
+					}
 					if (kind === "cancel getter") {
 						return {
 							get cancel(): boolean {
@@ -894,6 +912,7 @@ describe("an abort in a real extension runner's hook", () => {
 							get details() {
 								reads++;
 								if (abort) session?.abortBranchSummary();
+								if (kind === "throwing details getter") throw new Error("the details getter failed");
 								return { from: "extension" };
 							},
 						},
@@ -926,7 +945,11 @@ describe("an abort in a real extension runner's hook", () => {
 			const result = await session
 				.navigateTree(target, { summarize: true })
 				.catch((error: Error) => ({ threw: error.message }));
-			expect(reads, "UNKNOWN: the getter was never read").toBe(1);
+			if (kind === "summary getter after an abort" && abort) {
+				expect(reads, "the summary getter ran after the abort").toBe(0);
+			} else {
+				expect(reads, "UNKNOWN: the getter was never read").toBe(1);
+			}
 			return {
 				result,
 				unchanged:
@@ -959,6 +982,294 @@ describe("an abort in a real extension runner's hook", () => {
 	it("cancels when the abort lands while the extension's summary is read, after the last await", async () => {
 		expect(await runHook("details getter", true)).toEqual({
 			result: { cancelled: true, aborted: true },
+			unchanged: true,
+		});
+	});
+
+	it("control: without an abort, a summary getter that throws reaches the caller", async () => {
+		expect(await runHook("summary getter after an abort", false)).toEqual({
+			result: { threw: "the summary getter failed" },
+			unchanged: true,
+		});
+	});
+
+	it("reads no getter of a hook's result when the hook lands the abort before it returns", async () => {
+		expect(await runHook("summary getter after an abort", true)).toEqual({
+			result: { cancelled: true, aborted: true },
+			unchanged: true,
+		});
+	});
+
+	it("control: without an abort, a details getter that throws reaches the caller", async () => {
+		expect(await runHook("throwing details getter", false)).toEqual({
+			result: { threw: "the details getter failed" },
+			unchanged: true,
+		});
+	});
+
+	it("cancels without an error when the details getter lands the abort and then throws", async () => {
+		expect(await runHook("throwing details getter", true)).toEqual({
+			result: { cancelled: true, aborted: true },
+			unchanged: true,
+		});
+	});
+});
+
+/**
+ * After the abort the navigation starts no step, even inside a stretch with no await of its own: no second append of
+ * the Bash flush, no key read once the route is chosen, no getter of a hook's result. A step already running when the
+ * abort lands (an append, a getter) is let finish, and what it throws afterwards is the abort's.
+ */
+describe("an abort that lands inside one step of the navigation", () => {
+	let ctx: TestSessionContext | undefined;
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await ctx?.cleanup();
+		ctx = undefined;
+	});
+
+	/**
+	 * Queues two real Bash results (recorded while the session streams) and navigates with a hook summary. With
+	 * `abort`, the abort lands while the first queued result is appended.
+	 */
+	async function flushTwoBashResults(abort: boolean) {
+		ctx = await createTestSession({
+			inMemory: true,
+			extensionRunner: {
+				hasHandlers: (type: string) => type === "session_before_tree",
+				emit: async () => ({ summary: { summary: "the old branch" } }),
+			} as unknown as ExtensionRunner,
+		});
+		const { session, sessionManager } = ctx;
+		sessionManager.appendMessage(userMsg("first"));
+		const target = sessionManager.appendMessage(assistantMsg("selected target"));
+		const oldLeaf = sessionManager.appendMessage(userMsg("leaving this branch"));
+		let streaming = true;
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+		// An abort before the navigation starts is not its abort: each navigation has a controller of its own.
+		session.abortBranchSummary();
+		for (const command of ["first Bash command", "second Bash command"]) {
+			session.recordBashResult(command, {
+				output: command,
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				totalLines: 1,
+				totalBytes: command.length,
+				outputLines: 1,
+				outputBytes: command.length,
+			});
+		}
+		streaming = false;
+		expect(session.hasPendingBashMessages, "UNKNOWN: no Bash result was queued").toBe(true);
+		let aborted = false;
+		const writes: { command: string; afterAbort: boolean; entry: string }[] = [];
+		const append = sessionManager.appendMessage.bind(sessionManager);
+		vi.spyOn(sessionManager, "appendMessage").mockImplementation(message => {
+			const entry = append(message);
+			if (message.role === "bashExecution") {
+				writes.push({ command: message.command, afterAbort: aborted, entry });
+				if (writes.length === 1 && abort) {
+					queueMicrotask(() => {
+						aborted = true;
+						session.abortBranchSummary();
+					});
+				}
+			}
+			return entry;
+		});
+		const result = await session.navigateTree(target, { summarize: true });
+		expect(writes[0]?.command, "UNKNOWN: no queued Bash result was appended").toBe("first Bash command");
+		expect(sessionManager.getEntry(writes[0].entry)?.parentId).toBe(oldLeaf);
+		return { result, aborted, writes, session, sessionManager, target };
+	}
+
+	it("control: without an abort, the flush appends both results on the old branch and the summary commits", async () => {
+		const row = await flushTwoBashResults(false);
+		expect(row.writes.map(write => [write.command, write.afterAbort])).toEqual([
+			["first Bash command", false],
+			["second Bash command", false],
+		]);
+		expect(row.sessionManager.getEntry(row.writes[1].entry)?.parentId).toBe(row.writes[0].entry);
+		expect(row.session.hasPendingBashMessages).toBe(false);
+		expect(row.result).toMatchObject({ cancelled: false });
+		expect(row.sessionManager.getEntry(row.sessionManager.getLeafId() ?? "")?.parentId).toBe(row.target);
+	});
+
+	it("starts no second Bash append when the abort lands while the first is appended", async () => {
+		const row = await flushTwoBashResults(true);
+		expect(row.aborted, "UNKNOWN: the abort never landed in the flush").toBe(true);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expect(row.writes.filter(write => write.afterAbort).map(write => write.command)).toEqual([]);
+		expect(row.sessionManager.getLeafId()).toBe(row.writes[0].entry);
+		// The second result stays queued: the next flush appends it after the first, on the branch both ran on.
+		expect(row.session.hasPendingBashMessages).toBe(true);
+		await row.session.flushToDisk();
+		expect(row.writes.map(write => write.command)).toEqual(["first Bash command", "second Bash command"]);
+		expect(row.sessionManager.getEntry(row.writes[1].entry)?.parentId).toBe(row.writes[0].entry);
+		expect(row.session.hasPendingBashMessages).toBe(false);
+	});
+
+	/**
+	 * Navigates with the default summarizer, whose stand-in provider answers at once. With `abort`, the abort lands
+	 * as the real router answers with a route; the key the router read for it is the one read before the abort.
+	 */
+	async function chooseThenAbort(abort: boolean) {
+		let requests = 0;
+		ctx = await createTestSession({
+			inMemory: true,
+			sideStreamFn: () => {
+				requests++;
+				const events = new AssistantMessageEventStream();
+				events.push({ type: "done", reason: "stop", message: assistantMsg("the old branch") });
+				return events;
+			},
+		});
+		const { session, sessionManager } = ctx;
+		sessionManager.appendMessage(userMsg("first"));
+		const target = sessionManager.appendMessage(assistantMsg("selected target"));
+		sessionManager.appendMessage(userMsg("leaving this branch"));
+		sessionManager.appendMessage(assistantMsg("old answer"));
+		const oldLeaf = sessionManager.getLeafId();
+		let aborted = false;
+		let routed = false;
+		const keyReadsAfterAbort: boolean[] = [];
+		vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => {
+			keyReadsAfterAbort.push(aborted);
+			return "fixture-key";
+		});
+		vi.spyOn(session.modelRegistry, "resolver").mockReturnValue(() => Promise.resolve("fixture-key"));
+		const choose = ModelRouter.prototype.choose;
+		vi.spyOn(ModelRouter.prototype, "choose").mockImplementationOnce(async function <T extends RouteCandidate>(
+			this: ModelRouter,
+			request: RouteRequest<T>,
+		): Promise<RouteAnswer<T>> {
+			const answer = (await choose.call(this, request)) as RouteAnswer<T>;
+			routed = answer.kind === "model";
+			if (abort) {
+				aborted = true;
+				session.abortBranchSummary();
+			}
+			return answer;
+		});
+		const result = await session.navigateTree(target, { summarize: true });
+		expect(routed, "UNKNOWN: the real router chose no model").toBe(true);
+		return { result, keyReadsAfterAbort, requests, leafChanged: sessionManager.getLeafId() !== oldLeaf };
+	}
+
+	it("control: without an abort, the chosen route's key is read again and the summary request goes out", async () => {
+		const row = await chooseThenAbort(false);
+		expect(row.keyReadsAfterAbort).toEqual([false, false]);
+		expect(row.requests).toBe(1);
+		expect(row.leafChanged).toBe(true);
+	});
+
+	it("reads no key after an abort that lands as the route is chosen", async () => {
+		const row = await chooseThenAbort(true);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expect(row.keyReadsAfterAbort).toEqual([false]);
+		expect(row.requests).toBe(0);
+		expect(row.leafChanged).toBe(false);
+	});
+
+	type HookResultAbort = "none" | "hook" | "cancel getter" | "cancel getter that throws" | "summary text getter";
+
+	/**
+	 * A stand-in hook answers with a result whose every field is a getter, so each read is seen; the abort lands in
+	 * the hook before it returns or in the getter `abortIn` names. The navigation is the first to read the result (a
+	 * real runner reads `cancel` first).
+	 */
+	async function readHookResult(abortIn: HookResultAbort) {
+		const reads: string[] = [];
+		const abortHere = (point: HookResultAbort) => {
+			if (abortIn === point || (abortIn === "cancel getter that throws" && point === "cancel getter")) {
+				ctx?.session.abortBranchSummary();
+			}
+		};
+		const hookResult = {
+			get cancel() {
+				reads.push("cancel");
+				abortHere("cancel getter");
+				if (abortIn === "cancel getter that throws") throw new Error("the cancel getter failed");
+				return false;
+			},
+			get summary() {
+				reads.push("summary");
+				return {
+					get summary() {
+						reads.push("summary text");
+						abortHere("summary text getter");
+						return "hook summary";
+					},
+					get details() {
+						reads.push("details");
+						return { from: "hook" };
+					},
+				};
+			},
+		};
+		ctx = await createTestSession({
+			inMemory: true,
+			extensionRunner: {
+				hasHandlers: (type: string) => type === "session_before_tree",
+				emit: async () => {
+					abortHere("hook");
+					return hookResult;
+				},
+			} as unknown as ExtensionRunner,
+		});
+		const { session, sessionManager } = ctx;
+		const target = sessionManager.appendMessage(userMsg("first"));
+		sessionManager.appendMessage(assistantMsg("first reply"));
+		sessionManager.appendMessage(userMsg("second"));
+		const before = { leaf: sessionManager.getLeafId(), entries: sessionManager.getEntries().length };
+		const result = await session
+			.navigateTree(target, { summarize: true })
+			.catch((error: Error) => ({ threw: error.message }));
+		return {
+			result,
+			reads,
+			unchanged: sessionManager.getLeafId() === before.leaf && sessionManager.getEntries().length === before.entries,
+		};
+	}
+
+	it("control: without an abort, every getter of the hook's result is read and its summary commits", async () => {
+		expect(await readHookResult("none")).toMatchObject({
+			result: { cancelled: false },
+			reads: ["cancel", "summary", "summary text", "details"],
+			unchanged: false,
+		});
+	});
+
+	it("reads no getter of the hook's result when the hook lands the abort before it returns", async () => {
+		expect(await readHookResult("hook")).toEqual({
+			result: { cancelled: true, aborted: true },
+			reads: [],
+			unchanged: true,
+		});
+	});
+
+	it("reads no summary after a cancel getter that lands the abort", async () => {
+		expect(await readHookResult("cancel getter")).toEqual({
+			result: { cancelled: true, aborted: true },
+			reads: ["cancel"],
+			unchanged: true,
+		});
+	});
+
+	it("cancels without an error when the cancel getter lands the abort and then throws", async () => {
+		expect(await readHookResult("cancel getter that throws")).toEqual({
+			result: { cancelled: true, aborted: true },
+			reads: ["cancel"],
+			unchanged: true,
+		});
+	});
+
+	it("reads no details after a summary text getter that lands the abort", async () => {
+		expect(await readHookResult("summary text getter")).toEqual({
+			result: { cancelled: true, aborted: true },
+			reads: ["cancel", "summary", "summary text"],
 			unchanged: true,
 		});
 	});
