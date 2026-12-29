@@ -804,6 +804,29 @@ fn a_child_closes_another_commands_pipe_before_its_exec() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_measured_program_has_its_own_descriptors_alone() {
+	check_own_descriptors(None);
+}
+
+/// Failure mode: as for [`a_measured_program_has_its_own_descriptors_alone`],
+/// for a program whose file changes are reported too (std's fork path), or it
+/// gets the socket of that tracking.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_measured_tracked_program_has_its_own_descriptors_alone() {
+	if !super::seccomp::supported() {
+		eprintln!(
+			"skipping a_measured_tracked_program_has_its_own_descriptors_alone: seccomp tracking is \
+			 unavailable here"
+		);
+		return;
+	}
+	check_own_descriptors(Some(unwanted_changes()));
+}
+
+/// Checks that a measured program, reporting to `changes`, has its own stdio
+/// open and nothing else.
+#[cfg(target_os = "linux")]
+fn check_own_descriptors(changes: Option<SpawnChanges>) {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Detach, Duration::from_secs(2));
 	let _pipe = io::pipe().unwrap();
@@ -812,7 +835,7 @@ fn a_measured_program_has_its_own_descriptors_alone() {
 	let out = MemFile::default();
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
-	let mut p = s.spawn_measured(sp).unwrap();
+	let mut p = s.spawn_measured_tracked(sp, changes).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
 	assert_eq!(String::from_utf8_lossy(&out.captured()), "0\n1\n2\n");
 }
