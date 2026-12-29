@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { dlopen, FFIType } from "bun:ffi";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
@@ -608,4 +608,251 @@ describe("native IPC", () => {
 		expect(await Promise.race([peer.closed.then(() => "closed" as const), deadline])).toBe("closed");
 		expect(peer.reason).toBeNull();
 	});
+});
+
+// The relocation directory, /tmp/omp-<euid>, holds the sockets whose own paths would not fit sun_path. Every
+// process of the user shares it, and the native code binds and removes a bind lock there only when it is a
+// private directory of the user (open_private_dir in crates/pi-natives/src/ipc/unix.rs). These rows replace it
+// with a file, a link and a directory open to others, which would fail a relocated bind of any other process of the
+// user that ran meanwhile, so they run only where the run has the machine to itself and says so with
+// OMP_TEST_RELOCATION_DIR_ROWS=1 (.github/sami-checks/ts.sh sets it). Each row starts by removing the directory,
+// which fails when it holds anything: another process's socket or lock.
+const relocation = `/tmp/omp-${process.geteuid?.() ?? "none"}`;
+
+/** Removes the relocation directory, a file or a link at its path included; a directory must hold nothing. */
+function clearRelocation(): void {
+	const stats = fsSync.lstatSync(relocation, { throwIfNoEntry: false });
+	if (stats === undefined) return;
+	if (stats.isDirectory()) fsSync.rmdirSync(relocation);
+	else fsSync.rmSync(relocation);
+}
+
+/** An endpoint the native code relocates into the relocation directory. */
+async function relocatedEndpoint(tag: string): Promise<string> {
+	const endpoint = ipcEndpoint(await tempDir(), `${tag}-${"x".repeat(120)}`);
+	if (!endpoint.startsWith(`${relocation}/`)) throw new Error(`${endpoint} is not in ${relocation}`);
+	return endpoint;
+}
+
+/** "listening" (the server is closed again), the value a call returned, or the code it rejected with. */
+async function outcome(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		const value = await promise;
+		if (value instanceof IpcServer) {
+			await value.close();
+			return "listening";
+		}
+		return { value };
+	} catch (error) {
+		return { code: error instanceof Error && "code" in error ? String(error.code) : "none" };
+	}
+}
+
+interface Storm {
+	listening: number;
+	codes: Record<string, number>;
+	/** Up to three messages of rejections other than EADDRINUSE. */
+	samples: string[];
+	removals: Record<string, number>;
+	/** A bind after the storm, while its listener still listens. */
+	liveAfter: unknown;
+	lockLeft: boolean;
+}
+
+/**
+ * `processes` processes, each with `each` binds and `removers` bind-lock removals of `endpoint`, all started at
+ * once: they race on making the relocation directory and on the bind lock.
+ */
+async function storm(endpoint: string, processes: number, each: number, removers: number): Promise<Storm> {
+	const dir = await tempDir();
+	const native = path.join(import.meta.dir, "../native/index.js");
+	const script = path.join(dir, "child.mjs");
+	await fs.writeFile(
+		script,
+		`import { IpcServer, ipcRemoveBindLock } from ${JSON.stringify(native)};
+import * as fs from "node:fs";
+const dir = ${JSON.stringify(dir)};
+const me = process.argv[2];
+fs.writeFileSync(dir + "/ready-" + me, "");
+while (!fs.existsSync(dir + "/go")) await Bun.sleep(1);
+const binds = Array.from({ length: ${each} }, () => IpcServer.listen(${JSON.stringify(endpoint)}, { framing: "lines" }, () => {}));
+const removes = Array.from({ length: ${removers} }, () => ipcRemoveBindLock(${JSON.stringify(endpoint)}));
+const bound = await Promise.allSettled(binds);
+const removed = await Promise.allSettled(removes);
+const codes = {};
+const removals = {};
+const samples = [];
+let listening = 0;
+for (const x of bound) {
+	if (x.status === "fulfilled") {
+		listening++;
+		continue;
+	}
+	const code = String(x.reason?.code ?? "none");
+	codes[code] = (codes[code] ?? 0) + 1;
+	if (code !== "EADDRINUSE" && samples.length < 2) samples.push(String(x.reason?.message));
+}
+for (const x of removed) {
+	const key = x.status === "fulfilled" ? String(x.value) : String(x.reason?.code ?? "none");
+	removals[key] = (removals[key] ?? 0) + 1;
+}
+fs.writeFileSync(dir + "/result-" + me + ".tmp", JSON.stringify({ listening, codes, samples, removals }));
+fs.renameSync(dir + "/result-" + me + ".tmp", dir + "/result-" + me);
+while (!fs.existsSync(dir + "/done")) await Bun.sleep(5);
+for (const x of bound) if (x.status === "fulfilled") await x.value.close();
+`,
+	);
+	const children = Array.from({ length: processes }, (_, i) =>
+		Bun.spawn([process.execPath, script, String(i)], { stdout: "pipe", stderr: "pipe", cwd: dir }),
+	);
+	// The processes share no event with this one or each other, so each side polls for the other's file.
+	const deadline = Date.now() + 90_000;
+	const arrival = async (file: string, what: string) => {
+		while (!fsSync.existsSync(path.join(dir, file))) {
+			if (Date.now() > deadline) throw new Error(what);
+			await Bun.sleep(5);
+		}
+	};
+	const total: Storm = { listening: 0, codes: {}, samples: [], removals: {}, liveAfter: undefined, lockLeft: false };
+	try {
+		for (let i = 0; i < processes; i++) await arrival(`ready-${i}`, `child ${i} never got ready`);
+		await fs.writeFile(path.join(dir, "go"), "");
+		for (let i = 0; i < processes; i++) {
+			await arrival(`result-${i}`, `no result from child ${i}`);
+			const result = JSON.parse(await fs.readFile(path.join(dir, `result-${i}`), "utf8"));
+			total.listening += result.listening;
+			for (const [key, count] of Object.entries(result.codes as Record<string, number>)) {
+				total.codes[key] = (total.codes[key] ?? 0) + count;
+			}
+			for (const [key, count] of Object.entries(result.removals as Record<string, number>)) {
+				total.removals[key] = (total.removals[key] ?? 0) + count;
+			}
+			total.samples.push(...result.samples);
+		}
+		total.liveAfter = await outcome(IpcServer.listen(endpoint, { framing: "lines" }, () => {}));
+	} finally {
+		await fs.writeFile(path.join(dir, "done"), "");
+		for (const child of children) {
+			if ((await child.exited) !== 0) console.log(`storm child: ${await new Response(child.stderr).text()}`);
+		}
+	}
+	total.samples = total.samples.slice(0, 3);
+	total.lockLeft = fsSync.existsSync(`${endpoint}.bind.lock`);
+	return total;
+}
+
+describe.skipIf(isWindows || process.env.OMP_TEST_RELOCATION_DIR_ROWS !== "1")("the relocation directory", () => {
+	afterAll(clearRelocation);
+
+	test("control: a removal in a private relocation directory removes a lock file left there", async () => {
+		clearRelocation();
+		const endpoint = await relocatedEndpoint("private");
+		fsSync.mkdirSync(relocation, { mode: 0o700 });
+		fsSync.writeFileSync(`${endpoint}.bind.lock`, "");
+		const removed = await outcome(ipcRemoveBindLock(endpoint));
+		expect({ removed, left: fsSync.existsSync(`${endpoint}.bind.lock`) }).toEqual({
+			removed: { value: true },
+			left: false,
+		});
+	});
+
+	test("a removal when it is absent returns false and does not make it", async () => {
+		clearRelocation();
+		const endpoint = await relocatedEndpoint("absent");
+		const removed = await outcome(ipcRemoveBindLock(endpoint));
+		expect({ removed, made: fsSync.existsSync(relocation) }).toEqual({ removed: { value: false }, made: false });
+	});
+
+	test("a removal makes one open to others private", async () => {
+		clearRelocation();
+		fsSync.mkdirSync(relocation, { mode: 0o755 });
+		fsSync.chmodSync(relocation, 0o755);
+		const endpoint = await relocatedEndpoint("open");
+		const removed = await outcome(ipcRemoveBindLock(endpoint));
+		const mode = (fsSync.statSync(relocation).mode & 0o777).toString(8);
+		expect({ removed, mode }).toEqual({ removed: { value: false }, mode: "700" });
+	});
+
+	test("a listen and a removal refuse one that is a file, with EACCES", async () => {
+		clearRelocation();
+		fsSync.writeFileSync(relocation, "not a directory");
+		const endpoint = await relocatedEndpoint("file");
+		const listened = await outcome(IpcServer.listen(endpoint, { framing: "lines" }, () => {}));
+		const removed = await outcome(ipcRemoveBindLock(endpoint));
+		expect({ listened, removed, content: fsSync.readFileSync(relocation, "utf8") }).toEqual({
+			listened: { code: "EACCES" },
+			removed: { code: "EACCES" },
+			content: "not a directory",
+		});
+	});
+
+	test("a listen and a removal refuse one that is a link, and make or remove nothing in its target", async () => {
+		clearRelocation();
+		const target = await tempDir();
+		fsSync.symlinkSync(target, relocation);
+		const endpoint = await relocatedEndpoint("link");
+		const planted = path.join(target, `${path.basename(endpoint)}.bind.lock`);
+		fsSync.writeFileSync(planted, "kept");
+		const listened = await outcome(IpcServer.listen(endpoint, { framing: "lines" }, () => {}));
+		const removed = await outcome(ipcRemoveBindLock(endpoint));
+		expect({ listened, removed, target: fsSync.readdirSync(target).sort() }).toEqual({
+			listened: { code: "EACCES" },
+			removed: { code: "EACCES" },
+			target: [path.basename(planted)],
+		});
+	});
+
+	test("control: binds started together in several processes all refuse one that is a link", async () => {
+		clearRelocation();
+		const target = await tempDir();
+		fsSync.symlinkSync(target, relocation);
+		const result = await storm(await relocatedEndpoint("storm-link"), 4, 10, 0);
+		expect({ listening: result.listening, codes: result.codes, target: fsSync.readdirSync(target) }).toEqual({
+			listening: 0,
+			codes: { EACCES: 40 },
+			target: [],
+		});
+	}, 120_000);
+
+	test("of 6 processes x 30 binds of one endpoint, started while it is absent, one listens", async () => {
+		clearRelocation();
+		const result = await storm(await relocatedEndpoint("storm"), 6, 30, 0);
+		expect({
+			listening: result.listening,
+			codes: result.codes,
+			samples: result.samples,
+			liveAfter: result.liveAfter,
+			lockLeft: result.lockLeft,
+			mode: (fsSync.statSync(relocation).mode & 0o777).toString(8),
+		}).toEqual({
+			listening: 1,
+			codes: { EADDRINUSE: 179 },
+			samples: [],
+			liveAfter: { code: "EADDRINUSE" },
+			lockLeft: false,
+			mode: "700",
+		});
+	}, 120_000);
+
+	test("of 4 processes x 20 binds and 20 removals of one endpoint at once, one listens and no lock stays", async () => {
+		clearRelocation();
+		const result = await storm(await relocatedEndpoint("race"), 4, 20, 20);
+		expect({
+			listening: result.listening,
+			codes: result.codes,
+			samples: result.samples,
+			otherRemovals: Object.keys(result.removals).filter(key => !["true", "false", "EBUSY"].includes(key)),
+			removals: Object.values(result.removals).reduce((sum, count) => sum + count, 0),
+			liveAfter: result.liveAfter,
+			lockLeft: result.lockLeft,
+		}).toEqual({
+			listening: 1,
+			codes: { EADDRINUSE: 79 },
+			samples: [],
+			otherRemovals: [],
+			removals: 80,
+			liveAfter: { code: "EADDRINUSE" },
+			lockLeft: false,
+		});
+	}, 120_000);
 });
