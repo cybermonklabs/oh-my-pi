@@ -121,18 +121,11 @@ async function namedJournalEntries(root: string, name: string): Promise<string[]
 export type PersistedJournalAliasMatch = (journal: string) => Promise<boolean>;
 
 /** The root transcript of `hint`'s tree by the local files alone; a session store can be slow or out. */
-async function localTreeRoot(hint: string): Promise<string> {
+function localTreeRoot(hint: string): string {
 	let journal = path.resolve(hint);
 	for (;;) {
 		const parent = `${path.dirname(journal)}.jsonl`;
-		if (parent === journal) return journal;
-		try {
-			if (!(await fs.promises.stat(parent)).isFile()) return journal;
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT" || code === "ENOTDIR") return journal;
-			throw error;
-		}
+		if (parent === journal || !fs.existsSync(parent)) return journal;
 		journal = parent;
 	}
 }
@@ -149,7 +142,7 @@ export function persistedJournalAliasMatcher(
 ): PersistedJournalAliasMatch | undefined {
 	const filename = `${name}.jsonl`;
 	if (!hint.endsWith(".jsonl") || persistedPeerJournalId(filename) !== name) return undefined;
-	let root: Promise<string> | undefined;
+	let root: string | Promise<string> | undefined;
 	let candidates: Promise<string[]> | undefined;
 	return async journal => {
 		const file = path.resolve(journal);

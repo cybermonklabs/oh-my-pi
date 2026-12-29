@@ -511,7 +511,13 @@ export class IrcBus implements IrcBusApi {
 		from: string,
 		targets: string[],
 		settled: Promise<void>,
-		{ broadcast = false, sessionFileHint, lookupRoot, resolveLocalNames = false, wakeRelay = false }: QueuedSendOptions = {},
+		{
+			broadcast = false,
+			sessionFileHint,
+			lookupRoot,
+			resolveLocalNames = false,
+			wakeRelay = false,
+		}: QueuedSendOptions = {},
 	): number {
 		const legs = new Map<string, QueuedRecipient>();
 		for (const target of targets) {

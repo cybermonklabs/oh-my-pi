@@ -4,7 +4,7 @@
    "id": "static",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "18cf4094b4512181196d31b5df8723b5fadcddca",
+   "commit": "81c816868c5a2d906da1596f05f337460482e460",
    "steps": [
     {
      "name": "types",
@@ -23,7 +23,7 @@
      "cmd": [
       "bash",
       "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxlint/bin/oxlint packages/coding-agent/src/async/auto-background.ts packages/coding-agent/src/async/job-manager.ts packages/coding-agent/src/irc/bus.ts packages/coding-agent/src/irc/messaging.ts packages/coding-agent/src/registry/persisted-agents.ts packages/coding-agent/src/task/executor.ts packages/coding-agent/src/thread/services/agents-protocol.ts packages/coding-agent/src/thread/services/agents-remote.ts packages/coding-agent/src/thread/services/agents.ts packages/coding-agent/src/thread/services/async-jobs-protocol.ts packages/coding-agent/src/thread/services/async-jobs.ts packages/coding-agent/src/tools/eval.ts packages/coding-agent/src/tools/wait.ts packages/coding-agent/test/async-job-manager.test.ts packages/coding-agent/test/fixtures/agents-bridge-worker.ts packages/coding-agent/test/fixtures/runtime-service-worker.ts packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts packages/coding-agent/test/registry/live-session-not-revivable.test.ts packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts packages/coding-agent/test/thread/agents-bridge.test.ts packages/coding-agent/test/thread/async-jobs-remote.test.ts packages/coding-agent/test/tools/irc.test.ts packages/coding-agent/test/tools/wait.test.ts"
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxlint/bin/oxlint packages/coding-agent/src/async/auto-background.ts packages/coding-agent/src/async/job-manager.ts packages/coding-agent/src/irc/bus.ts packages/coding-agent/src/irc/messaging.ts packages/coding-agent/src/registry/persisted-agents.ts packages/coding-agent/src/task/executor.ts packages/coding-agent/src/thread/services/agents-protocol.ts packages/coding-agent/src/thread/services/agents-remote.ts packages/coding-agent/src/thread/services/agents.ts packages/coding-agent/src/thread/services/async-jobs-protocol.ts packages/coding-agent/src/thread/services/async-jobs.ts packages/coding-agent/src/tools/eval.ts packages/coding-agent/test/async-job-manager.test.ts packages/coding-agent/test/fixtures/agents-bridge-worker.ts packages/coding-agent/test/fixtures/runtime-service-worker.ts packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts packages/coding-agent/test/registry/live-session-not-revivable.test.ts packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts packages/coding-agent/test/thread/agents-bridge.test.ts packages/coding-agent/test/thread/async-jobs-remote.test.ts packages/coding-agent/test/tools/irc.test.ts packages/coding-agent/test/tools/wait.test.ts"
      ],
      "expect": "exit0"
     },
@@ -32,7 +32,7 @@
      "cmd": [
       "bash",
       "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxfmt/bin/oxfmt packages/coding-agent/src/async/auto-background.ts packages/coding-agent/src/async/job-manager.ts packages/coding-agent/src/irc/bus.ts packages/coding-agent/src/irc/messaging.ts packages/coding-agent/src/registry/persisted-agents.ts packages/coding-agent/src/task/executor.ts packages/coding-agent/src/thread/services/agents-protocol.ts packages/coding-agent/src/thread/services/agents-remote.ts packages/coding-agent/src/thread/services/agents.ts packages/coding-agent/src/thread/services/async-jobs-protocol.ts packages/coding-agent/src/thread/services/async-jobs.ts packages/coding-agent/src/tools/eval.ts packages/coding-agent/src/tools/wait.ts packages/coding-agent/test/async-job-manager.test.ts packages/coding-agent/test/fixtures/agents-bridge-worker.ts packages/coding-agent/test/fixtures/runtime-service-worker.ts packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts packages/coding-agent/test/registry/live-session-not-revivable.test.ts packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts packages/coding-agent/test/thread/agents-bridge.test.ts packages/coding-agent/test/thread/async-jobs-remote.test.ts packages/coding-agent/test/tools/irc.test.ts packages/coding-agent/test/tools/wait.test.ts && git diff --exit-code"
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxfmt/bin/oxfmt packages/coding-agent/src/async/auto-background.ts packages/coding-agent/src/async/job-manager.ts packages/coding-agent/src/irc/bus.ts packages/coding-agent/src/irc/messaging.ts packages/coding-agent/src/registry/persisted-agents.ts packages/coding-agent/src/task/executor.ts packages/coding-agent/src/thread/services/agents-protocol.ts packages/coding-agent/src/thread/services/agents-remote.ts packages/coding-agent/src/thread/services/agents.ts packages/coding-agent/src/thread/services/async-jobs-protocol.ts packages/coding-agent/src/thread/services/async-jobs.ts packages/coding-agent/src/tools/eval.ts packages/coding-agent/test/async-job-manager.test.ts packages/coding-agent/test/fixtures/agents-bridge-worker.ts packages/coding-agent/test/fixtures/runtime-service-worker.ts packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts packages/coding-agent/test/registry/live-session-not-revivable.test.ts packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts packages/coding-agent/test/thread/agents-bridge.test.ts packages/coding-agent/test/thread/async-jobs-remote.test.ts packages/coding-agent/test/tools/irc.test.ts packages/coding-agent/test/tools/wait.test.ts && git diff --exit-code"
      ],
      "expect": "exit0"
     }
@@ -59,7 +59,7 @@
      },
      "tmp": 1,
      "from": [
-      "18cf4094b4512181196d31b5df8723b5fadcddca",
+      "81c816868c5a2d906da1596f05f337460482e460",
       "packages/coding-agent/test/async-job-manager.test.ts",
       "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
       "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
@@ -83,7 +83,7 @@
      "expect": "pass",
      "tmp": 1,
      "from": [
-      "18cf4094b4512181196d31b5df8723b5fadcddca",
+      "81c816868c5a2d906da1596f05f337460482e460",
       "packages/coding-agent/test/async-job-manager.test.ts",
       "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
       "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
@@ -111,7 +111,7 @@
      },
      "tmp": 1,
      "from": [
-      "18cf4094b4512181196d31b5df8723b5fadcddca",
+      "81c816868c5a2d906da1596f05f337460482e460",
       "packages/coding-agent/test/async-job-manager.test.ts",
       "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
       "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
@@ -139,7 +139,7 @@
      },
      "tmp": 1,
      "from": [
-      "18cf4094b4512181196d31b5df8723b5fadcddca",
+      "81c816868c5a2d906da1596f05f337460482e460",
       "packages/coding-agent/test/async-job-manager.test.ts",
       "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
       "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
@@ -160,14 +160,10 @@
       "test/tools/wait.test.ts"
      ],
      "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "settles before it subscribes to queued sends"
-      ]
-     },
+     "expect": "pass",
      "tmp": 1,
      "from": [
-      "18cf4094b4512181196d31b5df8723b5fadcddca",
+      "81c816868c5a2d906da1596f05f337460482e460",
       "packages/coding-agent/test/async-job-manager.test.ts",
       "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
       "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
@@ -196,7 +192,7 @@
      },
      "tmp": 1,
      "from": [
-      "18cf4094b4512181196d31b5df8723b5fadcddca",
+      "81c816868c5a2d906da1596f05f337460482e460",
       "packages/coding-agent/test/async-job-manager.test.ts",
       "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
       "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
@@ -224,7 +220,7 @@
      },
      "tmp": 1,
      "from": [
-      "18cf4094b4512181196d31b5df8723b5fadcddca",
+      "81c816868c5a2d906da1596f05f337460482e460",
       "packages/coding-agent/test/async-job-manager.test.ts",
       "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
       "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
@@ -254,7 +250,7 @@
      },
      "tmp": 1,
      "from": [
-      "18cf4094b4512181196d31b5df8723b5fadcddca",
+      "81c816868c5a2d906da1596f05f337460482e460",
       "packages/coding-agent/test/async-job-manager.test.ts",
       "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
       "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
@@ -273,7 +269,7 @@
    "id": "green",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "18cf4094b4512181196d31b5df8723b5fadcddca",
+   "commit": "81c816868c5a2d906da1596f05f337460482e460",
    "steps": [
     {
      "name": "new: internal-urls/agent-message-jobs",
@@ -457,7 +453,7 @@
    "id": "broken",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "18cf4094b4512181196d31b5df8723b5fadcddca",
+   "commit": "81c816868c5a2d906da1596f05f337460482e460",
    "steps": [
     {
      "name": "broken: track instead of forward: thread/agents-bridge",
@@ -560,7 +556,7 @@
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "older"
+       "miscased cold write"
       ]
      },
      "tmp": 1,
@@ -623,20 +619,6 @@
      }
     },
     {
-     "name": "broken: every queued job passes the cap: async-job-manager",
-     "cmd": [
-      "bun",
-      "test",
-      "test/async-job-manager.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "report",
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/async/job-manager.ts": "broken-peer-8.ts"
-     }
-    },
-    {
      "name": "broken: every queued job passes the cap: internal-urls/agent-message-jobs",
      "cmd": [
       "bun",
@@ -644,10 +626,32 @@
       "test/internal-urls/agent-message-jobs.test.ts"
      ],
      "cwd": "packages/coding-agent",
-     "expect": "report",
+     "expect": {
+      "fail": [
+       "while all execution slots are occupied"
+      ]
+     },
      "tmp": 1,
      "files": {
       "packages/coding-agent/src/async/job-manager.ts": "broken-peer-8.ts"
+     }
+    },
+    {
+     "name": "broken: the hold of a wait tells nobody: tools/wait",
+     "cmd": [
+      "bun",
+      "test",
+      "test/tools/wait.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "settles before it subscribes to queued sends"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/registry/agent-awaits.ts": "broken-peer-9.ts"
      }
     }
    ]
