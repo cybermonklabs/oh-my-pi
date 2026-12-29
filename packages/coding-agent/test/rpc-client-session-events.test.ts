@@ -66,14 +66,15 @@ describe("RpcClient waits for the agent's turn", () => {
 				const client = new RpcClient({ spawn: () => agent.proc });
 				try {
 					await client.start();
-					const nextAttempt = Promise.withResolvers<void>();
-					client.onEvent(event => {
-						if (event.type === "agent_start") nextAttempt.resolve();
-					});
 					let resolved = false;
 					const waiting = client[wait]().then(events => {
 						resolved = true;
 						return events?.map(event => event.type);
+					});
+					// Subscribed after the wait, so a wait that resolves at an event has set `resolved` before this one goes on.
+					const nextAttempt = Promise.withResolvers<void>();
+					client.onEvent(event => {
+						if (event.type === "agent_start") nextAttempt.resolve();
 					});
 
 					agent.emit(retried);
@@ -92,4 +93,18 @@ describe("RpcClient waits for the agent's turn", () => {
 			});
 		}
 	}
+
+	test("two waits at once both resolve at the same end", async () => {
+		const agent = fakeAgent();
+		const client = new RpcClient({ spawn: () => agent.proc });
+		try {
+			await client.start();
+			const waits = Promise.all([client.waitForIdle(), client.collectEvents()]);
+			agent.emit({ type: "agent_end", messages: [], isTerminal: true, yielded: true });
+			const [, events] = await waits;
+			expect(events.map(event => event.type)).toEqual(["agent_end"]);
+		} finally {
+			await client.stop();
+		}
+	});
 });
