@@ -1,7 +1,7 @@
 {
   "programs": {
     "branch": {
-      "run": "52459035436"
+      "run": "52454444151"
     },
     "base": {
       "run": "52441321408"
@@ -10,12 +10,64 @@
       "release": "v18.18.6-sami.20261226-233647"
     }
   },
-  "cost": [],
+  "cost": [
+    {
+      "program": "branch",
+      "fill": "0.5",
+      "what": "calls",
+      "n": 1
+    },
+    {
+      "program": "branch",
+      "fill": "4",
+      "what": "calls controls fifo",
+      "n": 1
+    },
+    {
+      "program": "branch",
+      "fill": "10",
+      "what": "calls",
+      "n": 1
+    },
+    {
+      "program": "published",
+      "fill": "4",
+      "what": "calls controls fifo",
+      "n": 1
+    },
+    {
+      "program": "base",
+      "fill": "4",
+      "what": "calls controls fifo",
+      "n": 1
+    }
+  ],
   "track": [
     {
-      "name": "limit-try",
+      "name": "cases",
+      "modes": "cases",
+      "programs": "base branch",
+      "yama": "",
+      "autobg": ""
+    },
+    {
+      "name": "nice",
+      "modes": "nice nice:15",
+      "programs": "base branch published",
+      "yama": "",
+      "autobg": ""
+    },
+    {
+      "name": "many-1",
+      "modes": "many",
+      "programs": "base branch published",
+      "yama": "",
+      "autobg": ""
+    },
+    {
+      "name": "limit",
       "modes": "limit:256 limit:192 limit:160 limit:128 limit:u20 limit:u40",
-      "programs": "base",
+      "programs": "base branch published",
       "yama": "",
       "autobg": ""
     }

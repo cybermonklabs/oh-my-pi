@@ -16,17 +16,17 @@ for path in sys.argv[1:]:
             print(f"ERROR {os.path.basename(path)}: {r['error'][:300]}")
         if r["kind"] != "limited" or r["id"] in ("low-before", "low-after"):
             continue
-        k = kinds[re.sub(r"-\\d", "", r["id"])]
+        k = kinds[re.sub(r"-\d", "", r["id"])]
         lines = sum(n for _, n in r["errors"])
         k["calls"] += 1
-        k["programs"] += r["programs"]
+        k["programs"] += r.get("programs", 0)
         k["files"] += r["full_files"]
         k["reported"] += r["full_files_reported"]
         k["enosys"] += r["enosys"]
-        k["passing"] += r["passing_failed"]
+        k["passing"] += r.get("passing_failed", 0)
         k["emfile"] += r["no_descriptor"]
-        k["other"] += lines - r["enosys"] - r["passing_failed"] - r["no_descriptor"]
-        k["silent"] += max(0, r["programs"] - r["full_files"] - lines)
+        k["other"] += lines - r["enosys"] - r.get("passing_failed", 0) - r["no_descriptor"]
+        k["silent"] += max(0, r.get("programs", 0) - r["full_files"] - lines)
         k["hung"] += not r["ended"]
         k["ms"] = max(k["ms"], r["ms"])
         for text, n in r["errors"]:
