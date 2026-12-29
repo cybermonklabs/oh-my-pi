@@ -777,6 +777,8 @@ for (const kind of KINDS) {
 					`${r}/x/../y/Y2.jsonl`,
 					// Names `a` in `r` again on the way up: only the first name a directory gets from a key counts.
 					`${r}/a/../a/b/D.jsonl`,
+					// Names `.` in `a`, which a walk would enter again and again.
+					`${r}/a/./Dot.jsonl`,
 					`${r}/bs/a\\b/K.jsonl`,
 					`${r}//dbl//E.jsonl`,
 					`${r}/a/notes.txt`,
@@ -840,7 +842,9 @@ for (const kind of KINDS) {
 						return { dir, files, dirs: names, nothing: probe && files[1].length === 0 && names.length === 0 };
 					});
 				expect(listed()).toEqual(scanned(true));
-				expect(listed().flatMap(({ dirs }) => dirs)).not.toContain("..");
+				const named = listed().flatMap(({ dirs }) => dirs);
+				expect(named).not.toContain("..");
+				expect(named).not.toContain(".");
 				// A key that resolves from the working directory: the listings scan every key, and the probe answers false.
 				await storage.writeText(`omp-history-index-scaling-${crypto.randomUUID()}/Z.jsonl`, transcript("Z"));
 				expect(listed()).toEqual(scanned(false));
