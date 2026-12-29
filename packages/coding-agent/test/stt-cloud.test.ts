@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import type { TranscriptionResult } from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -124,6 +125,48 @@ describe("STTController cloud transcription", () => {
 		expect(editor.commitVolatileText).toHaveBeenCalledWith("cloud transcript");
 		expect(options.onStateChange.mock.calls.map(([next]) => next)).toEqual(["recording", "transcribing", "idle"]);
 		expect(options.showStatus).toHaveBeenCalledWith("Transcribing...");
+	});
+
+	// The dictation's request is a model call through the send point: it waits out `/pause` like the side streams, and
+	// reaches the wire only after the resume.
+	it("holds the cloud transcription request while /pause is engaged, and sends it on resume", async () => {
+		const model = getBundledModel("openai", "whisper-1");
+		settings.setModelRole("dictation", "openai/whisper-1");
+		const sent: boolean[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation((async () => {
+			sent.push(agentPauseGate.paused);
+			return Response.json({ text: "paused transcript" });
+		}) as unknown as typeof fetch);
+		let onAudio: ((error: Error | null, samples: Float32Array) => void) | undefined;
+		controller = new STTController(
+			callback => {
+				onAudio = callback;
+				return { stop: vi.fn() };
+			},
+			{ settings, registry: registryFor(model), getSessionId: () => "session-1" },
+		);
+		const editor = makeEditor();
+		const options = makeOptions();
+
+		await controller.toggle(editor, options);
+		onAudio?.(null, new Float32Array([0, 0.5]));
+		agentPauseGate.pause();
+		try {
+			const stopped = controller.toggle(editor, options);
+			for (let turn = 0; turn < 50 && sent.length === 0; turn++) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setImmediate(resolve);
+				await promise;
+			}
+			const sentWhilePaused = [...sent];
+			agentPauseGate.resume();
+			await stopped;
+
+			expect({ sentWhilePaused, sent }).toEqual({ sentWhilePaused: [], sent: [false] });
+			expect(editor.commitVolatileText).toHaveBeenCalledWith("paused transcript");
+		} finally {
+			agentPauseGate.resume();
+		}
 	});
 
 	it.each([

@@ -535,8 +535,10 @@ export function sendSpeech(
 }
 
 /**
- * Transcribe audio with `model`. The ticket is checked as the request starts and nothing waits out `/pause`: the
- * audio is the user's own dictation, which `/pause` (a hold on the agent's requests) does not stop.
+ * Transcribe audio with `model`; its request goes through {@link ticketedFetch}, as every model call through this
+ * module waits out `/pause`: the request waits there, and the ticket is checked as the last step before it leaves.
+ * No model is given to the fetch, so no model-call guard is read: `transcribeAudio` passes none, and a cooldown of
+ * the transcription model does not keep a person from dictating.
  */
 export function sendTranscription(
 	model: Model<Api>,
@@ -544,8 +546,7 @@ export function sendTranscription(
 	options: TranscriptionOptions,
 	ticket: SendTicket,
 ): Promise<TranscriptionResult> {
-	checkTicket(ticket);
-	return transcribeAudio(model, request, options);
+	return transcribeAudio(model, request, { ...options, fetch: ticketedFetch(ticket, options.fetch) });
 }
 
 /** A warm-up `HEAD` to `model`'s host. A refused ticket skips it at the last step, as `options.skipIf` does. */

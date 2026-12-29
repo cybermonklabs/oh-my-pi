@@ -8,7 +8,7 @@ import { resetDispatchOriginsForTesting, transportFetch } from "@oh-my-pi/pi-ai/
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { codexPrewarmHold, prewarmUnlessPaused } from "@oh-my-pi/pi-coding-agent/session/connection-prewarm";
-import { noConversation, ticketedFetch } from "@oh-my-pi/pi-coding-agent/session/provider-send";
+import { noConversation, sendTranscription, ticketedFetch } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 
 const originalWebSocket = globalThis.WebSocket;
 
@@ -152,6 +152,59 @@ describe("ticketedFetch", () => {
 		}
 		expect(sentWhilePaused).toEqual([]);
 		expect(cancelled).toContain(1);
+	});
+});
+
+// Speech-to-text checked its ticket as the transcription started and sent it
+// while `/pause` was engaged: every model call through the send point waits
+// on `/pause`, the dictation's included.
+describe("sendTranscription under /pause", () => {
+	const model = getBundledModel("openai", "whisper-1");
+	if (!model) throw new Error("Missing bundled test model: openai/whisper-1");
+	const request = { audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", responseFormat: "json" } as const;
+
+	test("holds the transcription request until resume", async () => {
+		const sent: boolean[] = [];
+		const fetch = async () => {
+			sent.push(agentPauseGate.paused);
+			return Response.json({ text: "dictated" });
+		};
+
+		agentPauseGate.pause();
+		const pending = sendTranscription(model, request, { apiKey: "key", fetch }, noConversation("stt-dictation"));
+		await untilSentOrIdle(sent);
+		expect(sent).toEqual([]);
+
+		agentPauseGate.resume();
+		expect((await pending).text).toBe("dictated");
+		expect(sent).toEqual([false]);
+	});
+
+	test("a dictation's own abort ends the hold without sending", async () => {
+		const sent: boolean[] = [];
+		const fetch = async () => {
+			sent.push(agentPauseGate.paused);
+			return Response.json({ text: "dictated" });
+		};
+		const abort = new AbortController();
+		const reason = new Error("dictation cancelled");
+
+		agentPauseGate.pause();
+		const pending = sendTranscription(
+			model,
+			request,
+			{ apiKey: "key", fetch, signal: abort.signal },
+			noConversation("stt-dictation"),
+		);
+		await tick();
+		abort.abort(reason);
+		expect(
+			await pending.then(
+				() => "sent",
+				(error: unknown) => (error === reason ? "cancelled" : error),
+			),
+		).toBe("cancelled");
+		expect(sent).toEqual([]);
 	});
 });
 
