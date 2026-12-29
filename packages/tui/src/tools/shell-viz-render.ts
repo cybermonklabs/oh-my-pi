@@ -138,8 +138,9 @@ const TRIMMED_WARNING = "Replay history/output trimmed to retained limits";
 
 /**
  * Render the canonical presentation; transcript cards and focused inspector share this path. The message wraps to
- * `width`, never cut, so each notice it joins stays whole. A replay of trimmed history whose message does not name
- * the cut (`Replay starts ...`) heads it with the trimmed warning.
+ * `width`, never cut, so each notice it joins stays whole, and it comes first: its exact counts head the replay. A
+ * replay of trimmed history whose message does not name the cut (`Replay starts ...`, `Replay skips ...`) follows the
+ * message with the generic trimmed warning.
  */
 export function renderShellVisualization(
 	presentation: ShellVizPresentation,
@@ -149,14 +150,15 @@ export function renderShellVisualization(
 ): string[] {
 	width = Math.max(1, Math.floor(width));
 	const lines: string[] = [];
+	if (presentation.message)
+		lines.push(...wrapTextWithAnsi(shellVizText(presentation.message), width).map(line => theme.fg("dim", line)));
 	if (
 		presentation.timeline.trimmed &&
 		presentation.preferences.cursor !== undefined &&
-		!presentation.message?.startsWith("Replay starts")
+		!presentation.message?.startsWith("Replay starts") &&
+		!presentation.message?.startsWith("Replay skips")
 	)
 		lines.push(...wrapTextWithAnsi(TRIMMED_WARNING, width).map(line => theme.fg("warning", line)));
-	if (presentation.message)
-		lines.push(...wrapTextWithAnsi(shellVizText(presentation.message), width).map(line => theme.fg("dim", line)));
 	if (presentation.preferences.split && presentation.preferences.view !== "raw") {
 		if (width >= 90) {
 			const pane = Math.floor((width - 3) / 2);

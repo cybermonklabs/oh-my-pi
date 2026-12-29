@@ -86,37 +86,93 @@ export function readShellPresentation(
 export interface ShellHistory {
 	readonly source: ShellHistoryReplay;
 	/**
-	 * What the replay of the artifact leaves out ({@link shellTraceReplayNotice} of its header, `fromStart`: the history
-	 * starts at the run's first event, so the events the artifact dropped at its size limit read as a skip).
+	 * What the replay of the artifact leaves out ({@link shellTraceReplayNotice} of its header). A sealed artifact holds
+	 * the run from its first event (`fromStart`): it never starts mid-trace, and the events it dropped at its size limit
+	 * after its head read as a skip. A pre-index artifact (one JSON trace, saved before seek indexes, whose index was
+	 * rebuilt) is read as the trace it is, which may start mid-run.
 	 */
 	readonly notice: string | undefined;
-	/** The artifact's history starts mid-run (`historyTruncated`): the replay clock starts at its first event. */
-	readonly truncated: boolean;
+}
+
+/** What opening the trace artifact a stored preview names found. */
+export type ShellHistoryOpening =
+	/** It holds the run the preview shows. */
+	| { readonly kind: "opened"; readonly history: ShellHistory }
+	/** It holds another run (another script or last revision): the replay keeps the preview. */
+	| { readonly kind: "other-run" }
+	/** It or its index cannot be read; `damage` says why. */
+	| { readonly kind: "damaged"; readonly damage: string };
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** `source` when its header is the run `stored` previews (same script, same last revision); closes it otherwise. */
+function checkedShellHistory(source: ShellHistoryReplay, stored: ShellTrace, historyPath: string): ShellHistoryOpening {
+	let header: unknown;
+	try {
+		header = JSON.parse(source.header());
+	} catch (error) {
+		source.close();
+		return { kind: "damaged", damage: `its trailer cannot be read: ${errorText(error)}` };
+	}
+	if (!isShellTrace(header)) {
+		source.close();
+		return { kind: "damaged", damage: "its trailer is not a shell trace" };
+	}
+	if (header.script === stored.script && header.seq === stored.seq) {
+		const preIndex = source.indexRebuilt?.startsWith("pre-index") === true;
+		const notice = shellTraceReplayNotice(header, preIndex ? undefined : { fromStart: true });
+		return { kind: "opened", history: { source, notice } };
+	}
+	logger.warn("Trace artifact holds another run; the replay keeps the preview", { historyPath });
+	source.close();
+	return { kind: "other-run" };
 }
 
 /**
- * Open the sealed trace artifact at `historyPath` through its seek index at `indexPath`, when it holds the run `stored`
- * previews (same script, same last revision). `undefined` when either file is unreadable or malformed, or holds
- * another run: the replay then keeps the preview.
+ * Open the sealed trace artifact at `historyPath` through its seek index at `indexPath`, on this thread: the native
+ * reader checks every index record and reads no event. `damaged` when either file is unreadable or malformed (an index
+ * {@link rebuildShellHistory} can rebuild, or an artifact that is not a whole trace).
  */
-export function openShellHistory(historyPath: string, indexPath: string, stored: ShellTrace): ShellHistory | undefined {
-	let source: ShellHistoryReplay | undefined;
+export function readShellHistory(historyPath: string, indexPath: string, stored: ShellTrace): ShellHistoryOpening {
+	let source: ShellHistoryReplay;
 	try {
 		source = new ShellHistoryReplay(historyPath, indexPath);
-		const header: unknown = JSON.parse(source.header());
-		if (isShellTrace(header) && header.script === stored.script && header.seq === stored.seq) {
-			const notice = shellTraceReplayNotice(header, { fromStart: true });
-			return { source, notice, truncated: header.historyTruncated === true };
-		}
-		logger.warn("Trace artifact holds another run; the replay keeps the preview", { historyPath });
 	} catch (error) {
-		logger.debug("Trace artifact cannot be opened; the replay keeps the preview", {
-			historyPath,
-			error: error instanceof Error ? error.message : String(error),
-		});
+		logger.debug("Trace artifact cannot be opened through its index", { historyPath, error: errorText(error) });
+		return { kind: "damaged", damage: errorText(error) };
 	}
-	source?.close();
-	return undefined;
+	return checkedShellHistory(source, stored, historyPath);
+}
+
+/**
+ * Open the trace artifact at `historyPath` off the JS thread: when its seek index is absent (`indexPath` null, as for
+ * a result saved before seek indexes), empty or damaged, or the artifact is a pre-index trace, one streaming pass over
+ * the artifact rebuilds the index. Never rejects: `damaged` names why the artifact cannot be replayed.
+ */
+export async function rebuildShellHistory(
+	historyPath: string,
+	indexPath: string | null,
+	stored: ShellTrace,
+): Promise<ShellHistoryOpening> {
+	let source: ShellHistoryReplay;
+	try {
+		source = await ShellHistoryReplay.open(historyPath, indexPath);
+	} catch (error) {
+		logger.warn("Trace artifact cannot be replayed", { historyPath, error: errorText(error) });
+		return { kind: "damaged", damage: errorText(error) };
+	}
+	return checkedShellHistory(source, stored, historyPath);
+}
+
+/**
+ * {@link readShellHistory}: the whole history when the artifact opens through its index and holds the run `stored`
+ * previews, else `undefined` (the replay then keeps the preview).
+ */
+export function openShellHistory(historyPath: string, indexPath: string, stored: ShellTrace): ShellHistory | undefined {
+	const opened = readShellHistory(historyPath, indexPath, stored);
+	return opened.kind === "opened" ? opened.history : undefined;
 }
 
 /**

@@ -38,7 +38,7 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 	return result?.isError ? <span className="tv-err-text">{text}</span> : <span>{text}</span>;
 }
 
-function Body({ args, result }: ToolRenderProps): ReactNode {
+function Body({ args, result, running }: ToolRenderProps): ReactNode {
 	const command = args.command === undefined ? "…" : str(args.command);
 	const prefix = isRecord(args.env) ? envPrefix(args.env) : "";
 	const cwd = str(args.cwd);
@@ -52,9 +52,11 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	const requestedTimeoutSeconds = num(details?.requestedTimeoutSeconds);
 	const job = asyncDetailsOf(details);
 	const artifactId = ARTIFACT_NOTICE.exec(resultTextOf(result))?.[1] ?? null;
-	// What the card's replay names at its head: the events before the stored trace's first one.
+	// What the card's replay names at its head: the events before the stored trace's first one. Once the run ended,
+	// the events its live journal saved to the trace artifact do not replay from this copy.
 	const trace = details?.trace;
-	const replayNotice = isShellTrace(trace) ? shellTraceReplayNotice(trace) : undefined;
+	const replayNotice = isShellTrace(trace) ? shellTraceReplayNotice(trace, { ended: running !== true }) : undefined;
+	const traceArtifactError = str(details?.traceArtifactError);
 
 	const stats: string[] = [];
 	if (wallTimeMs !== null) {
@@ -93,6 +95,9 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 			/>
 			<ResultImages result={result} />
 			{replayNotice && <Note tone="warn">{replayNotice}</Note>}
+			{traceArtifactError && (
+				<Note tone="warn">{`The run's trace artifact could not be saved: ${traceArtifactError}`}</Note>
+			)}
 			<ResultText result={result} maxLines={12} />
 			{stats.length > 0 && <Row>{stats.join(" · ")}</Row>}
 		</>
