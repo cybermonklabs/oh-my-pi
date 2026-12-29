@@ -105,6 +105,13 @@ const bufferWitness = new Float64Array(BODY_BYTES / Float64Array.BYTES_PER_ELEME
  * ({@link bodySized}). What the probe makes for itself is left out ({@link ownAllocation}).
  */
 const byteCopies: Array<WeakRef<ArrayBufferView<ArrayBuffer>>> = [];
+/**
+ * Every buffer of bytes a body could fit in, held weakly from where it was made. A view is read through
+ * the registry above, which sees one only after a maker it watches returns it; a buffer is read here, and
+ * a view of any kind over a buffer this registry holds is read by what that buffer holds, whatever made
+ * the view. The probe's own witness ({@link bufferBytesWitness}) is written through one such view.
+ */
+const byteBuffers: Array<WeakRef<ArrayBufferLike>> = [];
 /** Set while the probe makes bytes of its own, which are no holder's copy. */
 let makingOwnBytes = false;
 /** The probe's own copy of the first prompt's bytes, held to the end: every reading must name it. */
@@ -146,6 +153,18 @@ function watchBytes(value: unknown): void {
 	byteCopies.push(new WeakRef(value));
 }
 
+/** Whether `value` is a buffer of bytes this probe can read; a shared one is read like any other. */
+function isByteBuffer(value: unknown): value is ArrayBufferLike {
+	return (
+		value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)
+	);
+}
+
+function watchBuffer(value: unknown): void {
+	if (makingOwnBytes || !isByteBuffer(value) || value.byteLength < BODY_BYTES) return;
+	byteBuffers.push(new WeakRef(value));
+}
+
 /**
  * Watches the makers a copy of a message's body goes through: `new Uint8Array(...)`, the makers of `Buffer`,
  * `TextEncoder.encode`, and the methods of a view that return another one (`slice`, which copies the bytes,
@@ -163,6 +182,36 @@ function watchByteCopies(): void {
 			return made;
 		},
 	});
+	// The makers of a buffer itself: what a reading reads is the buffer's own bytes, so a `DataView` or a
+	// view of a kind no maker above returns is read by what its buffer holds, whatever made the view. A
+	// buffer is taken where it is made, never from a view: reading a view's `buffer` makes a buffer object
+	// the reading after it would count.
+	globalThis.ArrayBuffer = new Proxy(ArrayBuffer, {
+		construct(target, args: ConstructorParameters<ArrayBufferConstructor>, newTarget) {
+			const made = Reflect.construct(target, args, newTarget) as ArrayBuffer;
+			watchBuffer(made);
+			return made;
+		},
+	});
+	if (typeof SharedArrayBuffer !== "undefined") {
+		globalThis.SharedArrayBuffer = new Proxy(SharedArrayBuffer, {
+			construct(target, args: ConstructorParameters<SharedArrayBufferConstructor>, newTarget) {
+				const made = Reflect.construct(target, args, newTarget) as SharedArrayBuffer;
+				watchBuffer(made);
+				return made;
+			},
+		});
+	}
+	const buffered = ArrayBuffer.prototype as unknown as Record<string, unknown>;
+	for (const maker of ["slice", "transfer", "transferToFixedLength"] as const) {
+		if (!Object.hasOwn(buffered, maker)) continue;
+		const make = buffered[maker] as (this: unknown, ...args: never[]) => unknown;
+		buffered[maker] = function (this: unknown, ...args: never[]): unknown {
+			const made = make.apply(this, args);
+			watchBuffer(made);
+			return made;
+		};
+	}
 	const encode = TextEncoder.prototype.encode;
 	TextEncoder.prototype.encode = function (this: TextEncoder, input?: string) {
 		const made = encode.call(this, input);
@@ -195,6 +244,16 @@ function watchByteCopies(): void {
 }
 watchByteCopies();
 
+/** The bytes of the probe's own buffer witness: a length of its own, among the bodies and the baseline. */
+const WITNESS_BUFFER_BYTES = BODY_BYTES + 777;
+/**
+ * The probe's own buffer, written through a `DataView` with the first prompt's bytes and held to the end:
+ * every buffer reading must name it. Made before any body was sent, so its size is in the baseline and a
+ * reading names it by what it holds; written through a view no maker of a copy watches, so a reading that
+ * names it read a buffer's own bytes and not the makers a copy went through.
+ */
+const bufferBytesWitness = new DataView(new ArrayBuffer(WITNESS_BUFFER_BYTES));
+
 /**
  * The bytes of each body by its marker. Each body is padded to a length of its own, so a buffer of a body's
  * bytes names which body it holds, whatever else the heap holds of a near size ({@link bodySized}).
@@ -222,6 +281,9 @@ function body(kind: string, turn: number): string {
 	// any body was sent, so a reading names it by what it holds and not by its size.
 	if (kind === "PROMPT" && turn === 0) {
 		byteCopyWitness = new Uint8Array(ownAllocation(() => Buffer.from(text.slice(0, BODY_BYTES * 2), "latin1")));
+		// The buffer witness holds the same prompt, written a byte at a time through a view of a kind no maker
+		// of a copy returns: what reads it is the buffer it is written over.
+		for (let at = 0; at < WITNESS_BUFFER_BYTES; at++) bufferBytesWitness.setUint8(at, text.charCodeAt(at));
 	}
 	return text;
 }
@@ -721,6 +783,84 @@ function namedCopies(
 		.sort();
 }
 
+/**
+ * The buffers still held at a reading that hold a body before the cut, each by its kind, its bytes and that
+ * body's marker, and whether it is the probe's own witness. Read from the buffer's own bytes: what made the
+ * view a holder writes them through, what the snapshot counts for the buffer and what the heap held before
+ * any body was sent all say nothing about them.
+ */
+function heldBuffers(
+	markers: ReadonlySet<string>,
+): Array<{ kind: string; bytes: number; marker: string; witness: boolean }> {
+	const held: Array<{ kind: string; bytes: number; marker: string; witness: boolean }> = [];
+	const read = new Set<ArrayBufferLike>();
+	for (const ref of byteBuffers) {
+		const buffer = ref.deref();
+		if (!buffer || read.has(buffer)) continue;
+		read.add(buffer);
+		const text = ownAllocation(() => viewText(new Uint8Array(buffer as ArrayBuffer)));
+		for (const marker of markersIn(text)) {
+			if (!markers.has(marker)) continue;
+			held.push({
+				kind: buffer.constructor.name,
+				bytes: buffer.byteLength,
+				marker,
+				witness: buffer === bufferBytesWitness.buffer,
+			});
+			break;
+		}
+	}
+	return held;
+}
+
+/**
+ * What a reading's snapshot counts for a buffer beyond its bytes, read from the probe's own buffer in that
+ * reading: its length is its own, so the node of that length and a little more is it. A snapshot gives a
+ * shared buffer the same node name as any other, which is what a reading matches a buffer against.
+ */
+function bufferOverheadOf(buffers: readonly string[]): number | undefined {
+	for (const buffer of buffers) {
+		if (!buffer.startsWith("ArrayBuffer ")) continue;
+		const beyond = Number(buffer.slice("ArrayBuffer ".length)) - WITNESS_BUFFER_BYTES;
+		if (beyond >= 0 && beyond <= 1_024) return beyond;
+	}
+	return undefined;
+}
+
+/**
+ * The buffers of {@link heldBuffers} the reading's own snapshot holds a node for, as {@link liveCopies}
+ * reads a copy: a `WeakRef` of this engine outlives its target by some collections. A reading that cannot
+ * place its own witness names every buffer it read, so a reading that lost its footing over-reports rather
+ * than reading as a release; its witness list says which it was.
+ */
+function liveBuffers(
+	buffers: ReadonlyArray<{ kind: string; bytes: number; marker: string; witness: boolean }>,
+	nodes: readonly string[],
+): Array<{ kind: string; bytes: number; marker: string; witness: boolean }> {
+	const beyond = bufferOverheadOf(nodes);
+	if (beyond === undefined) return [...buffers];
+	const left = [...nodes];
+	const live: Array<{ kind: string; bytes: number; marker: string; witness: boolean }> = [];
+	for (const buffer of buffers) {
+		const at = left.indexOf(`ArrayBuffer ${buffer.bytes + beyond}`);
+		if (at < 0) continue;
+		left.splice(at, 1);
+		live.push(buffer);
+	}
+	return live;
+}
+
+/** {@link liveBuffers} as a reading names them: by the bytes the buffer holds, never by its node's size. */
+function namedBuffers(
+	buffers: ReadonlyArray<{ kind: string; bytes: number; marker: string; witness: boolean }>,
+	witness: boolean,
+): string[] {
+	return buffers
+		.filter(buffer => buffer.witness === witness)
+		.map(buffer => `${buffer.kind} ${buffer.bytes} ${buffer.marker}`)
+		.sort();
+}
+
 observeLiveContext();
 const everyMarker = new Set(observed.map(({ marker }) => marker));
 await collect(() => false);
@@ -789,6 +929,7 @@ const atCompaction = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurn
 // bytes is that body's by its length plus this.
 const overhead = atCompaction.witness - bufferWitness.byteLength;
 const copiesAtCompaction = liveCopies(heldByteCopies(preCut), atCompaction.buffers, overhead);
+const buffersAtCompaction = liveBuffers(heldBuffers(preCut), atCompaction.buffers);
 const heapStringsAtCompaction = atCompaction.markers;
 
 // A non-message entry moves the leaf, so the next request's persistence builds the persisted-message index
@@ -804,6 +945,7 @@ const requestCopiesAfterNextRequest = copiesHeld(preCut);
 const dateCwdInjectionAfterNextRequest = injectionReachable();
 const afterNextRequest = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurns));
 const copiesAfterNextRequest = liveCopies(heldByteCopies(preCut), afterNextRequest.buffers, overhead);
+const buffersAfterNextRequest = liveBuffers(heldBuffers(preCut), afterNextRequest.buffers);
 const heapStringsAfterNextRequest = afterNextRequest.markers;
 
 const preCutEntries = sessionManager
@@ -861,9 +1003,11 @@ process.stdout.write(
 				...beyondBaseline(atCompaction.buffers),
 				...bodySized(atCompaction.buffers, preCut, overhead),
 				...namedCopies(copiesAtCompaction, overhead, false),
+				...namedBuffers(buffersAtCompaction, false),
 			]),
 		].sort(),
 		byteCopyWitnessAtCompaction: namedCopies(copiesAtCompaction, overhead, true),
+		heldBufferWitnessAtCompaction: namedBuffers(buffersAtCompaction, true),
 		bufferWitnessAtCompaction: atCompaction.witness,
 		persistedKeysAtCompaction: ofHolder(atCompaction.keys, PERSISTED_INDEX),
 		dateCwdKeysAtCompaction: ofHolder(atCompaction.keys, DATE_CWD_REMINDER),
@@ -877,9 +1021,11 @@ process.stdout.write(
 				...beyondBaseline(afterNextRequest.buffers),
 				...bodySized(afterNextRequest.buffers, preCut, overhead),
 				...namedCopies(copiesAfterNextRequest, overhead, false),
+				...namedBuffers(buffersAfterNextRequest, false),
 			]),
 		].sort(),
 		byteCopyWitnessAfterNextRequest: namedCopies(copiesAfterNextRequest, overhead, true),
+		heldBufferWitnessAfterNextRequest: namedBuffers(buffersAfterNextRequest, true),
 		bufferWitnessAfterNextRequest: afterNextRequest.witness,
 		persistedKeysAfterNextRequest: ofHolder(afterNextRequest.keys, PERSISTED_INDEX),
 		dateCwdKeysAfterNextRequest: ofHolder(afterNextRequest.keys, DATE_CWD_REMINDER),
@@ -888,6 +1034,7 @@ process.stdout.write(
 		preCutEntriesWhole,
 		transcriptMissing,
 		bufferWitnessBytes: bufferWitness.byteLength,
+		heldBufferWitnessBytes: WITNESS_BUFFER_BYTES,
 		bufferBaseline,
 		bufferOverhead: overhead,
 		bufferBaselineOfBodySize: bodySized(bufferBaseline, preCut, overhead),

@@ -2700,6 +2700,11 @@ export class TurnRecovery {
 				// {@link #pendingRetryErrorUpdates}. A failure anywhere here keeps exactly these, so a close that
 				// took the turns kept now (`keptTurns` undefined) loses no mark where a read or a write failed.
 				const marking = [...(keptTurns ?? this.#keptTurns)];
+				// The turns kept while the records below are written, which `marking` was read too early to
+				// hold: a close that took the turns kept now hands them to `#continuedStamps` with the rest,
+				// which forgets them all, so a failure after them must keep these back as well. A close given
+				// its turns ({@link noteReplyEnd}) leaves whatever is kept now where it is.
+				let lateMarking: AssistantMessage[] = [];
 				try {
 					// A cancellation's records (the failed attempt and the abort that ends it) obey the same rule as
 					// the terminal turn: a close delayed past a newer turn's input writes neither, or the old
@@ -2716,6 +2721,7 @@ export class TurnRecovery {
 							() => storedLastMessage(this.#host.sessionManager)?.entryId === branchEnd,
 						);
 					}
+					lateMarking = keptTurns ? [] : this.#keptTurns.filter(turn => !marking.includes(turn));
 					if (close.record?.retryErrors) {
 						const updates = await this.#pendingRetryErrorUpdates(
 							saga.pendingRetryErrors,
@@ -2725,17 +2731,17 @@ export class TurnRecovery {
 						retryErrors = updates.retryErrors;
 						// Awaited below, after the publication; a write that failed leaves its turns to a later mark.
 						stampsWritten = updates.write();
-						stampsWritten.catch(() => this.#keepUnmarkedTurns(marking));
+						stampsWritten.catch(() => this.#keepUnmarkedTurns([...marking, ...lateMarking]));
 					} else {
 						// An end that records no attempts (a cancelled wait, a refusal or cap it ends on) leaves its kept
 						// turns, and the reminders after them, in the live context too: every later request sends them.
 						stampsWritten = this.#writeRecoveryStamps(await this.#continuedStamps(keptTurns));
-						stampsWritten.catch(() => this.#keepUnmarkedTurns(marking));
+						stampsWritten.catch(() => this.#keepUnmarkedTurns([...marking, ...lateMarking]));
 					}
 				} catch (error) {
 					recordFailure = { error };
 					// The write never started: its turns are the next mark's, as a failed write's are.
-					if (!stampsWritten) this.#keepUnmarkedTurns(marking);
+					if (!stampsWritten) this.#keepUnmarkedTurns([...marking, ...lateMarking]);
 				} finally {
 					// Before the publication below, and whatever the records did: a rebuild awaiting these marks
 					// waits for their write, never for an `auto_retry_end` its own run may hold up. A preparation

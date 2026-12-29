@@ -2366,6 +2366,130 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		},
 	);
 
+	// The store of the row above is the test's own. A session latches a failure of its own as indeterminate
+	// when a repair of its file cannot be verified, and that failure reaches no caller of a write: the repair
+	// throws it, and the write whose refusal started the repair resolved before it. A mark written while such
+	// a repair runs is a mark the file may not hold, so the session counts a latched failure as it counts a
+	// refused write and the mark reads as refused. With the file writable the same repair counts nothing and
+	// the mark reads as written; that row is the control. Both arms drive a real store: no count is replaced.
+	it.each([{ fail: false }, { fail: true }] as const)(
+		"reports a mark written while a repair of the session file latched its failure (fail: $fail)",
+		async ({ fail }) => {
+			const model = getBundledModel(PROVIDER, PRIMARY);
+			if (!model) throw new Error(`Expected bundled ${PROVIDER}/${PRIMARY}`);
+			const sessionManager = sessions.createSessionManager();
+			const prompt: AgentMessage = {
+				role: "user",
+				content: [{ type: "text", text: "Answer in two parts" }],
+				timestamp: 1,
+			};
+			const turn: AssistantMessage & { runId: string } = {
+				role: "assistant",
+				content: [{ type: "text", text: FIRST_TEXT }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "error",
+				errorMessage: "Anthropic stream stalled while waiting for the next event",
+				errorId: AIError.create(AIError.Flag.Transient),
+				runId: "a-run-of-this-session",
+				timestamp: 2,
+			};
+			const messages: AgentMessage[] = [prompt, turn];
+			const host = {
+				agent: { state: { messages }, appendMessage: (message: AgentMessage) => messages.push(message) },
+				sessionManager,
+				settings: Settings.isolated(),
+				model: () => model,
+				textOutputCommitted: () => true,
+				stopEnded: () => false,
+				activeRunGeneration: () => 0,
+				isDisposed: () => false,
+				streamingEditAbortTriggered: () => false,
+				promptGeneration: () => 0,
+				scheduleAgentContinue: () => {},
+				waitForSessionMessagePersistence: () => Promise.resolve(),
+				persistedAssistantEntryId: () => undefined,
+			} as unknown as TurnRecoveryHost;
+			sessionManager.appendMessage(prompt);
+			sessionManager.appendMessage(turn);
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("The session of the kept turn has no file");
+			const disk = installFullDisk(candidate => candidate === file, false);
+			const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true });
+			// The turn is kept while the file still takes writes, and the reminder a kept turn is given is
+			// written after that call returns: the file takes it before anything below is refused.
+			expect(recovery.handleCommittedTextStreamStall(turn)).toBe(true);
+			for (let waited = 0; waited < 200 && disk.attempts.length === 0; waited++) await Bun.sleep(10);
+			await Bun.sleep(50);
+			expect(disk.attempts.length).toBeGreaterThan(0);
+			expect(sessionManager.getPersistenceFailureCount()).toBe(0);
+			// A repair rewrites the file from the journal, so the journal must be ahead of it, which one
+			// refused entry leaves it. A write let through appends what the file is missing, so the file stays
+			// refused from here until the repair of the arm that runs one is over.
+			disk.full = true;
+			sessionManager.appendCustomEntry("an entry of this row the full disk refuses");
+			for (let waited = 0; waited < 200 && sessionManager.getPersistenceFailureCount() === 0; waited++) {
+				await Bun.sleep(10);
+			}
+			expect(disk.refused).toBeGreaterThan(0);
+			expect(sessionManager.getPersistenceFailureCount()).toBeGreaterThan(0);
+			const patchEntries = sessionManager.patchEntries.bind(sessionManager);
+			let repairFailure: unknown;
+			let repairs = 0;
+			let countedForTheRepair = 0;
+			// The repair runs inside the mark's own write, which is where a session repairs a file it could not
+			// account for: the write that follows it lands, and only the latch moved the count.
+			const patches = vi.spyOn(sessionManager, "patchEntries").mockImplementation(async batch => {
+				if (repairs === 0) {
+					repairs++;
+					disk.full = fail;
+					const counted = sessionManager.getPersistenceFailureCount();
+					repairFailure = await sessionManager
+						.recoverPersistenceFromCurrentState()
+						.then(() => "the repair wrote the file")
+						.catch((error: unknown) => error);
+					countedForTheRepair = sessionManager.getPersistenceFailureCount() - counted;
+					disk.full = false;
+				}
+				await patchEntries(batch);
+			});
+			const marked = await recovery
+				.markKeptTurns()
+				?.then(() => "written" as const)
+				.catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+			patches.mockRestore();
+			disk.full = false;
+			// Nothing of this row writes after it: a write left in flight lands in the row after it.
+			await Bun.sleep(50);
+			expect(repairs).toBe(1);
+			// The repair threw its own failure to its own caller, and the session counted it there.
+			expect(
+				repairFailure instanceof SessionPersistenceIndeterminateError
+					? "the repair latched a failure it could not settle"
+					: repairFailure instanceof Error
+						? repairFailure.message
+						: String(repairFailure),
+			).toBe(fail ? "the repair latched a failure it could not settle" : "the repair wrote the file");
+			// The count the mark reads moves for what the repair latched, and for nothing else of its own.
+			expect(countedForTheRepair).toBe(fail ? 1 : 0);
+			const latched = sessionManager.getPersistenceFailure();
+			expect(marked).toBe(fail ? `The marks of the kept turns were not written: ${latched?.message}` : "written");
+			// The mark's own write landed either way. A mark reported refused keeps its turn for the next one,
+			// which writes the same `continued` again rather than a second mark.
+			expect(continuedTurns(sessionManager)).toEqual([`assistant[text:${FIRST_TEXT}]`]);
+			expect((await Bun.file(file).text()).includes('"continued":true')).toBe(true);
+		},
+	);
+
 	// A store that stays refusing refuses the mark the next prompt writes as well. The turns stay kept across
 	// both refusals, so one prompt that the store accepts writes one mark for the turn, not one for each
 	// refusal. The no-refusal row beside it is the control.
