@@ -2790,6 +2790,10 @@ async function runLoopBody(
 			// this poll it would strand in the queue until the next manual prompt.
 			const lateSteering = signal?.aborted ? [] : dequeued((await config.getSteeringMessages?.(signal)) || []);
 			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
+			// Taken asides are this run's to commit or discard from here on: the follow-up
+			// poll below can throw (an abort while its hooks run), and the finally only
+			// discards what is pending. The inner loop left pendingMessages empty.
+			pendingMessages = asideMessages;
 			const followUpMessages = signal?.aborted ? [] : dequeued((await config.getFollowUpMessages?.(signal)) || []);
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
 				// Set as pending so the inner loop processes them before stopping.

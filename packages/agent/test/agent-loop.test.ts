@@ -4573,6 +4573,57 @@ describe("agentLoop with AgentMessage", () => {
 		expect(discarded?.message).toBe("later aside failed");
 	});
 
+	it("discards a stop-boundary aside when an abort ends the follow-up poll that came after it", async () => {
+		// A dispose aborts the run while a queued follow-up prepares: the agent's poll throws
+		// (`signal.throwIfAborted()` after its preparation). The aside the same stop boundary
+		// already took off its queue must settle, or its owner's result stays in flight forever.
+		const controller = new AbortController();
+		const aside = createUserMessage("completion");
+		let committed = false;
+		let discarded: Error | undefined;
+		Object.defineProperties(aside, {
+			[ASIDE_MESSAGE_COMMIT]: { value: () => (committed = true) },
+			[ASIDE_MESSAGE_DISCARD]: { value: (error: Error) => (discarded = error) },
+		});
+		let asideTaken = false;
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const stream = agentLoop(
+			[createUserMessage("hi")],
+			context,
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getAsideMessages: async boundary => {
+					if (boundary !== "stop" || asideTaken) return [];
+					asideTaken = true;
+					return [aside];
+				},
+				getFollowUpMessages: async signal => {
+					if (!asideTaken) return [];
+					controller.abort(new Error("session disposed"));
+					signal?.throwIfAborted();
+					return [];
+				},
+			},
+			controller.signal,
+			mock.stream,
+		);
+
+		const drain = async () => {
+			for await (const _event of stream) {
+				// Drain the loop.
+			}
+		};
+		await expect(drain()).rejects.toThrow("session disposed");
+		expect(asideTaken).toBe(true);
+		expect(committed).toBe(false);
+		// Settled, so its owner's receipt rejects and the job manager takes the result back to retry.
+		expect(discarded).toBeInstanceOf(Error);
+		expect(discarded?.message).toContain("not committed");
+		expect(context.messages).not.toContain(aside);
+	});
+
 	it("fails the stream instead of hanging when an initial aside commit hook throws", async () => {
 		// Regression #12545: the aside-commit loop ran before agentLoop's try, so a
 		// throwing host commit hook escaped as an unhandled rejection and left the
