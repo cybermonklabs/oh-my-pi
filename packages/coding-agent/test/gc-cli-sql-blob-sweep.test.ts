@@ -152,7 +152,7 @@ async function readBack(store: SqlSessionStorage, hash: string): Promise<Buffer 
 /** A store's read of every session row's path, size and time: its whole refresh, which reads no transcript. */
 const WHOLE_LOAD = /^SELECT path, mtime_ms, byte_len FROM \S+$/;
 
-const REFS_MARK = { path: "#omp-refs-complete", sha256: "0".repeat(64) };
+const REFS_MARK = { path: "#omp-refs-complete-2", sha256: "0".repeat(64) };
 
 /**
  * The store gc resolves for `session.storage: sql`, recording its statements in `sent`; with `loaded`, one that

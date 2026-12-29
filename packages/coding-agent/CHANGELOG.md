@@ -92,6 +92,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 ### Fixed
 
 - SQL session deletes and replacing moves keep image blobs stored in the last five minutes for later garbage collection, preserving late uploads while another session's reference is still uncommitted.
+- A blob-reference completion mark from an older build no longer makes `omp gc --blobs --apply` delete an image uploaded after that build's backfill. It reads every transcript until `--backfill-refs` has run again with this build ([INFRA-7923](https://dispatch.tail12ec1c.ts.net/issues/INFRA-7923)).
 - On PostgreSQL, entries that a lock of the session's lease row kept out are sent again by themselves for 30 s, and the session reports that it could not save only after that. `flush()` and `close()` wait for those sends, and `appendEntriesAtomically()` waits for them before staging its batch. A refused batch is never sent again by itself. A close no longer reports a failure for entries it stored.
 - A session on PostgreSQL or MySQL/MariaDB keeps its ID when its claim waits too long for a lock but the lease row still names this process, and saves its entries once the claim succeeds. Before, it moved to a new ID.
 - On PostgreSQL, a session whose claim lapsed confirms it again under the session's advisory lock before writing, even when a late heartbeat refreshed its row. A confirmation whose own deadline has passed cannot clear a later lapse. An older write admitted during the lapse cannot erase a turn reported as saved by that retry.

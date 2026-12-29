@@ -1484,7 +1484,7 @@ const HEAD_READ_BATCH = 100;
 /** Bytes one blob read asks for (a larger blob is read alone), so a read holds at most about this much at a time. */
 const BLOB_READ_BYTES = 16 * 1024 * 1024;
 const BLOB_DELETE_GRACE_MS = 5 * 60_000;
-const REFS_COMPLETE_PATH = "#omp-refs-complete";
+const REFS_COMPLETE_PATH = "#omp-refs-complete-2";
 const REFS_COMPLETE_HASH = "0".repeat(64);
 /**
  * Tries of one blob write before the transcript write waiting for it fails; the blob stays queued for the next.

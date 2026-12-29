@@ -200,6 +200,36 @@ describe("omp gc --blobs with the references marked complete", () => {
 			},
 		);
 
+		test.skipIf(!url)(`an earlier completion mark cannot hide a later-uploaded image, on ${adapter}`, async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const sent: SentStatement[] = [];
+			const store = await gcStore(db, sent);
+			const file = sessionFile("legacy-mark");
+			await directSession(db, file, transcript("legacy-mark", `blob:sha256:${hashFor("late-image")}`));
+			await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, [
+				"#omp-refs-complete",
+				"0".repeat(64),
+			]);
+			expect(await referencedBy(db, file)).toEqual([]);
+			await tableBlob(db, "late-image");
+			const image = await localBlob("late-image");
+			await tableBlob(db, "orphan");
+			const orphan = await localBlob("orphan");
+			const readChunks = spyOn(store, "readChunks");
+
+			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+			expect({
+				named: (await db.row(file))?.content.includes(hashFor("late-image")),
+				image: await present(image),
+				table: await tableHashes(db),
+				orphan: await present(orphan),
+			}).toEqual({ named: true, image: true, table: [hashFor("late-image")], orphan: false });
+			expect(result.blobs?.fromReferences).toBeUndefined();
+			expect(result.blobs?.errors).toEqual([]);
+			expect(new Set(readChunks.mock.calls.map(call => call[0]))).toEqual(new Set([file]));
+		});
+
 		test.skipIf(!url)(`without the mark reads every transcript, as before, on ${adapter}`, async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const sent: SentStatement[] = [];
