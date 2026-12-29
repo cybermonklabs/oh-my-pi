@@ -8,10 +8,26 @@
  * Each case keeps every callback given to an array search while the eviction runs, standing in for such a pointer,
  * and reads a heap snapshot for a path from those callbacks to the row. The snapshot holds the callbacks strongly, so
  * the answer does not depend on when the collector runs.
+ *
+ * A row that is still held must also reach no run but its own. The jobs of one batch `task` call shared a closure
+ * over the call's scope, which lists every spawn's run, so any one held row kept every run of its finished batch and
+ * their tool-output taps. The batch case keeps one evicted row and reads the snapshot for a path from it to another
+ * run's tap.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
+import type { AgentToolCall, SpeculativeOperationSink } from "@oh-my-pi/pi-agent-core";
+import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { AsyncJobManager } from "../src/async/job-manager";
+import { Settings } from "../src/config/settings";
+import { AgentLifecycleManager } from "../src/registry/agent-lifecycle";
+import { AgentRegistry } from "../src/registry/agent-registry";
+import { TaskTool } from "../src/task";
+import * as discoveryModule from "../src/task/discovery";
+import * as executorModule from "../src/task/executor";
+import type { TaskLaunchSession } from "../src/task/speculative-launch";
+import type { AgentDefinition } from "../src/task/types";
+import type { ToolSession } from "../src/tools";
 
 const OWNER = "Main";
 const ARRAY_SEARCHES = ["find", "findIndex", "findLast", "findLastIndex", "some", "every", "filter", "forEach", "map"];
@@ -36,11 +52,30 @@ class EvictedRowMarker {
 	readonly mark = "evicted row";
 }
 
+/** Marks the tool-output tap of another run of the kept row's batch. */
+class OtherRunMarker {
+	readonly mark = "another run of the batch";
+}
+
+/** The object a snapshot reading looks for: the one holding a marker of `className` under the property `edge`. */
+interface HeapTarget {
+	edge: string;
+	className: string;
+}
+
+const EVICTED_ROW: HeapTarget = { edge: "__rowMarker", className: "EvictedRowMarker" };
+const OTHER_RUN_TAP: HeapTarget = { edge: "__otherRunMarker", className: "OtherRunMarker" };
+const HELD_GLOBAL = "__evictionHeldTarget";
+
 const managers: AsyncJobManager[] = [];
 
 afterEach(async () => {
 	Reflect.deleteProperty(globalThis, KEPT_GLOBAL);
+	Reflect.deleteProperty(globalThis, HELD_GLOBAL);
+	vi.restoreAllMocks();
 	for (const manager of managers.splice(0)) await manager.dispose({ timeoutMs: 200 });
+	AgentLifecycleManager.resetGlobalForTests();
+	AgentRegistry.resetGlobalForTests();
 });
 
 async function waitForCondition(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
@@ -86,17 +121,21 @@ async function markedSettledRow(manager: AsyncJobManager, label: string): Promis
 }
 
 interface HeapReading {
-	/** Whether the snapshot holds the row at all. */
-	rowPresent: boolean;
-	/** The path from the kept callbacks to the row, if one exists. */
+	/** Whether the snapshot holds the target at all. */
+	targetPresent: boolean;
+	/** The path from the kept values to the target, if one exists. */
 	fromKept: string | undefined;
-	/** The shortest path from the snapshot's root to the row, if one exists. */
+	/** The shortest path from the snapshot's root to the target, if one exists. */
 	fromRoot: string | undefined;
 }
 
-/** Reads a heap snapshot for paths to the marked row: from `kept` (held as a global for the snapshot) and from the root. */
-function readHeap(kept: unknown[]): HeapReading {
+/**
+ * Reads a heap snapshot for paths to the target: from `kept` (held as a global for the snapshot) and from the root.
+ * `held`, when given, is held through another global for the snapshot, so the target is in it either way.
+ */
+function readHeap(kept: unknown[], target: HeapTarget = EVICTED_ROW, held?: object): HeapReading {
 	Reflect.set(globalThis, KEPT_GLOBAL, kept);
+	if (held) Reflect.set(globalThis, HELD_GLOBAL, held);
 	const snap = Bun.generateHeapSnapshot() as unknown as {
 		type: string;
 		nodes: number[];
@@ -106,6 +145,7 @@ function readHeap(kept: unknown[]): HeapReading {
 		edgeNames: string[];
 	};
 	Reflect.deleteProperty(globalThis, KEPT_GLOBAL);
+	Reflect.deleteProperty(globalThis, HELD_GLOBAL);
 	const stride = snap.type === "Inspector" ? 4 : 7;
 	const count = Math.floor(snap.nodes.length / stride);
 	const index = new Map<number, number>();
@@ -118,14 +158,15 @@ function readHeap(kept: unknown[]): HeapReading {
 		if (from === undefined || to === undefined) continue;
 		const type = snap.edgeTypes[snap.edges[e + 2]!];
 		const data = snap.edges[e + 3]!;
-		const name = type === "Index" ? `[${data}]` : type === "Property" || type === "Variable" ? snap.edgeNames[data]! : "(i)";
+		const name =
+			type === "Index" ? `[${data}]` : type === "Property" || type === "Variable" ? snap.edgeNames[data]! : "(i)";
 		out[from]!.push([to, name]);
 	}
 	let row = -1;
 	let keptNode = -1;
 	for (let i = 0; i < count; i++) {
 		for (const [to, name] of out[i]!) {
-			if (name === "__rowMarker" && className(to) === "EvictedRowMarker") row = i;
+			if (name === target.edge && className(to) === target.className) row = i;
 			if (name === KEPT_GLOBAL) keptNode = to;
 		}
 	}
@@ -137,7 +178,8 @@ function readHeap(kept: unknown[]): HeapReading {
 			const node = queue[head]!;
 			if (node === row) {
 				const steps: string[] = [];
-				for (let at = row; at !== start; at = back.get(at)![0]) steps.unshift(`${back.get(at)![1]} > ${className(at)}`);
+				for (let at = row; at !== start; at = back.get(at)![0])
+					steps.unshift(`${back.get(at)![1]} > ${className(at)}`);
 				return [className(start), ...steps].join(" > ");
 			}
 			if (node !== start && !crossAll && NOT_CROSSED.has(className(node))) continue;
@@ -150,7 +192,7 @@ function readHeap(kept: unknown[]): HeapReading {
 		return undefined;
 	};
 	const root = index.get(0) ?? -1;
-	return { rowPresent: row >= 0, fromKept: path(keptNode, false), fromRoot: path(root, true) };
+	return { targetPresent: row >= 0, fromKept: path(keptNode, false), fromRoot: path(root, true) };
 }
 
 describe("async job eviction", () => {
@@ -163,7 +205,7 @@ describe("async job eviction", () => {
 		await keepingSearchCallbacks(kept, () => waitForCondition(() => manager.getJob(id) === undefined));
 		const heap = readHeap(kept);
 		console.log(
-			`EVICTION-ROW kept ${kept.length} callbacks; row present ${heap.rowPresent}; from root: ${heap.fromRoot}`,
+			`EVICTION-ROW kept ${kept.length} callbacks; row present ${heap.targetPresent}; from root: ${heap.fromRoot}`,
 		);
 
 		expect(manager.getJob(id)).toBeUndefined();
@@ -184,7 +226,101 @@ describe("async job eviction", () => {
 		const heap = readHeap(kept);
 
 		expect(manager.getJob(id)).toBeUndefined();
-		expect(heap.rowPresent).toBe(true);
+		expect(heap.targetPresent).toBe(true);
 		expect(heap.fromKept).toBeDefined();
+	});
+});
+
+const taskAgent: AgentDefinition = {
+	name: "task",
+	description: "General-purpose task agent",
+	systemPrompt: "Do it.",
+	source: "bundled",
+};
+const launchSink: SpeculativeOperationSink = {
+	maxInFlight: 2,
+	admit: async () => undefined,
+	authorizeLaunch: async () => ({ allowed: true }),
+	close: () => {},
+};
+const batchCall: AgentToolCall = { type: "toolCall", id: "tc-batch", name: "task", arguments: {} };
+const batchArgs = {
+	context: "ctx",
+	tasks: [
+		{ name: "Alpha", agent: "task", task: "Do A." },
+		{ name: "Beta", agent: "task", task: "Do B." },
+	],
+};
+
+/**
+ * Runs a two-item batch `task` call whose runs started while the call streamed, as a model's batch call starts them,
+ * and lets both rows settle and be evicted. Returns Alpha's row, still held by the caller, and Beta's tool-output tap.
+ */
+async function evictedBatchRow(): Promise<{ row: object; otherTap: object }> {
+	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });
+	const started = new Set<string>();
+	const release = Promise.withResolvers<void>();
+	const runs = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+		started.add(options.id);
+		options.onToolResult?.({ tool: "bash", text: `${options.id} tool output`, isError: false });
+		await release.promise;
+		const result: SingleResult = {
+			index: options.index,
+			id: options.id,
+			agent: options.agent.name,
+			agentSource: "bundled",
+			task: options.task,
+			exitCode: 0,
+			output: "done",
+			stderr: "",
+			truncated: false,
+			durationMs: 1,
+			tokens: 0,
+			requests: 1,
+		};
+		return result;
+	});
+	const manager = new AsyncJobManager({ retentionMs: 20, onJobComplete: () => {} });
+	managers.push(manager);
+	const session = {
+		cwd: "/tmp",
+		hasUI: false,
+		settings: Settings.isolated({ "async.enabled": true, "task.batch": true }),
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getAgentId: () => OWNER,
+		asyncJobManager: manager,
+	} as unknown as ToolSession;
+	const tool = await TaskTool.create(session);
+	const launch = (await tool.speculation.stream?.open({
+		coordinator: launchSink,
+		parentToolCallId: batchCall.id,
+	})) as TaskLaunchSession | undefined;
+	if (!launch) throw new Error("expected a task launch session");
+	launch.update(batchCall, JSON.stringify(batchArgs));
+	await waitForCondition(() => started.size === 2);
+	launch.finalize({ toolCall: batchCall, args: batchArgs });
+	await tool.execute(batchCall.id, batchArgs);
+	// Both runs were adopted, not started again: the call's spawn list holds them.
+	expect(runs).toHaveBeenCalledTimes(2);
+	const row = manager.getJob("Alpha");
+	const [otherTap] = manager.getJob("Beta")?.widgetInputs?.sources() ?? [];
+	if (!row || !otherTap) throw new Error("expected Alpha's row and Beta's tool tap");
+	Reflect.set(otherTap, OTHER_RUN_TAP.edge, new OtherRunMarker());
+	release.resolve();
+	await waitForCondition(() => manager.getJob("Alpha") === undefined && manager.getJob("Beta") === undefined);
+	return { row, otherTap };
+}
+
+describe("task batch row eviction", () => {
+	test("leaves no held row of a finished batch reaching another run of the batch", async () => {
+		// Fails when a batch's jobs share a closure over the call's scope (`buildDetails`, `onSettled`): a held row
+		// then reaches every adopted run through the call's spawn list.
+		const { row, otherTap } = await evictedBatchRow();
+		const heap = readHeap([row], OTHER_RUN_TAP, otherTap);
+		console.log(`EVICTION-ROW batch: other run's tap present ${heap.targetPresent}; from the row: ${heap.fromKept}`);
+
+		expect(heap.targetPresent).toBe(true);
+		expect(heap.fromKept).toBeUndefined();
 	});
 });
