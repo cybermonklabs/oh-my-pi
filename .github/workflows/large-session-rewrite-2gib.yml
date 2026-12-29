@@ -3,7 +3,9 @@ name: large-session-rewrite (2 GiB)
 # Runs packages/coding-agent/test/large-session-rewrite.integration.test.ts, which needs
 # `systemd-run --user` (a user service manager) and more than 8 GiB of memory, on a GitHub-hosted
 # Ubuntu runner (16 GiB, systemd as PID 1). It runs on a push to release-candidate and on manual dispatch. The
-# job fails unless the file reads PASS: a FAIL, a SKIPPED or an UNKNOWN verdict fails it.
+# job fails unless the file reads PASS, which needs one passing case for each of its two rewrite modes (plain and
+# fail-closed): a FAIL, a SKIPPED, an INCOMPLETE (a mode skipped, missing or run twice) or an UNKNOWN verdict fails it.
+# packages/coding-agent/test/large-session-rewrite-workflow.test.ts runs the verdict code on JUnit fixtures.
 on:
   push:
     branches: [release-candidate]
@@ -80,18 +82,28 @@ jobs:
           echo "bun test exit $rc in $(($(date +%s) - s)) s"
           set -o pipefail
           python3 - "$RUNNER_TEMP/junit.xml" "$rc" << 'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import sys, xml.etree.ElementTree as ET
+          import re, sys, xml.etree.ElementTree as ET
+          # The file's two rewrite modes; each case names its own ("... after a plain open", "... a fail-closed open ...").
+          MODES = ("plain", "fail-closed")
           try:
               cases = list(ET.parse(sys.argv[1]).getroot().iter("testcase"))
           except (OSError, ET.ParseError) as err:
               print(f"VERDICT UNKNOWN: no JUnit report ({err}); bun exit {sys.argv[2]}")
               sys.exit(1)
-          skipped = sum(1 for c in cases if c.find("skipped") is not None)
-          failed = sum(1 for c in cases if c.find("failure") is not None or c.find("error") is not None)
+          def state(case):
+              if case.find("failure") is not None or case.find("error") is not None:
+                  return "fail"
+              return "skip" if case.find("skipped") is not None else "pass"
+          states = [state(c) for c in cases]
+          skipped, failed = states.count("skip"), states.count("fail")
           passed = len(cases) - skipped - failed
-          verdict = "UNKNOWN" if not cases else "FAIL" if failed else "SKIPPED" if passed == 0 else "PASS"
+          # PASS needs one passing case for each mode: a mode skipped, missing or run twice is no evidence for it.
+          modes = {m: [state(c) for c in cases if re.search(rf"(?<![\w-]){re.escape(m)}(?![\w-])", c.get("name", ""))] for m in MODES}
+          incomplete = [m for m, s in modes.items() if s != ["pass"]]
+          verdict = "UNKNOWN" if not cases else "FAIL" if failed else "SKIPPED" if passed == 0 else "INCOMPLETE" if incomplete else "PASS"
           if verdict == "PASS" and sys.argv[2] != "0":
               verdict = "UNKNOWN"
-          print(f"VERDICT {verdict}: {passed} pass, {skipped} skip, {failed} fail; bun exit {sys.argv[2]}")
+          detail = "; ".join(f"{m} {'/'.join(s) or 'missing'}" for m, s in modes.items())
+          print(f"VERDICT {verdict}: {passed} pass, {skipped} skip, {failed} fail ({detail}); bun exit {sys.argv[2]}")
           sys.exit(0 if verdict == "PASS" else 1)
           PY
