@@ -12,12 +12,15 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import * as path from "node:path";
 import { freshHome, median, ompEnv, sha256, Trees, type Variant } from "./lib";
 
-const [tree, published, commit, src, roundsArg, mbArg] = process.argv.slice(2);
-if (!tree || !commit || !src) throw new Error("usage: h147.ts <tree> <published> <commit> <src> <rounds> <schemaMB>");
+const [tree, published, commit, src, roundsArg, mbArg, compactionArg] = process.argv.slice(2);
+if (!tree || !commit || !src) throw new Error("usage: h147.ts <tree> <published> <commit> <src> <rounds> <schemaMB> [compaction-off]");
 const rounds = Number(roundsArg ?? 3);
 const schemaMb = Number(mbArg ?? 30);
+// "compaction-off" sets `compaction.enabled: false` (the main session of e02821018319 compacts after a call with this
+// schema, run 52449033773); the results go to h147-compaction-off.
+const compactionOff = compactionArg === "compaction-off";
 const RUNS = process.env.RUNS ?? "/tmp/runs";
-const dir = path.join(RUNS, "h147");
+const dir = path.join(RUNS, compactionOff ? "h147-compaction-off" : "h147");
 mkdirSync(dir, { recursive: true });
 const trees = new Trees(tree, published ?? "", commit, src.split(/\s+/).filter(Boolean), dir);
 
@@ -158,7 +161,7 @@ function readInits(home: string, dumpPrefix: string, tag: string): InitCheck[] {
 async function one(variant: Variant, round: number): Promise<RunResult> {
 	const { argv, srcSha } = trees.argv(variant);
 	const base = path.join(dir, "run");
-	const modelLog = path.join(dir, "model.jsonl");
+	const modelLog = path.join(dir, compactionOff ? `model-${variant}-r${round}.jsonl` : "model.jsonl");
 	writeFileSync(modelLog, "");
 	const stub = Bun.spawn([process.execPath, path.join(import.meta.dir, "model.ts")], {
 		env: { PATH: "/usr/bin:/bin", MODEL_LOG: modelLog, SCHEMA_FILE: schemaFile },
@@ -171,9 +174,9 @@ async function one(variant: Variant, round: number): Promise<RunResult> {
 	const h = freshHome(
 		base,
 		`providers:\n  stub:\n    baseUrl: http://127.0.0.1:${port}\n    auth: none\n    api: anthropic-messages\n    models:\n      - id: a\n        name: a\n        contextWindow: 200000000\n        maxTokens: 1000\n        reasoning: false\n`,
-		"task:\n  workerThreads: 0\n  structured: true\n",
+		`task:\n  workerThreads: 0\n  structured: true\n${compactionOff ? "compaction:\n  enabled: false\n" : ""}`,
 	);
-	const heapLog = path.join(dir, "heap.jsonl");
+	const heapLog = path.join(dir, compactionOff ? `heap-${variant}-r${round}.jsonl` : "heap.jsonl");
 	writeFileSync(heapLog, "");
 	const res: RunResult = { variant, round, srcSha, held: [], rssHeldKb: [], inits: 0 };
 	const proc = Bun.spawn(

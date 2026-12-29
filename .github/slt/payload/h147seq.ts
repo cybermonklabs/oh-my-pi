@@ -12,15 +12,18 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import * as path from "node:path";
 import { freshHome, median, ompEnv, sha256, Trees, type Variant } from "./lib";
 
-const [tree, published, commit, src, variantArg, schemaArg, runsArg, callsArg] = process.argv.slice(2);
+const [tree, published, commit, src, variantArg, schemaArg, runsArg, callsArg, compactionArg] = process.argv.slice(2);
 if (!tree || !commit || !src || !variantArg || !schemaArg) {
-	throw new Error("usage: h147seq.ts <tree> <published> <commit> <src> <variant> <big|tiny> <runs> <calls>");
+	throw new Error("usage: h147seq.ts <tree> <published> <commit> <src> <variant> <big|tiny> <runs> <calls> <compaction on|off>");
 }
 const variant = variantArg as Variant;
 const runs = Number(runsArg ?? 3);
 const calls = Number(callsArg ?? 4);
 const RUNS = process.env.RUNS ?? "/tmp/runs";
-const dir = path.join(RUNS, `h147seq-${variant}-${schemaArg}`);
+// compaction "off" sets `compaction.enabled: false`: with the default (on), the main session of e02821018319 compacts
+// after a call with the big schema (requests without tools and with a 484-character system prompt, run 52449033773).
+const compaction = compactionArg === "on" ? "on" : "off";
+const dir = path.join(RUNS, `h147seq-${variant}-${schemaArg}-compaction-${compaction}`);
 mkdirSync(dir, { recursive: true });
 const trees = new Trees(tree, published ?? "", commit, src.split(/\s+/).filter(Boolean), dir);
 
@@ -139,7 +142,7 @@ async function one(lifetime: "kept" | "parked", run: number): Promise<RunResult>
 	const h = freshHome(
 		path.join(dir, "run"),
 		`providers:\n  stub:\n    baseUrl: http://127.0.0.1:${port}\n    auth: none\n    api: anthropic-messages\n    models:\n      - id: a\n        name: a\n        contextWindow: 200000000\n        maxTokens: 1000\n        reasoning: false\n`,
-		`task:\n  workerThreads: 0\n  structured: true\n${lifetime === "parked" ? "  agentIdleTtlMs: 1000\n" : ""}`,
+		`task:\n  workerThreads: 0\n  structured: true\n${lifetime === "parked" ? "  agentIdleTtlMs: 1000\n" : ""}${compaction === "off" ? "compaction:\n  enabled: false\n" : ""}`,
 	);
 	const res: RunResult = { lifetime, run, srcSha, calls: [], sessionInits: 0, initsNamingSchema: 0 };
 	const proc = Bun.spawn(
@@ -283,7 +286,9 @@ const check = (ok: boolean, what: string) => {
 	if (!ok) failed++;
 	summary.push(`${ok ? "ok  " : "FAIL"} ${what}`);
 };
-summary.push(`${variant} (${variant === "published" ? "published binary" : `source sha256 ${trees.shas[variant]}`}), schema ${schemaArg} ${schemaText.length} bytes`);
+summary.push(
+	`${variant} (${variant === "published" ? "published binary" : `source sha256 ${trees.shas[variant]}`}), schema ${schemaArg} ${schemaText.length} bytes, compaction ${compaction}`,
+);
 for (const lifetime of ["kept", "parked"] as const) {
 	const rs = results.filter(r => r.lifetime === lifetime);
 	for (let k = 1; k <= calls; k++) {
