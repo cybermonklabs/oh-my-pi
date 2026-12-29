@@ -294,7 +294,7 @@ def limit_cases():
         add(f"{g}-pipes", loop(80, '/bin/sh -c "echo $i > m$i; echo t" | /bin/sh -c "/bin/cat > b$i"'), group=g, truth=False, timeout=120)
         add(f"{g}-python", loop(60, '/usr/bin/python3 -I -c "open(\'m$i\',\'w\').write(\'x\')"'), group=g, truth=False, timeout=120)
         for s in range(4):
-            add(f"low-sub-{r}-{s}", loop(50, '/bin/sh -c "/bin/sleep 0.1; echo $i > m$i"'), group=f"low-subs-{r}-{s}", truth=False, timeout=120)
+            add(f"low-sub-{r}-{s}", loop(100, '/bin/sh -c "/bin/sleep 0.3; echo $i > m$i"'), group=f"low-subs-{r}-{s}", truth=False, timeout=120)
         groups[f"low-subs-{r}"] = [{"task": [f"low-subs-{r}-{s}" for s in range(4)]}]
     add("low-after", "/bin/sh -c 'echo x > made'; echo status $?", {}, group="low-after")
 
@@ -307,7 +307,9 @@ def limited(id, end):
     lines = [re.sub(r"\d+", "N", line) for line in end["text"].splitlines()]
     lines = [line for line in lines if line.strip() and not re.match(r"ended|\[took|\[next call|status N", line)]
     full = {n for n, text in disk.items() if text}
-    out("limited", id=id, ms=round(end["ms"]), ended="ended" in end["text"] or "status 0" in end["text"], enosys=sum("not implemented" in line for line in lines),
+    count = re.search(r"seq (\d+)", cases[id]["command"])
+    programs = int(count.group(1)) * (2 if "pipes" in id else 1) if count else 1
+    out("limited", id=id, ms=round(end["ms"]), programs=programs, passing_failed=sum("cannot pass the seccomp listener" in line for line in lines), ended="ended" in end["text"] or "status 0" in end["text"], enosys=sum("not implemented" in line for line in lines),
         no_descriptor=sum("Too many open files" in line for line in lines), files=len(disk), empty_files=len(disk) - len(full), full_files=len(full),
         full_files_reported=len(full & set(got)), errors=collections.Counter(line[:160] for line in lines).most_common(8))
 
@@ -428,10 +430,18 @@ def prompt(group, timeout=600, during=None, need_results=True):
     if during:
         during()
 
+    began = time.monotonic()
+
     def done():
+        nonlocal rid, n0
         with cond:
             for e in events[n0:]:
                 if e.get("type") == "response" and e.get("id") == rid and e.get("success") is False:
+                    if e.get("code") == "session_busy" and time.monotonic() - began < 60:
+                        time.sleep(0.5)  # the turn before still ends
+                        n0 = len(events)
+                        rid = send(type="prompt", message=f"RUN-GROUP-MAIN:{group}")
+                        return False
                     raise RuntimeError(f"prompt refused: {e}")
             return any(e.get("type") == "agent_end" for e in events[n0:])
 

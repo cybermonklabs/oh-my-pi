@@ -8,24 +8,14 @@
     },
     "published": {
       "release": "v18.18.6-sami.20261226-233647"
-    },
-    "base-again": {
-      "run": "52441321408"
     }
   },
   "cost": [],
   "track": [
     {
-      "name": "cases-try",
-      "modes": "cases",
-      "programs": "base base-again",
-      "yama": "",
-      "autobg": ""
-    },
-    {
       "name": "limit-try",
-      "modes": "limit:256 limit:128 limit:u20",
-      "programs": "base published",
+      "modes": "limit:256 limit:192 limit:160 limit:128 limit:u20 limit:u40",
+      "programs": "base",
       "yama": "",
       "autobg": ""
     }
