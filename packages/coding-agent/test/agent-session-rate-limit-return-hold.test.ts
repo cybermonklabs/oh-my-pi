@@ -18,8 +18,8 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryRateLimitReturnHoldMs } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "../src/ui/theme/service";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { clockAt, turn } from "./helpers/model-route-rows";
 
@@ -108,7 +108,7 @@ describe("retry.rateLimitReturnHoldMs", () => {
 
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("@pi-rate-limit-return-hold-");
-		await initTheme();
+		initTheme();
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
