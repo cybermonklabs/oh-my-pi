@@ -1387,13 +1387,15 @@ describe("sliced refresh cache ordering", () => {
 		using first = takeModelCacheRowTurn("turn-order", db);
 		const second = takeModelCacheRowTurn("turn-order", db);
 		second[Symbol.dispose]();
+		// Let any clean-up of the returned turn run first: one that drops the row too early frees the third turn at once.
+		await Bun.sleep(0);
 		using third = takeModelCacheRowTurn("turn-order", `${os.tmpdir()}/./pi-catalog-turn-order-unopened.db`);
 		let ready = false;
 		void third.ready.then(() => {
 			ready = true;
 		});
 		await first.ready;
-		await Promise.resolve();
+		await Bun.sleep(0);
 		expect(ready).toBe(false);
 		first[Symbol.dispose]();
 		await third.ready;
