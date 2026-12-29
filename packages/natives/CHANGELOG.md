@@ -12,7 +12,7 @@
 
 ### Changed
 
-- Untracked Linux shell commands now start through a per-thread vfork launcher without copying the host's page tables. File-change-tracked commands keep their fork/listener handshake; both paths set the tool's OOM adjustment before exec.
+- Linux shell commands now start through a per-thread vfork launcher without copying the host's page tables, also those whose file changes are tracked, so a start no longer takes longer the more memory the host holds (a background command that opens a FIFO still copies them). Each command gets the tool's OOM adjustment before exec.
 - A directory walk that does not follow symlinks no longer reads a `.gitignore`, `.ignore` or `.git/info/exclude` inside the walked directory that is a symbolic link, as git reads no symlinked `.gitignore`; git does follow a symlinked `.git/info/exclude`, so there the walk now differs from git
 - Embedded-shell `timeout` and `nohup` start commands with less temporary copying.
 
