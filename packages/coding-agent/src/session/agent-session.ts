@@ -5904,6 +5904,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.rateLimitEnd;
 	}
 
+	/** The failed attempt of the latest turn that a stop ended during its wait for a retry; RPC mode reports that turn as aborted. */
+	get stoppedTurn(): AssistantMessage | undefined {
+		return this.#recovery.stoppedTurn;
+	}
+
 	/** Records and announces a refused request of this session's own agent loop. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;

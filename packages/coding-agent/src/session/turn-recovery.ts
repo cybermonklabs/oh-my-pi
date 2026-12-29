@@ -1006,6 +1006,7 @@ export class TurnRecovery {
 	 */
 	#rateLimitWaitedMs = 0;
 	#rateLimitEnd: RateLimitEnd | undefined;
+	#stoppedTurn: AssistantMessage | undefined;
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
@@ -1510,6 +1511,11 @@ export class TurnRecovery {
 	/** The latest turn the limit on its rate-limit waits ended after its provider named a time for a new try. */
 	get rateLimitEnd(): RateLimitEnd | undefined {
 		return this.#rateLimitEnd;
+	}
+
+	/** The failed attempt of the latest turn that a stop ended during its wait for a retry; the turn is aborted, not failed. */
+	get stoppedTurn(): AssistantMessage | undefined {
+		return this.#stoppedTurn;
 	}
 
 	/** Handles empty terminal assistant turns and schedules bounded recovery. */
@@ -5597,6 +5603,7 @@ export class TurnRecovery {
 	 * follows it in the session file.
 	 */
 	async #recordStoppedTurn(failed: AssistantMessage): Promise<void> {
+		this.#stoppedTurn = failed;
 		await this.persistTerminalEmptyErrorTurn(failed);
 		this.#host.appendSessionMessage(createTurnAbortRecord(failed, RETRY_CANCELLED, Date.now()));
 	}

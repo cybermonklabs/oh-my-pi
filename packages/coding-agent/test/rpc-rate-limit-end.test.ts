@@ -2,8 +2,14 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { readLines, TempDir } from "@oh-my-pi/pi-utils";
 
-/** The `error` of a prompt to an RPC process whose model refuses each request with a 429 that states 3 s. */
-async function refusedPromptError(settings: Record<string, unknown>): Promise<Record<string, unknown>> {
+/**
+ * The `prompt_result` of a prompt to an RPC process whose model refuses each request with a 429 that states 3 s.
+ * `abortInWait`: the client aborts as soon as omp says that it waits to try again.
+ */
+async function refusedPromptResult(
+	settings: Record<string, unknown>,
+	abortInWait = false,
+): Promise<{ status: string; error?: Record<string, unknown> }> {
 	const dir = await TempDir.create("@rpc-rate-limit-end-");
 	const child = Bun.spawn(
 		[
@@ -28,9 +34,13 @@ async function refusedPromptError(settings: Record<string, unknown>): Promise<Re
 				child.stdin.write(`${JSON.stringify({ type: "prompt", id: "refused", message: "Answer." })}\n`);
 				await child.stdin.flush();
 			}
+			if (frame.type === "auto_retry_start" && abortInWait) {
+				child.stdin.write(`${JSON.stringify({ type: "abort", id: "stop" })}\n`);
+				await child.stdin.flush();
+			}
 			if (frame.type === "prompt_result") {
-				expect(frame).toMatchObject({ id: "refused", status: "error" });
-				return frame.error;
+				expect(frame).toMatchObject({ id: "refused", agentInvoked: true });
+				return frame;
 			}
 		}
 		throw new Error(`RPC agent ended: ${await stderr}`);
@@ -40,6 +50,29 @@ async function refusedPromptError(settings: Record<string, unknown>): Promise<Re
 		await dir.remove();
 	}
 }
+
+async function refusedPromptError(settings: Record<string, unknown>): Promise<Record<string, unknown>> {
+	const { status, error } = await refusedPromptResult(settings);
+	expect(status).toBe("error");
+	if (!error) throw new Error("The prompt_result has no error");
+	return error;
+}
+
+describe("an RPC prompt aborted while omp waits to try its refused request again", () => {
+	it.each([
+		{ name: "with a limit on the turn's waits", settings: { "retry.rateLimitMaxTotalDelayMs": 60_000 } },
+		{ name: "without one", settings: {} },
+	])(
+		"reports aborted and no error, $name",
+		async ({ settings }) => {
+			const result = await refusedPromptResult(settings, true);
+
+			expect(result.status).toBe("aborted");
+			expect(result.error).toBeUndefined();
+		},
+		60_000,
+	);
+});
 
 describe("the error of an RPC prompt whose turn ends after a provider's rate limit", () => {
 	it("names the time to try again when the limit on the turn's waits ended it", async () => {
