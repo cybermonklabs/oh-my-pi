@@ -22,8 +22,9 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		treePreparationStarted = Promise.withResolvers<void>();
 		const extensionRunner = {
 			hasHandlers: vi.fn((eventType: string) => observeTreePreparation && eventType === "session_before_tree"),
-			emit: vi.fn().mockImplementation(async () => {
-				treePreparationStarted.resolve();
+			// A prompt emits agent_start and agent_end with no handler check, so only the tree event opens the gate.
+			emit: vi.fn().mockImplementation(async (event: { type: string }) => {
+				if (event.type === "session_before_tree") treePreparationStarted.resolve();
 				return undefined;
 			}),
 			// A prompt asks the runner these before each turn; each answers as a session with no extension does.
