@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
+import * as path from "node:path";
 import {
 	admitProducer,
 	beginTreeOperation,
@@ -24,6 +25,7 @@ import type {
 	SqlSessionStorageTransaction,
 	SqlTreeBackend,
 } from "../../../src/session/sql-session-storage";
+import { spawnNsChild } from "../../helpers/journal-ns";
 import { header, keyedFixture, type ManagedChild, record, type TreeFixture } from "../../helpers/journal-ns-tree";
 import { begin, bound } from "../../helpers/journal-ns-tree-rows";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb } from "../sql-session-lease-fixture";
@@ -97,6 +99,57 @@ function heldStore(fx: TreeFixture, meet: () => Promise<void>) {
 
 async function* once(text: string) {
 	yield Buffer.from(text);
+}
+
+const SRC = path.resolve(import.meta.dir, "../../../src/session");
+/** How long the other process's commit holds after its first read, on its own clock: below the 5 s busy wait. */
+const HOLD_MS = 1500;
+
+/**
+ * A process with its own SQLite store on `db` that commits a fresh record of `rootKey`, holds its transaction for
+ * {@link HOLD_MS} after the first read of the tree record (saying "held"), then says the commit's answer, the record's
+ * tree ID and the time the commit returned.
+ */
+function heldCommitScript(db: LeaseDb, rootKey: string, incarnation: string): string {
+	return `
+import { SQL } from "bun";
+import { SqlSessionStorage } from ${JSON.stringify(path.join(SRC, "sql-session-storage.ts"))};
+import { sqlTreeStore } from ${JSON.stringify(path.join(SRC, "journal-ns/tree/sql-store.ts"))};
+import { adapterOf, freshRecord } from ${JSON.stringify(path.join(SRC, "journal-ns/tree/store.ts"))};
+const client = new SQL(${JSON.stringify(db.dsn)}, { max: 1 });
+const storage = await SqlSessionStorage.create({
+	client,
+	table: ${JSON.stringify(db.table)},
+	leaseTable: ${JSON.stringify(db.leaseTable)},
+	claims: false,
+});
+const backend = storage.journalNsBackend();
+if (!backend || backend.tree.kind !== "sql") throw new Error("no SQL tree backend");
+const real = backend.tree;
+let held = false;
+const holding = executor => new Proxy(executor, {
+	get(target, property) {
+		const value = Reflect.get(target, property, target);
+		if (property !== "unsafe") return typeof value === "function" ? value.bind(target) : value;
+		return async (query, values) => {
+			const rows = await target.unsafe(query, values);
+			if (!held && query.startsWith("SELECT revision, record FROM")) {
+				held = true;
+				say("held");
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${HOLD_MS});
+			}
+			return rows;
+		};
+	},
+});
+const tree = { ...real, write: work => real.write(executor => work(holding(executor))) };
+const adapter = adapterOf(sqlTreeStore({ ...backend, tree }, tree));
+const rootKey = ${JSON.stringify(rootKey)};
+const next = freshRecord(rootKey, ${JSON.stringify(incarnation)});
+const result = await adapter.commit({ operationId: "held", trees: [{ rootKey, expected: 0, next }] });
+say({ result, treeId: next.treeId, at: Date.now() });
+await client.end();
+`;
 }
 
 // The short names are the control's (a product copy with short suffixes); dropping a table that is absent is harmless.
@@ -261,6 +314,45 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await first.remove();
 			}
 		});
+
+		// P14. SQLite: a tree commit takes the database's write lock with its transaction (BEGIN IMMEDIATE), before its
+		// first read. A commit in another process holds after that read; this process's commit waits for it, then reads
+		// the other's record and answers changed. With a deferred BEGIN both read first and one of them cannot write
+		// (unknown).
+		it.skipIf(adapter !== "sqlite")(
+			"a commit in another process holds the write lock from its first read: this one waits, then answers changed",
+			async () => {
+				const { first, db } = await sqlClients(adapter, url!);
+				try {
+					// The tree tables exist before either process commits.
+					const made = first.key("made.jsonl");
+					await begin(first, made, await first.put(made, header("made")));
+					const rootKey = first.key("r.jsonl");
+					const incarnation = await first.put(rootKey, header("r"));
+					const child = spawnNsChild(heldCommitScript(db, rootKey, incarnation));
+					try {
+						expect(await child.next()).toBe("held");
+						const started = Date.now();
+						const result = await adapterFor(first).commit({
+							operationId: "waiting",
+							trees: [{ rootKey, expected: 0, next: freshRecord(rootKey, incarnation) }],
+						});
+						const theirs = (await child.next()) as { result: unknown; treeId: string; at: number };
+						expect({ theirs: theirs.result, mine: result }).toMatchObject({
+							theirs: "committed",
+							mine: { kind: "changed" },
+						});
+						// The overlap this row is about: this commit began before the other one returned.
+						expect(started).toBeLessThan(theirs.at);
+						expect(bound(await resolveTreeBinding(first.store, rootKey)).record.treeId).toBe(theirs.treeId);
+					} finally {
+						await child.kill();
+					}
+				} finally {
+					await first.remove();
+				}
+			},
+		);
 
 		// P9. commitJournalMutation on SQL answers sql-revision-pending and writes no row in any table.
 		it("the refused SQL mutation writes no row in any table", async () => {
