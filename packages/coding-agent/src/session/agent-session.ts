@@ -2331,7 +2331,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Run-local admission wait; excluded aside admissions (replaced transcript or ACP-deferred) still belong to the full submission drain above. */
 	#admittedRunSubmissionsSettled: PromiseWithResolvers<void> | undefined;
-	/** Extension command handlers now running. Each is admitted, but starts a turn only through a send of its own, which is admitted by itself. */
+	/** Extension command handlers now running. Each is admitted, but starts a turn only through a send of its own, which is admitted or queued by itself. */
 	#runningExtensionCommandCount = 0;
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
@@ -3033,11 +3033,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						return;
 					}
 					this.#parkedIrcWakes.delete(wakeRecords);
-					if (this.#hasAdmittedRunSubmission()) {
+					if (this.isExtensionCommandRunning || this.#hasAdmittedRunSubmission()) {
 						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
 						// into its turn; whatever is still pending once it settles wakes as usual.
 						this.#irc.queueAside(wakeRecords);
 						await this.#waitForAdmittedRunSubmissions();
+						// So does a command: one that awaited the compaction may need the session idle for its next step.
+						while (this.isExtensionCommandRunning) await this.waitForAdmittedSubmissions();
 						this.#resumeStrandedIrcAsides();
 						return;
 					}
@@ -5848,6 +5850,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** True while a submission has been admitted but has not yet started a turn, queued, or bailed. */
 	get hasAdmittedSubmission(): boolean {
 		return this.#admittedSubmissionCount > 0;
+	}
+
+	/** True while an extension command's handler runs. It counts as an admitted submission, but holds no run open. */
+	get isExtensionCommandRunning(): boolean {
+		return this.#runningExtensionCommandCount > 0;
 	}
 
 	/**

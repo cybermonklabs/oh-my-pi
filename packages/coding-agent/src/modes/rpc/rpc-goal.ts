@@ -64,11 +64,13 @@ export type RpcGoalSession = Pick<
 	| "getTodoPhases"
 	| "promptCustomMessage"
 	| "waitForIdle"
+	| "waitForAdmittedSubmissions"
 	| "isStreaming"
 	| "isRunActive"
 	| "isDisposed"
 	| "isSessionTransitioning"
 	| "hasAdmittedSubmission"
+	| "isExtensionCommandRunning"
 	| "queuedMessageCount"
 >;
 
@@ -662,13 +664,18 @@ export class RpcGoalController {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			setImmediate(resolve);
 			await promise;
-			await this.#session.waitForIdle();
+			const session = this.#session;
+			await session.waitForIdle();
+			// An extension command that outlives the run ends without an `agent_end` that would schedule this again.
+			while (session.isExtensionCommandRunning && generation === this.#continuationGeneration) {
+				await session.waitForAdmittedSubmissions();
+				await session.waitForIdle();
+			}
 			if (!this.#continuationScheduled || generation !== this.#continuationGeneration) {
 				this.#onContinuationDropped?.();
 				return;
 			}
 			this.#continuationScheduled = false;
-			const session = this.#session;
 			// An open run counts even while it is paused on background jobs or subagents and nothing streams: it still
 			// ends with its own agent_end, which counts the turn off and schedules the next continuation.
 			const idle =

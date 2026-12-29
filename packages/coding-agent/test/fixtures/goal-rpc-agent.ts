@@ -38,6 +38,7 @@ import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 // GOAL_RPC_RESTRICT="1": a `--no-tools --tools read` session (restricted to `read`).
 // /goaltest-hold-job: a background job of the session runs until /goaltest-release-job, so a run whose model loop ends
 // meanwhile stays open, paused on that job, without streaming.
+// /goaltest-hold-command: a command whose handler runs until /goaltest-release-command.
 // GOAL_RPC_MEMORY="mnemopi": the local Mnemopi memory backend (no embeddings, no LLM), so switching to another
 // session rebuilds the system prompt after it has cancelled the session's background jobs.
 // While the open session file is named `goaltest-prompt-fails*.jsonl`, the system prompt rebuild throws.
@@ -59,6 +60,7 @@ if (Bun.env.GOAL_RPC_MEMORY === "mnemopi") {
 }
 const slowTurnRelease = Promise.withResolvers<void>();
 const heldJob = Promise.withResolvers<string>();
+const heldCommand = Promise.withResolvers<void>();
 const slowTurnStalled = Promise.withResolvers<void>();
 const slowTurnAborted = Promise.withResolvers<void>();
 const budgetAbort = Bun.env.GOAL_RPC_SCRIPT === "budget-abort";
@@ -269,6 +271,18 @@ const { session } = await createAgentSession({
 				description: "let the held background job finish",
 				handler: async () => {
 					heldJob.resolve("goaltest held job done");
+				},
+			});
+			pi.registerCommand("goaltest-hold-command", {
+				description: "keep this command's handler running until /goaltest-release-command",
+				handler: async () => {
+					await heldCommand.promise;
+				},
+			});
+			pi.registerCommand("goaltest-release-command", {
+				description: "let the held command finish",
+				handler: async () => {
+					heldCommand.resolve();
 				},
 			});
 			pi.registerCommand("goaltest-hook-turn", {

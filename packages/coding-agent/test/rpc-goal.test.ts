@@ -500,6 +500,29 @@ describe("RPC goal command", () => {
 		expect(await continuationCount(rpc)).toBe(2);
 	}, 30_000);
 
+	for (const [name, abort, turns] of [
+		["continues once that command has finished", false, 2],
+		["stays stopped when the host aborts before that command has finished", true, 1],
+	] as const) {
+		test(`a goal whose turn ends while an extension command still runs ${name}`, async () => {
+			const rpc = await start({ continuation: true, script: "slow" });
+			await rpc.goal("create", { objective: "long task" });
+			await rpc.promptAndWait("/goaltest-await-stall");
+			await rpc.prompt("/goaltest-hold-command");
+			{
+				using ended = nextEvent(rpc, event => event.type === "agent_end");
+				await rpc.promptAndWait("/goaltest-release");
+				await withTimeout(ended.promise, 10_000, "The goal turn never ended beside the running command");
+			}
+			// The command still runs: the goal waits for it, and the session is not settled.
+			expect((await rpc.getState()).isSettled).toBe(false);
+			expect(await continuationCount(rpc)).toBe(1);
+			if (abort) await rpc.abort();
+			await untilSettled(rpc, "Goal after the command", () => rpc.promptAndWait("/goaltest-release-command"));
+			expect(await continuationCount(rpc)).toBe(turns);
+		}, 30_000);
+	}
+
 	test("an extension reload detaches the live run and closes its prompt as aborted", async () => {
 		const rpc = await start({ continuation: false, script: "slow", persist: true });
 		using prompts = watchPromptResults(rpc);

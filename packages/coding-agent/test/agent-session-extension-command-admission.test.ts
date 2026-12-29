@@ -92,27 +92,30 @@ it("ends a prompt's run while an extension command sent before it still runs", a
 	expect(runEvents).toEqual(["end"]);
 });
 
-it("ends a run of its own for a turn that a running extension command starts", async () => {
-	const start = Promise.withResolvers<void>();
-	const { session, runEvents, runEnd } = await besideCommand(async (session, ends) => {
-		await start.promise;
-		await session.sendUserMessage("one more");
-		await ends;
-	});
-	await session.prompt("hello");
-	await runEnd();
-	expect(session.getLastAssistantText()).toBe("first");
+it.each([undefined, "steer", "followUp"] as const)(
+	"ends a run of its own for a turn that a running extension command starts (deliverAs: %p)",
+	async deliverAs => {
+		const start = Promise.withResolvers<void>();
+		const { session, runEvents, runEnd } = await besideCommand(async (session, ends) => {
+			await start.promise;
+			await session.sendUserMessage("one more", { deliverAs });
+			await ends;
+		});
+		await session.prompt("hello");
+		await runEnd();
+		expect(session.getLastAssistantText()).toBe("first");
 
-	const opened = Promise.withResolvers<void>();
-	session.subscribeRunState(state => {
-		if (state === "running") opened.resolve();
-	});
-	start.resolve();
-	await withTimeout(opened.promise, 2_000, "The command's send started no run");
-	await runEnd();
-	expect(session.getLastAssistantText()).toBe("second");
-	expect(runEvents).toEqual(["end", "end"]);
-});
+		const opened = Promise.withResolvers<void>();
+		session.subscribeRunState(state => {
+			if (state === "running") opened.resolve();
+		});
+		start.resolve();
+		await withTimeout(opened.promise, 2_000, "The command's send started no run");
+		await runEnd();
+		expect(session.getLastAssistantText()).toBe("second");
+		expect(runEvents).toEqual(["end", "end"]);
+	},
+);
 
 it("keeps a run open for a message that a running extension command has already sent", async () => {
 	const answering = Promise.withResolvers<void>();
