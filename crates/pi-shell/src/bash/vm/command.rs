@@ -4981,7 +4981,11 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 		// (then the shell exits); only `posixbuiltins` limits it to
 		// externals.
 		None
-	} else if name.contains(&b'/') {
+	} else if name.contains(&b'/')
+		|| (k.engine.config().platform == crate::bash::ids::Platform::Windows
+			&& name.contains(&b'\\'))
+	{
+		// A path, as for any command name: on Windows `\` separates too.
 		Some(Target::External(absolute(&vp.cwd, &name)))
 	} else {
 		Some(Target::Search)

@@ -399,3 +399,44 @@ async fn run_cwd_moves_the_shell_and_rejects_missing_directories() {
 		.expect_err("a missing cwd fails the run");
 	assert!(err.to_string().contains("Failed to set cwd"), "{err}");
 }
+
+/// On Windows `\` separates a path as `/` does, for `exec` as for a command
+/// name: `exec C:\…\exec-probe.exe` runs that file, as naming it does (the
+/// control), and does not search `PATH` for the whole word. pi's extras
+/// (`env`, `xargs`) run each program they found that way.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_runs_a_windows_path_spelled_with_backslashes() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let probe = dir.path().join("exec-probe.exe");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), &probe).expect("copy cmd.exe");
+	let spelled = probe.to_str().expect("utf8 probe path");
+	assert!(
+		spelled.contains('\\') && !spelled.contains('/'),
+		"the probe path {spelled:?} has a `/`"
+	);
+	let out = dir.path().join("codes");
+	let command = format!(
+		"{p} /c exit 7; a=$?; (exec {p} /c exit 7); printf '%s %s' \"$a\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path")),
+		p = quote_arg(spelled),
+	);
+	let config = ShellConfig {
+		session_env:   None,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+	};
+	let mut session = create_session(&config).await.expect("create_session");
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 7",
+		"naming the file, then `exec` of it"
+	);
+}
