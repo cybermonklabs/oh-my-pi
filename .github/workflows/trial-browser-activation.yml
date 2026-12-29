@@ -25,10 +25,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: neighbours-0, shard: 0, commit: eec7bf36657ad44c64597afcee3f348b11c8b424 }
-          - { name: neighbours-1, shard: 1, commit: eec7bf36657ad44c64597afcee3f348b11c8b424 }
-          - { name: neighbours-2, shard: 2, commit: eec7bf36657ad44c64597afcee3f348b11c8b424 }
-          - { name: neighbours-3, shard: 3, commit: eec7bf36657ad44c64597afcee3f348b11c8b424 }
+          - { name: neighbours-0, shard: 0, commit: 0fe3d6ebbf9e60557b1a9766d92416213b95ecbd }
+          - { name: neighbours-1, shard: 1, commit: 0fe3d6ebbf9e60557b1a9766d92416213b95ecbd }
+          - { name: neighbours-2, shard: 2, commit: 0fe3d6ebbf9e60557b1a9766d92416213b95ecbd }
+          - { name: neighbours-3, shard: 3, commit: 0fe3d6ebbf9e60557b1a9766d92416213b95ecbd }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
