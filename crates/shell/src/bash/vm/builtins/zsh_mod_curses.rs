@@ -342,8 +342,9 @@ fn flush_now(ctx: &Ctx<'_, '_>, c: &mut Curses) -> Result<(), Need> {
 		if let Some((file, mark)) = &c.unsettled.0 {
 			let settled = match file.upgrade() {
 				Some(file) => file.poll_settle_marked(&mut tcx, std::slice::from_ref(mark)),
-				// Closed since the thread took the part: the part is the thread's.
-				None => Poll::Ready(Ok(())),
+				// Closed since the thread took the part: the part is the thread's
+				// to finish, but an error it already met still ends the output.
+				None => Poll::Ready(mark.take_error()),
 			};
 			let Poll::Ready(settled) = settled else {
 				return Err(Need::Park(WaitKey::Write { fd: 1 }));
@@ -1593,7 +1594,9 @@ mod tests {
 	/// the screen: once the redirection is undone and the thread has written,
 	/// the reader gets the end of the file. Curses kept the descriptor, so the
 	/// reader waited until the next `zcurses` output. That output goes to the
-	/// new file without waiting for the closed one.
+	/// new file without waiting for the closed one, unless the part the thread
+	/// held failed: then the rest of its screen is dropped, not written to the
+	/// new file.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn an_interrupted_input_leaves_its_output_file_closed() {
@@ -1665,6 +1668,32 @@ mod tests {
 				let mut next = [0; 3];
 				reader.read_exact(&mut next).unwrap();
 				assert_eq!(&next, b"def");
+
+				// The reader goes away too, with more of the screen to write than a
+				// writer thread takes at once (64 KiB).
+				let (fifo, reader) = output();
+				ctx.vp.fds.set(1, Some(fifo));
+				c.pending = vec![b'x'; 2 * (64 << 10)];
+				let held = crate::sys::hold_writers();
+				assert!(matches!(flush_now(&ctx, &mut c), Err(Need::Park(_))));
+				ctx.vp.fds.set(1, None);
+				drop(reader);
+				drop(held);
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while !matches!(&c.unsettled.0, Some((_, mark)) if mark.is_done()) {
+					assert!(Instant::now() < deadline, "DEADLINE: the part was not done within 10 s");
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				let (terminal, mut reader) = output();
+				ctx.vp.fds.set(1, Some(terminal));
+				while flush_now(&ctx, &mut c).is_err() {
+					assert!(Instant::now() < deadline, "DEADLINE: the screen was not done within 10 s");
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				ctx.vp.fds.set(1, None);
+				let mut rest = Vec::new();
+				reader.read_to_end(&mut rest).unwrap();
+				assert_eq!(rest.len(), 0, "bytes of the failed screen in the new file");
 			},
 		);
 	}
