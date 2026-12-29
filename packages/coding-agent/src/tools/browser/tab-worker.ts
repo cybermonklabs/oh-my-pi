@@ -693,11 +693,12 @@ export type ActionableHandle = InteractionHandle &
  * hanging on puppeteer's protocol timeout. `dialog` says how the action meets a
  * confirm or prompt (`OpOptions.dialog`): a click or key press that opens one is
  * done (`"answers"`); any other action fails (`"blocks"`, the default). `waitUnobscured` is a click's wait for a
- * cover to clear, which the deadline grows by ({@link clickOpTimeout}).
+ * cover to clear, which the deadline grows by ({@link clickOpTimeout}). A guard whose tab runs looks beside its
+ * actions passes `endLooks` ({@link OperationBody}).
  */
 export type HandleOpGuard = <T>(
 	label: string,
-	fn: (signal: AbortSignal) => Promise<T>,
+	fn: (signal: AbortSignal, endLooks?: () => Promise<void>) => Promise<T>,
 	dialog?: "blocks" | "answers",
 	waitUnobscured?: number,
 ) => Promise<T>;
@@ -1243,13 +1244,16 @@ export function toActionableHandle(
 		);
 	enriched.fill = async value =>
 		report(
-			await guard<string | undefined>("handle.fill()", signal =>
+			await guard<string | undefined>("handle.fill()", (signal, endLooks) =>
 				runGuardedHandleAction(
 					handle,
 					originals,
 					"handle.fill()",
 					signal,
-					() => fillViaHandle(handle, value, "handle.fill()", signal),
+					async () => {
+						await endLooks?.();
+						return await fillViaHandle(handle, value, "handle.fill()", signal);
+					},
 					invalidate,
 				),
 			),
@@ -2057,6 +2061,8 @@ export class WorkerCore {
 	/** The upload route this worker's browser connection takes, and the tab's staging folder. */
 	#uploads?: UploadStaging;
 	#dialogs?: RuntimeDialogController;
+	/** Queries for a selector's matches that run beside or after an op. Puppeteer sends each with a user gesture. */
+	readonly #looks = new Set<Promise<unknown>>();
 	/** Reports in-page dialogs the page shows while a run is in flight. */
 	#pageDialogs?: PageDialogWatcher;
 	/** The active run's `tab.onDialog()` listeners. */
@@ -3108,23 +3114,17 @@ export class WorkerCore {
 					arming.catch(() => undefined),
 				);
 			if (opts?.awaitNavigation) await this.#awaitRequestedNavigation(opSignal, perOpTimeoutMs);
-			if (!watchdog && !dialogs) return await fn(opSignal, async () => {});
 			const racedSignal = AbortSignal.any([opSignal, earlyAc.signal]);
-			const matchedAc = new AbortController();
-			let watching: Promise<void> | undefined;
-			const matched = async (): Promise<void> => {
-				matchedAc.abort();
-				await untilAborted(racedSignal, async () => await watching);
+			const watchdogAc = new AbortController();
+			const endLooks = async (): Promise<void> => {
+				watchdogAc.abort();
+				await untilAborted(racedSignal, async () => await Promise.allSettled(this.#looks));
 			};
-			const racers = [fn(racedSignal, matched)];
+			if (!watchdog && !dialogs) return await fn(opSignal, endLooks);
+			const racers = [fn(racedSignal, endLooks)];
 			if (watchdog) {
-				watching = this.#zeroMatchWatchdog(
-					watchdog.selector,
-					label,
-					watchdog.afterMs,
-					AbortSignal.any([racedSignal, matchedAc.signal]),
-				);
-				racers.push(watching.then(() => new Promise<never>(() => {})));
+				const watched = AbortSignal.any([racedSignal, watchdogAc.signal]);
+				racers.push(this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, watched));
 			}
 			if (dialogs) {
 				racers.push(
@@ -3176,12 +3176,12 @@ export class WorkerCore {
 	 * Fail-fast arm raced against a selector op: rejects once the selector has matched
 	 * nothing for the whole `afterMs` window, so a wrong selector or wrong page (consent
 	 * wall, pre-navigation document) costs ~2s instead of the full action deadline.
-	 * Disarms — resolves — the moment at least one element matches or `signal` aborts; an
-	 * inconclusive probe (mid-navigation, detached frame) never counts
+	 * Disarms — hangs until the settled race drops it — the moment at least one element
+	 * matches or `signal` aborts; an inconclusive probe (mid-navigation, detached frame) never counts
 	 * toward the zero-match window. An endless window (`Number.POSITIVE_INFINITY`) only
 	 * refuses plain CSS the page cannot parse, and parses it without searching the page.
 	 */
-	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<void> {
+	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
 		const page = this.#requirePage();
 		const resolved = normalizeSelector(selector);
 		const parseOnly = afterMs === Number.POSITIVE_INFINITY;
@@ -3193,13 +3193,15 @@ export class WorkerCore {
 			let count: number | null = null;
 			try {
 				if (parseOnly) {
-					await page
-						.mainFrame()
-						.isolatedRealm()
-						.evaluate(css => void document.createDocumentFragment().querySelector(css), resolved);
+					await this.#look(
+						page
+							.mainFrame()
+							.isolatedRealm()
+							.evaluate(css => void document.createDocumentFragment().querySelector(css), resolved),
+					);
 					break;
 				}
-				const handles = await page.$$(resolved);
+				const handles = await this.#look(page.$$(resolved));
 				count = handles.length;
 				for (const handle of handles) void handle.dispose().catch(() => undefined);
 			} catch (error) {
@@ -3223,6 +3225,17 @@ export class WorkerCore {
 				break;
 			}
 		}
+		return await new Promise<never>(() => {});
+	}
+
+	/** Runs a query for a selector's matches, which an op's `endLooks` waits for. */
+	async #look<T>(query: Promise<T>): Promise<T> {
+		this.#looks.add(query);
+		try {
+			return await query;
+		} finally {
+			this.#looks.delete(query);
+		}
 	}
 
 	/**
@@ -3234,7 +3247,7 @@ export class WorkerCore {
 		if (parseAriaRefSelector(selector) !== null) return undefined;
 		try {
 			const handles = await Promise.race([
-				this.#requirePage().$$(normalizeSelector(selector)),
+				this.#look(this.#requirePage().$$(normalizeSelector(selector))),
 				Bun.sleep(MATCH_COUNT_PROBE_TIMEOUT_MS).then(() => null),
 			]);
 			if (!handles) return { failure: `no answer within ${MATCH_COUNT_PROBE_TIMEOUT_MS}ms` };
@@ -3311,10 +3324,10 @@ export class WorkerCore {
 			op(
 				label,
 				perOpMs,
-				(sig, matched) => {
+				(sig, endLooks) => {
 					this.#actionRequestSeq ??= this.#requireNetwork().nextRequestSeq;
 					this.#actionGeneration++;
-					return fn(sig, matched);
+					return fn(sig, endLooks);
 				},
 				selectorOpts,
 			);
@@ -3487,11 +3500,11 @@ export class WorkerCore {
 				act(
 					`tab.fill(${JSON.stringify(selector)})`,
 					actionOpMs,
-					async (sig, matched) => {
+					async (sig, endLooks) => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
-							// The watchdog's look requests user activation, which the page may spend on the fill's input.
-							await matched();
+							// A look requests user activation, which the page may spend on the fill's input.
+							await endLooks();
 							return reportFill(
 								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
 							);
