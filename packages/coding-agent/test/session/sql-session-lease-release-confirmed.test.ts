@@ -337,10 +337,27 @@ function observeLeaseCommit(db: LeaseDb) {
 	return { wrap, reached: reached.promise };
 }
 
-async function releaseWithBlockedCommit(name: string, unlockEarly: boolean) {
+/**
+ * `client` whose reserved connections start their close `lagMs` late. Bun's close of a connection sends PostgreSQL
+ * a cancel request, which is what ends a COMMIT the deferred trigger holds; on a loaded node that cancel can reach
+ * the server after the test has already released the advisory lock, and this stands in for that.
+ */
+function closingLate(client: SqlSessionStorageClient, lagMs: number): SqlSessionStorageClient {
+	const reserve = client.reserve?.bind(client);
+	if (!reserve || lagMs === 0) return client;
+	return {
+		...client,
+		async reserve() {
+			const connection = await reserve();
+			return { ...connection, close: () => Bun.sleep(lagMs).then(() => connection.close()) };
+		},
+	};
+}
+
+async function releaseWithBlockedCommit(name: string, unlockEarly: boolean, closeLagMs = 0) {
 	await using db = await openLeaseDb("postgres", POSTGRES!);
 	const commit = observeLeaseCommit(db);
-	const { storage, manager } = await seededManager(db, commit.wrap);
+	const { storage, manager } = await seededManager(db, client => closingLate(commit.wrap(client), closeLagMs));
 	const id = manager.getSessionId();
 	const locker = new SQL(db.dsn, { max: 1 });
 	const functionName = `${db.leaseTable}_wait`;
@@ -382,10 +399,13 @@ async function releaseWithBlockedCommit(name: string, unlockEarly: boolean) {
 		await releasing;
 		const callerMs = Math.round(performance.now() - started);
 		const open = await openTransactions(db, pid);
+		// Read while the advisory lock still holds the COMMIT: once it is released, the COMMIT commits unless the
+		// close's cancel reached the server first, and that is a race this read must not join.
+		const leasesAtReturn = (await db.leases(id)).length;
 		await unlock();
 		const answer = await within(answered, 10_000, "the server's COMMIT answer");
 		process.stdout.write(`${JSON.stringify({ test: name, callerMs, openAtReturn: open, ...answer })}\n`);
-		return { ...answer, open, leases: await db.leases(id) };
+		return { ...answer, open, leasesAtReturn, leases: await db.leases(id) };
 	} finally {
 		try {
 			await unlock();
@@ -407,15 +427,31 @@ async function releaseWithBlockedCommit(name: string, unlockEarly: boolean) {
 postgresTest(
 	"a lease release whose COMMIT is blocked in a deferred trigger returns without the transaction's outcome",
 	async () => {
-		const { command, elapsedMs, statementTimedOut, leases } = await releaseWithBlockedCommit("held-commit", false);
+		const { command, elapsedMs, statementTimedOut, leasesAtReturn } = await releaseWithBlockedCommit(
+			"held-commit",
+			false,
+		);
 		// A shorter wait or a statement timeout would mean PostgreSQL ended the COMMIT before the release deadline.
 		expect(elapsedMs).toBeGreaterThanOrEqual(2000);
 		expect(statementTimedOut).toBe(false);
 		// What the store knows when it returns: nothing. Its COMMIT never answered COMMIT and the lease row is
 		// still there, so the release is unconfirmed rather than done. Whether the backend is still listed
-		// depends on when its close lands, which is why that is not asserted here; the row below is what shows
-		// the transaction does end once the server is allowed to finish.
-		expect({ command, leases: leases.length }).toEqual({ command: undefined, leases: 1 });
+		// depends on when its close's cancel lands, which is why that is not asserted here; the rows below show
+		// the COMMIT can still commit after the return, and does once the server is allowed to finish.
+		expect({ command, leasesAtReturn }).toEqual({ command: undefined, leasesAtReturn: 1 });
+	},
+	SLOW,
+);
+
+postgresTest(
+	"a lease release whose COMMIT is blocked returns without its outcome when the close lands after the lock is released",
+	async () => {
+		const { command, leasesAtReturn, leases } = await releaseWithBlockedCommit("held-commit-late-close", false, 1500);
+		// The release returned with the row in place, as in the row above.
+		expect(leasesAtReturn).toBe(1);
+		// A control: the close came late, so the released lock let the COMMIT through and the row went. A read of
+		// the row after the unlock sees this, which is why the row above reads it before.
+		expect({ command, leases: leases.length }).toEqual({ command: "COMMIT", leases: 0 });
 	},
 	SLOW,
 );
