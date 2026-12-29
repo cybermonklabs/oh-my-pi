@@ -1,0 +1,10 @@
+[
+ {
+  "name": "the browser test that failed once in CI, 30 times",
+  "file": "test/tools/browser-interactions.test.ts",
+  "filter": "typing nothing twice",
+  "args": [
+   "--rerun-each=30"
+  ]
+ }
+]
