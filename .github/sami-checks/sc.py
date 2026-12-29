@@ -438,8 +438,43 @@ def workflow_jobs(path=WORKFLOW):
     out = {}
     for job, body in jobs.items():
         needs = body.get("needs") or []
-        out[job] = {"needs": [needs] if isinstance(needs, str) else list(needs), "if": str(body.get("if", ""))}
+        out[job] = {"needs": [needs] if isinstance(needs, str) else list(needs), "if": str(body.get("if", "")),
+                    "outputs": sorted(body.get("outputs") or {}), "uses": str(body.get("uses", ""))}
     return out
+
+
+# `needs.<job>.outputs.<name>`, which a job reads only when that job declares the name in its own
+# `outputs:`. An undeclared name reads as empty, and a matrix built from it drops its whole job with
+# no error: the ts-pg job was planned and never ran that way (run 52512756741, 2026-12-29).
+OUTPUT_USE = re.compile(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)")
+
+
+def undeclared_outputs(path=WORKFLOW):
+    """`<job>.<name>` for each needs.<job>.outputs.<name> the workflow reads that the job does not
+    declare. The empty list means every read name is declared, not that none was read: the count of
+    names read is printed by the selftest beside it."""
+    jobs = workflow_jobs(path)
+    read = {(m.group(1), m.group(2)) for m in OUTPUT_USE.finditer(open(path, encoding="utf-8").read())}
+
+    def declared(job):
+        """The names that job answers with: its own `outputs:`, or, for a call of another workflow of
+        this repository, that workflow's `on.workflow_call.outputs`."""
+        names = set(jobs[job]["outputs"])
+        called = jobs[job]["uses"]
+        if called.startswith("./"):
+            # A call names its workflow from the repository root, and every workflow is in the one
+            # directory, so the file is read beside this one, wherever this one was copied to.
+            out = subprocess.run(["yq", "-o=json", ".on.workflow_call.outputs // {}",
+                                  os.path.join(os.path.dirname(path), os.path.basename(called))],
+                                 capture_output=True, text=True)
+            if out.returncode == 0:
+                try:
+                    names |= set(json.loads(out.stdout) or {})
+                except ValueError:
+                    pass
+        return names
+
+    return sorted(f"{job}.{name}" for job, name in read if job not in jobs or name not in declared(job)), len(read)
 
 
 def plan_rows(selected, jobs):
@@ -10194,6 +10229,17 @@ def selftest_in(d):
     wf = workflow_jobs()
     gated = [j for j in wf if j not in ALWAYS_JOBS]
     check("plan: each row has its work", sorted(row_work()), sorted(ROW_KEYS))
+    # Every needs.<job>.outputs.<name> the workflow reads must be declared by that job. Undeclared, it
+    # reads as empty, and a matrix built from it drops its job with no error (ts-pg, run 52512756741,
+    # 2026-12-29). The control is a workflow that reads a name no job declares.
+    undeclared, used = undeclared_outputs()
+    check(f"plan: every needs.<job>.outputs.<name> of the workflow is declared ({used} read)", undeclared, [])
+    fake_out = os.path.join(d, "fake-outputs.yml")
+    open(fake_out, "w").write("jobs:\n  plan:\n    outputs:\n      commit: x\n  ts:\n    needs: plan\n"
+                              "    strategy:\n      matrix:\n        include: ${{ fromJSON(needs.plan.outputs.nosuch) }}\n"
+                              "    env:\n      A: ${{ needs.plan.outputs.commit }}\n")
+    check("plan: the control, a workflow that reads an output no job declares", undeclared_outputs(fake_out),
+          (["plan.nosuch"], 2))
     check("plan: each job's if: holds its gate", [j for j in gated if gate(j) not in wf[j]["if"]], [])
     check("plan: each job needs the plan", [j for j in gated if "plan" not in wf[j]["needs"]], [])
     check("plan: the summary needs each job", [j for j in gated if j not in wf["summary"]["needs"]], [])

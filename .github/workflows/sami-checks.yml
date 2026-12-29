@@ -337,6 +337,10 @@ jobs:
       builtins: ${{ steps.plan.outputs.builtins }}
       ts: ${{ steps.plan.outputs.ts }}
       ca_shards: ${{ steps.plan.outputs.ca_shards }}
+      # The PostgreSQL row's matrix and its shard count (ts-pg). A name the job does not declare
+      # reads as empty, and the job it builds a matrix from never runs (run 52512756741).
+      pg: ${{ steps.plan.outputs.pg }}
+      pg_shards: ${{ steps.plan.outputs.pg_shards }}
       platforms: ${{ steps.plan.outputs.platforms }}
       platform_crates: ${{ steps.plan.outputs.platform_crates }}
       platform_partitions: ${{ steps.plan.outputs.platform_partitions }}
