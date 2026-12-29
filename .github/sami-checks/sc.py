@@ -99,6 +99,16 @@ finding, the Rust rows too: their jobs' scripts write each `::error` they print 
 a cut is named at that cut even where the row read FAIL at the cut before for other findings. A
 step whose findings file is missing or was cut short reads UNKNOWN, named under "Not compared"; a
 step whose job did not run reads NOT RUN, which is no gap.
+
+The tested commit's lists: every list a check judges the tested commit by (known-failures.txt,
+partial-skips.txt, skip-forms-not-markers.txt and clippy-baseline.txt here, .github/sami's
+rust-test-cargo-workspaces.txt) is the tested commit's own, at its path under the tree under test
+(SC_TREE, the job's tree/ checkout; tree_list), never the dispatch branch's beside this script
+(tool/): a run dispatched on one branch against another commit reads the entries that commit
+carries. Each is read only as the regular file the commit holds (list_file): a link at the list, or
+at a directory between it and its .github, stops sc.py, since it would read a file the commit does
+not hold. The scripts and the code stay the dispatch branch's. pi-shell-seconds.txt stays there too;
+its header says why.
 """
 
 import fnmatch
@@ -564,7 +574,29 @@ def result(row, unit, who, status, exit_code, secs, passed=0, failed=0, ignored=
     }
 
 
-PARTIAL_SKIPS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "partial-skips.txt")
+def tree_list(rel):
+    """The tested commit's list rel (a path under the tree, as .github/sami-checks/known-failures.txt)
+    in the tree under test: SC_TREE (the workflow sets it to the job's tree/ checkout), else ./tree."""
+    return os.path.join(os.environ.get("SC_TREE") or "tree", rel)
+
+
+def list_file(path):
+    """path, a list of the tested commit, when no link is on its way: at the list itself, or at a
+    directory between it and its .github (the list alone when no .github holds it). A link there
+    would read a file the commit does not hold, so it stops sc.py, naming the link. A path with
+    nothing there is returned as it is: each reader says what a missing list means."""
+    parts = os.path.normpath(path).split(os.sep)
+    top = max((i for i, p in enumerate(parts) if p == ".github"), default=len(parts) - 1)
+    for i in range(len(parts) - 1, top - 1, -1):
+        at = os.sep.join(parts[:i + 1]) or os.sep
+        if os.path.islink(at):
+            sys.exit(f"::error::{at} is a link, so {path} is not the file the tested commit holds: "
+                     "a list of the tested commit is read only as the regular file at its path")
+    return path
+
+
+# The partial-skip list, under the tree (tree_list): the row jobs read the tested commit's.
+PARTIAL_SKIPS = ".github/sami-checks/partial-skips.txt"
 
 
 def literal_pattern(lit):
@@ -574,9 +606,11 @@ def literal_pattern(lit):
         re.escape(p[0]) if p in ("{{", "}}") else ".*" if p.startswith("{") else re.escape(p) for p in parts))
 
 
-def read_partial_skips(path=PARTIAL_SKIPS):
-    """partial-skips.txt: [test, format literal, witness regex, reason] per entry."""
+def read_partial_skips(path=None):
+    """partial-skips.txt (the tested commit's when path is None): [test, format literal, witness
+    regex, reason] per entry. A list that is not there has no entry, so no skip line is a partial pass."""
     out = []
+    path = list_file(tree_list(PARTIAL_SKIPS) if path is None else path)
     if path and os.path.exists(path):
         for line in open(path, encoding="utf-8"):
             if line.strip() and not line.startswith("#"):
@@ -587,7 +621,7 @@ def read_partial_skips(path=PARTIAL_SKIPS):
     return out
 
 
-def partial_rules(path=PARTIAL_SKIPS):
+def partial_rules(path=None):
     """test -> [(the literal's line pattern, the witness, the reason)]."""
     rules = {}
     for test, lit, witness, reason in read_partial_skips(path):
@@ -644,7 +678,7 @@ def libtest_event(line):
     return ev if isinstance(ev, dict) else None
 
 
-def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKIPS):
+def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None):
     """libtest's JSON events (-Z unstable-options --format json --report-time, --show-output).
     Text that is not an event (a child's or a thread's own writes) is ignored. libtest's
     `timeout` event is its 60 s warning, not a verdict: the test's own ok or failed comes later."""
@@ -820,7 +854,7 @@ def junit_merge(out, paths):
     return sum(1 for _ in merged.iter("testcase"))
 
 
-def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=PARTIAL_SKIPS):
+def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, partial_path=None):
     try:
         code = int(exit_code)
     except ValueError:
@@ -910,7 +944,7 @@ def parse_plain(exit_code, secs, row, unit, log):
 # release already has) without linting the release a second time: the findings the release has
 # are checked in, one line per (crate, file, lint code, message) with a count. See the file's
 # header for how to regenerate it.
-CLIPPY_BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clippy-baseline.txt")
+CLIPPY_BASELINE = ".github/sami-checks/clippy-baseline.txt"
 
 
 def read_lines(path):
@@ -1008,10 +1042,12 @@ def clippy_dropped(path, manifest, crate_dir, own):
     return out
 
 
-def read_clippy_baseline(path):
-    """{(crate, file, code, message): count} from the baseline file: `crate<TAB>file<TAB>code<TAB>
-    count<TAB>message` a line, `#` comments. A missing or malformed file stops sc.py: the crate then
-    has no result, and reads UNKNOWN."""
+def read_clippy_baseline(path=None):
+    """{(crate, file, code, message): count} from the baseline file (the tested commit's when path is
+    None, tree_list): `crate<TAB>file<TAB>code<TAB>count<TAB>message` a line, `#` comments. A
+    missing or malformed file, or one reached through a link, stops sc.py: the crate then has no
+    result, and reads UNKNOWN."""
+    path = list_file(tree_list(CLIPPY_BASELINE) if path is None else path)
     lines = read_lines(path)
     if lines is None:
         sys.exit(f"no clippy baseline at {path}")
@@ -1027,7 +1063,7 @@ def read_clippy_baseline(path):
     return base
 
 
-def clippy_baseline_lines(log, crate, crate_dir, metadata, baseline_path=CLIPPY_BASELINE):
+def clippy_baseline_lines(log, crate, crate_dir, metadata, baseline_path=None):
     """The baseline lines of one crate's findings in its log (the regeneration step's input). A
     compile error with no code is never a baseline line; it and any line that did not parse are
     named in a comment line instead, so a regenerated baseline cannot take them in unseen. A crate
@@ -1173,7 +1209,7 @@ def clippy_not_linted(log, crate, metadata):
     return out, len(dict.fromkeys(units + failed)) - len(out)
 
 
-def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, metadata, baseline_path=CLIPPY_BASELINE):
+def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, metadata, baseline_path=None):
     """One crate's clippy result, by the cut's rule against the baseline. Its findings are those in
     files under its own directory (a dependency's are not this crate's). FAIL: a finding whose key
     the baseline lacks, a key with more places than the baseline counts, or a compile error with no
@@ -1441,7 +1477,7 @@ def expected_units(build_dir):
     exp.append(("changelog", "changelogs", "runner"))
     ws = rustfmt_workspaces()
     if ws is None:
-        notes["rustfmt"] = f"no list of cargo workspaces at {RUSTFMT_WORKSPACES_LIST}, so no workspace can be checked"
+        notes["rustfmt"] = f"no list of cargo workspaces at {tree_list(RUSTFMT_WORKSPACES_LIST)}, so no workspace can be checked"
     else:
         for m in ws:
             exp.append(("rustfmt", m, "runner"))
@@ -1470,7 +1506,7 @@ ANY_UNIT_ROWS = ("ts-ca", "workspace") + RUST_ROW_KEYS
 def known_rows(path):
     """known-failures.txt's entries as lists of fields: five, or six for a `skips: ` entry."""
     rows = []
-    if path and os.path.exists(path):
+    if path and os.path.exists(list_file(path)):
         for line in open(path, encoding="utf-8"):
             if not line.strip() or line.startswith("#"):
                 continue
@@ -1595,7 +1631,7 @@ def printed(text, off):
 def read_not_markers(path):
     """skip-forms-not-markers.txt: [path, start of the printed text with arguments as x, reason]."""
     out = []
-    for line in open(path, encoding="utf-8"):
+    for line in open(list_file(path), encoding="utf-8"):
         if line.strip() and not line.startswith("#"):
             f = line.rstrip("\n").split("\t")
             if len(f) != 3:
@@ -1604,14 +1640,15 @@ def read_not_markers(path):
     return out
 
 
-def skip_forms(tree, exceptions_path, partial_path=PARTIAL_SKIPS):
+def skip_forms(tree, exceptions_path, partial_path=None):
     """Every literal under <tree>/crates that says skip, not run, gave up or checked nothing must be
     read by SKIP_MARKER, with its arguments as each of ARG_SAMPLES, or be named in the exceptions file
     (`<path>\\t<start of the literal, arguments as x>\\t<reason>`) as not a skip marker. A literal of
-    the partial-skip list must still be printed somewhere. Returns (unread literals, exceptions and
-    partial-skip entries that match nothing, the number of .rs files read)."""
+    the partial-skip list (by default <tree>'s own, the scanned commit's) must still be printed
+    somewhere. Returns (unread literals, exceptions and partial-skip entries that match nothing, the
+    number of .rs files read)."""
     exc = [[e[0], e[1], False] for e in read_not_markers(exceptions_path)]
-    partial = [(e[0], e[1]) for e in read_partial_skips(partial_path)]
+    partial = [(e[0], e[1]) for e in read_partial_skips(os.path.join(tree, PARTIAL_SKIPS) if partial_path is None else partial_path)]
     partial_lits = {lit for _, lit in partial}
     printed_lits = set()
     unread, files_read = [], 0
@@ -2231,8 +2268,10 @@ def summary_rows():
 
 def cmd_summary(results_dir, build_dir, known_path=None):
     # A known-failure list the caller names and that is not there is a list the summary could not
-    # read: without it every known failure would read NEW, and no stale entry could be listed.
-    if known_path is not None and not os.path.isfile(known_path):
+    # read: without it every known failure would read NEW, and no stale entry could be listed. One
+    # reached through a link is not the tested commit's (list_file): both stop the summary, which
+    # then exits 2 with no verdict (summary_main).
+    if known_path is not None and not os.path.isfile(list_file(known_path)):
         sys.exit(f"::error::the known-failure list {known_path} is not a file, so no failure could be read as known")
     known = read_known(known_path)
     skips = read_known_skips(known_path)
@@ -2794,6 +2833,10 @@ def selftest():
 
     d = tempfile.mkdtemp()
     fails = []
+    # The tested commit of the checks below that read a list by default (tree_list) is the
+    # repository this script runs from: the plan job has no tree/ checkout.
+    tool_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    os.environ["SC_TREE"] = tool_root
 
     def check(label, got, want):
         if got != want:
@@ -2954,6 +2997,26 @@ def selftest():
     check("libtest: cow.rs's lines with the witness", lx("cow", cow_err), ("PASS", [], [["cow", 6, "tmpfs rows"]]))
     check("libtest: cow.rs's lines without the witness", lx("cow", "\n".join(cow) + "\n"), ("UNKNOWN", ["cow"], []))
     check("libtest: zftp's give-up", lx("zftp", zftp + "\n"), ("UNKNOWN", ["zftp"], []))
+    # The row jobs run `sc.py libtest` (set.sh, gvisor-run.sh) and `sc.py nextest` (nextest.sh) with no
+    # list: the partial-skip list they read is the tested commit's (SC_TREE), not the dispatch branch's
+    # beside this script. The same log reads a partial pass under a tree whose list names cow.rs's
+    # lines, and a self-skip under one whose list does not.
+    cow_cli_log = os.path.join(d, "cow-cli.log")
+    with open(cow_cli_log, "w") as f:
+        for e in (s0, {"type": "test", "event": "started", "name": "cow"},
+                  {"type": "test", "event": "ok", "name": "cow", "exec_time": 0.1, "stdout": cow_err}, end_ok):
+            f.write(json.dumps(e) + "\n")
+    cow_cli = {}
+    for label, partial_text in (("the tree's list names them", open(pf).read()), ("the tree's list does not", "# none\n")):
+        partial_tree = tempfile.mkdtemp(prefix="partial-tree-", dir=d)
+        os.makedirs(os.path.join(partial_tree, ".github", "sami-checks"))
+        open(os.path.join(partial_tree, PARTIAL_SKIPS), "w").write(partial_text)
+        cp = subprocess.run([sys.executable, os.path.abspath(__file__), "libtest", cow_cli_log, "0", "1", "set-runner", "u", "runner"],
+                            env=dict(os.environ, SC_TREE=partial_tree), capture_output=True, text=True)
+        cr = json.loads(cp.stdout) if cp.returncode == 0 else {}
+        cow_cli[label] = (cr.get("status"), cr.get("partial"))
+    check("libtest: the row jobs' partial-skip list is the tested commit's (SC_TREE), not the dispatch branch's", cow_cli,
+          {"the tree's list names them": ("PASS", [["cow", 6, "tmpfs rows"]]), "the tree's list does not": ("UNKNOWN", [])})
 
     check("assign is longest-first", assign(["a", "b", "c", "d"], {"a": 100, "b": 60, "c": 50, "d": 10}, 2),
           {"a": 1, "b": 2, "c": 2, "d": 1})
@@ -3016,6 +3079,24 @@ def selftest():
 
     def cl(text, ex, c=ctl, base=bl, arts=whole):
         return parse_clippy(write("c.log", arts + text), str(ex), 1, "pi-vfs", "crates/pi-vfs", c, "crates/pi-vfs/src/lib.rs", cmeta, base)
+
+    # The baseline the clippy row judges a crate by is the tested commit's (SC_TREE: clippy.sh's
+    # `sc.py clippy` names none), so a commit that adds a finding together with its baseline line
+    # reads KNOWN, whatever the dispatch branch's baseline says.
+    def cl_tree(baseline_text):
+        t = tempfile.mkdtemp(prefix="clippy-tree-", dir=d)
+        os.makedirs(os.path.join(t, ".github", "sami-checks"))
+        open(os.path.join(t, CLIPPY_BASELINE), "w").write(baseline_text)
+        kept = os.environ["SC_TREE"]
+        os.environ["SC_TREE"] = t
+        try:
+            return cl(own_a, 101, base=None)["status"]
+        finally:
+            os.environ["SC_TREE"] = kept
+
+    check("clippy: the baseline is the tested commit's (SC_TREE), not the dispatch branch's",
+          {"its line in the tree's baseline": cl_tree(open(bl).read()), "no line in the tree's baseline": cl_tree("# none\n")},
+          {"its line in the tree's baseline": "KNOWN", "no line in the tree's baseline": "FAIL"})
 
     r = cl(noise + dep_f + own_a + again + cast, 101)
     check("clippy: a key the baseline lacks fails, named by place and lint",
@@ -3514,6 +3595,16 @@ def selftest():
           ["Cargo.toml", "sdk/a/Cargo.toml", "sdk/b/Cargo.toml"])
     check("rustfmt: no list", rustfmt_workspaces(os.path.join(d, "absent.txt")), None)
     check("rustfmt: the gate's list names a workspace beside the root's", len(rustfmt_workspaces() or []) > 1, True)
+    # The rustfmt row's workspaces are the tested commit's list (SC_TREE): rustfmt.sh's `sc.py
+    # rustfmt-workspaces` names a workspace the tested commit adds, which the dispatch branch's list
+    # lacks, and so does the summary's plan of the row's units.
+    ws_tree = tempfile.mkdtemp(prefix="rustfmt-tree-", dir=d)
+    os.makedirs(os.path.join(ws_tree, ".github", "sami"))
+    open(os.path.join(ws_tree, RUSTFMT_WORKSPACES_LIST), "w").write("# the tested commit's\nsdk/rust/new-ws/Cargo.toml  standalone\n")
+    ws_cli = subprocess.run([sys.executable, os.path.abspath(__file__), "rustfmt-workspaces"], env=dict(os.environ, SC_TREE=ws_tree),
+                            capture_output=True, text=True)
+    check("rustfmt: the workspaces are the tested commit's list (SC_TREE), not the dispatch branch's",
+          (ws_cli.returncode, ws_cli.stdout.split()), (0, ["Cargo.toml", "sdk/rust/new-ws/Cargo.toml"]))
     # The plant's place: the first library (else binary) root by manifest path.
     def pkg(manifest, *targets):
         return {"manifest_path": f"{ftree}/{manifest}", "targets": [{"kind": k, "src_path": f"{ftree}/{s}"} for k, s in targets]}
@@ -4355,18 +4446,74 @@ def selftest():
     step_run = subprocess.run(["yq", "-r", '.jobs.summary.steps[] | select(.name == "Summary") | .run', WORKFLOW],
                               capture_output=True, text=True).stdout
     check("summary step: the workflow's Summary step is read", ("sc.py summary" in step_run, 'exit "$rc"' in step_run), (True, True))
-    tool_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-    def run_step(planted, dangling=False, unwritable=None):
+    def mirror(root, dst, files):
+        """dst: links to every entry of root, but each file of files {rel (a path under root): text},
+        which holds its text, in directories of links to the rest."""
+        def farm(src, at):
+            os.makedirs(at)
+            for name in os.listdir(src) if os.path.isdir(src) else ():
+                os.symlink(os.path.join(src, name), os.path.join(at, name))
+        farm(root, dst)
+        for rel, text in files.items():
+            src, at = root, dst
+            *dirs, name = rel.split("/")
+            for part in dirs:
+                src, at = os.path.join(src, part), os.path.join(at, part)
+                if os.path.islink(at):
+                    os.remove(at)
+                if not os.path.isdir(at):
+                    farm(src, at)
+            if os.path.lexists(os.path.join(at, name)):
+                os.remove(os.path.join(at, name))
+            open(os.path.join(at, name), "w").write(text)
+
+    def put(root, rel, text):
+        """The file rel under root, holding text."""
+        os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+        open(os.path.join(root, rel), "w").write(text)
+
+    def tested_tree(tree, files=None, links=None):
+        """tree/, the tested commit's checkout: the repository's own lists (.github/sami-checks/*.txt
+        and .github/sami/*.txt), each a regular file, but each of files {rel: text} holding its text,
+        and each of links {rel: text} a link to a file outside tree/ that holds text."""
+        for sub in (".github/sami-checks", ".github/sami"):
+            os.makedirs(os.path.join(tree, sub))
+            for name in os.listdir(os.path.join(tool_root, sub)):
+                if name.endswith(".txt"):
+                    shutil.copyfile(os.path.join(tool_root, sub, name), os.path.join(tree, sub, name))
+        for rel, text in (files or {}).items():
+            put(tree, rel, text)
+        for rel, text in (links or {}).items():
+            target = os.path.join(os.path.dirname(tree), "outside-the-tree-" + rel.replace("/", "-"))
+            open(target, "w").write(text)
+            if os.path.lexists(os.path.join(tree, rel)):
+                os.remove(os.path.join(tree, rel))
+            os.symlink(target, os.path.join(tree, rel))
+
+    def run_step(planted, dangling=False, unwritable=None, lists=None, printed=None):
         """(the step's exit, its output, the verdict file's verdict, summary.md, the step summary, the
-        notice's verdict) of the Summary step on a private copy of the passing results, with planted
-        {unit: FAIL or UNKNOWN}. unwritable names one report the step cannot write: output (the job's
-        output), step-summary, or results-json."""
+        notice's verdict, the skip-lines unit's status) of the Summary step on a private copy of the
+        passing results, with planted {unit: FAIL or UNKNOWN}. unwritable names one report the step
+        cannot write: output (the job's output), step-summary, or results-json. lists: (the dispatch
+        branch's lists that differ from the repository's {rel: text}, the tested commit's {rel:
+        text}, and the tested commit's {rel: text} that are links to a file outside its checkout),
+        as tool/ and tree/ hold them in the summary job (tested_tree); None: the repository's own in
+        both. printed: a line a passing test printed, in a libtest log among the results."""
         w = tempfile.mkdtemp(prefix="step-run-", dir=d)
-        os.symlink(tool_root, os.path.join(w, "tool"))
+        tool, tree = os.path.join(w, "tool"), os.path.join(w, "tree")
+        if lists is None:
+            os.symlink(tool_root, tool)
+            os.symlink(tool_root, tree)
+        else:
+            mirror(tool_root, tool, lists[0])
+            tested_tree(tree, *lists[1:])
         sc_dir = os.path.join(w, "sc")
         shutil.copytree(res, os.path.join(sc_dir, "results"))
         shutil.copytree(build, os.path.join(sc_dir, "build"))
+        if printed is not None:
+            put(sc_dir, "results/sc-res-probe/logs/probe.log",
+                json.dumps({"type": "test", "event": "ok", "name": "probe::prints", "stdout": printed + "\n"}) + "\n")
         for k, s in planted.items():
             json.dump(planted_unit(k, s), open(os.path.join(sc_dir, "results", os.path.basename(paths[k])), "w"))
         if dangling:
@@ -4378,7 +4525,7 @@ def selftest():
                    GITHUB_STEP_SUMMARY=step_summary,
                    GITHUB_OUTPUT="/dev/full" if unwritable == "output" else os.path.join(w, "output"),
                    SC_PLATFORMS="", SC_SILENT="", SC_PLANT="", SC_COMMIT="selftest", SC_ROWS="set-runner,checkts",
-                   SC_RUST_TESTS="rust_test=success rust_test_macos=success")
+                   SC_RUST_TESTS="rust_test=success rust_test_macos=success", SC_TREE=tree)
         p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step_run], cwd=w, env=env,
                            capture_output=True, text=True)
 
@@ -4391,9 +4538,13 @@ def selftest():
         out = p.stdout + p.stderr
         verdict_file = text(env["SC_VERDICT"])
         notice = next((ln.split("::", 2)[2] for ln in out.splitlines() if ln.startswith("::notice title=sami-checks verdict::")), "")
+        try:
+            skip_lines_status = json.load(open(os.path.join(sc_dir, "results", "sc-skip-lines", "skip-lines.json")))["status"]
+        except (OSError, ValueError):
+            skip_lines_status = None
         return (p.returncode, out, json.loads(verdict_file)["verdict"] if verdict_file else None,
                 text(os.path.join(sc_dir, "report", "summary.md")), "" if step_summary == "/dev/full" else text(step_summary),
-                json.loads(notice)["verdict"] if notice else None)
+                json.loads(notice)["verdict"] if notice else None, skip_lines_status)
 
     # Each case is a step of its own on its own copy, so they run side by side (4 at a time, the
     # runner's cores): one after another they would add about 20 s to the plan job.
@@ -4403,9 +4554,257 @@ def selftest():
     for what in ("results-json", "step-summary", "output"):
         step_cases[what] = ({}, False, what)
         step_cases[what + ", a fault"] = ({set_a: "FAIL"}, False, what)
+    # Every list the step reads is the tested commit's (tree/), not the dispatch branch's (tool/).
+    # known-failures.txt: an entry for the passing test `t` that only the tree's list has is listed
+    # for removal and fails the step; one that only the tool's list has is not read.
+    known_rel = ".github/sami-checks/known-failures.txt"
+    listed = "selftest: an entry whose test passes"
+    entry = "\t".join((set_a[0], set_a[2], set_a[1], "t", listed)) + "\n"
+    step_cases["the tree's list"] = ({}, False, None, ({known_rel: "# none\n"}, {known_rel: entry}))
+    step_cases["the tool's list"] = ({}, False, None, ({known_rel: entry}, {known_rel: "# none\n"}))
+    # A list reached through a link is not the file the tested commit holds: the planted failure
+    # that the linked entry would make KNOWN stops the summary at UNKNOWN (2), with no verdict, and
+    # the same entry as the tree's own file reads KNOWN (the control).
+    fault_entry = "\t".join((set_a[0], set_a[2], set_a[1], "planted::fault", "selftest: known")) + "\n"
+    step_cases["a fault, its entry the tree's file"] = ({set_a: "FAIL"}, False, None, ({}, {known_rel: fault_entry}))
+    step_cases["a fault, its entry through a link"] = ({set_a: "FAIL"}, False, None, ({}, {}, {known_rel: fault_entry}))
+    # skip-forms-not-markers.txt (sc.py skip-lines, the run-time half of skip-forms): a line a passing
+    # test printed that says it checked nothing, which only one of the lists names.
+    not_markers_rel = ".github/sami-checks/skip-forms-not-markers.txt"
+    nm_said = "selftest probe: it checked nothing of the kind"
+    nm_entry = f"crates/probe/src/lib.rs\t{nm_said}\tselftest: no skip\n"
+    step_cases["skip-lines, the tree's list"] = ({}, False, None, ({not_markers_rel: "# none\n"}, {not_markers_rel: nm_entry}), nm_said)
+    step_cases["skip-lines, the tool's list"] = ({}, False, None, ({not_markers_rel: nm_entry}, {not_markers_rel: "# none\n"}), nm_said)
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         ran = dict(zip(step_cases, pool.map(lambda a: run_step(*a), step_cases.values())))
+    check("summary step: the known-failure list is the tested commit's (tree/), not the dispatch branch's (tool/)",
+          {k: (ran[k][0], f"`t`: passed (listed for: {listed})" in ran[k][3]) for k in ("the tree's list", "the tool's list")},
+          {"the tree's list": (1, True), "the tool's list": (0, False)})
+    check("summary step: a known-failure list reached through a link stops the summary at UNKNOWN, with no verdict",
+          {k: (ran[k][0], ran[k][2], "is a link, so" in ran[k][1]) for k in ("a fault, its entry the tree's file", "a fault, its entry through a link")},
+          {"a fault, its entry the tree's file": (0, "PASS", False), "a fault, its entry through a link": (2, None, True)})
+    check("summary step: skip-lines reads the tested commit's skip-forms-not-markers.txt (tree/), not the dispatch branch's",
+          {k: ran[k][6] for k in ("skip-lines, the tree's list", "skip-lines, the tool's list")},
+          {"skip-lines, the tree's list": "PASS", "skip-lines, the tool's list": "FAIL"})
+    # The rust-test-compare job's comparison step, run as that job runs it, reads the tested commit's
+    # rust-test-known-failures.txt (tree/), the list the seeded and cold gates ran with (the gate
+    # rows below), not the dispatch branch's (tool/). The two runs' attempts differ for a test of a
+    # target that only one of the lists marks `flaky: `: the step passes when the tree's list marks
+    # it, and fails when only the tool's list does. A tree's list reached through a link reads
+    # UNKNOWN by name and fails the step.
+    cmp_run = subprocess.run(["yq", "-r", '.jobs["rust-test-compare"].steps[] | select(.name == "The seeded results against the cold ones") | .run',
+                              WORKFLOW], capture_output=True, text=True).stdout
+    check("compare step: the workflow's comparison step is read", "rust-test-results-compare.sh" in cmp_run, True)
+    rust_list = ".github/sami/rust-test-known-failures.txt"
+    flaky_line = "//crates/x:x_test x::t  flaky: selftest, its attempts may differ\n"
+
+    def run_compare(tool_text, tree_text, link=False):
+        """(the comparison step's exit, whether it found the attempts differ, whether it named a link)
+        with tool_text and tree_text as tool/'s and tree/'s list; link: tree/'s list is a link to a
+        file outside tree/ that holds tree_text."""
+        w = tempfile.mkdtemp(prefix="compare-run-", dir=d)
+        mirror(tool_root, os.path.join(w, "tool"), {rust_list: tool_text})
+        # The rust-test-compare job's checkout of the tested commit holds .github/sami alone.
+        put(os.path.join(w, "tree"), rust_list, tree_text)
+        if link:
+            os.rename(os.path.join(w, "tree", rust_list), os.path.join(w, "outside.txt"))
+            os.symlink(os.path.join(w, "outside.txt"), os.path.join(w, "tree", rust_list))
+        for side, ran in (("cold", "main:failed,ok"), ("seeded", "main:ok")):
+            put(os.path.join(w, "sc"), f"{side}/results.tsv", f"//crates/x:x_test\tx::t\tok\t{ran}\n")
+        env = dict(os.environ, SC=os.path.join(w, "sc"), SC_TREE=os.path.join(w, "tree"),
+                   SAMI_FINDINGS=os.path.join(w, "sc", "findings", "compare.tsv"))
+        p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", cmp_run], cwd=w, env=env,
+                           capture_output=True, text=True)
+        out = p.stdout + p.stderr
+        return p.returncode, "the invocations or attempts differ" in out, "is a link, so" in out
+
+    check("compare step: the flaky targets are the tested commit's (tree/), not the dispatch branch's (tool/), and a linked list reads UNKNOWN",
+          {"the tree's list": run_compare("# none\n", flaky_line), "the tool's list": run_compare(flaky_line, "# none\n"),
+           "the tree's list through a link": run_compare("# none\n", flaky_line, link=True)},
+          {"the tree's list": (0, False, False), "the tool's list": (1, True, False), "the tree's list through a link": (1, False, True)})
+
+    def tested_list_rows():
+        """The rows of the lists the checks judge the tested commit by (a function of its own, so its
+        names are its own)."""
+        # The Rust gate (sami-rust-test.yml, both jobs) runs the dispatch branch's scripts with the tested
+        # commit's lists. Its step "The gate's scripts and the tested commit's lists", run in tree/ beside
+        # tool/ as the jobs run it, leaves the tree's own rust-test-known-failures.txt at .github/sami (the
+        # list the comparison above reads) and the tool's rust-test.sh, and names a list only the tool
+        # has. A list reached through a link, a linked .github/sami and a commit with no list fail it.
+        rust_wf = os.path.join(os.path.dirname(WORKFLOW), "sami-rust-test.yml")
+        gate_name = "The gate's scripts and the tested commit's lists"
+        gate_runs = [subprocess.run(["yq", "-r", f'.jobs.{job}.steps[] | select(.name == "{gate_name}") | .run', rust_wf],
+                                    capture_output=True, text=True).stdout for job in ("rust_test", "rust_test_macos")]
+        check("gate lists: both Rust jobs run the same step", (gate_runs[0].strip() != "", gate_runs[0] == gate_runs[1]), (True, True))
+        tool_only = ".github/sami/rust-test-selftest-tool-only.txt"
+        tool_script = open(os.path.join(tool_root, ".github", "sami", "rust-test.sh"), encoding="utf-8").read()
+
+        def run_gate(case):
+            """(the step's exit, the tree's rust-test-known-failures.txt after it, whether its rust-test.sh
+            is the tool's, whether the tool-only list is there, whether the step named it, whether it
+            named a link, whether it named a commit with no list) of the gate's list step on a tree
+            whose own list says `# none` and a tool whose list marks a target flaky. case: as the
+            jobs see it, or the tree's list or its .github/sami a link, or a tree with no list."""
+            w = tempfile.mkdtemp(prefix="gate-run-", dir=d)
+            mirror(tool_root, os.path.join(w, "tool"), {rust_list: flaky_line, tool_only: "# the dispatch branch's alone\n"})
+            tree = os.path.join(w, "tree")
+            put(tree, ".github/sami/rust-test.sh", "# the tested commit's own script\n")
+            if case != "no list":
+                put(tree, rust_list, "# none\n")
+            if case == "a linked list":
+                os.rename(os.path.join(tree, rust_list), os.path.join(w, "outside.txt"))
+                os.symlink(os.path.join(w, "outside.txt"), os.path.join(tree, rust_list))
+            elif case == "a linked .github/sami":
+                os.rename(os.path.join(tree, ".github", "sami"), os.path.join(w, "outside-sami"))
+                os.symlink(os.path.join(w, "outside-sami"), os.path.join(tree, ".github", "sami"))
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", gate_runs[0]], cwd=tree,
+                               env=dict(os.environ, GIT_CEILING_DIRECTORIES=w), capture_output=True, text=True)
+            out = p.stdout + p.stderr
+
+            def text(rel):
+                try:
+                    return open(os.path.join(tree, rel), encoding="utf-8").read()
+                except OSError:
+                    return None
+            return (p.returncode, text(rust_list), text(".github/sami/rust-test.sh") == tool_script, os.path.lexists(os.path.join(tree, tool_only)),
+                    "rust-test-selftest-tool-only.txt is a list of the dispatch branch" in out, "is a link" in out,
+                    "UNKNOWN: the tested commit has no list" in out)
+
+        # A step that fails on a link changes nothing in the tree (its list still reads through the link).
+        check("gate lists: the gate runs the dispatch branch's scripts with the tested commit's lists, read only as its regular files",
+              {c: run_gate(c) for c in ("as the jobs see it", "a linked list", "a linked .github/sami", "no list")},
+              {"as the jobs see it": (0, "# none\n", True, False, True, False, False),
+               "a linked list": (1, "# none\n", False, False, False, True, False),
+               "a linked .github/sami": (1, "# none\n", False, False, False, True, False),
+               "no list": (1, None, False, False, False, False, True)})
+
+        # Every reader of a list of the tested commit refuses one reached through a link (list_file): at
+        # the list, at its directory or at .github. A link above .github (the checkout itself, as this
+        # selftest's own tree/ often is) is no content of the commit, and the list reads.
+        readers = {known_rel: known_rows, PARTIAL_SKIPS: read_partial_skips, not_markers_rel: read_not_markers,
+                   CLIPPY_BASELINE: read_clippy_baseline, RUSTFMT_WORKSPACES_LIST: rustfmt_workspaces}
+
+        def refused(reader, path):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    reader(path)
+                return False
+            except SystemExit as e:
+                return "is a link, so" in str(e.code)
+
+        got_links = {}
+        for rel, reader in readers.items():
+            top, sub, _ = rel.split("/")
+            got_links[rel] = {}
+            for where in ("nowhere", "the list", "its directory", ".github", "the checkout"):
+                w = tempfile.mkdtemp(prefix="linked-list-", dir=d)
+                real, tree = os.path.join(w, "outside" if where != "nowhere" else "tree"), os.path.join(w, "tree")
+                put(real, rel, "# a list\n")
+                if where == "the list":
+                    os.makedirs(os.path.join(tree, top, sub))
+                    os.symlink(os.path.join(real, rel), os.path.join(tree, rel))
+                elif where == "its directory":
+                    os.makedirs(os.path.join(tree, top))
+                    os.symlink(os.path.join(real, top, sub), os.path.join(tree, top, sub))
+                elif where == ".github":
+                    os.makedirs(tree)
+                    os.symlink(os.path.join(real, top), os.path.join(tree, top))
+                elif where == "the checkout":
+                    os.symlink(real, tree)
+                got_links[rel][where] = refused(reader, os.path.join(tree, rel))
+        check("lists: each reader refuses a list reached through a link below the checkout", got_links,
+              {rel: {"nowhere": False, "the list": True, "its directory": True, ".github": True, "the checkout": False} for rel in readers})
+
+        # The skip-forms job's Scan step, run as that job runs it, reads the tested commit's
+        # skip-forms-not-markers.txt and partial-skips.txt (tree/), not the dispatch branch's: a tree that
+        # renamed a partial-skip literal and names a print that checked nothing passes with its own lists,
+        # and fails when those lists are the tool's (a stale partial-skip entry and an unread print).
+        scan_run = subprocess.run(["yq", "-r", '.jobs["skip-forms"].steps[] | select(.name == "Scan") | .run', WORKFLOW],
+                                  capture_output=True, text=True).stdout
+        check("skip-forms step: the workflow's Scan step is read", "sc.py skip-forms" in scan_run, True)
+        old_lit = "{case}: skipped, this filesystem does not clone"
+        new_lit = old_lit + " (renamed)"
+        scan_lists = {"the tree's": {PARTIAL_SKIPS: f"c::t\t{new_lit}\t^w$\tr\n", not_markers_rel: f"crates/c/src/lib.rs\t{nm_said}\tselftest: no skip\n"},
+                      "the tool's": {PARTIAL_SKIPS: f"c::t\t{old_lit}\t^w$\tr\n", not_markers_rel: "# none\n"}}
+
+        def run_scan(tool_files, tree_files):
+            """(the Scan step's exit, the result's status, its failures) with tool_files and tree_files
+            as tool/'s and tree/'s lists."""
+            w = tempfile.mkdtemp(prefix="scan-run-", dir=d)
+            mirror(tool_root, os.path.join(w, "tool"), tool_files)
+            tree = os.path.join(w, "tree")
+            put(tree, "crates/c/src/lib.rs", f'fn t(case: &str) {{\n    eprintln!("{new_lit}");\n    eprintln!("{nm_said}");\n}}\n')
+            for rel, text in tree_files.items():
+                put(tree, rel, text)
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", scan_run], cwd=w,
+                               env=dict(os.environ, SC=os.path.join(w, "sc")), capture_output=True, text=True)
+            try:
+                r = json.load(open(os.path.join(w, "sc", "res", "skip-forms.json")))
+            except (OSError, ValueError):
+                r = {}
+            return p.returncode, r.get("status"), len(r.get("failures", []))
+
+        check("skip-forms step: the scan's lists are the tested commit's (tree/), not the dispatch branch's (tool/)",
+              {"the tree's lists in tree/": run_scan(scan_lists["the tool's"], scan_lists["the tree's"]),
+               "the tool's lists in tree/": run_scan(scan_lists["the tree's"], scan_lists["the tool's"])},
+              {"the tree's lists in tree/": (0, "PASS", 0), "the tool's lists in tree/": (1, "FAIL", 2)})
+
+        # Each row script's `flaky: ` retry (set.sh, nextest.sh, ts.sh, gvisor-run.sh) reads the tested
+        # commit's known-failures.txt: each flaky-failed call, run with the script's own `tool=` and
+        # `known=` lines, picks a failure that only the tree's list marks `flaky: `, and none that only
+        # the tool's list marks.
+        flaky_entry = "checkts\trunner\tcheck:ts\tselftest::flaky\tflaky: selftest\n"
+        scripts_dir = os.path.dirname(os.path.abspath(__file__))
+        retry_calls, call_names = [], []
+        for name, count in (("set.sh", 1), ("nextest.sh", 1), ("ts.sh", 1), ("gvisor-run.sh", 2)):
+            src = open(os.path.join(scripts_dir, name), encoding="utf-8").read().splitlines()
+            tool_lines = [ln for ln in src if ln.startswith("tool=")]
+            known_lines = [ln for ln in src if ln.startswith("known=")]
+            calls = [ln.strip() for ln in src if "mapfile -t flaky" in ln and "flaky-failed" in ln]
+            check(f"row retries: {name} has one tool= line, one known= line and {count} flaky-failed call(s)",
+                  (len(tool_lines), len(known_lines), len(calls)), (1, 1, count))
+            for i, call in enumerate(calls, 1):
+                call_names.append(f"{name}:{i}")
+                retry_calls.append("\n".join(tool_lines + known_lines + [call, f'printf "%s\\t%s\\n" {name}:{i} "${{flaky[*]}}"']))
+
+        def run_retries(tool_text, tree_text):
+            """{script:call: the failures it retries} with tool_text and tree_text as tool/'s and tree/'s list."""
+            w = tempfile.mkdtemp(prefix="row-retry-", dir=d)
+            mirror(tool_root, os.path.join(w, "tool"), {known_rel: tool_text})
+            put(os.path.join(w, "tree"), known_rel, tree_text)
+            failed = json.dumps(result("checkts", "check:ts", "runner", "FAIL", 1, 1, failed=1, failures=["selftest::flaky"]))
+            for rel in ("res/fixture.json", "guest/fixture.json", "guest/gv-builtins.json"):
+                put(w, rel, failed)
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", "\n".join(retry_calls)], cwd=w,
+                               env=dict(os.environ, GITHUB_WORKSPACE=w, SC=w, SC_TREE=os.path.join(w, "tree"), safe="fixture",
+                                        res=os.path.join(w, "guest")), capture_output=True, text=True)
+            return dict(ln.split("\t", 1) for ln in p.stdout.splitlines() if "\t" in ln)
+
+        check("row retries: each `flaky: ` retry reads the tested commit's list (tree/), not the dispatch branch's (tool/)",
+              {"the tree's list": run_retries("# none\n", flaky_entry), "the tool's list": run_retries(flaky_entry, "# none\n")},
+              {"the tree's list": {k: "selftest::flaky" for k in call_names}, "the tool's list": {k: "" for k in call_names}})
+
+        # Every checkout of the tree under test is the tested commit, whose lists the jobs read: each
+        # `path: tree` checkout of sami-checks.yml names ref ${{ needs.plan.outputs.commit }}, each of the
+        # workflows it calls with that commit (sami-checks-gvisor.yml, sami-rust-test.yml) names
+        # ${{ inputs.commit }}, and each such call passes the plan's commit. A checkout with no ref is the
+        # dispatch branch's, whose lists its job would then read.
+        wf_dir = os.path.dirname(WORKFLOW)
+        refs = {}
+        for name, want in (("sami-checks.yml", "${{ needs.plan.outputs.commit }}"), ("sami-checks-gvisor.yml", "${{ inputs.commit }}"),
+                           ("sami-rust-test.yml", "${{ inputs.commit }}")):
+            q = subprocess.run(["yq", "-r", '.jobs[] | select(has("steps")) | .steps[] | select(.with.path == "tree") | (.with.ref // "none")',
+                                os.path.join(wf_dir, name)], capture_output=True, text=True)
+            got = q.stdout.splitlines()
+            refs[name] = (q.returncode, len(got) > 0, sorted(set(got)) == [want])
+        q = subprocess.run(["yq", "-r", '.jobs[] | select(has("uses")) | select(.uses | test("sami-checks-gvisor|sami-rust-test")) | (.with.commit // "none")',
+                            WORKFLOW], capture_output=True, text=True)
+        got = q.stdout.splitlines()
+        refs["the calls of sami-checks.yml"] = (q.returncode, len(got) > 0, sorted(set(got)) == ["${{ needs.plan.outputs.commit }}"])
+        check("checkouts: every tree/ checkout is the tested commit (each ref read, none missing)", refs, {k: (0, True, True) for k in refs})
+
+    tested_list_rows()
     check("summary step: the step ends with the summary's exit", {k: ran[k][0] for k in ("pass", "fail", "unknown", "fail and unknown")},
           {"pass": 0, "fail": 1, "unknown": 2, "fail and unknown": 1})
     rc, out = ran["dangling"][:2]
@@ -4416,7 +4815,7 @@ def selftest():
     # and ends 2, with an UNKNOWN annotation; a fault stays FAIL and 1.
     got_unwritten = {}
     for what in ("results-json", "step-summary", "output"):
-        rc, out, vf, md, ss, notice = ran[what]
+        rc, out, vf, md, ss, notice = ran[what][:6]
         got_unwritten[what] = (rc, vf, notice, "**Exit 2 (UNKNOWN)**: every row that ran passed, but" in md, "**Exit 0 (PASS)**" in md,
                                "::error title=sami-checks summary::UNKNOWN: " in out)
         got_unwritten[what + ", a fault"] = tuple(ran[what + ", a fault"][i] for i in (0, 2, 5))
@@ -6804,7 +7203,7 @@ def parse_changelog(log, exit_code, secs, files, diff, write_exit="0", row="chan
 # fails while a tracked Cargo.toml outside the root workspace is missing there; the Rust tests run
 # each one listed). rustfmt reads the rustfmt.toml nearest each file, so a workspace with none of its
 # own takes the root's, as a developer's `cargo fmt` there does.
-RUSTFMT_WORKSPACES_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sami", "rust-test-cargo-workspaces.txt")
+RUSTFMT_WORKSPACES_LIST = ".github/sami/rust-test-cargo-workspaces.txt"
 # `cargo fmt -v` lists each target root it gives rustfmt (`[lib (2024)] "<path>"`); `--check` prints
 # `Diff in <path>:<line>:` before each block of changes, then its lines (` `, `-`, `+`), and
 # `Incorrect newline style in <path>` for a file whose line endings rustfmt.toml's newline_style
@@ -6827,11 +7226,11 @@ RUSTFMT_CONFIG = re.compile(r"^Using rustfmt config file (.+) for (.+)$")
 DIFF_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
-def rustfmt_workspaces(path=RUSTFMT_WORKSPACES_LIST):
+def rustfmt_workspaces(path=None):
     """The manifests of the cargo workspaces the rustfmt row checks, relative to the tree: Cargo.toml,
-    then the first word of each entry line of the list (as rust-test-lists.sh's list_entries reads
-    it), in its order. None when the list cannot be read."""
-    lines = read_lines(path)
+    then the first word of each entry line of the list (by default the tested commit's, tree_list), as
+    rust-test-lists.sh's list_entries reads it, in its order. None when the list cannot be read."""
+    lines = read_lines(list_file(tree_list(RUSTFMT_WORKSPACES_LIST) if path is None else path))
     if lines is None:
         return None
     out = ["Cargo.toml"]
@@ -7174,7 +7573,7 @@ def plant_rustfmt(tree):
     _, text, _ = PLANTS["rustfmt"]
     workspaces = rustfmt_workspaces()
     if workspaces is None:
-        sys.exit(f"::error::no list of cargo workspaces at {RUSTFMT_WORKSPACES_LIST} for the rustfmt plant")
+        sys.exit(f"::error::no list of cargo workspaces at {tree_list(RUSTFMT_WORKSPACES_LIST)} for the rustfmt plant")
     for m in workspaces:
         try:
             meta = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path",
@@ -7747,7 +8146,7 @@ def main(argv):
     elif c == "rustfmt-workspaces":
         ws = rustfmt_workspaces()
         if ws is None:
-            sys.exit(f"::error::no list of cargo workspaces at {RUSTFMT_WORKSPACES_LIST}")
+            sys.exit(f"::error::no list of cargo workspaces at {tree_list(RUSTFMT_WORKSPACES_LIST)}")
         print("\n".join(ws))
     elif c == "rustfmt":
         print(json.dumps(parse_rustfmt(*a)))

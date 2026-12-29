@@ -45,6 +45,16 @@ for f in "$cold" "$seeded"; do
 	[ -s "$f" ] || unknown "$f is empty, so the seeded run's results were compared with nothing"
 done
 [ -f "$list" ] || unknown "$list is not there, so the tests whose attempts may differ are not known"
+# The list is the tested commit's (sami-checks.yml passes its tree/ checkout's), read only as the
+# regular file the commit holds: a link at the list, or at a directory between it and its .github,
+# reads a file the commit does not hold, which could mark `flaky: ` a target the gates did not
+# retry. Outside a .github, the list alone is checked.
+at="$list"
+while :; do
+	[ ! -L "$at" ] || unknown "$at is a link, so $list is not the file the tested commit holds, and the tests whose attempts may differ are not known"
+	case "/$at" in */.github) break ;; esac
+	case "/${at%/*}/" in */.github/*) at="${at%/*}" ;; *) break ;; esac
+done
 
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
