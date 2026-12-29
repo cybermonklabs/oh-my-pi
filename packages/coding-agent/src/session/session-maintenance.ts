@@ -12,6 +12,8 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 	Tokenizer,
+	type TokenizerOptions,
+	tokenizerCountingKey,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	AGGRESSIVE_SHAKE_CONFIG,
@@ -985,6 +987,18 @@ interface ArchiveViews {
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
 	readonly #prefixToolCalls = new PrefixToolCallCache(() => this.#host.sessionManager.bodyRevision);
+	/**
+	 * The tokenizers {@link contextFitsModel} counts candidate models with when they count unlike the active
+	 * model's. A Tokenizer keeps its per-message counts, so each is kept from one fit check to the next: each model
+	 * call asks whether a rate limit has another route, which judges every fallback candidate's fit, and a new
+	 * Tokenizer per check counted the whole history again each time. They are kept per message array of the agent
+	 * they counted, so a new array (`replaceMessages`, whose dropped messages the agent's own tokenizer forgets)
+	 * lets go of all of them, as does {@link clearConversationCaches} (the agent empties its array in place for
+	 * another conversation), and per {@link Tokenizer.countingKey}, so a model whose counting inputs change gets
+	 * another. An owner's in-place rewrite of a message still recounts (`invalidateMessageCache` bumps the version
+	 * every Tokenizer reads).
+	 */
+	#candidateTokenizers = new WeakMap<readonly AgentMessage[], Map<string, Tokenizer>>();
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
@@ -1151,6 +1165,26 @@ export class SessionMaintenance {
 		return this.#host.agent.tokenizer;
 	}
 
+	/** The tokenizer that counts `model`'s requests with `options`, of `countingKey`, over `history`. */
+	#candidateTokenizer(
+		countingKey: string,
+		model: Model,
+		options: TokenizerOptions,
+		history: readonly AgentMessage[],
+	): Tokenizer {
+		let byKey = this.#candidateTokenizers.get(history);
+		if (!byKey) {
+			byKey = new Map();
+			this.#candidateTokenizers.set(history, byKey);
+		}
+		let tokenizer = byKey.get(countingKey);
+		if (!tokenizer) {
+			tokenizer = new Tokenizer(model, options);
+			byKey.set(countingKey, tokenizer);
+		}
+		return tokenizer;
+	}
+
 	/** Frame budget, blob resolution, reading model and journal that rebuild a branch's context as the live session
 	 *  sends it. */
 	get #contextBuildOptions(): BuildSessionContextOptions {
@@ -1171,9 +1205,13 @@ export class SessionMaintenance {
 		this.#host = host;
 	}
 
-	/** Release the prefix index when its session history is replaced or released. */
-	clearPrefixToolCalls(): void {
+	/**
+	 * Releases the prefix index and the candidate tokenizers ({@link #candidateTokenizers}) when their session history
+	 * is replaced or released: `/clear` and `/new` empty the agent's message array in place.
+	 */
+	clearConversationCaches(): void {
 		this.#prefixToolCalls.clear();
+		this.#candidateTokenizers = new WeakMap();
 	}
 
 	/** Experimental rollover is safe only when the current effective tool surface can recover its state. */
@@ -5768,9 +5806,13 @@ export class SessionMaintenance {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
 			imagePlaceholder: this.#host.agent.imagePlaceholderFor(model),
 		};
-		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
-			? this.#tokenizer
-			: new Tokenizer(model, tokenizerOptions);
+		const countingKey = tokenizerCountingKey(model, tokenizerOptions);
+		// A history rebuilt for another compaction boundary below holds copies, each counted once while it lives,
+		// and the messages it keeps, whose counts the candidate's tokenizer shares with the live history.
+		const tokenizer =
+			countingKey === this.#tokenizer.countingKey
+				? this.#tokenizer
+				: this.#candidateTokenizer(countingKey, model, tokenizerOptions, messages);
 		if (!this.#host.sessionManager.isHistoryLoaded()) {
 			this.#host.sessionManager.readReducer(modelContextReducer, { model });
 		}

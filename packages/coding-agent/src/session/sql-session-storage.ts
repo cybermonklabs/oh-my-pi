@@ -3526,6 +3526,13 @@ function appendedHead(lines: readonly string[]): string {
 }
 
 /**
+ * How a store waits for its queued writes under a claim: the writes queued on `paths`, and every write queued on a
+ * key `fenced` says the claim's lease fences, until a scan finds none queued. `quiet` runs in the turn of that scan,
+ * so the caller can give the claim up before any later write is queued against it.
+ */
+type ClaimSettle = (paths: readonly string[], fenced?: (file: string) => boolean, quiet?: () => void) => Promise<void>;
+
+/**
  * SQL-backed implementation of {@link SessionStorage} using `bun:sql`. Each
  * session JSONL file is a row of the session table keyed by `path`, holding
  * its metadata (`byte_len`, `mtime_ms`, title fields), plus rows of
@@ -3583,9 +3590,23 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		backend.awaitOpen(() => this.pendingOpen());
 		if (!backend.claims) return;
 		backend.onPathUnclaimed(file => this._evictReleasedPath(file));
-		// The last release of a claim waits for this store's queued writes under it.
-		const settle = (paths: readonly string[]) =>
-			Promise.all(paths.map(file => this.confirmWrites(file).catch(() => undefined))).then(() => undefined);
+		// The last release of a claim waits for this store's queued writes under it: on the claim's own paths, and on
+		// every key its lease fences without naming it, as a subagent transcript under the session's artifacts directory
+		// (see #fencesOf). The lease row goes after them, so none of them meets a lease another store took meanwhile.
+		const settle: ClaimSettle = async (paths, fenced, quiet) => {
+			const waitsFor = fenced ?? ((file: string) => paths.includes(file));
+			for (;;) {
+				const queued = this._pathsWithQueuedWrites().filter(waitsFor);
+				if (queued.length === 0) {
+					// In the turn of the scan that found nothing queued: a write queued after this no longer meets the claim.
+					quiet?.();
+					return;
+				}
+				// What is queued now, then a new scan: a write queued meanwhile is waited for only while `fenced` still
+				// counts it, so a claim revived during the wait ends it.
+				await Promise.all(queued.map(file => this._settleQueuedNow(file)));
+			}
+		};
 		backend.bindExitSettle(settle);
 		const releaser = (claim: LeaseClaim, file: string, onLost: (() => void) | undefined): (() => void) => {
 			let released = false;
@@ -3701,6 +3722,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	/**
 	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
 	 * then the claim releases in flight, so a closed session's lease is gone.
+	 * With `path`, no blob write and only the releases of claims that fenced
+	 * `path`: each write of `path` landed the blobs its content names before
+	 * it committed, and another session's queued image or release, which more
+	 * sessions writing images or closing can keep in flight, is not waited for.
 	 */
 	override async drain(path?: string): Promise<void> {
 		try {
@@ -3708,10 +3733,16 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
-			await this.#backend.blobs.land().catch(() => undefined);
+			if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
 		} finally {
-			await this.#backend.releasesSettled();
+			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
 		}
+	}
+
+	/** Also the claim releases of `files` in flight, so that a closed session's lease is gone. */
+	protected override _openWork(files: readonly string[]): Promise<void>[] {
+		const releases = files.map(file => this.#backend.releaseInFlight(file)).filter(release => release !== undefined);
+		return [...super._openWork(files), ...releases];
 	}
 }
 
@@ -3747,10 +3778,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
  * reads (blob sizes, rows whose bytes do not hash to their key, blob bytes),
  * each row it rewrites, and the reference transaction. On connections that
  * are all repairless its first read, of blob sizes, fails, so it queues no
- * image and writes no reference: it closes r. A drain
- * ({@link SqlSessionStorage.drain}, which lands every queued blob) is a call
- * of its own and one land, so it closes at most r more, however many blobs
- * stay queued.
+ * image and writes no reference: it closes r. A drain of the whole store
+ * ({@link SqlSessionStorage.drain} with no path, which lands every queued
+ * blob) is a call of its own and one land, so it closes at most r more,
+ * however many blobs stay queued; a drain of one path lands none.
  *
  * Bytes that do not hash to their reference are never stored. A blob larger
  * than one row takes is stored as parts (see {@link BLOB_PARTS_PATH}).
@@ -4147,13 +4178,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
+	/** {@link #releases} again, by each path the claim fenced when its release began ({@link releasesSettledFor}). */
+	readonly #releasesByPath = new Map<string, Promise<void>>();
 	/**
 	 * Cancels this store's exit release (see {@link #armExitRelease}): set while it holds a lease row, unset once it
 	 * holds none.
 	 */
 	#cancelExitRelease: (() => void) | undefined;
 	/** How the store waits for its queued writes under a claim; the exit release waits for them as a release does. */
-	#exitSettle: ((paths: readonly string[]) => Promise<void>) | undefined;
+	#exitSettle: ClaimSettle | undefined;
 	#heartbeat: Timer | undefined;
 	#heartbeatRound = 0;
 	#beating = false;
@@ -4464,7 +4497,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		sessionId: string,
 		file: string,
 		options: SessionAcquireOptions,
-		settle: (paths: readonly string[]) => Promise<void>,
+		settle: ClaimSettle,
 	): Promise<LeaseClaim | null> {
 		const started = performance.now();
 		const deadline = started + (options.waitMs ?? 0);
@@ -4543,12 +4576,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * that lock the lease row, and a delete before the queued writes ran
 	 * would have the fence refuse them.
 	 */
-	release(
-		claim: LeaseClaim,
-		file: string,
-		onLost: (() => void) | undefined,
-		settle: (paths: readonly string[]) => Promise<void>,
-	): void {
+	release(claim: LeaseClaim, file: string, onLost: (() => void) | undefined, settle: ClaimSettle): void {
 		if (onLost) claim.listeners.delete(onLost);
 		const count = (claim.paths.get(file) ?? 1) - 1;
 		if (count > 0) claim.paths.set(file, count);
@@ -4567,16 +4595,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const previous = this.#releases.get(sessionId) ?? Promise.resolve();
 		const released = previous
 			.then(async () => {
-				// The claim's paths stay fenced while their queued writes settle.
-				await settle([...new Set([file, ...claim.paths.keys()])]);
-				if (claim.refs > 0 || this.#leases.get(sessionId) !== claim) return;
-				this.#leases.delete(sessionId);
-				for (const [leased, owner] of this.#leasedPaths) {
-					if (owner === claim) {
-						this.#leasedPaths.delete(leased);
-						this.#pathUnclaimed?.(leased);
-					}
-				}
+				// The claim's paths stay fenced while their queued writes settle, and so does every key the lease
+				// fences by its name alone (#fencesOf): a write queued there commits under this lease.
+				const names = new Set([file, ...claim.paths.keys()]);
+				// A claim this store took again meanwhile keeps its writes, and the release stops waiting for them.
+				const revived = () => claim.refs > 0 || this.#leases.get(sessionId) !== claim;
+				let removed = false;
+				await settle(
+					[...names],
+					queued =>
+						!revived() &&
+						(names.has(queued) ||
+							(this.#leasedPaths.get(queued)?.sessionId ?? sessionLeaseId(queued)) === sessionId),
+					() => {
+						if (revived()) return;
+						this.#leases.delete(sessionId);
+						for (const [leased, owner] of this.#leasedPaths) {
+							if (owner === claim) {
+								this.#leasedPaths.delete(leased);
+								this.#pathUnclaimed?.(leased);
+							}
+						}
+						removed = true;
+					},
+				);
+				if (!removed) return;
 				this.#stopHeartbeatIfIdle();
 				if (claim.lock) {
 					this.#releaseSqliteLock(claim.lock);
@@ -4606,8 +4649,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				});
 			});
 		this.#releases.set(sessionId, released);
+		const fencedPaths = new Set([file, ...claim.paths.keys()]);
+		for (const fenced of fencedPaths) this.#releasesByPath.set(fenced, released);
 		void released.finally(() => {
 			if (this.#releases.get(sessionId) === released) this.#releases.delete(sessionId);
+			for (const fenced of fencedPaths) {
+				if (this.#releasesByPath.get(fenced) === released) this.#releasesByPath.delete(fenced);
+			}
 			if (this.#leases.size === 0 && this.#releases.size === 0) {
 				this.#cancelExitRelease?.();
 				this.#cancelExitRelease = undefined;
@@ -4628,7 +4676,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/** How the store waits for its queued writes under a claim, for {@link releaseHeld}. */
-	bindExitSettle(settle: (paths: readonly string[]) => Promise<void>): void {
+	bindExitSettle(settle: ClaimSettle): void {
 		this.#exitSettle = settle;
 	}
 
@@ -4715,6 +4763,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Resolve once every claim release in flight has finished. */
 	async releasesSettled(): Promise<void> {
 		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
+	}
+
+	/**
+	 * Resolve once every claim release in flight that fences `path` has finished ({@link releaseInFlight}). Another
+	 * lease's release is not waited for.
+	 */
+	async releasesSettledFor(path: string): Promise<void> {
+		for (;;) {
+			const release = this.releaseInFlight(path);
+			if (!release) return;
+			await release;
+		}
+	}
+
+	/**
+	 * A claim release in flight that fences `path`: one that named it, or the release of the lease that fences it by
+	 * its key alone, as #fencesOf finds it (a subagent transcript under the session's artifacts directory).
+	 */
+	releaseInFlight(path: string): Promise<void> | undefined {
+		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
+		return this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */

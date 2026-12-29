@@ -4,7 +4,7 @@ import { stringifyJson } from "@oh-my-pi/pi-utils";
 import { findRequestUsageAnchor, usageTailStart } from "./compaction/transcript-tokens";
 import type { Tokenizer } from "./tokenizer";
 
-/** Smallest output cap {@link fitOutputTokensToContextWindow} will request. */
+/** Smallest output cap {@link fitOutputTokensToContextWindow} lowers a larger request to. */
 export const MIN_FITTED_OUTPUT_TOKENS = 1024;
 
 /**
@@ -64,10 +64,11 @@ export const OUTPUT_FIT_HEADWAY_TOKENS = 64;
  * default there so each upstream self-caps, and a fitted value would turn into
  * an explicit cap that filters upstreams). Otherwise returns
  * the remaining room minus {@link OUTPUT_FIT_HEADWAY_TOKENS} (never below
- * {@link MIN_FITTED_OUTPUT_TOKENS}); a
+ * {@link MIN_FITTED_OUTPUT_TOKENS}, and never above the requested cap); a
  * prompt that fills the whole window still overflows and is left to the
  * caller's compaction. Near a full window the floor means a turn can stop on
- * `length` instead of failing with a 400.
+ * `length` instead of failing with a 400. A caller that asks for less than the
+ * floor (a compaction summary sized to the room it counted) keeps its cap.
  *
  * Lives here, not next to the default in pi-ai's `mapOptionsForApi`, because
  * pi-ai has no tokenizer; callers apply it in their `streamFn` (coding-agent
@@ -92,7 +93,7 @@ export function fitOutputTokensToContextWindow(
 
 	const room = contextWindow - countPromptTokens(context, tokenizer) - OUTPUT_FIT_HEADWAY_TOKENS;
 	if (room >= requested) return maxTokens;
-	return Math.max(MIN_FITTED_OUTPUT_TOKENS, room);
+	return Math.min(requested, Math.max(MIN_FITTED_OUTPUT_TOKENS, room));
 }
 
 /** OpenRouter hosts drop the catalog default cap unless the endpoint always needs one. */

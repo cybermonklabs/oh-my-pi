@@ -6,10 +6,12 @@ import {
 	generateSummary,
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { captureFetch, makePreparation, SPLIT_TURN, sonnet, spyComplete, textReply } from "./helpers/tagent2";
 
 const messages: AgentMessage[] = [{ role: "user", content: "start work", timestamp: 1 }, textReply("started")];
+const modelMaxTokens = sonnet().maxTokens ?? 0;
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -31,9 +33,11 @@ async function splitTurnBudgets(settings: Partial<CompactionSettings>, summaryMa
 
 describe("compaction summary output budget", () => {
 	test.each([
-		{ reserve: 150_000, model: sonnet(), expected: MAX_SUMMARY_TOKENS },
-		// A reserve below the cap stays proportional.
-		{ reserve: 10_000, model: sonnet(), expected: 8_000 },
+		// The model's own output limit, whatever the reserve.
+		{ reserve: 16_384, model: sonnet(), expected: modelMaxTokens },
+		// Without one in the catalog: the cap, or less for a smaller reserve.
+		{ reserve: 150_000, model: { ...sonnet(), maxTokens: 0 }, expected: MAX_SUMMARY_TOKENS },
+		{ reserve: 10_000, model: { ...sonnet(), maxTokens: 0 }, expected: 8_000 },
 		// A configured budget is bounded by the model's output limit.
 		{ reserve: 16_384, model: { ...sonnet(), maxTokens: 24_000 }, summaryMaxTokens: 100_000, expected: 24_000 },
 	])(
@@ -47,7 +51,23 @@ describe("compaction summary output budget", () => {
 		},
 	);
 
-	test("forwards the cap to remote compaction", async () => {
+	test("keeps the input whole and prompt plus output inside the window when the input fills its room", async () => {
+		expect(modelMaxTokens).toBeGreaterThan(MAX_SUMMARY_TOKENS);
+		const spy = spyComplete();
+		const model = { ...sonnet(), contextWindow: 100_000, maxTokens: 64_000 };
+		const long: AgentMessage[] = [{ role: "user", content: `start ${"work ".repeat(60_000)}`, timestamp: 1 }];
+		await generateSummary(long, model, 16_384, "test-key");
+
+		expect(spy.mock.calls).toHaveLength(1);
+		const context = JSON.stringify(spy.mock.calls[0]![1]);
+		expect(context).not.toContain("characters truncated");
+		const [maxTokens] = budgetsOf(spy.mock.calls);
+		expect(maxTokens).toBeGreaterThanOrEqual(MAX_SUMMARY_TOKENS);
+		expect(maxTokens).toBeLessThan(model.maxTokens);
+		expect(new Tokenizer(model).countTokens(context, "strict") + maxTokens!).toBeLessThanOrEqual(model.contextWindow);
+	});
+
+	test("keeps the cap for a custom remote endpoint, which runs its own model", async () => {
 		const { fetch, requests } = captureFetch({ summary: "summary" });
 		await generateSummary(messages, sonnet(), 150_000, "test-key", undefined, undefined, undefined, {
 			remoteEndpoint: "https://compaction.example.test/summarize",
@@ -57,7 +77,7 @@ describe("compaction summary output budget", () => {
 	});
 
 	test.each([
-		{ setting: undefined, option: undefined, expected: MAX_SUMMARY_TOKENS },
+		{ setting: undefined, option: undefined, expected: modelMaxTokens },
 		{ setting: 32_768, option: undefined, expected: 32_768 },
 		{ setting: undefined, option: 32_768, expected: 32_768 },
 		{ setting: 32_768, option: 24_576, expected: 24_576 },
