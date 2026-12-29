@@ -632,30 +632,34 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 			}, 30_000);
 		}
 
-		it("keeps a secret masked that only the host's present project names", async () => {
-			await using late = await handOver({
-				before: async host => {
-					await host.setSessionName(`about ${MADE_UP_SECRET}`, "user");
-					await host.flush();
-				},
-			});
-			const plain = times(await late.content(), MADE_UP_SECRET) > 0;
-			await late.comeBack();
-			await late.host.rewriteEntries();
-			late.host.appendMessage(userTurn("the host goes on"));
-			await late.host.flush();
-			const masked = times(await late.content(), MADE_UP_SECRET);
-			await late.lateSave();
-			const content = await late.content();
-			expect({
-				plain,
-				masked,
-				after: times(content, MADE_UP_SECRET),
-				first: times(content, '"content":"first: OLD [REDACTED'),
-				goesOn: times(content, "the host goes on"),
-				output: times(content, "the command's output"),
-			}).toEqual({ plain: true, masked: 0, after: 0, first: 1, goesOn: 1, output: 1 });
-		}, 30_000);
+		for (const owed of [false, true]) {
+			it(`keeps a secret masked that only the host's present project names${owed ? ", also where the host owed an edit when the copy was made" : ""}`, async () => {
+				await using late = await handOver({
+					before: async host => {
+						await host.setSessionName(`about ${MADE_UP_SECRET}`, "user");
+						await host.flush();
+						if (owed) await oweEdit(host, "second: edited before the copy was made");
+					},
+				});
+				const plain = times(await late.content(), MADE_UP_SECRET) > 0;
+				await late.comeBack();
+				await late.host.rewriteEntries();
+				late.host.appendMessage(userTurn("the host goes on"));
+				await late.host.flush();
+				const masked = times(await late.content(), MADE_UP_SECRET);
+				await late.lateSave();
+				const content = await late.content();
+				expect({
+					plain,
+					masked,
+					after: times(content, MADE_UP_SECRET),
+					first: times(content, '"content":"first: OLD [REDACTED'),
+					goesOn: times(content, "the host goes on"),
+					output: times(content, "the command's output"),
+					edit: times(content, "second: edited before the copy was made"),
+				}).toEqual({ plain: true, masked: 0, after: 0, first: 1, goesOn: 1, output: 1, edit: owed ? 1 : 0 });
+			}, 30_000);
+		}
 
 		it("keeps a secret masked that only the host's present project names when the store was away for the copy's save", async () => {
 			await using late = await handOver();
@@ -925,6 +929,68 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 			30_000,
 		);
 
+		it("leaves an edit the host owed when the copy was made to the host, which stores it as it leaves", async () => {
+			await using late = await handOver({ before: host => oweEdit(host, "second: owed by the host") });
+			await late.host.newSession();
+			const wholeWrites = countWholeWrites(late.storage);
+			await late.lateSave();
+			const whole = wholeWrites();
+			const content = await late.content();
+			expect({
+				whole,
+				edit: times(content, "second: owed by the host"),
+				old: times(content, "second: untouched"),
+				output: times(content, "the command's output"),
+			}).toEqual({ whole: 0, edit: 1, old: 0, output: 1 });
+		}, 30_000);
+
+		for (const dropped of [false, true]) {
+			it(`writes nothing whole where the host could not store the edit it owed, which ${dropped ? "a second /new drops" : "keeps it in the session"}`, async () => {
+				await using late = await handOver({ before: host => oweEdit(host, "second: owed by the host") });
+				const before = await late.content();
+				const accept = refuseWholeWrites(late.storage, late.file);
+				const left = await late.host.newSession().then(
+					() => true,
+					() => false,
+				);
+				if (dropped) await late.host.newSession();
+				accept();
+				const stayed = late.host.getSessionFile() === late.file;
+				const wholeWrites = countWholeWrites(late.storage);
+				// A transition that did not happen closes the copy unused: the output goes to the session the user is still in.
+				if (dropped) await late.lateSave();
+				else await late.copy.close();
+				const whole = wholeWrites();
+				const content = await late.content();
+				expect({
+					left,
+					stayed,
+					whole,
+					kept: content.startsWith(before),
+					edit: times(content, "second: owed by the host"),
+					output: times(content, "the command's output"),
+				}).toEqual({ left: false, stayed: !dropped, whole: 0, kept: true, edit: 0, output: dropped ? 1 : 0 });
+			}, 30_000);
+		}
+
+		for (const end of ["close", "flush"] as const) {
+			it(`keeps the host's later edit of the same length and the edit it owed when the copy was made, on a ${end}`, async () => {
+				await using late = await handOver({ before: host => oweEdit(host, "second: owed by the host") });
+				await late.comeBack();
+				await late.edit(late.edited, `first: NEW ${"x".repeat(MADE_UP_SECRET.length)}`);
+				late.copy.appendMessage(commandOutput);
+				if (end === "flush") await late.copy.flush();
+				await late.copy.close();
+				const content = await late.content();
+				expect({
+					first: times(content, "first: NEW"),
+					old: times(content, "first: OLD"),
+					owed: times(content, "second: owed by the host"),
+					output: times(content, "the command's output"),
+				}).toEqual({ first: 1, old: 0, owed: 1, output: 1 });
+			}, 30_000);
+		}
+
 		it("keeps the host's edit when the command ends while the host's rewrite is under way", async () => {
 			await using late = await handOver();
 			await late.comeBack();
@@ -941,7 +1007,7 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 		}, 30_000);
 
 		it("keeps the title the host gave the session meanwhile", async () => {
-			await using late = await handOver();
+			await using late = await handOver({ before: host => oweEdit(host, "second: owed by the host") });
 			await late.comeBack();
 			await late.host.setSessionName("the new title", "user");
 			late.host.appendMessage(userTurn("the host goes on"));
@@ -1026,4 +1092,36 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 			});
 		}, 30_000);
 	});
+}
+
+/** Edit the second turn of `host` with a whole write that its store refuses: the edit stays owed. */
+async function oweEdit(host: SessionManager, text: string): Promise<void> {
+	const turn = host.getEntries().find(entry => entry.type === "message" && JSON.stringify(entry).includes("second: "));
+	host.updateEntryBody(turn?.id ?? "", entry => {
+		if (entry.type === "message" && entry.message.role === "user") entry.message.content = text;
+	});
+	const accept = refuseWholeWrites(host.getStorage(), host.getSessionFile() ?? "");
+	await expect(host.rewriteEntries()).rejects.toThrow("no space");
+	accept();
+}
+
+/** Has `storage` refuse every whole write of `file` until the function returned is called. */
+function refuseWholeWrites(storage: SessionStorage, file: string): () => void {
+	const refuse = (target: string) => {
+		if (target === file) throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+	};
+	const { writeLinesAtomic, writeLinesSync } = storage;
+	const spies = [
+		vi.spyOn(storage, "writeLinesAtomic").mockImplementation(async (target, lines, options) => {
+			refuse(target);
+			await writeLinesAtomic?.call(storage, target, lines, options);
+		}),
+		vi.spyOn(storage, "writeLinesSync").mockImplementation((target, lines, options) => {
+			refuse(target);
+			writeLinesSync?.call(storage, target, lines, options);
+		}),
+	];
+	return () => {
+		for (const spy of spies) spy.mockRestore();
+	};
 }
