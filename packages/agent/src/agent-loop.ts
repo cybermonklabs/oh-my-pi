@@ -1764,6 +1764,8 @@ async function runLoopBody(
 		// Whether a reply of this run has come back: the run's first request, the one its route was chosen for, opens no
 		// turn a gate may hand to another run ({@link AgentModelCall.turnBoundary}).
 		let answeredInRun = false;
+		// Whether the run's first request was accepted for sending ({@link AgentLoopConfig.onFirstRequestAccepted}).
+		let firstRequestAccepted = false;
 		// Whether the next request is the rest of the turn the last reply left open, not a new turn: a re-sample of a
 		// paused reply (`pause_turn`), also once the tool calls it carried ran, the continuation after a reply cut at its
 		// output limit, the forced turn of a soft tool requirement, the nudge after a tool call leaked as text. Input the
@@ -2322,6 +2324,17 @@ async function runLoopBody(
 							inputsEmitted = true;
 							rebuiltStaleInputs = undefined;
 							staged?.delivery?.commit();
+							if (!firstRequestAccepted) {
+								firstRequestAccepted = true;
+								try {
+									config.onFirstRequestAccepted?.({
+										model: preparedProviderCall.model,
+										context: preparedProviderCall.context,
+									});
+								} catch (error) {
+									logger.warn("First-request observer failed", { error: String(error) });
+								}
+							}
 							return commitRequestThinking(preparedProviderCall, modelState);
 						},
 						message => {

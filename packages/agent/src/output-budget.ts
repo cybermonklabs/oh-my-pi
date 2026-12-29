@@ -1,6 +1,9 @@
-import type { Context, Model, Tool } from "@oh-my-pi/pi-ai";
+import type { Context, Message, Model, Tool } from "@oh-my-pi/pi-ai";
+import { getOpenAIResponsesHistoryItems } from "@oh-my-pi/pi-ai/utils";
 import { stopsOutputAtContextWindow } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { stringifyJson } from "@oh-my-pi/pi-utils";
+import { isOpenAiRemoteCompactionApi } from "./compaction/compaction-v2-streaming";
+import { countResponsesHistoryTokens } from "./compaction/openai";
 import { findRequestUsageAnchor } from "./compaction/transcript-tokens";
 import type { Tokenizer } from "./tokenizer";
 
@@ -152,4 +155,26 @@ function countContextTokens(context: Context, tokenizer: Tokenizer): number {
 		countFraming(inactiveTools, tokenizer, () => toolFragments(inactiveTools ?? [])) +
 		tokenizer.countMessages(context.messages)
 	);
+}
+
+/**
+ * A full local count of the request `context` makes to `model`: the system prompt, tools, retired tools and messages,
+ * with no usage anchor. A user or developer message whose stored Responses history the request replays in its place
+ * (a compaction summary's replacement history, on a Responses route of the provider that wrote it:
+ * `buildResponsesInput`) counts as those items ({@link countResponsesHistoryTokens}); opaque encrypted state stays
+ * uncounted, as in every local count.
+ */
+export function countRequestTokens(context: Context, model: Model, tokenizer: Tokenizer): number {
+	const replaysHistory = isOpenAiRemoteCompactionApi(model.api);
+	let historyTokens = 0;
+	const messages: Message[] = [];
+	for (const message of context.messages) {
+		const items =
+			replaysHistory && (message.role === "user" || message.role === "developer")
+				? getOpenAIResponsesHistoryItems(message.providerPayload, model.provider)
+				: undefined;
+		if (items) historyTokens += countResponsesHistoryTokens(items, tokenizer);
+		else messages.push(message);
+	}
+	return historyTokens + countContextTokens({ ...context, messages }, tokenizer);
 }

@@ -114,6 +114,7 @@ import {
 	resolveMethodSettings,
 	resolveSpeculationMethod,
 } from "./compaction-methods";
+import { type CompactionReader, UnreadableCompactionError } from "./compaction-reader";
 import {
 	type CompactionSummaryLink,
 	compactionSummaryEntry,
@@ -147,6 +148,7 @@ import {
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
+	isCompactionReadable,
 	modelContextReducer,
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
@@ -898,6 +900,27 @@ export class SessionMaintenance {
 		}
 		const local = methods.filter(method => method !== "remote");
 		return { ...settings, methodOrder: local.length > 0 ? local : ["soft"] };
+	}
+
+	/**
+	 * The append's reader ({@link CompactionReader}): whether the route live at the append can start its context from
+	 * the entry ({@link isCompactionReadable}), under the visibility the pass started with (`visibleOnly`) or a system
+	 * prompt replacement since. The model can switch, or visible compaction become required, while a summary is
+	 * produced, so what was live at dispatch does not decide.
+	 */
+	#liveReader(visibleOnly: boolean): CompactionReader {
+		return entry => {
+			const model = this.#model;
+			const allowNativeReplay = !visibleOnly && !this.#requiresVisibleCompaction();
+			if (isCompactionReadable(entry, model, allowNativeReplay)) return undefined;
+			const route = model ? `${model.provider}/${model.id}` : "the live route";
+			return new UnreadableCompactionError(
+				isCompactionReadable(entry, model)
+					? `${route} replays no provider-native compaction after a system prompt replacement`
+					: `${route} cannot replay this ${entry.method ?? "provider-native"} compaction`,
+				entry.fromExtension === true,
+			);
+		};
 	}
 
 	/**
@@ -2080,8 +2103,7 @@ export class SessionMaintenance {
 				});
 			}
 
-			markCommitted();
-			await this.#commitCompactionEntry({
+			const savedCut = (await this.#commitCompactionEntry({
 				summary,
 				shortSummary,
 				firstKeptEntryId,
@@ -2093,16 +2115,21 @@ export class SessionMaintenance {
 				codexCompaction,
 				providerReplayThroughEntryId,
 				advisorResetReason: "compact",
-			});
+				visibleOnly,
+				readLeafId: pathEntries.at(-1)?.id,
+				onInserted: markCommitted,
+			})) ?? { firstKeptEntryId, providerReplayThroughEntryId };
 
 			const compactionResult: CompactionResult = {
 				summary,
 				shortSummary,
-				firstKeptEntryId,
+				firstKeptEntryId: savedCut.firstKeptEntryId,
 				tokensBefore,
 				details,
 				preserveData: snapcompact.stripPreservedArchive(preserveData),
-				...(providerReplayThroughEntryId ? { providerReplayThroughEntryId } : {}),
+				...(savedCut.providerReplayThroughEntryId
+					? { providerReplayThroughEntryId: savedCut.providerReplayThroughEntryId }
+					: {}),
 			};
 			options?.onComplete?.(compactionResult);
 			return finish(compactionResult);
@@ -2282,21 +2309,28 @@ export class SessionMaintenance {
 						details: { kind: "experimental-context-rollover", version: 1 },
 						preserveData: prepared.preserveData,
 					};
-		// Report before `#commitCompactionEntry`, as the direct path does: it appends
-		// the entry and then awaits post-append bookkeeping and the `session_compact`
-		// hook, and a rejection there must still count as committed for the
-		// interrupted-turn resume.
-		onCommitted();
-		await this.#commitCompactionEntry({
+		// Counts as committed once the journal holds the entry, as the direct path does: the commit then awaits
+		// post-append bookkeeping and the `session_compact` hook, and a rejection there must still count as committed
+		// for the interrupted-turn resume.
+		const saved = await this.#commitCompactionEntry({
 			...result,
 			fromExtension,
 			method: undefined,
 			codexCompaction: undefined,
 			advisorResetReason: "experimental-context-rollover",
+			visibleOnly,
+			readLeafId: sourceLeafId,
+			onInserted: onCommitted,
 		});
 		this.#experimentalNotesReminderBoundaryId = undefined;
 		return {
 			...result,
+			...(saved
+				? {
+						firstKeptEntryId: saved.firstKeptEntryId,
+						providerReplayThroughEntryId: saved.providerReplayThroughEntryId,
+					}
+				: {}),
 			preserveData: snapcompact.stripPreservedArchive(result.preserveData),
 		};
 	}
@@ -2317,6 +2351,7 @@ export class SessionMaintenance {
 			detachPostCommit?: boolean;
 		},
 		settings: CompactionSettings,
+		visibleOnly: boolean,
 	): Promise<CompactionCheckResult> {
 		const model = this.#model;
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
@@ -2442,18 +2477,51 @@ export class SessionMaintenance {
 							details: { kind: "experimental-context-rollover", version: 1 },
 							preserveData: prepared.preserveData,
 						};
-			await this.#commitCompactionEntry({
-				...result,
-				fromExtension,
-				method: undefined,
-				codexCompaction: undefined,
-				advisorResetReason: "experimental-context-rollover",
-				detachExtensionEmit: detachPostCommit,
-			});
+			// A refusal before the journal takes the entry (a route that cannot read a hook's payload, a released
+			// session, a leaf that moved during the append) leaves the session as the exact-leaf guard above does.
+			let inserted = false;
+			let saved: CompactionEntry | undefined;
+			try {
+				saved = await this.#commitCompactionEntry({
+					...result,
+					fromExtension,
+					method: undefined,
+					codexCompaction: undefined,
+					advisorResetReason: "experimental-context-rollover",
+					detachExtensionEmit: detachPostCommit,
+					visibleOnly,
+					readLeafId: sourceLeafId,
+					onInserted: () => {
+						inserted = true;
+					},
+				});
+			} catch (error) {
+				const refused = error instanceof UnreadableCompactionError || error instanceof CompactionCancelledError;
+				if (inserted || !refused) throw error;
+				await this.#emitLifecycleEvent(
+					{
+						type: "auto_compaction_end",
+						action: "context-full",
+						result: undefined,
+						aborted: signal.aborted,
+						willRetry: false,
+						skipped: !signal.aborted,
+						...(error instanceof UnreadableCompactionError ? { errorMessage: error.message } : {}),
+					},
+					detachPostCommit,
+				);
+				return COMPACTION_CHECK_NONE;
+			}
 			this.#experimentalNotesReminderBoundaryId = undefined;
 
 			const compactionResult: CompactionResult = {
 				...result,
+				...(saved
+					? {
+							firstKeptEntryId: saved.firstKeptEntryId,
+							providerReplayThroughEntryId: saved.providerReplayThroughEntryId,
+						}
+					: {}),
 				preserveData: snapcompact.stripPreservedArchive(result.preserveData),
 			};
 			const safeToContinue = willRetry
@@ -2714,6 +2782,8 @@ export class SessionMaintenance {
 				method: "handoff",
 				codexCompaction: undefined,
 				advisorResetReason: "handoff",
+				visibleOnly: false,
+				readLeafId: entries.at(-1)?.id,
 			});
 			return result;
 		} finally {
@@ -3102,6 +3172,13 @@ export class SessionMaintenance {
 	 * rebuild the display context, swap live agent messages, re-anchor stats,
 	 * reset plan/advisor/todo runtime state derived from the replaced history,
 	 * reset provider sessions, and emit the `session_compact` extension hook.
+	 *
+	 * The append asks the route live at that moment whether it can start its context from the entry
+	 * ({@link #liveReader}): a refusal throws {@link UnreadableCompactionError} and writes nothing. The entry's cut keeps
+	 * the entries after `readLeafId`, the last entry the pass read, and its `tokensAfter` is projected from that cut.
+	 * `onInserted` runs as the journal takes the entry, before the post-commit sequence, so a pass counts as committed
+	 * from the insertion on: a refused entry leaves it uncommitted, and a later rejection (a `session_compact` hook)
+	 * still counts.
 	 */
 	async #commitCompactionEntry(args: {
 		summary: string;
@@ -3116,6 +3193,11 @@ export class SessionMaintenance {
 		providerReplayThroughEntryId?: string;
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
+		/** The pass's history replays no provider-native result, whatever the session policy says at the append. */
+		visibleOnly: boolean;
+		/** The last entry the pass read. */
+		readLeafId: string | undefined;
+		onInserted?: () => void;
 	}): Promise<CompactionEntry | undefined> {
 		const entryId = this.#host.sessionManager.appendCompaction(
 			args.summary,
@@ -3128,10 +3210,13 @@ export class SessionMaintenance {
 				preserveData: args.preserveData,
 				method: args.method,
 				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-				tokensAfter:
+				readLeafId: args.readLeafId,
+				tokensAfter: cut =>
 					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-						? this.#projectExperimentalContextRolloverTokens(args)
-						: this.#projectCompactedContextTokens(args),
+						? this.#projectExperimentalContextRolloverTokens({ ...args, ...cut })
+						: this.#projectCompactedContextTokens({ ...args, ...cut }),
+				reader: this.#liveReader(args.visibleOnly),
+				onInserted: args.onInserted,
 			},
 		);
 		this.#host.persistEvalStateContext();
@@ -3351,6 +3436,47 @@ export class SessionMaintenance {
 			},
 			visibleOnly,
 		);
+	}
+
+	/**
+	 * With Auto-Compact off, makes the context fit `model`, the route a run keeps (its route hook confirmed it), before
+	 * the run's first request, when `model` stands on an older compaction than the branch's newest
+	 * ({@link #readsOlderCompaction}): its context is the history behind a compaction it cannot read. A route the run
+	 * installs instead is fitted by that install alone (`AgentSession`'s route change, {@link fitContextToRoute}), so no
+	 * fit runs for a route the run then leaves. With Auto-Compact on, the threshold path already compacts that context.
+	 * Best effort: whether the fit succeeded is not read, a failure is logged, and the run goes on either way. A session
+	 * that replays no native summary after a system prompt replacement is not fitted: {@link contextFitsModel} judges a
+	 * route by what it can replay. True when a compaction pass ran for `model`, so the agent's messages may be rebuilt.
+	 */
+	async fitKeptRoute(model: Model): Promise<boolean> {
+		if (this.#compactionSettings.enabled) return false;
+		let ran = false;
+		try {
+			if (!this.#readsOlderCompaction(model) || this.contextFitsModel(model)) return false;
+			ran = true;
+			await this.fitContextToRoute(model);
+		} catch (error) {
+			if (!(error instanceof CompactionCancelledError)) {
+				logger.warn("Kept-route fit failed; the run goes on", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		return ran;
+	}
+
+	/**
+	 * Whether `model` stands on an older compaction than the branch's newest: it cannot replay the newest's
+	 * provider-native payload. Compactions before the last reset boundary do not count: the boundary starts the
+	 * context, as context assembly does.
+	 */
+	#readsOlderCompaction(model: Model): boolean {
+		const manager = this.#host.sessionManager;
+		if (!manager.isHistoryLoaded()) manager.readReducer(modelContextReducer, { model });
+		const branch = manager.getLoadedBranch();
+		const live = branch.slice(branch.findLastIndex(entry => entry.type === "reset_boundary") + 1);
+		const newest = getLatestCompactionEntry(live);
+		return newest !== null && getReadableCompactionEntry(live, model) !== newest;
 	}
 
 	/**
@@ -5358,24 +5484,36 @@ export class SessionMaintenance {
 		const rebuilt = snapcompact.getPreservedArchive(result.preserveData);
 		if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;
 
-		const rebuiltEntryId = this.#host.sessionManager.appendCompaction(
-			result.summary,
-			result.shortSummary,
-			result.firstKeptEntryId,
-			result.tokensBefore,
-			{
-				details: result.details,
-				preserveData: result.preserveData,
-				method: "snapcompact",
-				tokensAfter: this.#projectCompactedContextTokens({
-					summary: result.summary,
-					shortSummary: result.shortSummary,
-					tokensBefore: result.tokensBefore,
-					firstKeptEntryId: result.firstKeptEntryId,
+		let rebuiltEntryId: string;
+		try {
+			rebuiltEntryId = this.#host.sessionManager.appendCompaction(
+				result.summary,
+				result.shortSummary,
+				result.firstKeptEntryId,
+				result.tokensBefore,
+				{
+					details: result.details,
 					preserveData: result.preserveData,
-				}),
-			},
-		);
+					method: "snapcompact",
+					readLeafId: branchEntries.at(-1)?.id,
+					tokensAfter: cut =>
+						this.#projectCompactedContextTokens({
+							summary: result.summary,
+							shortSummary: result.shortSummary,
+							tokensBefore: result.tokensBefore,
+							firstKeptEntryId: cut.firstKeptEntryId,
+							providerReplayThroughEntryId: cut.providerReplayThroughEntryId,
+							preserveData: result.preserveData,
+						}),
+					reader: this.#liveReader(false),
+				},
+			);
+		} catch (error) {
+			// The append wrote nothing: the stale archive stays, and the next rescue tier runs.
+			if (!(error instanceof UnreadableCompactionError || error instanceof CompactionCancelledError)) throw error;
+			logger.warn("Dead-end snapcompact frame rescue was refused at the append", { error: error.message });
+			return undefined;
+		}
 		this.#host.persistEvalStateContext();
 		this.#failedNativeSpeculation = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
@@ -5973,7 +6111,7 @@ export class SessionMaintenance {
 			if (deadEnd) return deadEnd;
 		}
 		if (this.#usesExperimentalContextManagement()) {
-			return await this.#runExperimentalContextRollover(reason, willRetry, options, compactionSettings);
+			return await this.#runExperimentalContextRollover(reason, willRetry, options, compactionSettings, visibleOnly);
 		}
 		// The explicit request is valid only on the notes-backed rollover path.
 		// If the experimental capability disappeared between request recognition
@@ -6145,6 +6283,8 @@ export class SessionMaintenance {
 					fallbackFromShake,
 					detachPostCommit: options.detachPostCommit === true,
 					autoCompactionSignal,
+					visibleOnly,
+					readLeafId: armedSpec.snapshotLeafId,
 					onCommitted: () => {
 						compactionCommitted = true;
 					},
@@ -7029,6 +7169,8 @@ export class SessionMaintenance {
 				fallbackFromShake,
 				detachPostCommit: options.detachPostCommit === true,
 				autoCompactionSignal,
+				visibleOnly,
+				readLeafId: pathEntriesForCompaction.at(-1)?.id,
 				onCommitted: () => {
 					compactionCommitted = true;
 				},
@@ -7125,6 +7267,10 @@ export class SessionMaintenance {
 		detachPostCommit: boolean;
 		autoCompactionSignal: AbortSignal;
 		onCommitted: () => void;
+		/** The pass's history replays no provider-native result ({@link #commitCompactionEntry}). */
+		visibleOnly: boolean;
+		/** The last entry the pass read. */
+		readLeafId: string | undefined;
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
 		if (autoCompactionSignal.aborted) {
@@ -7141,31 +7287,63 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 
-		args.onCommitted();
-		const savedCompactionEntry = await this.#commitCompactionEntry({
-			summary: args.summary,
-			shortSummary: args.shortSummary,
-			firstKeptEntryId: args.firstKeptEntryId,
-			tokensBefore: args.tokensBefore,
-			details: args.details,
-			fromExtension: args.fromExtension,
-			preserveData: args.preserveData,
-			codexCompaction: args.codexCompaction,
-			method: args.method,
-			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-			advisorResetReason: "auto-compaction",
-			detachExtensionEmit: detachPostCommit,
-		});
+		// A release or a leaf move during the append writes nothing and leaves the session as an abort does; a route
+		// that cannot read the entry fails this method, so the caller tries the next.
+		let inserted = false;
+		let savedCompactionEntry: CompactionEntry | undefined;
+		try {
+			savedCompactionEntry = await this.#commitCompactionEntry({
+				summary: args.summary,
+				shortSummary: args.shortSummary,
+				firstKeptEntryId: args.firstKeptEntryId,
+				tokensBefore: args.tokensBefore,
+				details: args.details,
+				fromExtension: args.fromExtension,
+				preserveData: args.preserveData,
+				codexCompaction: args.codexCompaction,
+				method: args.method,
+				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+				advisorResetReason: "auto-compaction",
+				detachExtensionEmit: detachPostCommit,
+				visibleOnly: args.visibleOnly,
+				readLeafId: args.readLeafId,
+				onInserted: () => {
+					inserted = true;
+					args.onCommitted();
+				},
+			});
+		} catch (error) {
+			if (inserted || !(error instanceof CompactionCancelledError)) throw error;
+			await this.#emitLifecycleEvent(
+				{
+					type: "auto_compaction_end",
+					action,
+					result: undefined,
+					aborted: autoCompactionSignal.aborted,
+					willRetry: false,
+					skipped: !autoCompactionSignal.aborted,
+				},
+				detachPostCommit,
+			);
+			return COMPACTION_CHECK_NONE;
+		}
+		// The cut the journal holds: the append keeps the entries the pass never read.
+		const cut = {
+			...args,
+			firstKeptEntryId: savedCompactionEntry?.firstKeptEntryId ?? args.firstKeptEntryId,
+			providerReplayThroughEntryId:
+				savedCompactionEntry?.providerReplayThroughEntryId ?? args.providerReplayThroughEntryId,
+		};
 
 		const result: CompactionResult = {
 			summary: args.summary,
 			shortSummary: args.shortSummary,
-			firstKeptEntryId: args.firstKeptEntryId,
+			firstKeptEntryId: cut.firstKeptEntryId,
 			tokensBefore: args.tokensBefore,
 			details: args.details,
 			preserveData: snapcompact.stripPreservedArchive(args.preserveData),
-			...(args.providerReplayThroughEntryId
-				? { providerReplayThroughEntryId: args.providerReplayThroughEntryId }
+			...(cut.providerReplayThroughEntryId
+				? { providerReplayThroughEntryId: cut.providerReplayThroughEntryId }
 				: {}),
 		};
 		// Post-maintenance progress guard — evaluated BEFORE emitting
@@ -7250,8 +7428,8 @@ export class SessionMaintenance {
 		) {
 			const postRescueTokensAfter =
 				isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-					? this.#projectExperimentalContextRolloverTokens(args)
-					: this.#projectCompactedContextTokens(args);
+					? this.#projectExperimentalContextRolloverTokens(cut)
+					: this.#projectCompactedContextTokens(cut);
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				await this.#host.sessionManager.patchEntries([
 					{ entryId: savedCompactionEntry.id, entry: { tokensAfter: postRescueTokensAfter } },

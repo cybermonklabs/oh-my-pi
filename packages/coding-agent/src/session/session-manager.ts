@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	ImageContent,
 	Message,
@@ -84,6 +85,7 @@ import {
 } from "./cold-entry-policy";
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
+import type { CompactionReader } from "./compaction-reader";
 import type { Journal } from "./compaction-summary-entry";
 import {
 	type BashExecutionMessage,
@@ -106,6 +108,8 @@ import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
+	type CompactionCut,
+	cutKeepingUnread,
 	modelContextReducer,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
@@ -2124,6 +2128,24 @@ export type SessionIdCreation =
 	| { status: "held" }
 	| { status: "owned-elsewhere" };
 
+/** The fields and checks of {@link SessionManager.appendCompaction} beside the summary and its cut. */
+export interface CompactionAppendOptions<T> {
+	details?: T;
+	fromExtension?: boolean;
+	preserveData?: Record<string, unknown>;
+	method?: CompactionMethod;
+	/** A producer's explicit replay point; the cut keeps the entries after `readLeafId` without one. */
+	providerReplayThroughEntryId?: string;
+	/** The last entry the compaction's pass read ({@link cutKeepingUnread}). */
+	readLeafId?: string;
+	/** The projected context size after the compaction, or its projection from the final cut. Synchronous, no side effects. */
+	tokensAfter?: number | ((cut: CompactionCut) => number);
+	/** Whether the route live at the append can start its context from the entry ({@link CompactionReader}). */
+	reader?: CompactionReader;
+	/** Runs once the journal holds the entry, before its append observers hear of it. */
+	onInserted?: (id: string) => void;
+}
+
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -2487,6 +2509,12 @@ export class SessionManager {
 	 * a loaded or copied compaction has none.
 	 */
 	#recordMaskEpochs = new WeakMap<object, EntryMaskProvenance>();
+	/**
+	 * The bookkeeping of a compaction whose resume record is being built ({@link #resumeRecordFor}): its record-omission
+	 * and fallback counts, their log lines, and its mask provenance. Held until the append's check passes, so a refused
+	 * compaction counts nothing and leaves no provenance. Undefined outside a build, where bookkeeping lands at once.
+	 */
+	#stagedBookkeeping: Array<() => void> | undefined;
 	/** Outer whole-write token held by `#moveTo` across relocation and its trailing atomic rewrite. */
 	#relocationWriteToken: WholeWriteToken | undefined;
 	/** Active whole-journal write tokens opened by this manager (settled tokens are removed). */
@@ -4616,37 +4644,51 @@ export class SessionManager {
 		}
 	}
 
+	/** Lands `effect` now, or with the compaction whose resume record is being built ({@link #stagedBookkeeping}). */
+	#bookkeep(effect: () => void): void {
+		if (this.#stagedBookkeeping) this.#stagedBookkeeping.push(effect);
+		else effect();
+	}
+
 	#omitMaskedRecord(reason: keyof typeof SessionManager.storeMaskRecordOmissions, compactionId: string): true {
-		SessionManager.storeMaskRecordOmissions[reason]++;
-		logger.warn("Compaction written without its resume record: store mask changed", { reason, compactionId });
+		this.#bookkeep(() => {
+			SessionManager.storeMaskRecordOmissions[reason]++;
+			logger.warn("Compaction written without its resume record: store mask changed", { reason, compactionId });
+		});
 		return true;
 	}
 
 	#omitRestoredProvenance(compactionId: string): true {
-		SessionManager.storeMaskRecordOmissions["restored-provenance"]++;
-		logger.warn("Compaction written without its resume record: restored journal provenance is unverified", {
-			reason: "restored-provenance",
-			compactionId,
+		this.#bookkeep(() => {
+			SessionManager.storeMaskRecordOmissions["restored-provenance"]++;
+			logger.warn("Compaction written without its resume record: restored journal provenance is unverified", {
+				reason: "restored-provenance",
+				compactionId,
+			});
 		});
 		return true;
 	}
 
 	#omitPatchedRestoredProvenance(compactionId: string): true {
-		SessionManager.storeMaskRecordOmissions["patch-source-changed"]++;
-		logger.warn("Compaction written without its resume record: patched entry has unverified restored provenance", {
-			reason: "patch-source-changed",
-			provenance: "restored",
-			compactionId,
+		this.#bookkeep(() => {
+			SessionManager.storeMaskRecordOmissions["patch-source-changed"]++;
+			logger.warn("Compaction written without its resume record: patched entry has unverified restored provenance", {
+				reason: "patch-source-changed",
+				provenance: "restored",
+				compactionId,
+			});
 		});
 		return true;
 	}
 
 	#rejectMaskedBase(reason: ResumeStateMaskChange | "base-rule-changed", compactionId: string): true {
 		if (this.#history) return this.#omitMaskedRecord(reason, compactionId);
-		SessionManager.storeMaskRecordFallbacks[reason]++;
-		logger.info("Compaction resume record rebuilt from complete history: store mask changed", {
-			reason,
-			compactionId,
+		this.#bookkeep(() => {
+			SessionManager.storeMaskRecordFallbacks[reason]++;
+			logger.info("Compaction resume record rebuilt from complete history: store mask changed", {
+				reason,
+				compactionId,
+			});
 		});
 		return true;
 	}
@@ -6164,11 +6206,16 @@ export class SessionManager {
 		}
 	}
 
-	#recordEntry(entry: SessionEntry): void {
+	/** Drops an append after terminal release: logged, and a flush or close of a stopped session reports it unsaved (see #stopLeftEntriesUnsaved). */
+	#dropAfterRelease(type: SessionEntry["type"]): void {
+		logger.warn("Dropped session entry appended after terminal release", { type });
+		if (this.#exclusiveStop) this.#exclusiveStop.dropped = true;
+	}
+
+	/** Records `entry` in the journal. `onRecorded` runs once the journal holds the entry, before its append observers hear of it. */
+	#recordEntry(entry: SessionEntry, onRecorded?: () => void): void {
 		if (this.#released) {
-			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
-			// A flush or close of a stopped session reports it unsaved (see #stopLeftEntriesUnsaved).
-			if (this.#exclusiveStop) this.#exclusiveStop.dropped = true;
+			this.#dropAfterRelease(entry.type);
 			return;
 		}
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
@@ -6192,6 +6239,7 @@ export class SessionManager {
 			batch.externalLeafId = sessionEntryLeafId(entry);
 		}
 		this.#appendToSessionFile(entry);
+		onRecorded?.();
 		if (batch) batch.deferredNotifications.push(entry);
 		else this.#notifyEntryAppended(entry);
 	}
@@ -10881,23 +10929,54 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append a compaction as a child of the current leaf, then advance the leaf. The entry carries
-	 * its resume record, built before any reader sees the entry ({@link #resumeRecordFor}).
+	 * Append a compaction as a child of the current leaf, then advance the leaf. The entry carries its resume record,
+	 * built before any reader sees the entry ({@link #resumeRecordFor}). An extension carry rule that wrote an entry
+	 * while the record was built moved the leaf: the compaction and its record are built again on the new leaf, once.
+	 *
+	 * A locally computed compaction names the last entry its pass read (`readLeafId`): its cut keeps the entries after
+	 * it, which the summary never read ({@link cutKeepingUnread}), and `tokensAfter` is projected from that final cut.
+	 * `reader` is asked last, after the carry rules, just before the journal holds the entry: its refusal is thrown,
+	 * and nothing is written and no bookkeeping published. `onInserted` runs once the journal holds the entry, before
+	 * its append observers hear of it. A released manager drops the compaction as it drops any append after terminal
+	 * release ({@link #dropAfterRelease}): before the entry is built, and after the carry rules when one released it, so
+	 * neither `tokensAfter` nor `reader` runs for it. Such a drop, and a leaf that moved after the last build, write
+	 * nothing and throw `CompactionCancelledError`.
 	 */
 	appendCompaction<T = unknown>(
 		summary: string,
 		shortSummary: string | undefined,
 		firstKeptEntryId: string,
 		tokensBefore: number,
-		options: {
-			details?: T;
-			fromExtension?: boolean;
-			preserveData?: Record<string, unknown>;
-			method?: CompactionMethod;
-			providerReplayThroughEntryId?: string;
-			tokensAfter?: number;
-		} = {},
+		options: CompactionAppendOptions<T> = {},
 	): string {
+		const build = (): CompactionEntry<T> => {
+			const cut = cutKeepingUnread(
+				this.#index.branchView(false),
+				{ firstKeptEntryId, providerReplayThroughEntryId: options.providerReplayThroughEntryId },
+				options.preserveData,
+				options.readLeafId,
+			);
+			return {
+				type: "compaction",
+				...this.#freshEntryFields(),
+				summary,
+				shortSummary,
+				firstKeptEntryId: cut.firstKeptEntryId,
+				tokensBefore,
+				tokensAfter: typeof options.tokensAfter === "function" ? options.tokensAfter(cut) : options.tokensAfter,
+				method: options.method,
+				providerReplayThroughEntryId: cut.providerReplayThroughEntryId,
+				details: options.details,
+				fromExtension: options.fromExtension,
+				preserveData: options.preserveData,
+			};
+		};
+		const cancelIfReleased = (): void => {
+			if (!this.#released) return;
+			this.#dropAfterRelease("compaction");
+			throw new CompactionCancelledError("The session was released before the compaction was appended");
+		};
+		cancelIfReleased();
 		if (this.#history) {
 			const kept = firstKeptEntryId || options.providerReplayThroughEntryId;
 			if (kept && !this.#index.has(kept)) this.#fence("compact from an entry before the loaded cut");
@@ -10909,23 +10988,22 @@ export class SessionManager {
 			)
 				this.#fence("compact without a usable previous reducer state");
 		}
-		const entry: CompactionEntry<T> = {
-			type: "compaction",
-			...this.#freshEntryFields(),
-			summary,
-			shortSummary,
-			firstKeptEntryId,
-			tokensBefore,
-			tokensAfter: options.tokensAfter,
-			method: options.method,
-			providerReplayThroughEntryId: options.providerReplayThroughEntryId,
-			details: options.details,
-			fromExtension: options.fromExtension,
-			preserveData: options.preserveData,
-		};
-		const resume = this.#resumeRecordFor(entry);
-		if (resume) holdResumeRecord(entry, resume);
-		this.#recordEntry(entry);
+		let entry = build();
+		let resume = this.#resumeRecordFor(entry);
+		cancelIfReleased();
+		if (this.#index.leafId() !== entry.parentId) {
+			entry = build();
+			resume = this.#resumeRecordFor(entry);
+			cancelIfReleased();
+		}
+		const unreadable = options.reader?.(entry);
+		if (this.#index.leafId() !== entry.parentId) {
+			throw new CompactionCancelledError("The session's leaf moved while the compaction was appended");
+		}
+		if (unreadable) throw unreadable;
+		resume.publish();
+		if (resume.record) holdResumeRecord(entry, resume.record);
+		this.#recordEntry(entry, () => options.onInserted?.(entry.id));
 		return entry.id;
 	}
 
@@ -10935,10 +11013,25 @@ export class SessionManager {
 	 * where this manager no longer holds its entries, and where building it fails (the record passes its size cap, an
 	 * entry's line cannot be written, an extension's carry rule throws): the compaction is then written without a
 	 * record, with a warning naming the cause, and a resume reads the whole session. A partial manager composes the
-	 * previous reducer states with the intervening entries; no synthetic pre-cut core entries are reconstructed.
+	 * previous reducer states with the intervening entries; no synthetic pre-cut core entries are reconstructed. Its
+	 * bookkeeping lands when the caller publishes it, once the compaction is accepted ({@link #stagedBookkeeping}).
 	 */
-	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
-		if (this.#released || this.#entriesReleased) return undefined;
+	#resumeRecordFor(compaction: CompactionEntry): { record: ResumeRecord | undefined; publish: () => void } {
+		const staged: Array<() => void> = [];
+		const publish = () => {
+			for (const effect of staged) effect();
+		};
+		if (this.#released || this.#entriesReleased) return { record: undefined, publish };
+		const outer = this.#stagedBookkeeping;
+		this.#stagedBookkeeping = staged;
+		try {
+			return { record: this.#buildCompactionResumeRecord(compaction), publish };
+		} finally {
+			this.#stagedBookkeeping = outer;
+		}
+	}
+
+	#buildCompactionResumeRecord(compaction: CompactionEntry): ResumeRecord | undefined {
 		const mask = this.storeMask();
 		const epoch = storeMaskEpoch(mask);
 		const ruleIdentity = mask?.ruleIdentity ?? "off";
@@ -10953,6 +11046,7 @@ export class SessionManager {
 			holdsEveryEntry: this.#history === undefined,
 			maskChanged: (entry, source) =>
 				this.#recordSourceMaskChanged(entry, source === "copy", mask, epoch, compaction.id),
+			warn: (message, fields) => this.#bookkeep(() => logger.warn(message, fields)),
 			baseProvenanceInvalid: base => {
 				if (!this.#journalProvenanceInvalid() && !this.#entryProvenanceInvalid(base)) return false;
 				if (this.#history) return this.#omitRestoredProvenance(compaction.id);
@@ -10981,11 +11075,12 @@ export class SessionManager {
 				this.#omitMaskedRecord("written-entry-epoch", compaction.id);
 				return undefined;
 			}
-			this.#recordMaskEpochs.set(compaction, {
+			const provenance: EntryMaskProvenance = {
 				epoch,
 				wholeRevision: this.#provenanceWholeRevision,
 				...(pendingWholeToken ? { pendingWholeToken } : {}),
-			});
+			};
+			this.#bookkeep(() => this.#recordMaskEpochs.set(compaction, provenance));
 		}
 		return record;
 	}
