@@ -4723,10 +4723,13 @@ export class TurnRecovery {
 	 *   guard would refuse that retry on a cooling route, and the policy retries the failed model;
 	 * - `end`: no other route can serve and none is cooling (or there is no other candidate at all), and
 	 *   no same-model retry follows: the walk found nothing, the cooldown is recorded, and the policy ends
-	 *   the turn. With no other candidate at all, a usage limit (a billing cap included) records a walk-only
-	 *   cooldown (`RouteFailure.walkOnly`): the account is the credential store's to hold until its reset, a
-	 *   saved reset or a top-up, and the session's next request on that model is sami's same-model recovery
-	 *   from it, which the record does not hold; other sessions' walks pass the model over until the record ends;
+	 *   the turn. So does a walk whose only routes that could serve cool past `retry.maxDelayMs` while nothing
+	 *   but the cumulative wait budget (`retry.retryAfterTotalWaitMs`) stops the policy's next send: that
+	 *   budget ends the turn and names itself. With no other candidate at all, a usage limit (a billing cap
+	 *   included) records a walk-only cooldown (`RouteFailure.walkOnly`): the account is the credential store's
+	 *   to hold until its reset, a saved reset or a top-up, and the session's next request on that model is
+	 *   sami's same-model recovery from it, which the record does not hold; other sessions' walks pass the model
+	 *   over until the record ends;
 	 * - `cancelled`: an abort stopped the key reads.
 	 * The failed route is the serving model's `provider/id` with its `@upstream` and its API (`#servesOn`: a candidate
 	 * as it is or as the agent adopts it): the requested model on another API of the same model, which discovery moved
@@ -4750,6 +4753,12 @@ export class TurnRecovery {
 			sameModelRetry: boolean;
 			/** Whether the policy will send to the failed route again ({@link TurnRecovery} `policySendsAgain`). */
 			retriesFailedRoute: boolean;
+			/**
+			 * Whether the policy would send to the failed route again on every term but the cumulative wait budget
+			 * ({@link TurnRecovery} `sendsAgainBeforeWaitBudget`). Where it would and `retriesFailedRoute` says it
+			 * will not, `retry.retryAfterTotalWaitMs` is what ends the turn.
+			 */
+			sendsAgainBeforeWaitBudget: boolean;
 			failure: RouteFailure;
 			/**
 			 * What the failure says holds for every row of the model, not for the failed route alone: a usage limit the
@@ -4883,18 +4892,23 @@ export class TurnRecovery {
 		// policy had granted on the failed route would have been answered. So the failed route outranks a cooling
 		// alternate only when that alternate cools past the wait this turn may take.
 		const coolingUntilMs = answer.kind === "wait" || answer.kind === "blocked" ? answer.cooling.untilMs : undefined;
-		// The comparison describes the ALTERNATE, not the policy, so it is not gated on the policy: gated, a turn
-		// that will not send again stopped comparing at all and the ladder awaited a dead end, which then stood in
-		// the record as the reason the turn stopped — a cooling fallback — in place of the cumulative wait budget
-		// that actually ended it (OpenAI-family review, P2).
 		const coolsPastTheCap =
 			coolingUntilMs !== undefined && this.#waitCapMs() > 0 && coolingUntilMs - Date.now() > this.#waitCapMs();
+		// The failed route outranks such a dead end only where the policy has an answer of its own: it sends again
+		// (`same`), or nothing but the cumulative wait budget stops it, and then the end must name that budget
+		// (`end`, docs/non-compaction-retry-policy.md step 9; gated on `retriesFailedRoute` instead, the ladder
+		// awaited the alternate and its cooldown stood in for the budget: OpenAI-family review, P2). Any other reason
+		// the policy will not send again (an attempt budget spent on a failure that asks for no later moment, a wait
+		// past the cap, a refusal) leaves the alternate's cooldown as what stops the turn, so `await` ends it with the
+		// retryable `model_cooldown` stop the RPC contract defines for that state (rpc-types.ts), as
+		// model-route-rows.test.ts row (b) holds; not gated at all, such a turn ended on the provider's error.
+		const failedRouteOutranksAlternate = coolsPastTheCap && options.sendsAgainBeforeWaitBudget;
 		const outcome: RouteAfterFailure =
 			answer.kind === "model"
 				? "switch"
 				: options.sameModelRetry
 					? "same"
-					: answer.kind !== "none" && !coolsPastTheCap
+					: answer.kind !== "none" && !failedRouteOutranksAlternate
 						? "await"
 						: options.retriesFailedRoute
 							? "same"
@@ -5690,6 +5704,7 @@ export class TurnRecovery {
 				routeAfterFailure = await this.#routeAfterFailure(message, currentModel, {
 					sameModelRetry: deferToSameModel && !retryBudgetExhausted,
 					retriesFailedRoute: policySendsAgain,
+					sendsAgainBeforeWaitBudget,
 					// A classifier refusal cools the refused route like any failure that walks, for the fixed time.
 					failure: classifierRefusal
 						? { cause: "refusal", errorMessage }
