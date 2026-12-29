@@ -919,7 +919,7 @@ fn recv_fd(sock: RawFd) -> Received {
 		// SAFETY: `msg` describes `iov` and `control`, live and writable for
 		// the call.
 		let received =
-			unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_PEEK | libc::MSG_CMSG_CLOEXEC) };
+			unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
 		if received >= 0 || errno() != libc::EINTR {
 			break received;
 		}

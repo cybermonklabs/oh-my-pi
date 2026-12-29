@@ -1206,7 +1206,7 @@ fn try_start(
 			// Above every fd the child sets: setting one would close the socket.
 			let floor = floor(&fds).max(redirs.as_ref().map_or(0, floor_of_redirs));
 			let (setup, channel) = seccomp::ChildSetup::new(floor).ok()?;
-			channel.start_supervisor(collector.clone()).ok()?;
+			let _ = channel.start_supervisor(collector.clone());
 			Some(setup)
 		});
 	#[cfg(not(target_os = "linux"))]
