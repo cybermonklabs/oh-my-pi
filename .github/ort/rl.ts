@@ -20,6 +20,7 @@ interface Cfg {
 	ttl?: number; // prompt cache lifetime (s)
 	total: number; // the setting's value when `on`
 	defaults?: boolean; // write no retry value but the chain (omp's defaults)
+	globalSetting?: string; // the setting in the program's own config.yml, if not the run's (off|on|zero)
 }
 
 class Stub {
@@ -238,7 +239,7 @@ async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void
 	if (!only.length && name.startsWith("long-")) return;
 	const dir = run.sub(name);
 	const stub = await new Stub(path.join(dir, "model.jsonl"), opts.toolsDump ? path.join(dir, "tools.json") : undefined).start();
-	const h = home(dir, stub.port, cfg);
+	const h = home(dir, stub.port, cfg, cfg.globalSetting ?? setting);
 	const client = via === "acp" ? await acpClient(dir, h) : await rpcClient(dir, h);
 	const sid = await client.newSession();
 	const turns: any[] = [];
@@ -511,11 +512,11 @@ if (via === "acp")
 		if (left > 0) await sleep(left);
 		await c.turn("after-cooling", S("PID:p4 once a serves again"));
 	});
-// R4: two sessions of one program with different settings: session B (the program's settings: retry.maxDelayMs
-// 2 s, no setting) is refused once with 14 s and records the cooldown; session A, whose project directory sets
-// retry.maxDelayMs 15 s and, when on, the setting 5 s, then asks the cooling model.
+// R4: two sessions of one program with different settings: session B (the program's config.yml: retry.maxDelayMs
+// 2 s, never the setting, also in an `on` run) is refused once with 14 s and records the cooldown; session A, whose
+// project directory sets retry.maxDelayMs 15 s and, when on, the setting 5 s, then asks the cooling model.
 if (via === "acp")
-	await withCase("two-cwd", { retries: 3, maxDelay: 2000, total: 5000 }, async c => {
+	await withCase("two-cwd", { retries: 3, maxDelay: 2000, total: 5000, globalSetting: "off" }, async c => {
 		const wsA = path.join(c.dir, "wsA");
 		const wsB = path.join(c.dir, "wsB");
 		mkdirSync(path.join(wsA, ".omp"), { recursive: true });

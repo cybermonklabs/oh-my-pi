@@ -47,7 +47,17 @@ const server = Bun.serve({
 			appendFileSync(LOG, `${JSON.stringify({ t, n: no, path: url.pathname, method: req.method, status: 404 })}\n`);
 			return new Response("not found", { status: 404 });
 		}
-		const body: any = await req.json();
+		// omp compresses request bodies for api.anthropic.com (packages/ai/src/utils/request-compression.ts: gzip, zstd).
+		const encoding = (req.headers.get("content-encoding") ?? "").toLowerCase();
+		let body: any;
+		try {
+			const raw = new Uint8Array(await req.arrayBuffer());
+			const plain = encoding === "gzip" ? Bun.gunzipSync(raw) : encoding === "zstd" ? Bun.zstdDecompressSync(raw) : encoding === "deflate" ? Bun.inflateSync(raw) : raw;
+			body = JSON.parse(new TextDecoder().decode(plain));
+		} catch (e) {
+			appendFileSync(LOG, `${JSON.stringify({ t, n: no, path: url.pathname, method: req.method, status: 400, kind: "unreadable body", encoding, error: String(e).slice(0, 200) })}\n`);
+			return Response.json({ type: "error", error: { type: "invalid_request_error", message: "stub could not read the body" } }, { status: 400 });
+		}
 		const users = (body.messages ?? []).filter((m: any) => m.role === "user");
 		const prompt = users.map((m: any) => texts(m).join("\n")).findLast((s: string) => /PID:\w+/.test(s)) ?? "";
 		const pid = /PID:(\w+)/.exec(prompt)?.[1] ?? "";

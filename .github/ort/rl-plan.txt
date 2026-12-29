@@ -1,0 +1,6 @@
+off-acp two-cwd
+on-acp two-cwd,old-file-cool
+off-rpc skip
+on-rpc skip
+slow-on all
+slow-off all

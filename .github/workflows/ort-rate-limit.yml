@@ -41,46 +41,58 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # .github/ort/rl-plan.txt: "<suite> all|skip|<case,case>" per line; a suite not named runs all.
+      - name: plan
+        run: |
+          plan=$(awk -v s="${{ matrix.suite }}" '$1 == s {print $2}' tool/.github/ort/rl-plan.txt 2> /dev/null)
+          echo "PLAN=${plan:-all}" >> "$GITHUB_ENV"
+          echo "plan for ${{ matrix.suite }}: ${plan:-all}"
+      - if: env.PLAN != 'skip'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: parent
           ref: 45fb4a2578b201e2f55cf46f13d737739be9df9f
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: env.PLAN != 'skip'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: port
           ref: 334bd0c8de76cf0ce74b22ed72c5c30b0ae8a1ed
           persist-credentials: false
       # The addon that a run of sami-checks.yml built at 8938a50b2cf5: neither commit changes the addon's code.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: env.PLAN != 'skip'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sc-natives
           run-id: "52408205399"
           github-token: ${{ github.token }}
           path: ${{ github.workspace }}/parent/packages/natives/native
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: env.PLAN != 'skip'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sc-natives
           run-id: "52408205399"
           github-token: ${{ github.token }}
           path: ${{ github.workspace }}/port/packages/natives/native
       - name: bun and packages
+        if: env.PLAN != 'skip'
         run: |
           bash tool/.github/ort/setup.sh "$TREE_PARENT" "$TREE_PORT"
           sudo ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
           mkdir -p "$RUNS"
       - name: rate-limit cases (${{ matrix.suite }})
-        if: ${{ !startsWith(matrix.suite, 'slow') }}
+        if: ${{ !startsWith(matrix.suite, 'slow') && env.PLAN != 'skip' }}
         working-directory: tool/.github/ort
         run: |
           via=${{ matrix.suite }}; setting=${via%%-*}; via=${via#*-}
-          bun rl.ts ${{ matrix.tree }} "$via" "$setting" 2>&1 | tee "$RUNS/rl-${{ matrix.tree }}-$via-$setting.log" || true
-          if [ "$via" = acp ] && [ "$setting" = on ]; then
+          cases=""; [ "$PLAN" = all ] || cases="$PLAN"
+          CASES="$cases" bun rl.ts ${{ matrix.tree }} "$via" "$setting" 2>&1 | tee "$RUNS/rl-${{ matrix.tree }}-$via-$setting.log" || true
+          if [ "$via" = acp ] && [ "$setting" = on ] && { [ "$PLAN" = all ] || [[ ",$PLAN," == *,old-file-cool,* ]]; }; then
             # A session file that 45fb4a2578b2 wrote with the setting on (its cause text "rate-limit: 429 ...").
             WRITER_SETTING=on CASES=old-file-cool bun rl.ts ${{ matrix.tree }} acp on 2>&1 | tee "$RUNS/rl-${{ matrix.tree }}-acp-on-writer-on.log" || true
           fi
       - name: slow lane (${{ matrix.suite }})
-        if: ${{ startsWith(matrix.suite, 'slow') }}
+        if: ${{ startsWith(matrix.suite, 'slow') && env.PLAN != 'skip' }}
         working-directory: tool/.github/ort
         run: |
           d=$(mktemp -d)
