@@ -4280,3 +4280,109 @@ describe("a worker that saved the notice and then lost its link does not duplica
 		}
 	}
 });
+
+describe("a watch that starts before a worker's sink first looks", () => {
+	// If this regresses, a sink on a worker that finds the push suppressed at its first look returns as if it took the
+	// notice: the manager records the claim as delivered, the watch's end queues nothing again, and no transcript gets
+	// the notice. On a worker the first look is a call to main after the delivery loop's own check, so a watch can
+	// start in between; here it starts as that call arrives.
+	it("the sender's sink withholds the notice, and the watch's end sends it again", async () => {
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const root = realSession("Root", undefined, undefined, manager);
+		register("Root", root);
+		// The job the trigger watches, set once it is registered.
+		const target: { id?: string } = {};
+		// The trigger fires once, at the first attempt's first look. The attempt the watch's end queues calls the sink
+		// again: a trigger that armed there too would start a second watch, which nothing ends, and the push would wait
+		// for it.
+		let armed = false;
+		let watches = 0;
+		const watched = Promise.withResolvers<void>();
+		const registerSink = manager.registerDeliverySink.bind(manager);
+		vi.spyOn(manager, "registerDeliverySink").mockImplementation((owner, sink, options) =>
+			registerSink(
+				owner,
+				async (...args) => {
+					// The delivery loop checked the push and calls the worker's sink.
+					if (owner === "Sender" && watches === 0) armed = true;
+					return await sink(...args);
+				},
+				options,
+			),
+		);
+		const suppressed = manager.isDeliverySuppressed.bind(manager);
+		vi.spyOn(manager, "isDeliverySuppressed").mockImplementation((jobId, registration) => {
+			if (armed && jobId === target.id && registration !== undefined) {
+				armed = false;
+				watches++;
+				manager.watchJobs([jobId]);
+				watched.resolve();
+			}
+			return suppressed(jobId, registration);
+		});
+		const peer = await startBridgeWorker();
+		await peer.open("Sender", { parentId: "Root", asyncJobManager: manager });
+		const settled = Promise.withResolvers<void>();
+		cleanups.push(manager.onDeliverySettled(() => settled.resolve()));
+		const id = manager.register(
+			"message",
+			"failure",
+			async () => {
+				throw new Error(formattedFailure);
+			},
+			{
+				ownerId: "Sender",
+				ownerInstanceId: refInstanceId(registry.get("Sender")),
+				messageFailureOwners: [{ id: "Root", instanceId: root.instanceId }],
+				queued: true,
+			},
+		);
+		target.id = id;
+		await watched.promise;
+		await settled.promise;
+		const claimBeforeUnwatch = manager.resultClaimHolder(id, manager.getJob(id)?.registration);
+		expect(manager.unwatchJobs([id])).toBe(1);
+		await settleNotices(manager, root);
+		await peer.settled("Sender");
+		expect({
+			watches,
+			claimBeforeUnwatch,
+			sender: await peer.noticesWith("Sender", formattedFailure),
+			ancestor: formattedNotices(root),
+			pending: manager.isDeliveryPending(id),
+		}).toEqual({ watches: 1, claimBeforeUnwatch: undefined, sender: 1, ancestor: 0, pending: false });
+	}, 30_000);
+});
+
+describe("the notice leaves with a switch after the sender's last check", () => {
+	// If this regresses, the sender's sink, which passed its checks after formatting and hands its entry to its queue
+	// as the switch commits, finds the queue discarded the entry (the injection in the new conversation refuses it)
+	// and throws instead of refusing: with zero retention the failed attempt has no retry, and nobody gets the notice.
+	for (const retentionMs of [0, 60_000]) {
+		it(`the sender's entry waits for its queue while the switch commits (retention ${retentionMs})`, async () => {
+			const { manager, tmp, root, owner, id, finishFormatting } = await failureDuringFormatting({ retentionMs });
+			const atQueue = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => release.resolve());
+			const enqueue = owner.yieldQueue.enqueueWithReceipt.bind(owner.yieldQueue);
+			vi.spyOn(owner.yieldQueue, "enqueueWithReceipt").mockImplementation(async (kind, entry) => {
+				if (kind === "async-result") {
+					atQueue.resolve();
+					await release.promise;
+				}
+				return await enqueue(kind, entry);
+			});
+			finishFormatting.resolve();
+			await atQueue.promise;
+			expect(await owner.switchSession(SessionManager.createEmptySessionFile(tmp.path()))).toBe(true);
+			release.resolve();
+			await settleNotices(manager, owner, root);
+			expect({
+				sender: formattedNotices(owner),
+				ancestor: formattedNotices(root),
+				pending: manager.isDeliveryPending(id),
+			}).toEqual({ sender: 0, ancestor: 1, pending: false });
+		}, 30_000);
+	}
+});
