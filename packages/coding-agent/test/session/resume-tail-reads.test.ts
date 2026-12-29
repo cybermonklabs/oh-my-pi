@@ -36,14 +36,14 @@ import {
 	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { storedPromptDigestOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import { storedPromptSummaryOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import * as promptBuilder from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { ContextUsage } from "@oh-my-pi/pi-tui/status-line/types";
+import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import { SQL } from "bun";
 import { answer, withoutCacheControl } from "../helpers/anthropic-gateway";
 import { byteSize } from "../helpers/longest-value";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
 import { type FullHistoryReadChecks, watchFullHistoryReads } from "./reducer-readers";
 import {
 	damageOlderLines,
@@ -68,6 +68,8 @@ import {
 } from "./resume-tail-fixture";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 import { raceAfterFirstChunk } from "./chunked-read-race";
+
+const storedPromptDigestOf = (entry: SessionEntry): string | undefined => storedPromptSummaryOf(entry)?.digest;
 
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
 	{ adapter: "sqlite", url: "sqlite" },
@@ -334,7 +336,7 @@ class Db {
 	constructor(adapter: SqlSessionStorageAdapter, url: string) {
 		if (adapter === "sqlite") {
 			this.#dir = TempDir.createSync("@omp-m6-reads-sqlite-");
-			this.client = new SQL(`sqlite:${this.#dir.join("sessions.sqlite")}`);
+			this.client = openTestSqlClient(`sqlite:${this.#dir.join("sessions.sqlite")}`);
 		} else {
 			this.client = new SQL(url);
 		}
@@ -1048,7 +1050,7 @@ let markSeq = 0;
  */
 async function reviewStore(adapter: SqlSessionStorageAdapter, url: string, root: string) {
 	const table = `omp_m6_marks_${process.pid}_${markSeq++}`;
-	const client = new SQL(adapter === "sqlite" ? `sqlite:${root}/db-${table}.sqlite` : url);
+	const client = openTestSqlClient(adapter === "sqlite" ? `sqlite:${root}/db-${table}.sqlite` : url);
 	const wrapped = new Counter().wrap(client);
 	const open = () => SqlSessionStorage.create({ client: wrapped, table });
 	const holder = await open();

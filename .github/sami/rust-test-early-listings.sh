@@ -23,7 +23,7 @@
 # for one target. Each fails by the binary's name.
 #
 # A rust_test whose crate root is no cargo test target's (Bazel-only, as
-# //crates/pi-natives:oauth_callback_relay_test's src/oauth_callback/relay.rs,
+# //crates/natives:oauth_callback_relay_test's src/oauth_callback/relay.rs,
 # which cargo builds through build.rs as a plain binary) is built by Bazel for
 # Linux and its binary listed, so a target added later is listed too; one that
 # does not build, or has no binary, fails by its label, and only it: when the

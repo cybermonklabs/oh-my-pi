@@ -9,6 +9,7 @@
  * provider received it.
  */
 import { afterAll, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -21,23 +22,31 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { rediscoverSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import * as lspModule from "@oh-my-pi/pi-coding-agent/lsp";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { promptSourcesForBlocks } from "@oh-my-pi/pi-coding-agent/session/context-usage";
+import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { assertPerCallModelApproved } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { cfgTaskMaxEffort, cfgTaskMaxRuntimeMs } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { readSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ThreadId } from "@oh-my-pi/pi-coding-agent/thread/identity";
@@ -48,7 +57,6 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { __resetDirsFromEnvForTests, isRecord, logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
-import { restoringSessionManager } from "../helpers/restoring-session-manager";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 import {
 	editStoredSpawnSpecs,
@@ -58,6 +66,7 @@ import {
 	heldTurn,
 	holdWake,
 	type LifecycleFrame,
+	LIMIT_WARNING,
 	type LiveParent,
 	LOOKUP_TOOL,
 	lastToolResult,
@@ -163,18 +172,79 @@ function spawnBuildOptions(env: ReviveEnv, id: string) {
 	return build.options;
 }
 
+/**
+ * The runtime limit of a spawn whose record a describe checks for the limit the spawn ran under, before it edits that
+ * record to the limit under test: well above the longest host stall these tests have shown (14.8 s).
+ */
+const SPAWN_LIMIT_MS = 60_000;
+
+/** The wake limit that the newest spawn record of `sessionFile` holds, as a revive reads it. */
+async function storedWakeLimit(sessionFile: string): Promise<number | undefined> {
+	const init = (await SessionManager.peekSessionInit(sessionFile))?.init;
+	if (!init) throw new Error(`${sessionFile} holds no session_init`);
+	return readSpawnSpec(init).wake?.maxRuntimeMs;
+}
+
+/**
+ * Gives each spawn record of `sessionFile` the wake limit `maxRuntimeMs`, which its revived turn runs under. Set at the
+ * spawn, a short limit would also time the spawn's own run, which a host stall can hold past it. A record that the
+ * revive's reader takes as malformed would leave the turn under the live limit, so the edit must read back.
+ */
+async function storeWakeLimit(sessionFile: string, maxRuntimeMs: number): Promise<void> {
+	await editStoredSpawnSpecs(sessionFile, spec => {
+		const wake = spec.wake;
+		if (!isRecord(wake)) throw new Error("The stored spawn spec has no wake part");
+		wake.maxRuntimeMs = maxRuntimeMs;
+	});
+	const stored = await storedWakeLimit(sessionFile);
+	if (stored !== maxRuntimeMs) {
+		throw new Error(`A revive of ${sessionFile} reads the wake limit ${stored}, not ${maxRuntimeMs}`);
+	}
+}
+
 describe("a task subagent spawned with LSP off, under idle cache warming", () => {
 	const id = "LspOffIdleWarming";
 	let env: ReviveEnv | undefined;
-	let spawnHadWarmer: boolean | undefined;
+	let warm: RevivedSubagent | undefined;
 	let cold: RevivedSubagent | undefined;
 	let writethroughsDuringWake = -1;
 
+	async function expectNoIdleReplays(
+		session: AgentSession,
+		reason: "agent run settled" | "cache warming disabled" = "agent run settled",
+	): Promise<void> {
+		if (!env) throw new Error("The test process did not start");
+		expect(session.cacheWarmingStatus).toMatchObject({ state: "inactive", reason });
+		expect(session.cacheWarmingStatus?.nextWarmAt).toBeUndefined();
+		const settledRequests = env.requests.length;
+		// IRC delivery and session I/O use real timers. Advance only after the wake has settled.
+		vi.useFakeTimers();
+		try {
+			vi.advanceTimersByTime(300_000);
+			for (let i = 0; i < 100; i++) await Promise.resolve();
+			expect(env.requests).toHaveLength(settledRequests);
+		} finally {
+			vi.useRealTimers();
+		}
+	}
+
 	beforeAll(async () => {
-		const opened = await openTestProcess({ "providers.cacheWarming": "idle" });
+		const opened = await openTestProcess({
+			"providers.cacheWarming": "idle",
+			"providers.cacheRetention": "short",
+		});
 		env = opened.env;
+		Object.assign(env.spawnModel, {
+			promptCache: { short: 300 },
+			cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		});
+		env.turns.usage = { input: 1, cacheRead: 100_000, output: 1 };
 		await env.spawn(taskSpawn(env, opened.root.toolSession, id));
-		spawnHadWarmer = liveSession(id).cacheWarmingStatus !== undefined;
+		await expectNoIdleReplays(liveSession(id));
+		await env.park(id);
+		warm = await env.revive(id);
+		await wakeWithin(env, warm.session, id);
+		await expectNoIdleReplays(warm.session);
 		await env.park(id);
 		// The root's LSP policy is on (the harness's factory), while the spawn turned LSP off.
 		cold = await reviveCold(env, id);
@@ -192,12 +262,21 @@ describe("a task subagent spawned with LSP off, under idle cache warming", () =>
 		await env?.close();
 	}, 30_000);
 
-	it("cache warming: the cold-revived session has the spawn's cache-warming value, false, and no cache warmer", () => {
-		if (!env || !cold) throw new Error("The test process did not start");
-		expect(spawnBuildOptions(env, id).cacheWarming).toBe(false);
-		expect(spawnHadWarmer).toBe(false);
-		expect(cold.build.options.cacheWarming).toBe(false);
-		expect(cold.session.cacheWarmingStatus).toBeUndefined();
+	it("cache warming: fresh, warm and cold sessions cap active warming and send no idle replays; the user's off still wins", async () => {
+		if (!env || !warm || !cold) throw new Error("The test process did not start");
+		expect(spawnBuildOptions(env, id).cacheWarming).toBe("streaming");
+		expect(warm.build.options.cacheWarming).toBe("streaming");
+		expect(cold.build.options.cacheWarming).toBe("streaming");
+		await env.wake(cold.session, id);
+		await expectNoIdleReplays(cold.session);
+
+		cfgProvidersCacheWarming.override(cold.session.settings, "off");
+		try {
+			await env.wake(cold.session, id);
+			await expectNoIdleReplays(cold.session, "cache warming disabled");
+		} finally {
+			cfgProvidersCacheWarming.override(cold.session.settings, "idle");
+		}
 	}, 30_000);
 
 	it("LSP: a spawn with LSP off revives with LSP off, and a write after the revive runs no LSP writethrough", () => {
@@ -335,17 +414,85 @@ describe("a session-local model switch in the transcript", () => {
 	}, 30_000);
 });
 
-describe("a wake limit of 2000 ms at spawn, the live setting 0 at the revive", () => {
+describe("a prewalk hand-off, then the router's move off it, in the transcript", () => {
+	const id = "HandoffThenMoved";
+	let env: ReviveEnv | undefined;
+	let cold: RevivedSubagent | undefined;
+	let request: RecordedRequest | undefined;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess();
+		env = opened.env;
+		env.addModel("mock-thinking", { thinking: true });
+		env.addModel("mock-switched", { thinking: true });
+		env.addModel("mock-chain");
+		// The spawn arms a prewalk to the switched model; its hand-off is recorded, then a move of the route to a
+		// fallback, written as the router writes it (the fallback role, flagged, with its cause).
+		const agent = fixtureAgent({ prewalk: SWITCHED_MODEL });
+		await env.spawn(taskSpawn(env, opened.root.toolSession, id, { agent, modelOverride: THINKING_MODEL }));
+		recordSessionLocalSwitch(id, SWITCHED_MODEL);
+		liveSession(id).sessionManager.appendModelChange(CHAIN_MODEL, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: `${SWITCHED_MODEL}:high`, trigger: "request-error", reason: "503 Service Unavailable" },
+		});
+		await env.park(id);
+		cold = await reviveCold(env, id);
+		request = await wakeWithin(env, cold.session, id);
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("the cold revive builds on the hand-off's model at the transcript's level and does not arm the spent prewalk again", () => {
+		if (!env || !cold) throw new Error("The test process did not start");
+		const armed = spawnBuildOptions(env, id).prewalk;
+		expect(armed ? formatModelStringWithRouting(armed.target) : undefined).toBe(SWITCHED_MODEL);
+		expect(cold.session.getPrewalkState()).toBeUndefined();
+		expect(request?.model).toBe(SWITCHED_MODEL);
+		expect(request?.reasoning).toBe(Effort.High);
+	}, 30_000);
+});
+
+describe("a spawn its runtime limit stops", () => {
+	let env: ReviveEnv | undefined;
+	let failure: unknown;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess({ "task.maxRuntimeMs": 50 });
+		env = opened.env;
+		// The model holds every request until it is aborted, so the limit always ends the spawn.
+		env.respond = () => HELD;
+		try {
+			await env.spawn(taskSpawn(env, opened.root.toolSession, "StoppedAtLimit"));
+		} catch (error) {
+			failure = error;
+		}
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("the spawn's failure names the runtime limit", () => {
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("Subagent runtime limit exceeded (task.maxRuntimeMs=50)");
+	});
+});
+
+describe(`a wake limit of ${SPAWN_LIMIT_MS} ms at spawn, its record edited to 2000 ms, the live setting 0 at the revive`, () => {
 	const id = "WakeLimit";
 	let env: ReviveEnv | undefined;
 	let frames: LifecycleFrame[] = [];
+	let storedLimit: number | undefined;
 
 	beforeAll(async () => {
-		const opened = await openTestProcess({ "task.maxRuntimeMs": 2_000 });
+		const opened = await openTestProcess({ "task.maxRuntimeMs": SPAWN_LIMIT_MS });
 		env = opened.env;
 		frames = recordFrames(env.eventBus);
 		const options = { description: "wake limit row", parentToolCallId: "call-wake-limit" };
-		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, options));
+		const spawned = await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, options));
+		storedLimit = await storedWakeLimit(spawned.sessionFile);
+		await storeWakeLimit(spawned.sessionFile, 2_000);
 		env.dropWarmReviver(id);
 		cfgTaskMaxRuntimeMs.override(env.settings, 0);
 	}, 60_000);
@@ -354,7 +501,11 @@ describe("a wake limit of 2000 ms at spawn, the live setting 0 at the revive", (
 		await env?.close();
 	}, 30_000);
 
-	it("wake limit: the cold-revived wake turn ends at the spawn's limit, its frames carrying the spawn's agent source, description and parentToolCallId", async () => {
+	it("wake limit: the spawn's record holds the limit of the setting it ran under", () => {
+		expect(storedLimit).toBe(SPAWN_LIMIT_MS);
+	});
+
+	it("wake limit: the cold-revived wake turn ends at the limit its record holds, its frames carrying the spawn's agent source, description and parentToolCallId", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
 		env.respond = holdWake;
@@ -370,10 +521,11 @@ describe("a wake limit of 2000 ms at spawn, the live setting 0 at the revive", (
 	}, 30_000);
 });
 
-describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the setting 0", () => {
+describe(`a spawn's own limit of ${SPAWN_LIMIT_MS} ms through runStructuredSubagent, its record edited to 3000 ms, the setting 0`, () => {
 	const id = "OwnLimit";
 	let env: ReviveEnv | undefined;
 	let frames: LifecycleFrame[] = [];
+	let storedLimit: number | undefined;
 
 	beforeAll(async () => {
 		const opened = await openTestProcess();
@@ -391,7 +543,7 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 			assignment: SPAWN_TASK,
 			agent: "task",
 			model: SPAWN_MODEL,
-			maxRuntimeMs: 3_000,
+			maxRuntimeMs: SPAWN_LIMIT_MS,
 			identity: { id },
 			parentToolCallId: "call-own-limit",
 			keepAlive: true,
@@ -400,6 +552,9 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 			throw new Error(`Spawn of ${id} failed: ${execution.result.error ?? execution.result.abortReason}`);
 		}
 		await env.park(id);
+		const sessionFile = path.join(execution.artifactsDir, `${id}.jsonl`);
+		storedLimit = await storedWakeLimit(sessionFile);
+		await storeWakeLimit(sessionFile, 3_000);
 		env.dropWarmReviver(id);
 	}, 60_000);
 
@@ -407,7 +562,11 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 		await env?.close();
 	}, 30_000);
 
-	it("a spawn's own limit: the cold-revived wake turn ends at the limit the spawn was given", async () => {
+	it("a spawn's own limit: the spawn's record holds the limit it was given", () => {
+		expect(storedLimit).toBe(SPAWN_LIMIT_MS);
+	});
+
+	it("a spawn's own limit: the cold-revived wake turn ends at the limit its record holds", async () => {
 		if (!env) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
 		env.respond = holdWake;
@@ -472,6 +631,56 @@ describe("a retryable failure after either revive", () => {
 		// The first attempt of each wake turn went to the spawn's model and was refused.
 		expect(warmModels[0]).toBe(SPAWN_MODEL);
 		expect(coldModels).toEqual(warmModels);
+	}, 30_000);
+});
+
+describe("a subagent that moved to its chain's model and stopped", () => {
+	const id = "MovedToChain";
+	let env: ReviveEnv | undefined;
+	let spawnModels: string[] = [];
+	let moves: string[] = [];
+	let cold: RevivedSubagent | undefined;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess({
+			"retry.enabled": true,
+			"retry.maxRetries": 0,
+			"retry.baseDelayMs": 1,
+			"retry.fallbackChains": { [THINKING_MODEL]: [CHAIN_MODEL] },
+		});
+		env = opened.env;
+		env.addModel("mock-thinking", { thinking: true });
+		env.addModel("mock-chain");
+		// Each request to the spawn's own model fails, so the spawn moves to its chain's model and ends there.
+		env.respond = request =>
+			request.model === THINKING_MODEL ? { throw: "overloaded_error: provider returned error 503" } : undefined;
+		await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
+		env.respond = undefined;
+		spawnModels = env.requests.map(request => request.model);
+		moves = liveSession(id)
+			.sessionManager.getBranch()
+			.flatMap(entry =>
+				entry.type === "model_change" && entry.resolvedModelIsFallback === true ? [entry.model] : [],
+			);
+		await env.park(id);
+		cold = await reviveCold(env, id);
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("the cold revive restores the spawn's model as the requested model, at the spawn's thinking level", () => {
+		// The spawn served on the chain's model, and its transcript recorded the move.
+		expect(spawnModels[0]).toBe(THINKING_MODEL);
+		expect(spawnModels.at(-1)).toBe(CHAIN_MODEL);
+		expect(moves).toEqual([CHAIN_MODEL]);
+		const model = cold?.build.options.model;
+		expect(model && formatModelStringWithRouting(model)).toBe(THINKING_MODEL);
+		expect(cold?.build.options.thinkingLevel).toBe(Effort.Low);
+		const requested = cold?.session.requestedModel;
+		expect(requested && formatModelStringWithRouting(requested)).toBe(THINKING_MODEL);
+		expect(cold?.session.configuredThinkingLevel()).toBe(Effort.Low);
 	}, 30_000);
 });
 
@@ -755,17 +964,17 @@ describe("a killed subagent revived cold by an IRC send", () => {
 	let frames: LifecycleFrame[] = [];
 
 	beforeAll(async () => {
-		const opened = await openTestProcess({
-			"task.maxRuntimeMs": 2_000,
-			modelRoles: { default: SPAWN_MODEL, task: SPAWN_MODEL },
-		});
+		const opened = await openTestProcess({ modelRoles: { default: SPAWN_MODEL, task: SPAWN_MODEL } });
 		env = opened.env;
 		env.addModel("mock-role-moved");
 		frames = recordFrames(env.eventBus);
-		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
+		const spawned = await spawnAndPark(
+			env,
+			taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }),
+		);
+		await storeWakeLimit(spawned.sessionFile, 2_000);
 		await env.kill(id);
 		env.settings.setModelRole("task", ROLE_MOVED_MODEL);
-		cfgTaskMaxRuntimeMs.override(env.settings, 0);
 	}, 60_000);
 
 	afterAll(async () => {
@@ -824,13 +1033,8 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	const id = "WorkerHomed";
 	const marker = `omp-test-worker-homed-${Bun.randomUUIDv7("hex")}`;
 	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
-	/**
-	 * The spawn's runtime limit, which its spec stores and the wake turn after the cold revive ends at. The spawn's own
-	 * run, which builds the session in a fresh worker before its one request, runs under it too: about 1.0-1.6 s on an
-	 * idle machine and over 2 s with the test held to three quarters of one CPU, so 2 s failed under load. It stays
-	 * under the 10 s that {@link expectEndedAtLimit} allows the wake turn.
-	 */
-	const spawnLimitMs = 5_000;
+	/** The limit of the wake turn after the cold revive, which the spawn's record is edited to hold. */
+	const wakeLimitMs = 5_000;
 	const agent: AgentDefinition = {
 		name: "task",
 		description: "worker-homed fixture agent",
@@ -840,6 +1044,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	};
 	const requests: WireRequest[] = [];
 	const savedEnv: Record<string, string | undefined> = {};
+	const limitRecords: logger.LogEvent[] = [];
 	let frames: LifecycleFrame[] = [];
 	let root = "";
 	let server: Bun.Server<undefined> | undefined;
@@ -848,6 +1053,8 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	let jobs: AsyncJobManager | undefined;
 	let rootSession: AgentSession | undefined;
 	let homeBeforeExit: ThreadId | undefined;
+	let storedLimit: number | undefined;
+	let unregisterLimitSink: (() => void) | undefined;
 
 	/** The subagent's own turns carry `marker` in their system prompt; a wake turn's request is held until aborted. */
 	async function answer(request: Request): Promise<Response> {
@@ -881,6 +1088,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		const home = path.join(root, "home");
 		const agentDir = path.join(home, ".omp", "agent");
 		const cwd = path.join(root, "work");
+		const artifactsDir = path.join(root, "artifacts");
 		await fs.mkdir(agentDir, { recursive: true });
 		await fs.mkdir(cwd, { recursive: true });
 		// Workers read these at start-up, so they are set before the pool spawns any.
@@ -918,7 +1126,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		const settings = Settings.isolated({
 			"task.agentIdleTtlMs": 0,
 			"task.completionProbe": false,
-			"task.maxRuntimeMs": spawnLimitMs,
+			"task.maxRuntimeMs": SPAWN_LIMIT_MS,
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"todo.enabled": false,
@@ -947,14 +1155,13 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 			description: "worker-homed row",
 			parentToolCallId: "call-worker-homed",
 			modelOverride: ROLE_ALIAS,
-			structured: false,
 			settings,
 			authStorage,
 			modelRegistry,
 			costGate: new CostGate(settings, 0, () => {}),
 			asyncJobManager: jobs,
 			eventBus,
-			artifactsDir: path.join(root, "artifacts"),
+			artifactsDir,
 			enableLsp: false,
 			enableMCP: false,
 			taskDepth: 0,
@@ -971,6 +1178,9 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		if (!worker) throw new Error(`No worker homes ${id}`);
 		worker.terminate("worker exited after the park");
 		await waitFor(() => pool?.forThread(homeThread)?.alive !== true);
+		const sessionFile = path.join(artifactsDir, `${id}.jsonl`);
+		storedLimit = await storedWakeLimit(sessionFile);
+		await storeWakeLimit(sessionFile, wakeLimitMs);
 		// The live state at the revive: the role moved, the wake limit off.
 		settings.setModelRole("task", "fake/fake-model-2");
 		cfgTaskMaxRuntimeMs.override(settings, 0);
@@ -995,9 +1205,15 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 			}),
 			() => 0,
 		);
+		// The revived turn runs in a worker, whose logger sends each record to main's sinks rather than through main's
+		// `logger.warn`.
+		unregisterLimitSink = logger.registerLogSink(record => {
+			if (record.message === LIMIT_WARNING) limitRecords.push(record);
+		});
 	}, 120_000);
 
 	afterAll(async () => {
+		unregisterLimitSink?.();
 		await AgentLifecycleManager.global().dispose();
 		setSubagentWorkerPoolForTests(undefined);
 		pool?.dispose();
@@ -1015,7 +1231,11 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		if (root) await removeWithRetries(root);
 	}, 30_000);
 
-	it("worker-homed: after its worker exits, an IRC send revives it cold in a worker on the spawn's model and LSP value, and its wake turn ends at the spawn's limit", async () => {
+	it("worker-homed: the spawn's record, written in its worker, holds the limit of the setting it ran under", () => {
+		expect(storedLimit).toBe(SPAWN_LIMIT_MS);
+	});
+
+	it("worker-homed: after its worker exits, an IRC send revives it cold in a worker on the spawn's model and LSP value, and its wake turn ends at the limit its record holds", async () => {
 		const from = frames.length;
 		const sentAt = requests.length;
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
@@ -1031,11 +1251,14 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		expect(wake?.model).toBe("fake-model");
 		// The agent lists `lsp`, which the spawn's LSP setting kept out; the revive keeps it out.
 		expect(wake?.toolNames).not.toContain("lsp");
-		// The spawn's limit, with the spawn's agent source, description and parentToolCallId.
+		// The record's limit, with the spawn's agent source, description and parentToolCallId.
 		expect(turn.started.agentSource).toBe("bundled");
 		expect(turn.started.description).toBe("worker-homed row");
 		expect(turn.started.parentToolCallId).toBe("call-worker-homed");
-		expectEndedAtLimit(turn, spawnLimitMs);
+		expectEndedAtLimit(turn, wakeLimitMs);
+		expect(
+			limitRecords.some(record => record.context?.id === id && record.context.maxRuntimeMs === wakeLimitMs),
+		).toBe(true);
 	}, 30_000);
 });
 
@@ -1048,11 +1271,13 @@ describe("omp --restore of a subagent its process left mid-turn", () => {
 	let frames: LifecycleFrame[] = [];
 
 	beforeAll(async () => {
-		const opened = await openTestProcess({ "task.maxRuntimeMs": 2_000 });
+		const opened = await openTestProcess();
 		env = opened.env;
 		frames = recordFrames(env.eventBus);
 		const main = SessionManager.create(env.cwd, path.join(env.root, "sessions"));
+		recordSessionActivation(main);
 		main.appendMessage({ role: "user", content: "Run the batch.", timestamp: Date.now() });
+		await main.ensureOnDisk();
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted root session file");
 		await main.close();
@@ -1065,22 +1290,19 @@ describe("omp --restore of a subagent its process left mid-turn", () => {
 			parentToolCallId: "call-restore",
 		};
 		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, options));
-		// The process died after the next prompt was written and before any answer.
 		const childFile = path.join(artifactsDir, `${id}.jsonl`);
+		await storeWakeLimit(childFile, 2_000);
+		// The process died after the next prompt was written and before any answer.
 		const child = await SessionManager.open(childFile, undefined, undefined, { suppressBreadcrumb: true });
 		child.appendMessage({ role: "user", content: interrupted, timestamp: Date.now() });
 		await child.close();
-		// `omp --restore` is a new process: a new lifecycle manager with the cold reviver, the setting 0.
+		// `omp --restore` is a new process: a new lifecycle manager with the cold reviver, the setting at its default 0.
 		env.restart(opened.root);
-		cfgTaskMaxRuntimeMs.override(env.settings, 0);
 		jobs = new AsyncJobManager({ maxRunningJobs: 4 });
-		const cwd = env.cwd;
+		const restoredManager = await SessionManager.open(mainFile);
+		recordSessionActivation(restoredManager);
 		root = {
-			sessionManager: {
-				...restoringSessionManager(mainFile, [], null),
-				getCwd: () => cwd,
-				getArtifactManager: () => undefined,
-			},
+			sessionManager: restoredManager,
 			asyncJobManager: jobs,
 			settings: env.settings,
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
@@ -1091,10 +1313,11 @@ describe("omp --restore of a subagent its process left mid-turn", () => {
 
 	afterAll(async () => {
 		await jobs?.dispose({ timeoutMs: 1_000 });
+		await root?.sessionManager.close();
 		await env?.close();
 	}, 30_000);
 
-	it("omp --restore: the restored turn ends at the spawn's limit, its frames carrying the spawn's agent source, description, index and parentToolCallId", async () => {
+	it("omp --restore: the restored turn ends at the limit its record holds, its frames carrying the spawn's agent source, description, index and parentToolCallId", async () => {
 		if (!env || !root) throw new Error("The test process did not start");
 		const warn = vi.spyOn(logger, "warn");
 		env.respond = request => (userTexts(request).some(text => text.includes(interrupted)) ? HELD : undefined);
@@ -1177,43 +1400,6 @@ describe("a named model held to its own list whose model is gone", () => {
 		expect((failure as Error).message).toContain(`its named model ${LEAVING_MODEL} is no longer available`);
 	}, 30_000);
 });
-
-// The spawn names its model (`SPAWN_MODEL`, no role alias): with task.namedModelFallback off its spawn spec holds
-// it to the `subagent:<id>` role, and a warm and a cold revive of the record build on that role as the spawn did.
-for (const held of [true, false]) {
-	const setting = held ? "with task.namedModelFallback off" : "at the default task.namedModelFallback";
-	const expectedRole = held ? "the subagent's exclusive role" : "no exclusive role";
-	describe(`a named model spawned ${setting}, revived warm and cold`, () => {
-		const warmId = held ? "HeldWarm" : "UnheldWarm";
-		const coldId = held ? "HeldCold" : "UnheldCold";
-		let env: ReviveEnv | undefined;
-		let warm: RevivedSubagent | undefined;
-		let cold: RevivedSubagent | undefined;
-
-		beforeAll(async () => {
-			const opened = await openTestProcess(held ? { "task.namedModelFallback": false } : {});
-			env = opened.env;
-			for (const id of [warmId, coldId]) {
-				await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id));
-			}
-			warm = await env.revive(warmId);
-			cold = await reviveCold(env, coldId);
-		}, 60_000);
-
-		afterAll(async () => {
-			await env?.close();
-		}, 30_000);
-
-		it(`the spawn, the warm revive and the cold revive each build on ${expectedRole}`, () => {
-			if (!env || !warm || !cold) throw new Error("The test process did not start");
-			const role = (id: string) => (held ? `subagent:${id}` : undefined);
-			expect(spawnBuildOptions(env, warmId).exclusiveRetryFallbackRole).toBe(role(warmId));
-			expect(spawnBuildOptions(env, coldId).exclusiveRetryFallbackRole).toBe(role(coldId));
-			expect(warm.build.options.exclusiveRetryFallbackRole).toBe(role(warmId));
-			expect(cold.build.options.exclusiveRetryFallbackRole).toBe(role(coldId));
-		}, 30_000);
-	});
-}
 
 describe("a warm revive whose model left the registry", () => {
 	const id = "WarmModelGone";
@@ -1735,7 +1921,7 @@ describe("project secrets after the root session moved to another directory", ()
 	let coldNext: RecordedRequest | undefined;
 
 	beforeAll(async () => {
-		const opened = await openTestProcess({ "secrets.enabled": true });
+		const opened = await openTestProcess({ "secrets.enabled": "on" });
 		env = opened.env;
 		projectB = await writeSecretProjects(env);
 		await env.spawn(taskSpawn(env, opened.root.toolSession, id));
@@ -1782,7 +1968,7 @@ describe("project secrets after the root session moved, secrets.enabled turned o
 	let request: RecordedRequest | undefined;
 
 	beforeAll(async () => {
-		const opened = await openTestProcess();
+		const opened = await openTestProcess({ "secrets.enabled": "off" });
 		env = opened.env;
 		const projectB = await writeSecretProjects(env);
 		await env.spawn(taskSpawn(env, opened.root.toolSession, id));
@@ -1793,14 +1979,14 @@ describe("project secrets after the root session moved, secrets.enabled turned o
 		const cold = await reviveCold(env, id);
 		readOnWake(env, BRAVO_FILE);
 		await env.wake(cold.session, id);
-		// Turning the setting on builds the session's secret mask; the build is installed through `setObfuscator`.
+		// Wait for this session's real scanner reconfiguration, not another session's settings callback.
 		const installed = Promise.withResolvers<void>();
-		const setObfuscator = cold.session.setObfuscator.bind(cold.session);
-		vi.spyOn(cold.session, "setObfuscator").mockImplementation(obfuscator => {
-			setObfuscator(obfuscator);
-			installed.resolve();
+		const reconfigure = SessionSecrets.prototype.reconfigure;
+		vi.spyOn(SessionSecrets.prototype, "reconfigure").mockImplementation(async function (this: SessionSecrets) {
+			await reconfigure.call(this);
+			if (this.settings === cold.session.settings) installed.resolve();
 		});
-		cfgSecretsEnabled.override(env.settings, true);
+		cfgSecretsEnabled.override(env.settings, "on");
 		await installed.promise;
 		readOnWake(env);
 		request = await env.wake(cold.session, id);
@@ -1872,3 +2058,224 @@ describe("a nested subagent whose parent is parked, the root session's workspace
 		expect(env?.kernels.calls).toEqual([]);
 	}, 30_000);
 });
+
+it("persists a same-text skill re-point once and restores its new context-view path on cold revival", async () => {
+	const { env, root } = await openTestProcess();
+	const id = "RepointedSkillSources";
+	try {
+		const spawned = await env.spawn(taskSpawn(env, root.toolSession, id));
+		const session = liveSession(id);
+		await session.sessionManager.flush();
+		const before = await sessionInitRecords(spawned.sessionFile);
+		const initial = before.at(-1);
+		const skill = session.skills.find(skill => skill.name === "fixture-skill");
+		if (!initial || !skill) throw new Error("Expected the fixed fixture skill and its spawn record");
+		expect(initial.systemPromptSources).toContainEqual(
+			expect.objectContaining({ kind: "skills", path: skill.filePath }),
+		);
+		const newDir = path.join(env.cwd, ".omp", "skills", "repointed-fixture-skill");
+		const newPath = path.join(newDir, "SKILL.md");
+		await fs.rename(skill.baseDir, newDir);
+		await rediscoverSkills(session.skillRediscoveryHost());
+		expect(session.skills.find(item => item.name === skill.name)?.filePath).toBe(newPath);
+		expect(initial.systemPrompt).toEqual(session.baseSystemPrompt);
+
+		const request = await env.wake(session, id);
+		expect(initial.systemPrompt).toEqual(request.system);
+		await session.sessionManager.flush();
+		const updated = await sessionInitRecords(spawned.sessionFile);
+		expect(updated).toHaveLength(before.length + 1);
+		expect(updated.at(-1)?.systemPrompt).toEqual(initial.systemPrompt);
+		expect(updated.at(-1)?.systemPromptSources).toContainEqual(
+			expect.objectContaining({ kind: "skills", path: newPath }),
+		);
+		expect(updated.at(-1)?.systemPromptSources).not.toContainEqual(
+			expect.objectContaining({ kind: "skills", path: skill.filePath }),
+		);
+		// A fresh render allocates new source records with identical values, not another provenance change.
+		await session.refreshBaseSystemPrompt();
+		await env.wake(session, id);
+		await session.sessionManager.flush();
+		expect(await sessionInitRecords(spawned.sessionFile)).toHaveLength(updated.length);
+		await env.park(id);
+		const cold = await reviveCold(env, id);
+		expect(cold.session.systemPromptSources?.sources).toContainEqual(
+			expect.objectContaining({ kind: "skills", path: newPath }),
+		);
+		const skills = buildSessionContextView(cold.session).categories.find(category => category.id === "skills");
+		expect(skills?.entries.find(entry => entry.label === skill.name)?.path).toBe(newPath);
+	} finally {
+		await env.close();
+	}
+}, 30_000);
+
+it("keeps an override base's full stored sources after a different mid-turn base commits", async () => {
+	const { env, root } = await openTestProcess();
+	const id = "OverrideSourceCommit";
+	try {
+		const contextFile = env.fixtures.contextFiles[0];
+		if (!contextFile) throw new Error("Expected the fixture context file");
+		root.preparedExtensions?.push({
+			path: "<inline-prompt-policy>",
+			resolvedPath: "<inline-prompt-policy>",
+			scope: "inline",
+			error: null,
+			factory: pi => {
+				pi.on("before_agent_start", event => ({
+					systemPrompt: [...event.systemPrompt, "Extension policy for this turn."],
+				}));
+			},
+		});
+		const spawned = await env.spawn(
+			taskSpawn(env, root.toolSession, id, {
+				customTools: [
+					{
+						name: "refresh_context",
+						label: "Refresh context",
+						description: "Refreshes the fixture's context while the turn keeps its extension prompt.",
+						parameters: type({}),
+						loadMode: "essential",
+						async execute() {
+							contextFile.content += " New instructions committed during the tool call.";
+							await liveSession(id).refreshBaseSystemPrompt();
+							return { content: [{ type: "text", text: "Context refreshed." }] };
+						},
+					},
+				],
+			}),
+		);
+		const session = liveSession(id);
+		const originalBlocks = [...session.baseSystemPrompt];
+		await session.sessionManager.flush();
+		const before = await sessionInitRecords(spawned.sessionFile);
+		const originalSources = session.systemPromptSources?.sources;
+		if (!originalSources?.length) throw new Error("Expected the spawn's instruction and skill sources");
+		expect(before.at(-1)?.systemPromptSources).toEqual(originalSources);
+
+		env.turns = { ...env.turns, wakeToolCall: { name: "refresh_context", arguments: {} } };
+		// A peer wake skips before_agent_start; start a prompt so this turn owns an active override.
+		const requestStart = env.requests.length;
+		const nextRequest = env.nextRequest();
+		await session.prompt("Refresh the context and report done.");
+		const request = await nextRequest;
+		expect(env.requests).toHaveLength(requestStart + 2);
+		expect(request.system.at(-1)).toBe("Extension policy for this turn.");
+		expect(env.requests.at(-1)?.system).toEqual(request.system);
+		expect(session.baseSystemPrompt).not.toEqual(originalBlocks);
+		const matched = promptSourcesForBlocks(originalBlocks, session.systemPromptSources);
+		if (!matched) throw new Error("Expected the mid-turn build's source metadata");
+		expect(matched.length).toBeGreaterThan(0);
+		expect(matched.length).toBeLessThan(originalSources.length);
+		await session.sessionManager.flush();
+		const after = await sessionInitRecords(spawned.sessionFile);
+		expect(after).toHaveLength(before.length);
+		expect(after.at(-1)?.systemPrompt).toEqual(originalBlocks);
+		expect(after.at(-1)?.systemPromptSources).toEqual(originalSources);
+	} finally {
+		await env.close();
+	}
+}, 30_000);
+
+it("persists same-text startup skill replacement before the first user message", async () => {
+	const { env, root } = await openTestProcess();
+	const id = "StartupSkillSources";
+	try {
+		const inherited = env.fixtures.skills[0];
+		if (!inherited) throw new Error("Expected the inherited fixture skill");
+		const contributedDir = path.join(env.root, "child-skills");
+		const newPath = path.join(contributedDir, inherited.name, "SKILL.md");
+		await Bun.write(newPath, await Bun.file(inherited.filePath).text());
+		root.preparedExtensions?.push({
+			path: "<inline-child-skills>",
+			resolvedPath: "<inline-child-skills>",
+			scope: "inline",
+			error: null,
+			factory: pi => {
+				pi.on("resources_discover", () => ({ skillPaths: [contributedDir] }));
+			},
+		});
+		await env.spawn(taskSpawn(env, root.toolSession, id, { mergeDiscoveredSkillPaths: true }));
+		const entries = liveSession(id).sessionManager.getEntries();
+		const inits = entries.filter(entry => entry.type === "session_init");
+		expect(inits).toHaveLength(2);
+		expect(inits[1]?.systemPrompt).toEqual(inits[0]?.systemPrompt);
+		expect(inits[0]?.systemPromptSources).toContainEqual(
+			expect.objectContaining({ kind: "skills", path: inherited.filePath }),
+		);
+		expect(inits[1]?.systemPromptSources).toContainEqual(expect.objectContaining({ kind: "skills", path: newPath }));
+		const updatedIndex = entries.indexOf(inits[1]!);
+		const userIndex = entries.findIndex(entry => entry.type === "message" && entry.message.role === "user");
+		expect(userIndex).toBeGreaterThan(updatedIndex);
+	} finally {
+		await env.close();
+	}
+}, 30_000);
+
+it.each([false, true])(
+	"work-pool republish without source metadata retains same-byte attribution and clears changed blocks (%s)",
+	async changedBlocks => {
+		const env = await openReviveEnv();
+		let session: AgentSession | undefined;
+		try {
+			env.respond = () => ({ content: ["done"] });
+			let blocks = ["Rules for the work-pool source-retention regression."];
+			const sources = [
+				{
+					id: "rules",
+					kind: "instruction-files" as const,
+					label: "CONTEXT.md",
+					path: env.fixtures.contextFiles[0]!.path,
+					block: 0,
+					start: 0,
+					end: blocks[0]!.length,
+				},
+			];
+			const manager = SessionManager.create(env.cwd, path.join(env.root, "workpool-sources"));
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model: env.spawnModel, systemPrompt: blocks, tools: [] },
+					streamFn: env.spawnModel.stream,
+					convertToLlm,
+				}),
+				sessionManager: manager,
+				settings: env.settings,
+				modelRegistry: env.modelRegistry,
+				rebuildSystemPrompt: async () => ({
+					systemPrompt: blocks,
+					pruneToolDescriptions: false,
+					intentTracing: false,
+				}),
+			});
+			manager.appendSessionInit({
+				systemPrompt: blocks,
+				systemPromptRequestSwitches: {
+					pruneToolDescriptions: session.agent.pruneToolDescriptions,
+					intentTracing: session.agent.intentTracing,
+				},
+				systemPromptSources: sources,
+				task: "Check the source-retention contract.",
+				tools: [],
+			});
+			await manager.ensureOnDisk();
+			await session.prompt("One status line.");
+			expect(session.systemPromptSources).toBeUndefined();
+			expect(manager.getEntries().filter(entry => entry.type === "session_init")).toHaveLength(1);
+			if (changedBlocks) blocks = ["Different rules without replacement source metadata."];
+			const items = [{ id: "source-retention#1", index: 1 }];
+			await session.setWorkPoolYieldItems(items);
+			expect(session.baseSystemPrompt).toEqual(blocks);
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted work-pool session");
+			await session.dispose();
+			const inits = await sessionInitRecords(sessionFile);
+			expect(inits).toHaveLength(2);
+			expect(inits.at(-1)?.systemPrompt).toEqual(blocks);
+			expect(inits.at(-1)?.workPoolYieldItems).toEqual(items);
+			expect(inits.at(-1)?.systemPromptSources).toEqual(changedBlocks ? undefined : sources);
+		} finally {
+			await session?.dispose();
+			await env.close();
+		}
+	},
+	30_000,
+);

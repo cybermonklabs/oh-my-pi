@@ -34,6 +34,7 @@ import {
 	type SessionStorageBackend,
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
+	type SessionStorageReadTitle,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -80,9 +81,8 @@ class FileBackend implements SessionStorageBackend {
 		sessionPath: string,
 		prefixBytes: number,
 		suffixBytes: number,
-	): Promise<[string, string, undefined]> {
-		const file = this.fileOf(sessionPath);
-		const content = fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0);
+	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
+		const content = Buffer.from((await this.readFull(sessionPath))?.text ?? "", "utf8");
 		const suffixStart = Math.max(0, content.length - suffixBytes);
 		return [
 			content.subarray(0, prefixBytes).toString("utf8"),

@@ -7,6 +7,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { type CarryRuleSpec, carryOf, registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import {
 	buildResumeRecord,
 	RESUME_RECORD_MAX_BYTES,
@@ -138,6 +139,16 @@ function appendEveryKind(session: SessionManager, round: number) {
 		untilMs: NOW - HOUR,
 		cause: "rate",
 	});
+	session.appendCustomEntry(
+		PROVIDER_REFUSAL_CUSTOM_TYPE,
+		providerRefusalData({
+			...assistant(`refused ${round}`, "anthropic", t + 5),
+			stopReason: "error",
+			stopDetails: { type: "refusal", category: "reasoning_extraction", explanation: null },
+			errorMessage: "Refusal (reasoning_extraction)",
+			demotedReasoningBlocks: round,
+		}),
+	);
 	session.appendCustomEntry("model_mention", {
 		agent: `m${round}`,
 		selector: `anthropic/claude-haiku-${round}`,
@@ -329,9 +340,13 @@ async function generatedSession(options?: { patchBeforeCut?: boolean }) {
 	session.appendThinkingLevelChange("medium");
 	session.appendModelChange("anthropic/claude-opus-4-1");
 	session.appendThinkingLevelChange("xhigh");
-	session.appendModelChange("openai/gpt-5", "fallback", true);
+	session.appendModelChange("openai/gpt-5", "fallback", {
+		fallback: { from: "anthropic/claude-opus-4-1", trigger: "request-error" },
+	});
 	session.appendThinkingLevelChange("low");
-	session.appendModelChange("google/gemini-2.5-pro", "fallback", true);
+	session.appendModelChange("google/gemini-2.5-pro", "fallback", {
+		fallback: { from: "openai/gpt-5", trigger: "request-error" },
+	});
 	session.appendMessage(user("kept from here", NOW + 9000));
 	const keptFirst = session.getLeafId()!;
 	session.appendMessage(assistant("kept answer", "openai", NOW + 9001));
@@ -390,6 +405,7 @@ describe("compaction resume records", () => {
 			expect(kinds(record)).not.toContain("label");
 			expect(kinds(record)).not.toContain("model_usage");
 			expect(kinds(record)).not.toContain("model_change");
+			expect(kinds(record)).not.toContain(`custom:${PROVIDER_REFUSAL_CUSTOM_TYPE}`);
 			expect(kinds(record)).not.toContain("thinking_level_change");
 			expect(
 				record.carried.some(c => isCustom("model-cooldown")(c.entry) && Number(dataOf(c.entry).untilMs) < NOW),
@@ -448,14 +464,20 @@ describe("compaction resume records", () => {
 		session.appendThinkingLevelChange("medium");
 		session.appendModelChange("anthropic/claude-opus-4-1");
 		session.appendThinkingLevelChange("xhigh");
-		session.appendModelChange("openai/gpt-5", "fallback", true);
+		session.appendModelChange("openai/gpt-5", "fallback", {
+			fallback: { from: "anthropic/claude-opus-4-1", trigger: "request-error" },
+		});
 		session.appendMessage(assistant("on the first fallback", "openai", NOW));
 		session.appendThinkingLevelChange("low");
-		session.appendModelChange("google/gemini-2.5-pro", "fallback", true);
+		session.appendModelChange("google/gemini-2.5-pro", "fallback", {
+			fallback: { from: "openai/gpt-5", trigger: "request-error" },
+		});
 		const compaction = session.appendCompaction("one", undefined, session.appendMessage(user("kept", NOW + 1)), 10);
 		expectResumeMatchesFullRead(session, compaction);
 		// A third live fallback walks back through both before the cut to the default model.
-		session.appendModelChange("openai/gpt-5-mini", "fallback", true);
+		session.appendModelChange("openai/gpt-5-mini", "fallback", {
+			fallback: { from: "google/gemini-2.5-pro", trigger: "request-error" },
+		});
 		expectResumeMatchesFullRead(session, compaction);
 		expect(fallbackRestoreView(session.getBranch())).toMatchObject({ walkedFromLevel: "xhigh" });
 		// A change that is no fallback ends the walk at itself.

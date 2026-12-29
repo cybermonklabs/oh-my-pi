@@ -1,19 +1,7 @@
 /**
- * A subagent's run must not end because a PostgreSQL write of its transcript failed: the write is retried or
- * reported as a persistence error, and the run goes on (INFRA-9126).
- *
- * The production failure: the first write of a new subagent transcript runs inside `SessionManager.open`. Its
- * transaction was killed by the server's idle-in-transaction timeout (SQLSTATE 25P03) while the omp main loop
- * stalled between two of its statements, and the open rejected, ending the run with only
- * "PostgresError: terminating connection due to idle-in-transaction timeout" and no stored transcript.
- *
- * Two cases, each through `runSubprocess` with SQL session storage on PostgreSQL:
- * - a real 25P03: the store's connections start with `idle_in_transaction_session_timeout = 300` ms (the server
- *   default the store's write cap honours), and the event loop blocks for longer than that after the answer to each
- *   of the first write transactions' openings;
- * - an injected store failure: the first write transactions fail with a PostgreSQL error the store did not cause,
- *   more times than any retry of the store absorbs.
- * PostgreSQL only, when `OMP_TEST_SQL_POSTGRES_URL` names a database.
+ * A failed first transcript write must not prevent a subagent from running or hide its persistence failure.
+ * The real idle cases require a direct PostgreSQL connection: a transaction-mode pooler may reject the
+ * startup options used to set a low idle timeout.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -29,15 +17,13 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { getAgentDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { openLeaseDb, reserveWrapped } from "../session/sql-session-lease-fixture";
+import { openLeaseDb, POSTGRES_TRANSACTION_POOLER, reserveWrapped } from "../session/sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
-/** A transaction-mode pooler may not pass the `options` startup parameter the real idle case sets (see the lease fixture). */
-const POOLED = Boolean(process.env.OMP_TEST_SQL_POSTGRES_POOLER);
 
-/** The server default the store's connections start with, which the store's write cap honours (300 ms). */
+/** The server default the store's connections start with, which the store's opening keeps (300 ms). */
 const SERVER_IDLE_MS = 300;
 /** How long the event loop blocks after an answer: longer than {@link SERVER_IDLE_MS}. */
 const STALL_MS = 800;
@@ -131,12 +117,12 @@ function faultyClient(client: SqlSessionStorageClient, fault: Fault): SqlSession
 }
 
 describe.skipIf(!URL_ENV)("a subagent whose transcript write fails on PostgreSQL", () => {
-	let agentDir: string;
+	let restoreDirs: () => void;
 	let temp: TempDir;
 	const source = "test/subagent-store-write-failure";
 
 	beforeEach(() => {
-		agentDir = getAgentDir();
+		restoreDirs = __saveDirsForTests();
 		temp = TempDir.createSync("@omp-subagent-store-write-");
 		setAgentDir(temp.join("agent"));
 		AgentRegistry.resetGlobalForTests();
@@ -150,7 +136,7 @@ describe.skipIf(!URL_ENV)("a subagent whose transcript write fails on PostgreSQL
 		AgentLifecycleManager.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
 		unregisterCustomApis(source);
-		setAgentDir(agentDir);
+		restoreDirs();
 		temp.removeSync();
 	});
 
@@ -158,7 +144,7 @@ describe.skipIf(!URL_ENV)("a subagent whose transcript write fails on PostgreSQL
 		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
 		const fault: Fault = { left: 0, kind, error, hits: 0 };
 		const storage = await db.open({
-			dsn: lowIdleDsn(URL_ENV ?? ""),
+			dsn: kind === "stall" ? lowIdleDsn(URL_ENV ?? "") : (URL_ENV ?? ""),
 			wrap: client => faultyClient(client, fault),
 		});
 		const authStorage = createInMemoryAuthStorage();
@@ -204,14 +190,14 @@ describe.skipIf(!URL_ENV)("a subagent whose transcript write fails on PostgreSQL
 			fault.left = 0;
 			logged.mockRestore();
 			await storage.drain().catch(() => undefined);
-			const transcript = await db.row(path.join(artifactsDir, "StoreWriteFault.jsonl"));
-			return { result, fault, transcript, errors };
+			const stored = await db.row(path.join(artifactsDir, "StoreWriteFault.jsonl"));
+			return { result, fault, transcript: stored, errors };
 		} finally {
 			await authStorage.close();
 		}
 	}
 
-	it.skipIf(POOLED)(
+	it.skipIf(POSTGRES_TRANSACTION_POOLER)(
 		"goes on when the server ends its first transcript write for idleness (a real 25P03)",
 		async () => {
 			const { result, fault, transcript } = await run("stall", 3);

@@ -5,14 +5,14 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { mnemopiEmbedClient } from "@oh-my-pi/pi-coding-agent/mnemopi/embed-client";
 import type {
-	MnemopiEmbedServerRequest,
-	MnemopiEmbedServerResponse,
+	MnemopiEmbedCall as MnemopiEmbedServerRequest,
+	MnemopiEmbedWorkerOutbound as MnemopiEmbedServerResponse,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/embed-protocol";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as sharedWorker from "@oh-my-pi/pi-coding-agent/subprocess/shared-worker";
-import type { RefCountedWorkerHandle } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import * as daemonClients from "@oh-my-pi/pi-coding-agent/daemon/client";
+import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as titleClient from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import type { TinyWorkerRequest, TinyWorkerResponse } from "@oh-my-pi/pi-coding-agent/tiny/title-protocol";
@@ -81,7 +81,7 @@ class FakeTinyWorker {
 }
 
 /** Stands in for the machine-shared embedding server; answers only when the test emits a reply. */
-class FakeEmbedServer implements RefCountedWorkerHandle<MnemopiEmbedServerRequest, MnemopiEmbedServerResponse> {
+class FakeEmbedServer {
 	#handlers = new Set<(message: MnemopiEmbedServerResponse) => void>();
 	#waiters: Array<(id: string) => void> = [];
 	terminated = false;
@@ -117,6 +117,38 @@ class FakeEmbedServer implements RefCountedWorkerHandle<MnemopiEmbedServerReques
 	async terminate(): Promise<void> {
 		this.terminated = true;
 	}
+}
+
+/** A daemon tunnel around the scripted worker, using the live JSON-lines protocol. */
+function connectDaemonWorker<Request, Response>(worker: {
+	send(message: Request): void;
+	onMessage(handler: (message: Response) => void): () => void;
+	terminate(): Promise<void>;
+}): void {
+	const client = {
+		open: async () => ({ unit: { id: "inference-fixture" }, lease: "inference-fixture" }),
+		attach: async () => {
+			let unsubscribe: (() => void) | undefined;
+			return {
+				unref: () => {},
+				start: (onData: (chunk: Uint8Array) => void) => {
+					unsubscribe = worker.onMessage(message => onData(Buffer.from(`${JSON.stringify(message)}\n`)));
+				},
+				send: (data: string | Uint8Array) => {
+					const message: Request = JSON.parse(typeof data === "string" ? data : Buffer.from(data).toString());
+					worker.send(message);
+					return true;
+				},
+				close: () => {
+					unsubscribe?.();
+					void worker.terminate();
+				},
+			};
+		},
+		release: async () => {},
+		onReconnect: () => () => {},
+	};
+	vi.spyOn(daemonClients, "daemonClient").mockResolvedValue(client as unknown as DaemonClient);
 }
 
 // The tiny-model client and the Mnemopi embedding client are process singletons; terminating
@@ -172,9 +204,7 @@ describe("process-wide model clients on session dispose", () => {
 	 */
 	const embedServer = (tempDir: TempDir) => {
 		const server = new FakeEmbedServer();
-		vi.spyOn(sharedWorker, "connectSharedWorker").mockResolvedValue(
-			server as unknown as RefCountedWorkerHandle<unknown, unknown>,
-		);
+		connectDaemonWorker(server);
 		const embedInFlight = async () => {
 			const sent = server.nextEmbed();
 			const vectors = mnemopiEmbedClient.embed(EMBED_MODEL, tempDir.path(), ["recall query"], undefined);
@@ -188,7 +218,7 @@ describe("process-wide model clients on session dispose", () => {
 		const { start, close } = starter(tempDir);
 		const worker = new FakeTinyWorker();
 		vi.spyOn(titleClient, "tinyWorkerUsesMlx").mockReturnValue(false);
-		vi.spyOn(titleClient, "connectTinyWorker").mockResolvedValue(worker);
+		connectDaemonWorker(worker);
 		const client = titleClient.tinyTitleClient;
 		try {
 			const parentSettings = Settings.isolated({ "compaction.enabled": false });
@@ -233,7 +263,7 @@ describe("process-wide model clients on session dispose", () => {
 		const { start, close } = starter(tempDir);
 		const worker = new FakeTinyWorker();
 		vi.spyOn(titleClient, "tinyWorkerUsesMlx").mockReturnValue(false);
-		vi.spyOn(titleClient, "connectTinyWorker").mockResolvedValue(worker);
+		connectDaemonWorker(worker);
 		const client = titleClient.tinyTitleClient;
 		try {
 			const settings = Settings.isolated({ "compaction.enabled": false });
@@ -311,7 +341,7 @@ describe("process-wide model clients on session dispose", () => {
 			const request = await embedInFlight();
 			await parent.dispose();
 
-			await expect(request.vectors).rejects.toThrow("mnemopi embed worker terminated");
+			await expect(request.vectors).rejects.toThrow("mnemopi embed client terminated");
 			expect(server.terminated).toBe(true);
 		} finally {
 			close();

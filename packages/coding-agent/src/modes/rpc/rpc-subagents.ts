@@ -5,8 +5,8 @@ import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { WINDOW_ENTRY_PATCH_HOOKS } from "../../session/entry-patches";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
+import { type AgentProgress } from "../../task/task-details";
 import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../../session/session-storage";
-import { type AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import {
 	type SubagentEventPayload,
 	type SubagentLifecyclePayload,
@@ -77,9 +77,8 @@ function addPruned(set: Set<string>, value: string, maxSize: number): void {
  * rewritten since the caller's last read), reads the transcript again from its
  * start and reports `reset`, so the caller drops what it read before. A
  * rewrite that still ends a record right before the cursor goes unseen: the
- * read then goes on from the cursor in the new body. The window's
- * `entry_patch` records are applied to its entries and stay among them, so a
- * caller that holds entries from earlier windows applies them there.
+ * read then goes on from the cursor in the new body. Records apply to this
+ * window's entries and remain among the raw entries for clients that hold earlier windows.
  */
 export async function readRpcSubagentTranscript(
 	sessionFile: string,

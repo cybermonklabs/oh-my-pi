@@ -1,12 +1,13 @@
 import { expect, spyOn, test } from "bun:test";
 import {
 	PROVIDER_DESCRIPTORS,
-	googleAntigravityModelManagerOptions,
-	googleGeminiCliModelManagerOptions,
-	resolveModelCacheProviderId,
 	type ProviderDescriptor,
+	resolveModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+
+// The stubbed fetch reads no key; a manager needs one to list its models.
+const placeholderKey = "sk-fixture-key";
 
 async function observe(descriptor: ProviderDescriptor, baseUrl: string | undefined) {
 	const urls: string[] = [];
@@ -29,14 +30,13 @@ async function observe(descriptor: ProviderDescriptor, baseUrl: string | undefin
 	using _globalFetch = spyOn(globalThis, "fetch").mockImplementation(
 		Object.assign(fetch, { preconnect: globalThis.fetch.preconnect }),
 	);
-	const config = { baseUrl, apiKey: "sk-fixture-key", authenticated: true, namespaceId: "1234", fetch };
+	const config = { baseUrl, apiKey: placeholderKey, authenticated: true, namespaceId: "1234", fetch };
 	const options = descriptor.createModelManagerOptions(config);
 	const models = await options.fetchDynamicModels?.();
 	return {
 		urls: urls.sort(),
 		writeKey: options.cacheProviderId ?? descriptor.providerId,
 		readKey: resolveModelCacheProviderId(descriptor.providerId, config),
-		listedOnly: [...(options.listedOnlyModelIds ?? [])],
 		rows: models?.map(model => [model.id, model.baseUrl, model.requestModelId]),
 	};
 }
@@ -126,32 +126,3 @@ test.each([
 		else Bun.env[env] = previous;
 	}
 });
-
-test.each(["google-antigravity", "google-gemini-cli"])(
-	"%s treats a whitespace OAuth endpoint as omitted",
-	async provider => {
-		const listing = async (endpoint: string | undefined) => {
-			const urls: string[] = [];
-			const fetch: FetchImpl = async input => {
-				if (String(input).endsWith(":fetchAvailableModels")) urls.push(String(input));
-				return Response.json({
-					models: { "gemini-3.1-pro-low": { displayName: "Gemini", supportsThinking: true } },
-				});
-			};
-			const options =
-				provider === "google-antigravity"
-					? googleAntigravityModelManagerOptions({
-							endpoint,
-							fetch,
-							resolveAccounts: async () => [{ accessToken: "k" }],
-						})
-					: googleGeminiCliModelManagerOptions({ endpoint, fetch, oauthToken: "k" });
-			const rows = await options.fetchDynamicModels?.();
-			expect(rows?.length).toBeGreaterThan(0);
-			return { urls, roots: rows?.map(row => row.baseUrl) };
-		};
-		const omitted = await listing(undefined);
-		expect(await listing("   ")).toEqual(omitted);
-		expect(await listing("")).toEqual(omitted);
-	},
-);

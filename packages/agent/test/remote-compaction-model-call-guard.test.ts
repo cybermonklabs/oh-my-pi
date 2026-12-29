@@ -226,7 +226,13 @@ describe("remote compaction passes the model-call checkpoint", () => {
 			const outcome = await requestCompactionV2Streaming(
 				V2_MODEL,
 				"test-key",
-				buildCompactionV2Request(V2_MODEL, [USER_ITEM], "instructions"),
+				buildCompactionV2Request(V2_MODEL, {
+					model: V2_MODEL.id,
+					input: [USER_ITEM],
+					instructions: "instructions",
+					stream: true,
+					store: false,
+				}),
 				undefined,
 				{
 					fetch: (async () => {
@@ -260,7 +266,13 @@ describe("remote compaction passes the model-call checkpoint", () => {
 			const outcome = await requestCompactionV2Streaming(
 				V2_MODEL,
 				"test-key",
-				buildCompactionV2Request(V2_MODEL, [USER_ITEM], "instructions"),
+				buildCompactionV2Request(V2_MODEL, {
+					model: V2_MODEL.id,
+					input: [USER_ITEM],
+					instructions: "instructions",
+					stream: true,
+					store: false,
+				}),
 				undefined,
 				{
 					fetch: (async () => {
@@ -294,7 +306,13 @@ describe("remote compaction passes the model-call checkpoint", () => {
 			const error = await requestCompactionV2Streaming(
 				V2_MODEL,
 				"test-key",
-				buildCompactionV2Request(V2_MODEL, [USER_ITEM], "instructions"),
+				buildCompactionV2Request(V2_MODEL, {
+					model: V2_MODEL.id,
+					input: [USER_ITEM],
+					instructions: "instructions",
+					stream: true,
+					store: false,
+				}),
 				undefined,
 				{
 					fetch: (async () => {

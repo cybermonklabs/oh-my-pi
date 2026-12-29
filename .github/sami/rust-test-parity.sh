@@ -162,7 +162,7 @@ done <"$tmp/required"
 echo "Rust test parity: $total test targets in the suite, $missing without a Bazel test target"
 
 # A test target's `args` can drop tests from its binary (`--skip X`), as
-# pi-builtins_test drops ::foreign_owner::, which a native_test runs as root.
+# builtins_test drops ::foreign_owner::, which a native_test runs as root.
 # Each such skip must be run by another test target of the same binary (a
 # native_test whose src is that target, with X as its filter and no --exact
 # in its args), or be named in .github/sami/rust-test-sanctioned-skips.txt;

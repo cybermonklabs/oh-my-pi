@@ -66,11 +66,12 @@ afterEach(async () => {
 	await tmp.remove();
 });
 
-/** The text of the tool result answering `callId`. */
+/** The text of the tool result answering `callId`, without the line that tells how long a slow command took. */
 function toolResultText(messages: readonly (AgentMessage | Message)[], callId: string): string {
 	const result = messages.find(message => message.role === "toolResult" && message.toolCallId === callId);
 	if (result?.role !== "toolResult") throw new Error(`No tool result for ${callId}`);
-	return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+	const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+	return text.replace(/\n+\[took [\d.]+s\]$/, "");
 }
 
 interface Run {
@@ -181,8 +182,7 @@ describe("session store masking of a tool-read secret", () => {
 		// Stored: the marker in the tool result and in the tool call that carried the value.
 		expect(run.stored.includes(secret)).toBe(false);
 		const stored = storedMessages(run.stored);
-		const storedRead = stored.find(message => message.role === "toolResult" && message.toolCallId === READ_CALL);
-		expect(storedRead?.content).toEqual([{ type: "text", text: FILE_MARKER }]);
+		expect(toolResultText(stored as unknown as Message[], READ_CALL)).toBe(FILE_MARKER);
 		const storedCalls = stored
 			.filter(message => message.role === "assistant")
 			.flatMap(message => message.content as AssistantMessage["content"])

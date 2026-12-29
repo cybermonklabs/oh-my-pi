@@ -14,6 +14,7 @@ pub mod entry_patches;
 mod frame;
 pub mod host_tool;
 pub mod host_uri;
+pub mod launch;
 pub mod turn;
 
 pub use client::{
@@ -23,5 +24,6 @@ pub use client::{
 pub use deep::{DeepJson, DeepJsonValue, drop_deep};
 pub use host_tool::{HostTool, HostToolContext, HostToolError, HostToolOutput};
 pub use host_uri::{HostUri, HostUriContext, HostUriError, HostUriRead};
+pub use launch::LaunchOptions;
 pub use turn::PromptTurn;
 pub use wire::*;

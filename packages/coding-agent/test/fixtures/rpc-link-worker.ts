@@ -1,5 +1,5 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
-import { type RemoteObject, type RpcFrame, RpcLink, type RpcMethod } from "../../src/thread/rpc";
+import { type RemoteObject, remoteClass, type RpcFrame, RpcLink, type RpcMethod } from "../../src/thread/rpc";
 
 /** Protocol of the main-thread `Counter` class exported to the fixture. */
 export type CounterProtocol = {
@@ -32,6 +32,7 @@ export type FixtureWorkerApi = {
 	tokenRoundTrip: RpcMethod<[], boolean>;
 	hang: RpcMethod<[], never>;
 	bumpCounter: RpcMethod<[unknown], { value: number; sameOnMain: boolean }>;
+	bumpForwarded: RpcMethod<[unknown], { before: number; after: number; exposesRemote: boolean }>;
 	returnArg: RpcMethod<[unknown], unknown>;
 	/** Sync-calls main's `stall(stallMs)` with a deadline of `timeoutMs`. */
 	stallWithin: RpcMethod<[timeoutMs: number, stallMs: number], number>;
@@ -40,6 +41,13 @@ export type FixtureWorkerApi = {
 class RemoteCounter {
 	constructor(readonly remote: RemoteObject<CounterProtocol>) {}
 }
+
+/** `remoteClass` proxy of the same counter: every member is a forwarder. */
+class ForwardedCounter extends remoteClass<CounterProtocol>()({
+	increment: "notify",
+	add: ["call", "increment"],
+	value: "get",
+}) {}
 
 class Token {
 	constructor(readonly id: string) {}
@@ -133,6 +141,19 @@ port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) =
 		const value = counter.remote.callSync("value");
 		const sameOnMain = (await link.call("echo", counter)) === counter;
 		return { value, sameOnMain };
+	});
+	link.importClass<ForwardedCounter, CounterProtocol>("forwarded-counter", remote => new ForwardedCounter(remote));
+	link.handle("bumpForwarded", async counter => {
+		if (!(counter instanceof ForwardedCounter)) throw new Error("expected a forwarded counter proxy");
+		counter.increment(2);
+		await counter.add(3);
+		const before = counter.value;
+		counter.increment(1);
+		const exposesRemote = Reflect.ownKeys(counter).some(key => {
+			const value: unknown = Reflect.get(counter, key);
+			return typeof value === "object" && value !== null && "callSync" in value;
+		});
+		return { before, after: counter.value, exposesRemote };
 	});
 	link.handle("returnArg", value => value);
 	link.handle("stallWithin", (timeoutMs, stallMs) => link.callSyncWithin(timeoutMs, "stall", stallMs));

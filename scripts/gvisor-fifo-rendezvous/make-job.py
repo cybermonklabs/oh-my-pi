@@ -49,7 +49,7 @@ def pairs(items):
 
 probe = base64.b64encode((here / "probe.py").read_bytes()).decode()
 s, n, procs, load = a.seconds, new_seconds, a.procs, a.load
-script = f"""set -uo pipefail
+script = f"""set -euo pipefail
 echo "START $(date -u +%FT%TZ) KERNEL $(uname -r) nproc=$(nproc) uid=$(id -u)"
 export DEBIAN_FRONTEND=noninteractive
 command -v python3 > /dev/null || {{ apt-get update && apt-get install -y --no-install-recommends python3; }} > /tmp/apt.log 2>&1 \\
@@ -64,24 +64,36 @@ load_on() {{
   for i in $(seq 1 {load}); do ( while :; do :; done ) & p=$!; PIDS+=("$p"); STARTS+=("$(start_of "$p")"); done
 }}
 load_off() {{
-  local i
+  local i current failed=0
   for i in "${{!PIDS[@]}}"; do
-    [ "$(start_of "${{PIDS[$i]}}")" = "${{STARTS[$i]}}" ] && kill -KILL "${{PIDS[$i]}}" 2> /dev/null
-    wait "${{PIDS[$i]}}" 2> /dev/null
+    if [ -n "${{STARTS[$i]:-}}" ] && current=$(start_of "${{PIDS[$i]}}") && [ "$current" = "${{STARTS[$i]}}" ]; then
+      if kill -KILL "${{PIDS[$i]}}" 2> /dev/null; then
+        wait "${{PIDS[$i]}}" 2> /dev/null || :
+      else
+        failed=1
+      fi
+    else
+      echo "Error: cannot verify load job ${{PIDS[$i]}}; leaving it unsignalled" >&2
+      failed=1
+    fi
   done
   PIDS=(); STARTS=()
+  return "$failed"
 }}
+trap load_off EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 phase() {{ python3 /tmp/probe.py --procs {procs} "$@" | grep '^TOTAL'; }}
 python3 /tmp/probe.py --form old --control --strand-after 1 --procs 2 5 | grep '^TOTAL'
 for mode in idle loaded; do
-  [ $mode = loaded ] && load_on
+  if [ "$mode" = loaded ]; then load_on; fi
   for order in writer-first reader-first; do
     for writer in blocking spin; do
       phase --label "FIFO-RDV $mode" --form old --writer $writer --order $order {s:g}
     done
   done
   phase --label "FIFO-RDV $mode" --form new {n:g}
-  [ $mode = loaded ] && load_off
+  if [ "$mode" = loaded ]; then load_off; fi
 done
 echo "SUMMARY done $(date -u +%FT%TZ)"
 """

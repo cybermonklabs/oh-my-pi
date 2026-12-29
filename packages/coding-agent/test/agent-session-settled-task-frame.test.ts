@@ -20,15 +20,15 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
-import {
-	type AgentProgress,
-	renderResult,
-	type TaskParams,
-	type TaskToolDetails,
-	taskToolRenderer,
-} from "@oh-my-pi/pi-tui/tools/task";
-import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import type { AgentProgress, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import "../src/ui/styles/tools/task";
+// Registers the task call's presenter, which draws its card from the frame's details.
+import "../src/ui/tools/task";
+import { initTheme } from "../src/ui/theme/service";
+import { ToolCall } from "../src/ui/transcript/tool-block";
+import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { plainToolRows } from "./ui/tools/screens";
 
 const CALL_ID = "task-bg";
 const NOW = 1_700_000_000_000;
@@ -56,9 +56,10 @@ const args: TaskParams = {
 	})),
 };
 
+/** The detached call's own message, replayed with its persisted result on a focus rebuild. */
 const taskCall = {
 	role: "assistant",
-	content: [{ type: "toolCall", id: CALL_ID, name: "task", arguments: args }],
+	content: [{ type: "toolCall", id: CALL_ID, name: "task", arguments: { ...args } }],
 	api: "anthropic-messages",
 	provider: "anthropic",
 	model: "claude-sonnet-4-5",
@@ -72,7 +73,7 @@ const taskCall = {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	},
 	timestamp: NOW,
-} as unknown as AgentMessage;
+} satisfies AgentMessage;
 
 // The `async.state === "running"` result the detached call returned and persisted.
 const spawnedDetails: TaskToolDetails = {
@@ -163,23 +164,32 @@ function jobUpdate(progress: AgentProgress[], state: "completed" | "failed"): To
 	};
 }
 
-/** Rebuild the transcript the way a focus switch does and return the drawn task card. */
+/** Rebuild the transcript as a focus switch does, looking up the task's latest frame by toolCallId. */
 async function rebuildCard(frame: ToolExecutionUpdateEvent, expanded: boolean): Promise<readonly string[]> {
+	const context: SessionContext = {
+		messages: [taskCall, spawnedResult],
+		thinkingLevel: "off",
+		serviceTier: undefined,
+		models: {},
+		injectedTtsrRules: [],
+		mode: "none",
+	};
 	const ctx = createInteractiveModeContext({
 		session: {
-			buildTranscriptSessionContext: () => ({ messages: [taskCall, spawnedResult] }) as SessionContext,
+			buildTranscriptSessionContext: () => context,
 			toolExecutionUpdate: (toolCallId: string) => (toolCallId === frame.toolCallId ? frame : undefined),
 		},
-		toolOutputExpanded: expanded,
 		initialChatRendered: false,
 	});
+	// Through the accessor: it sets the display signal the transcript presenter reads.
+	ctx.toolOutputExpanded = expanded;
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
 	ctx.renderSessionContext = helpers.renderSessionContext.bind(helpers);
 	ctx.renderSessionContextIncrementally = helpers.renderSessionContextIncrementally.bind(helpers);
 	ctx.renderInitialMessages = helpers.renderInitialMessages.bind(helpers);
 	await ctx.renderInitialMessages();
-	return ctx.chatContainer.render(120);
+	return renderTranscript(ctx, 120);
 }
 
 describe("AgentSession keeps a settled background task frame as its settled card", () => {
@@ -189,7 +199,7 @@ describe("AgentSession keeps a settled background task frame as its settled card
 	beforeAll(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
-		await initTheme();
+		initTheme();
 	});
 
 	afterAll(() => {
@@ -258,11 +268,6 @@ describe("AgentSession keeps a settled background task frame as its settled card
 			const drawn = Bun.stripANSI(fromFull.join("\n"));
 			for (const name of NAMES) expect(drawn).toContain(name);
 			expect(drawn).toContain("Alpha keeps two caches");
-
-			const options = { expanded, isPartial: false, renderContext: { nowMs: NOW } };
-			expect(taskToolRenderer.describeResult(kept.partialResult, options, args)).toEqual(
-				taskToolRenderer.describeResult(full.partialResult, options, args),
-			);
 		}
 		expect(Bun.stripANSI((await rebuildCard(kept, true)).join("\n"))).toContain("unbounded caches");
 	});
@@ -277,8 +282,11 @@ describe("AgentSession keeps a settled background task frame as its settled card
 		session.agent.emitExternalEvent(jobUpdate([finishedRow(0, "completed"), blocking], "completed"));
 		const [kept] = session.activeToolExecutionUpdates();
 
-		const card = renderResult(kept.partialResult, { expanded: true, isPartial: true }, theme, args);
-		const drawn = Bun.stripANSI(card.render(120).join("\n"));
+		const call = new ToolCall({ id: CALL_ID, name: "task", args });
+		call.setExecutionStarted();
+		call.updateResult({ ...kept.partialResult, isError: false }, true);
+		call.setExpanded(true);
+		const drawn = Bun.stripANSI(plainToolRows(call, corpusEnvironment("dark"), 120).join("\n"));
 		expect(drawn).toContain("Reading the Beta cache table");
 		expect(drawn).toContain("Beta table has 3 owners");
 	});

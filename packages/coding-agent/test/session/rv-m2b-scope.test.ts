@@ -12,6 +12,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const X = "01a1f800-0000-7000-8000-0000000000a1";
 
@@ -81,7 +82,7 @@ describe("scoped index: SQL store paths outside the loaded directory", () => {
 	const otherDir = path.resolve("/sessions/--other-project--");
 
 	async function open(): Promise<SqlSessionStorage> {
-		const client = new SQL(`sqlite://${db}`);
+		const client = openTestSqlClient(`sqlite://${db}`);
 		clients.push(client);
 		await client.unsafe("PRAGMA busy_timeout = 5000");
 		return SqlSessionStorage.create({ client });
@@ -181,7 +182,7 @@ describe("scoped index: SQL store paths outside the loaded directory", () => {
 		await storeFile(named, sessionText(X, roleCwd, "nm"));
 		await storeFile(current, sessionText(X, roleCwd, "cu"));
 		// The named file was written by a build that kept no id rows (on such a build the table may not exist).
-		const raw = new SQL(`sqlite://${db}`);
+		const raw = openTestSqlClient(`sqlite://${db}`);
 		clients.push(raw);
 		await raw.unsafe("DELETE FROM omp_session_files_ids WHERE path = ?", [named]).catch(() => undefined);
 

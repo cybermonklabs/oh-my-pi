@@ -1,29 +1,40 @@
 /**
  * Fake session state for RPC settlement tests whose settle waits keep AgentSession's contract:
  * `waitForAdmittedSubmissions()` resolves once `hasAdmittedSubmission` is false, `waitForStreamEnd()`
- * once `isStreaming` is false or the session is disposed, `waitForSessionTransition()` once
- * `isSessionTransitioning` is false (the transition scope ended; a dispose that starts meanwhile does
- * not end it), and `waitForQueueDrain()` once `queuedMessageCount` is 0 or the session is disposed — at
- * once when already satisfied and never while held.
+ * once `isStreaming` is false or the session is disposed, `waitForRunEnd()` once `isRunActive` is
+ * false or the session is disposed, `waitForSessionTransition()` once `isSessionTransitioning` is false
+ * (the transition scope ended; a dispose that starts meanwhile does not end it), and `waitForQueueDrain()`
+ * once `queuedMessageCount` is 0 or the session is disposed — at once when already satisfied and never
+ * while held. Wake-state subscriptions observe changes to `wakeSources` and disposal.
  */
+import type { WakeSources } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 
 /** A session flag that one of AgentSession's settle waits watches. */
-export type SettleFlag = "hasAdmittedSubmission" | "isStreaming" | "isSessionTransitioning";
+export type SettleFlag = "hasAdmittedSubmission" | "isStreaming" | "isRunActive" | "isSessionTransitioning";
+
+/**
+ * Flags whose waits also end on dispose. Not `isSessionTransitioning`: its wait resolves when the
+ * transition scope ends, not because dispose starts.
+ */
+const RELEASED_ON_DISPOSE: readonly SettleFlag[] = ["isStreaming", "isRunActive"];
 
 /**
  * The settle inputs and their waiters: clearing a flag or draining the queue resolves every pending
- * wait for it, and marking the session disposed releases stream and queue-drain waits.
+ * wait for it, and marking the session disposed releases stream, run-end and queue-drain waits.
  */
 export function settleFlags() {
 	const flags: Record<SettleFlag, boolean> = {
 		hasAdmittedSubmission: false,
 		isStreaming: false,
+		isRunActive: false,
 		isSessionTransitioning: false,
 	};
 	const cleared: Partial<Record<SettleFlag, PromiseWithResolvers<void>>> = {};
 	let queuedMessageCount = 0;
 	let queueDrained: PromiseWithResolvers<void> | undefined;
 	let disposed = false;
+	let wakeSources: WakeSources | undefined;
+	const wakeStateListeners = new Set<() => void>();
 
 	const release = (flag: SettleFlag): void => {
 		cleared[flag]?.resolve();
@@ -55,34 +66,46 @@ export function settleFlags() {
 		set isDisposed(value: boolean) {
 			disposed = value;
 			if (!value) return;
-			release("isStreaming");
+			for (const flag of RELEASED_ON_DISPOSE) release(flag);
 			releaseQueue();
+			for (const listener of wakeStateListeners) listener();
 		},
-		/** Resolves once `flag` is false (or on dispose for `isStreaming`): at once when already satisfied. */
+		/** Resolves once `flag` is false (or on dispose for the flags AgentSession releases then): at once when already satisfied. */
 		whenCleared(flag: SettleFlag): Promise<void> {
-			if (!flags[flag] || (flag === "isStreaming" && disposed)) return Promise.resolve();
+			if (!flags[flag] || (disposed && RELEASED_ON_DISPOSE.includes(flag))) return Promise.resolve();
 			const waiter = (cleared[flag] ??= Promise.withResolvers<void>());
 			return waiter.promise;
 		},
-		/**
-		 * Resolves once the queue drains or the session is disposed: at once when `count()` (by default
-		 * {@link queuedMessageCount}) is already 0.
-		 */
-		whenQueueDrained(count: () => number = () => queuedMessageCount): Promise<void> {
-			if (count() === 0 || disposed) return Promise.resolve();
+		/** Resolves once `queuedMessageCount` is 0 or the session is disposed: at once when already satisfied. */
+		whenQueueDrained(): Promise<void> {
+			if (queuedMessageCount === 0 || disposed) return Promise.resolve();
 			queueDrained ??= Promise.withResolvers<void>();
 			return queueDrained.promise;
+		},
+		get wakeSources(): WakeSources | undefined {
+			return wakeSources;
+		},
+		set wakeSources(value: WakeSources | undefined) {
+			wakeSources = value;
+			for (const listener of wakeStateListeners) listener();
+		},
+		subscribeWakeState(listener: () => void): () => void {
+			wakeStateListeners.add(listener);
+			return () => wakeStateListeners.delete(listener);
 		},
 	};
 }
 
-/**
- * A fake session the settle predicate reads, with no background work to drain and AgentSession's settle
- * waits; the test drives its state.
- */
+/** A fake session the settle predicate reads, with AgentSession's settle waits; the test drives its state. */
 export function fakeSettleSession() {
 	const flags = settleFlags();
-	const session = {
+	return {
+		get isRunActive(): boolean {
+			return flags.get("isRunActive");
+		},
+		set isRunActive(value: boolean) {
+			flags.set("isRunActive", value);
+		},
 		get isDisposed(): boolean {
 			return flags.isDisposed;
 		},
@@ -95,8 +118,6 @@ export function fakeSettleSession() {
 		set queuedMessageCount(value: number) {
 			flags.queuedMessageCount = value;
 		},
-		hasPendingAsyncWork: (): boolean => false,
-		settleAsyncWork: async (): Promise<void> => {},
 		get hasAdmittedSubmission(): boolean {
 			return flags.get("hasAdmittedSubmission");
 		},
@@ -115,12 +136,17 @@ export function fakeSettleSession() {
 		set isSessionTransitioning(value: boolean) {
 			flags.set("isSessionTransitioning", value);
 		},
+		get wakeSources(): WakeSources | undefined {
+			return flags.wakeSources;
+		},
+		set wakeSources(value: WakeSources | undefined) {
+			flags.wakeSources = value;
+		},
+		subscribeWakeState: flags.subscribeWakeState,
 		waitForAdmittedSubmissions: () => flags.whenCleared("hasAdmittedSubmission"),
 		waitForStreamEnd: () => flags.whenCleared("isStreaming"),
+		waitForRunEnd: () => flags.whenCleared("isRunActive"),
 		waitForSessionTransition: () => flags.whenCleared("isSessionTransitioning"),
-		// Reads the count through the session: a test that installs its own `queuedMessageCount` getter
-		// over its own queue gets a wait that never resolves at once while that queue holds a message.
-		waitForQueueDrain: (): Promise<void> => flags.whenQueueDrained(() => session.queuedMessageCount),
+		waitForQueueDrain: () => flags.whenQueueDrained(),
 	};
-	return session;
 }

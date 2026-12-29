@@ -1,5 +1,5 @@
 /**
- * A row of LINUX-2309's `c-member-tests` for the review of the member at 9aa51ddd (comment 95153588), its note on
+ * Model-route regression test (round 6), covering the note on
  * the writers of a route: "A private auto-learn capture constructs a bare agent with a copied model and calls
  * `prompt` without a route hook (`src/sdk.ts:1990-2005,2041-2064,2080,6330`); guarding that call is not choosing a
  * route for it." The capture replays the source turn on that turn's route, so that route is its one candidate: the
@@ -37,6 +37,7 @@ async function capture(live: AgentSession) {
 	const calls: string[] = [];
 	const runCapture = createAutoLearnCaptureRunner({
 		sourceAgent: live.agent,
+		settings: live.settings,
 		captureTools: () => [learnTool],
 		routeHook: replayRouteHook(live),
 		createAgent: options =>
@@ -50,7 +51,7 @@ async function capture(live: AgentSession) {
 	return { requests, calls };
 }
 
-describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note", () => {
+describe("model-route rows: review round 6, the writers note", () => {
 	it("round 6, writers note (route the private auto-learn capture): a capture of a turn whose route cools briefly waits for the cooldown and sends after it", async () => {
 		const { live, requests } = rows.session({ model: rows.sol, answer: () => OK });
 		await turn(live, "The source turn");

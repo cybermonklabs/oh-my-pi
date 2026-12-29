@@ -30,8 +30,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { signal } from "@oh-my-pi/pi-tui";
+import "../../src/ui/styles/messages";
+import { printRows } from "../../src/ui/print-rows";
+import { initTheme } from "../../src/ui/theme/service";
+import { AssistantMessageBlock } from "../../src/ui/transcript/messages/assistant-message";
 import { mockSchedulerWaitWithClock } from "./mock-scheduler-clock";
 
 export const PROVIDER = "anthropic";
@@ -221,12 +224,10 @@ export function branchConversation(sessionManager: SessionManager): string[] {
 	});
 }
 
-/** The lines the transcript draws for an assistant turn, without colours. */
+/** The lines the transcript draws for a settled assistant turn, without colours. */
 export function renderTurn(message: AssistantMessage): string[] {
-	const component = new AssistantMessageComponent(message, false);
-	return Bun.stripANSI(component.render(RENDER_WIDTH).join("\n"))
-		.split("\n")
-		.map(line => line.trimEnd());
+	const model = { message: signal(message), finalized: signal(true), hideThinking: signal(false) };
+	return printRows(() => AssistantMessageBlock({ model }), RENDER_WIDTH).map(line => Bun.stripANSI(line).trimEnd());
 }
 
 /** The first failed assistant turn of `messages`. */
@@ -475,7 +476,7 @@ export function useKeptTurnSessions(): KeptTurnSessions {
 
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("@pi-kept-turn-");
-		await initTheme();
+		initTheme();
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime(PROVIDER, `${PROVIDER}-test-key`);
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));

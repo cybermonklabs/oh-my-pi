@@ -3,6 +3,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
 import { prompt, toError } from "@oh-my-pi/pi-utils";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../session/messages";
@@ -15,12 +16,13 @@ import {
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "./protocol";
-import { OpenAILiveTransport } from "./openai-transport";
+import { OPENAI_LIVE_ROUTE, OpenAILiveTransport } from "./openai-transport";
 import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
 import { cfgLiveProvider } from "./settings";
-import { CodexLiveTransport } from "./transport";
-import type { LivePhase } from "@oh-my-pi/pi-tui/apps/live-visualizer";
+import { CODEX_LIVE_ROUTE, type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 import { DEFAULT_LIVE_VOICE } from "./voices";
+import { rmsLevel } from "../stt/wav";
 
 const MIN_BARGE_IN_LEVEL = 0.04;
 const OUTPUT_ECHO_RATIO = 0.65;
@@ -60,7 +62,7 @@ export interface LiveSessionControllerOptions {
 	/** Realtime output voice, defaulting to sol. */
 	voice?: string;
 	/**
-	 * Handlebars template replacing the bundled live instructions; rendered with
+	 * Template replacing the bundled live instructions; rendered with
 	 * `{ username, firstName }` like the bundled prompt.
 	 */
 	instructions?: string;
@@ -78,16 +80,6 @@ export interface LiveSessionControllerOptions {
 function clampLevel(level: number): number {
 	if (!Number.isFinite(level) || level <= 0) return 0;
 	return Math.min(1, level);
-}
-
-function microphoneLevel(samples: Float32Array): number {
-	if (samples.length === 0) return 0;
-	let sumSquares = 0;
-	for (let index = 0; index < samples.length; index += 1) {
-		const sample = samples[index] ?? 0;
-		sumSquares += sample * sample;
-	}
-	return clampLevel(Math.sqrt(sumSquares / samples.length));
 }
 
 function currentUser(): { username: string; firstName: string } {
@@ -111,7 +103,20 @@ export class LiveSessionController {
 	readonly #instructionsTemplate: string;
 	readonly #sdpOffer: string | undefined;
 
-	#transport: CodexLiveTransport | OpenAILiveTransport | undefined;
+	#transport: LiveTransport | OpenAILiveTransport | undefined;
+	/** Whether the call runs on GPT-Live's API (`live.provider: openai`), read at start. */
+	#openai = false;
+	/**
+	 * The custom server set by `live.endpoint`, resolved at start; unset uses Codex. GPT-Live's route takes the
+	 * `openai` provider's base URL instead, so the endpoint is not resolved for it.
+	 */
+	#endpoint: LiveEndpoint | undefined;
+	/**
+	 * Passed to the transport as its `signal`. A stop before the call is up aborts it, which ends the request that
+	 * opens the call and the sideband's attempts at once; a stop aborts it before closing the transport in any case.
+	 */
+	readonly #transportAbort = new AbortController();
+	readonly #callId = Symbol("live voice call");
 	#recorder: AudioCapture | undefined;
 	#unsubscribeSession: (() => void) | undefined;
 	#sendChain: Promise<void> = Promise.resolve();
@@ -141,8 +146,6 @@ export class LiveSessionController {
 	 * speaker starts, so there the same text again is a new line, such as a second "yes".
 	 */
 	#finishedLinesRepeat = true;
-	/** Aborted by a stop before the call is up: ends the session request and the sideband's attempts. */
-	readonly #connectAbort = new AbortController();
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (!this.#activeDelegationId) this.#refreshAudioPhase();
@@ -193,7 +196,17 @@ export class LiveSessionController {
 
 		try {
 			const openai = cfgLiveProvider.get(this.#session.settings) === "openai";
+			this.#openai = openai;
 			this.#finishedLinesRepeat = !openai;
+			// `live.endpoint` replaces Codex; GPT-Live's route takes the `openai` provider's base URL instead.
+			this.#endpoint = openai ? undefined : await resolveLiveEndpoint(this.#session.settings);
+			if (this.#stopped) {
+				throw this.#failure ?? new Error("The live session stopped while starting.");
+			}
+			this.#assertProviderAllowed();
+			this.#unsubscribeSession = this.#session.subscribe(event =>
+				this.#guardEvent(() => this.#handleSessionEvent(event)),
+			);
 			const user = currentUser();
 			const instructions = prompt.render(this.#instructionsTemplate, user);
 			const callbacks = {
@@ -206,26 +219,25 @@ export class LiveSessionController {
 						sessionId: this.#session.sessionId,
 						instructions,
 						sdpOffer: this.#sdpOffer,
+						signal: this.#transportAbort.signal,
 						callbacks,
-						signal: this.#connectAbort.signal,
 					})
-				: new CodexLiveTransport({
+				: new LiveTransport({
 						authStorage: this.#session.modelRegistry.authStorage,
+						endpoint: this.#endpoint,
 						sessionId: this.#session.sessionId,
 						instructions,
 						voice: this.#voice,
 						sdpOffer: this.#sdpOffer,
+						signal: this.#transportAbort.signal,
 						callbacks,
-						signal: this.#connectAbort.signal,
 					});
 			this.#transport = transport;
 			await transport.connect();
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while connecting.");
 			}
-			this.#unsubscribeSession = this.#session.subscribe(event =>
-				this.#guardEvent(() => this.#handleSessionEvent(event)),
-			);
+			this.#assertProviderAllowed();
 			if (this.#muted) await transport.setMuted(true);
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped before recording began.");
@@ -288,8 +300,11 @@ export class LiveSessionController {
 
 	async #stop(): Promise<void> {
 		this.#stopped = true;
-		// A stop before the call is up cancels its connect at once; an open call is told to close below.
-		if (!this.#transport?.connected) this.#connectAbort.abort(new Error(STOPPED_WHILE_CONNECTING));
+		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
+		// A stop before the call is up cancels its connect at once; an open call is told to close below, unless
+		// offline mode no longer allows its provider.
+		if (!this.#transport?.connected) this.#transportAbort.abort(new Error(STOPPED_WHILE_CONNECTING));
+		else if (this.#offlineForbidsRoute()) this.#transportAbort.abort();
 		this.#outputActivity.dispose();
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
@@ -310,7 +325,7 @@ export class LiveSessionController {
 		this.#transport = undefined;
 		if (transport) {
 			// Only a call that is up can be told to close; a stop before then ends clean, as an open call's stop does.
-			if (transport.connected) {
+			if (transport.connected && !this.#transportAbort.signal.aborted && !this.#offlineForbidsRoute()) {
 				try {
 					await transport.send(buildSessionClose());
 				} catch (cause) {
@@ -318,6 +333,7 @@ export class LiveSessionController {
 				}
 			}
 			try {
+				this.#transportAbort.abort();
 				await transport.close();
 			} catch (cause) {
 				cleanupError ??= toError(cause);
@@ -373,8 +389,11 @@ export class LiveSessionController {
 		}
 		request = request.trim();
 		if (!request) return;
+		this.#session.activeVoiceCall = this.#callId;
 		this.#activeDelegationId = event.item.id;
 		this.#refreshAudioPhase();
+		// No end-of-call message follows: the model sees the call's end before the next typed prompt,
+		// derived from the transcript at LLM conversion (`convertToLlm`), so it survives a crash or switch.
 		void this.#session
 			.sendCustomMessage(
 				{
@@ -388,13 +407,38 @@ export class LiveSessionController {
 			.catch(cause => this.#reportFailure(toError(cause)));
 	}
 
+	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
+	#assertProviderAllowed(): void {
+		if (this.#endpoint || !this.#offlineForbidsRoute()) return;
+		throw new Error(
+			this.#openai
+				? "Live audio on GPT-Live (live.provider openai) requires the openai session provider in offline mode."
+				: "Live audio requires the openai-codex session provider or live.endpoint in offline mode.",
+		);
+	}
+
+	/**
+	 * Whether offline mode (`models.offline`) forbids the call's provider now: offline, a call reaches only the
+	 * session's own provider, `openai` for GPT-Live and `openai-codex` for Codex. {@link #assertProviderAllowed}
+	 * exempts a `live.endpoint` server.
+	 */
+	#offlineForbidsRoute(): boolean {
+		if (!cfgOffline.get(this.#session.settings)) return false;
+		const provider = this.#openai ? OPENAI_LIVE_ROUTE.provider : CODEX_LIVE_ROUTE.provider;
+		return this.#session.model?.provider !== provider;
+	}
+
 	#handleSessionEvent(event: AgentSessionEvent): void {
+		if (event.type === "model_changed") this.#assertProviderAllowed();
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			if (event.message.stopReason === "toolUse") this.#appendProgress(event.message);
 			return;
 		}
-		if (event.type !== "agent_end" || event.isTerminal === false) return;
-		this.#appendFinalResponse(event.messages);
+		// A run held open by background work (a subagent, an async job) pauses once the model has
+		// answered; its `agent_end` may come much later, so the voice takes the answer at the pause.
+		if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+			this.#appendFinalResponse(event.messages);
+		}
 	}
 
 	#appendProgress(message: AssistantMessage): void {
@@ -434,8 +478,14 @@ export class LiveSessionController {
 
 	#handleMicrophoneAudio(samples: Float32Array): void {
 		if (this.#stopped || !this.#transport) return;
+		try {
+			this.#assertProviderAllowed();
+		} catch (cause) {
+			this.#reportFailure(toError(cause));
+			return;
+		}
 		if (this.#muted) return;
-		this.#inputLevel = microphoneLevel(samples);
+		this.#inputLevel = rmsLevel(samples);
 		this.#emitLevels();
 		const outputActive = this.#outputLevel > OUTPUT_ACTIVE_LEVEL;
 		const echoThreshold = Math.max(MIN_BARGE_IN_LEVEL, this.#outputLevel * OUTPUT_ECHO_RATIO);
@@ -518,10 +568,10 @@ export class LiveSessionController {
 		if (!transport || this.#stopped) return;
 		this.#sendChain = this.#sendChain
 			.then(async () => {
-				if (this.#stopped) return;
-				// The transport reads the hold in the step of the write and rejects a held frame; the catch below
-				// then ends the call, since the session's answer can no longer reach it.
-				await transport.send(message);
+				if (!this.#stopped) {
+					this.#assertProviderAllowed();
+					await transport.send(message);
+				}
 			})
 			.catch(cause => this.#reportFailure(toError(cause)));
 	}

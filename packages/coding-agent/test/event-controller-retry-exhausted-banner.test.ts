@@ -15,13 +15,12 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { cfgDisplaySmoothStreaming } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -35,7 +34,7 @@ describe("pinned error banner after the retry budget runs out", () => {
 	let session: AgentSession | undefined;
 
 	beforeAll(async () => {
-		await initTheme(false);
+		initTheme({ watch: false });
 		tempDir = TempDir.createSync("@pi-retry-banner-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
@@ -44,7 +43,6 @@ describe("pinned error banner after the retry budget runs out", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
-		cfgDisplaySmoothStreaming.set(settings, false);
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
 	});

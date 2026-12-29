@@ -1,174 +1,117 @@
-// The broker's one-per-scope lock, as two brokers in this process meet it. Every verdict comes from
-// an event: a broker either returns (it found the scope held) or calls onListening (it took the
-// scope), and a broker's own run settles only after it released its lease.
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { FileLock } from "@oh-my-pi/pi-natives";
+import { FileLock, ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
-import { DAEMON_IDLE_GRACE_ENV, DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV } from "../../src/launch/protocol";
+import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG } from "../../src/daemon/protocol";
+import { waitFor } from "../fixtures/daemon-harness";
+import { DaemonConn, TestDaemon } from "../fixtures/daemon-proc-harness";
 import { holdAsAnOlderLinuxBuild } from "../helpers/older-build-lock";
 
-/** Long enough that no endpoint check runs during a test: a broker here stops only when asked. */
-const NO_ENDPOINT_CHECK_MS = 3_600_000;
+const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 
-function restoreEnv(name: string, value: string | undefined): void {
-	if (value === undefined) delete process.env[name];
-	else process.env[name] = value;
+/** A held scope returns without serving; a free scope answers and shuts down. */
+async function attempt(runtimeDir: string, held: boolean): Promise<void> {
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		[DAEMON_DIR_ENV]: runtimeDir,
+		PI_TEST_RUNTIME: "1",
+		PI_CODING_AGENT_DIR: path.join(path.dirname(runtimeDir), "agent"),
+	};
+	delete env[DAEMON_TCP_ENV];
+	const child = Bun.spawn([process.execPath, CLI, DAEMON_WORKER_ARG], {
+		env,
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "pipe",
+	});
+	const stderr = new Response(child.stderr).text();
+	try {
+		if (!held) {
+			const conn = await waitFor(async () => {
+				try {
+					const token = (await Bun.file(path.join(runtimeDir, "token")).text()).trim();
+					return await DaemonConn.connect(ipcEndpoint(runtimeDir, "daemon"), token, () => {});
+				} catch {
+					if (child.exitCode !== null) throw new Error(await stderr);
+					return undefined;
+				}
+			}, "the daemon to serve");
+			try {
+				expect((await conn.request({ op: "ping" })).pid).toBe(child.pid);
+				await conn.request({ op: "shutdown" });
+			} finally {
+				await conn.close();
+			}
+		}
+		expect(await child.exited, await stderr).toBe(0);
+	} finally {
+		if (child.exitCode === null) child.kill();
+		await child.exited;
+	}
 }
 
-function startBroker(projectDir: string, runtimeDir: string, onListening: () => void): Promise<void> {
-	const previous = [DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV, DAEMON_IDLE_GRACE_ENV].map(
-		name => [name, process.env[name]] as const,
-	);
-	process.env[DAEMON_PROJECT_DIR_ENV] = projectDir;
-	process.env[DAEMON_RUNTIME_DIR_ENV] = runtimeDir;
-	process.env[DAEMON_IDLE_GRACE_ENV] = "3600000";
-	const broker = startDaemonBrokerFromEnvironment({ endpointCheckMs: NO_ENDPOINT_CHECK_MS, onListening });
-	for (const [name, value] of previous) restoreEnv(name, value);
-	return broker;
-}
-
-/**
- * Start a broker for a client's scope and wait until it serves that client. The broker's run is
- * returned in an object: an async function would otherwise adopt it, and wait for it to end.
- */
-async function serve(
-	client: DaemonBrokerClient,
-	projectDir: string,
-	runtimeDir: string,
-): Promise<{ run: Promise<void> }> {
-	const listening = Promise.withResolvers<"listening">();
-	const run = startBroker(projectDir, runtimeDir, () => listening.resolve("listening"));
-	// A broker that returns instead found its scope held; a ping then would spawn a broker process.
-	const outcome = await Promise.race([listening.promise, run.then(() => "returned" as const)]);
-	if (outcome !== "listening") throw new Error(`the broker for ${runtimeDir} returned without serving`);
-	expect((await client.request({ op: "ping" })).op).toBe("ping");
-	return { run };
-}
-
-async function stop(client: DaemonBrokerClient, broker: { run: Promise<void> }): Promise<void> {
-	await client.request({ op: "shutdown" });
-	client.close();
-	await broker.run;
-}
-
-/** Start a broker with a client for its scope, and report whether it took the scope; one that did is stopped. */
-async function attempt(projectDir: string, runtimeDir: string): Promise<"listening" | "returned"> {
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
-	const listening = Promise.withResolvers<"listening">();
-	const run = startBroker(projectDir, runtimeDir, () => listening.resolve("listening"));
-	const outcome = await Promise.race([listening.promise, run.then(() => "returned" as const)]);
-	if (outcome === "listening") await stop(client, { run });
-	else client.close();
-	return outcome;
-}
-
-describe.skipIf(process.platform === "win32")("daemon broker scope lock", () => {
-	it("keeps its scope through a deleted runtime dir: a broker started meanwhile serves nothing", async () => {
-		using tempDir = TempDir.createSync("@omp-launch-scope-lock-");
-		const projectDir = path.join(tempDir.path(), "project");
-		const runtimeDir = path.join(tempDir.path(), "runtime");
-		await fs.mkdir(projectDir);
-		const previousTitle = process.title;
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
-		const first = await serve(client, projectDir, runtimeDir);
+describe.skipIf(process.platform === "win32")("daemon scope lock", () => {
+	it("keeps its scope through a deleted runtime dir: a daemon started meanwhile serves nothing", async () => {
+		const { daemon, conn } = await TestDaemon.start();
 		try {
-			// A sweep or cleaner removes the scope while the first broker runs, and a client that cannot
-			// reach it recreates the dir and its token and starts another broker (client.ts).
-			await fs.rm(runtimeDir, { recursive: true, force: true });
-			const late = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
-			const lateListening = Promise.withResolvers<"listening">();
-			const second = startBroker(projectDir, runtimeDir, () => lateListening.resolve("listening"));
-			const outcome = await Promise.race([second.then(() => "returned" as const), lateListening.promise]);
-			if (outcome === "listening") await stop(late, { run: second });
-			else late.close();
-			// The first still holds the scope, so the second finds it held and returns without serving.
-			expect(outcome).toBe("returned");
-			// The first still serves the client that reached it before the dir went.
-			expect((await client.request({ op: "ping" })).op).toBe("ping");
+			await fs.rm(daemon.dir, { recursive: true, force: true });
+			await attempt(daemon.dir, true);
+			expect((await conn.request({ op: "ping" })).pid).toBe(daemon.pid);
 		} finally {
-			process.title = previousTitle;
-			await stop(client, first);
+			await conn.request({ op: "shutdown" });
+			await daemon.exited;
+			await daemon.dispose();
 		}
 	}, 30_000);
 
-	it("removes its broker.pid on shutdown, and never one another broker wrote", async () => {
-		using tempDir = TempDir.createSync("@omp-launch-scope-lock-pid-");
-		const projectDir = path.join(tempDir.path(), "project");
-		const runtimeDir = path.join(tempDir.path(), "runtime");
-		const pidPath = path.join(runtimeDir, "broker.pid");
-		await fs.mkdir(projectDir);
-		const previousTitle = process.title;
-		// A live process that is not this one stands for a broker that took the scope from this one.
-		const successor = Bun.spawn(["sleep", "600"], { stdio: ["ignore", "ignore", "ignore"] });
+	it("releases the sidecar after its runtime dir disappears even with a client connected", async () => {
+		const { daemon, conn } = await TestDaemon.start();
+		const lockPath = `${daemon.dir}.lock`;
 		try {
-			// Control: a broker that still owns broker.pid removes it.
-			const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
-			const own = await serve(client, projectDir, runtimeDir);
-			expect(JSON.parse(await fs.readFile(pidPath, "utf8")).pid).toBe(process.pid);
-			await stop(client, own);
-			expect(await Bun.file(pidPath).exists()).toBe(false);
-
-			// The case: broker.pid records another broker by the time this one gives the scope up.
-			const again = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 3_600_000 });
-			const lost = await serve(again, projectDir, runtimeDir);
-			await fs.writeFile(pidPath, JSON.stringify({ pid: successor.pid }));
-			await stop(again, lost);
-			expect(JSON.parse(await fs.readFile(pidPath, "utf8"))).toEqual({ pid: successor.pid });
+			expect((await conn.request({ op: "ping" })).pid).toBe(daemon.pid);
+			expect(FileLock.isHeld(lockPath)).toBe(true);
+			await fs.rm(daemon.dir, { recursive: true, force: true });
+			// A competing start recreates the directory before it discovers the held sidecar.
+			await fs.mkdir(daemon.dir);
+			await waitFor(() => !daemon.running, "the unreachable daemon to exit", 15_000);
+			expect(await daemon.exited).toBe(0);
+			expect(FileLock.isHeld(lockPath)).toBe(false);
+			// Shared sidecars stay on disk: deleting them can split the lock between two inodes.
+			expect(await Bun.file(lockPath).exists()).toBe(true);
+			await attempt(daemon.dir, false);
 		} finally {
-			process.title = previousTitle;
-			successor.kill();
-			await successor.exited;
+			await daemon.dispose();
 		}
 	}, 30_000);
 
-	// A broker of an older build locks broker.pid itself, and holds that lock before it writes its pid
-	// there; a broker of this build locks a sidecar beside the runtime dir, which never meets it.
-	it("steps back while broker.pid's lock is held, as a broker of an older build holds it", async () => {
-		using tempDir = TempDir.createSync("@omp-launch-scope-lock-older-");
-		const projectDir = path.join(tempDir.path(), "project");
-		const runtimeDir = path.join(tempDir.path(), "runtime");
-		await fs.mkdir(projectDir);
-		await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
-		const previousTitle = process.title;
-		// macOS: an older build's lock exactly. Linux: the open-file-description lock the probe reads.
-		const older = FileLock.tryAcquire(path.join(runtimeDir, "broker.pid"));
+	it("steps back while an older daemon holds the lock inside its runtime directory", async () => {
+		using tempDir = TempDir.createSync("@omp-daemon-older-");
+		const runtimeDir = tempDir.join("runtime");
+		await fs.mkdir(runtimeDir);
+		const older = FileLock.tryAcquire(path.join(runtimeDir, "daemon.lock"));
 		try {
 			expect(older.acquired).toBe(true);
-			expect(await attempt(projectDir, runtimeDir)).toBe("returned");
-			older.release();
-			// Control: with that lock gone, the same scope is taken.
-			expect(await attempt(projectDir, runtimeDir)).toBe("listening");
+			await attempt(runtimeDir, true);
 		} finally {
 			older.release();
-			process.title = previousTitle;
 		}
+		await attempt(runtimeDir, false);
 	}, 30_000);
 
 	it.skipIf(process.platform !== "linux")(
-		"steps back while an older Linux build holds broker.pid as its abstract socket name",
+		"steps back while an older Linux build holds the abstract lock name",
 		async () => {
-			using tempDir = TempDir.createSync("@omp-launch-scope-lock-older-linux-");
-			const projectDir = path.join(tempDir.path(), "project");
-			const runtimeDir = path.join(tempDir.path(), "runtime");
-			await fs.mkdir(projectDir);
-			await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
-			const previousTitle = process.title;
-			const release = holdAsAnOlderLinuxBuild(path.join(runtimeDir, "broker.pid"));
+			using tempDir = TempDir.createSync("@omp-daemon-older-linux-");
+			const runtimeDir = tempDir.join("runtime");
+			await fs.mkdir(runtimeDir);
+			const release = holdAsAnOlderLinuxBuild(path.join(runtimeDir, "daemon.lock"));
 			try {
-				expect(await attempt(projectDir, runtimeDir)).toBe("returned");
+				await attempt(runtimeDir, true);
 			} finally {
 				release();
 			}
-			try {
-				// Control: once the older build exits, the same scope is taken.
-				expect(await attempt(projectDir, runtimeDir)).toBe("listening");
-			} finally {
-				process.title = previousTitle;
-			}
+			await attempt(runtimeDir, false);
 		},
 		30_000,
 	);

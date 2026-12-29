@@ -22,6 +22,7 @@ import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { extractTemporal } from "../temporal-parser";
 import { cosineSimilarity } from "../vector-math";
+import { retiredRowSql, sourceLiveParams, sourceLiveSql, unexpiredSql } from "./source-lifecycle";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
 
 type DbValue = string | number | null | Uint8Array;
@@ -105,30 +106,136 @@ function resolveTrustWeights(): TrustWeights {
 
 /**
  * Default per-result content preview cap enforced by {@link recall}. Content
- * longer than this is clipped and the last character replaced with `…` so
- * callers see the truncation; the full row remains reachable via
+ * longer than this is clipped (see {@link clipRecallContent}) and each cut end
+ * marked with `…` so callers see the truncation; the full row remains reachable via
  * `Mnemopi.get()` (and, in the coding-agent, `memory://<id>`). Overridable per
  * call via {@link RecallOptions.contentPreviewChars}.
  */
 export const RECALL_CONTENT_PREVIEW_CHARS = 500;
 
 /**
- * Clip `content` to at most `limit` characters, replacing the tail with `…`
- * when truncated so agents can distinguish a preview from a full row. Returns
- * the original string (and `truncated: false`) when the limit is 0/negative or
- * the content already fits. The single `…` occupies one character of the cap,
- * so a 500-char cap yields at most 499 real characters plus the marker.
+ * Clip `content` to at most `limit` characters, marking each cut end with `…` so
+ * agents can distinguish a preview from a full row. Returns the original string
+ * (and `truncated: false`) when the limit is 0/negative or the content already
+ * fits. Each `…` occupies one character of the cap, so a 500-char cap yields at
+ * most 499 real characters plus the marker.
+ *
+ * The preview is the head of the row unless `query` is given and another
+ * stretch of the row matches more of its words: then it is the window around
+ * that stretch, so a row recalled for a passage past its head shows the passage.
  */
 export function clipRecallContent(
 	content: string,
 	limit: number = RECALL_CONTENT_PREVIEW_CHARS,
+	query?: string,
+): { content: string; truncated: boolean; fullLength: number } {
+	return clipToQueryGroups(content, limit, query ? expandedTokenGroups(query) : []);
+}
+
+function clipToQueryGroups(
+	content: string,
+	limit: number,
+	queryGroups: readonly (readonly string[])[],
 ): { content: string; truncated: boolean; fullLength: number } {
 	const fullLength = content.length;
 	if (limit <= 0 || fullLength <= limit) {
 		return { content, truncated: false, fullLength };
 	}
-	const head = content.slice(0, Math.max(0, limit - 1));
-	return { content: `${head}…`, truncated: true, fullLength };
+	const start = queryWindowStart(content, limit - 2, queryGroups);
+	if (start === 0) {
+		return { content: `${content.slice(0, Math.max(0, limit - 1))}…`, truncated: true, fullLength };
+	}
+	if (start + limit - 2 >= fullLength) {
+		const tail = codePointStart(content, fullLength - (limit - 1));
+		return { content: `…${content.slice(tail)}`, truncated: true, fullLength };
+	}
+	const from = codePointStart(content, start);
+	let to = start + limit - 2;
+	if ((content.charCodeAt(to - 1) & 0xfc00) === 0xd800) to -= 1;
+	return { content: `…${content.slice(from, to)}…`, truncated: true, fullLength };
+}
+
+/** `at`, moved past the low half of a surrogate pair so a cut never starts on half a character. */
+function codePointStart(content: string, at: number): number {
+	return (content.charCodeAt(at) & 0xfc00) === 0xdc00 ? at + 1 : at;
+}
+
+/** Where a query word starts and ends in a row, and the index of the query group it matches. */
+interface QueryWordHit {
+	start: number;
+	end: number;
+	group: number;
+}
+
+/**
+ * Start of the `width`-character window centered on the tightest stretch that covers the most
+ * query groups; 0 when no stretch covers more groups than the head of the row.
+ */
+function queryWindowStart(content: string, width: number, queryGroups: readonly (readonly string[])[]): number {
+	if (width <= 0 || queryGroups.length === 0) return 0;
+	const hits = queryWordHits(content, queryGroups);
+	const headGroups = new Set<number>();
+	for (const hit of hits) {
+		if (hit.start > width) break;
+		if (hit.end <= width + 1) headGroups.add(hit.group);
+	}
+	let best = { groups: headGroups.size, span: 0, from: -1, to: -1 };
+	const inWindow = new Map<number, number>();
+	let lo = 0;
+	for (let hi = 0; hi < hits.length; hi++) {
+		inWindow.set(hits[hi].group, (inWindow.get(hits[hi].group) ?? 0) + 1);
+		// Drop hits that leave the window, and leading repeats of a group the window still covers.
+		while (lo <= hi && (hits[hi].end - hits[lo].start > width || (inWindow.get(hits[lo].group) ?? 0) > 1)) {
+			const left = hits[lo].group;
+			const count = (inWindow.get(left) ?? 1) - 1;
+			if (count === 0) inWindow.delete(left);
+			else inWindow.set(left, count);
+			lo += 1;
+		}
+		if (lo > hi) continue;
+		const span = hits[hi].end - hits[lo].start;
+		if (inWindow.size > best.groups || (inWindow.size === best.groups && best.from >= 0 && span < best.span)) {
+			best = { groups: inWindow.size, span, from: lo, to: hi };
+		}
+	}
+	if (best.from < 0) return 0;
+	const from = hits[best.from].start;
+	let to = 0;
+	// CJK hits can nest, so the stretch ends at its furthest hit end.
+	for (let index = best.from; index <= best.to; index++) to = Math.max(to, hits[index].end);
+	const centered = from - Math.floor((width - (to - from)) / 2);
+	return Math.max(1, Math.min(centered, content.length - width));
+}
+
+/** Words of `content` that match a query group, as {@link lexicalGroupRelevance} matches them, in order. */
+function queryWordHits(content: string, queryGroups: readonly (readonly string[])[]): QueryWordHit[] {
+	const groupOf = new Map<string, number>();
+	const matchGroup = (word: string): number => {
+		let group = groupOf.get(word);
+		if (group === undefined) {
+			const forms = word.includes("_") ? [word, ...word.split("_")] : [word];
+			group = queryGroups.findIndex(tokens =>
+				tokens.some(token => !hasCjk(token) && forms.some(form => form === token || matchesWordForm(token, form))),
+			);
+			groupOf.set(word, group);
+		}
+		return group;
+	};
+	const hits: QueryWordHit[] = [];
+	for (const match of content.matchAll(CONTENT_WORD_RE)) {
+		const group = matchGroup(match[0].toLowerCase());
+		if (group >= 0) hits.push({ start: match.index, end: match.index + match[0].length, group });
+	}
+	// CJK text need not separate words with spaces.
+	queryGroups.forEach((tokens, group) => {
+		for (const token of tokens) {
+			if (!hasCjk(token)) continue;
+			for (let at = content.indexOf(token); at >= 0; at = content.indexOf(token, at + token.length)) {
+				hits.push({ start: at, end: at + token.length, group });
+			}
+		}
+	});
+	return hits.sort((left, right) => left.start - right.start);
 }
 
 const DEFAULT_LIMIT = 500;
@@ -216,9 +323,12 @@ function clamp01(value: number): number {
 	return value;
 }
 
+/** The words recall scores ({@link tokenize}) and centers previews on ({@link queryWordHits}). */
+const CONTENT_WORD_RE = /[\p{L}\p{N}_]+/gu;
+
 function tokenize(text: string): string[] {
 	const lowered = text.toLowerCase();
-	const matches = lowered.match(/[\p{L}\p{N}_]+/gu) ?? [];
+	const matches = lowered.match(CONTENT_WORD_RE) ?? [];
 	const tokens: string[] = [];
 	for (const token of matches) {
 		if (token.length === 0 || STOP_WORDS.has(token)) continue;
@@ -444,14 +554,14 @@ function factScopeWhere(beam: BeamMemoryState, prefix: string): string {
 
 function factVisibilityWhere(beam: BeamMemoryState, tableAlias: string): { where: string; params: DbValue[] } {
 	const prefix = tableAlias.length === 0 ? "" : `${tableAlias}.`;
-	// A fact is a derivative of the working_memory row it was extracted from: once that row is
-	// explicitly superseded (`memory_edit invalidate`) or has expired, the fact must stop
-	// surfacing — otherwise an explicit invalidation is silently defeated at the fact layer.
-	// Correlated EXISTS probes the source's primary key (same shape as the fts_working /
-	// fts_episodes visibility predicates). Facts whose source row no longer exists stay
-	// visible: nothing contradicts them.
-	const sourceSuperseded = `NOT EXISTS (SELECT 1 FROM working_memory w WHERE w.id = ${prefix}source_msg_id AND (w.superseded_by IS NOT NULL OR (w.valid_until IS NOT NULL AND w.valid_until <= ?)))`;
-	return { where: `${factScopeWhere(beam, prefix)} AND ${sourceSuperseded}`, params: [beam.sessionId, nowIso()] };
+	// A fact is a derivative of the working_memory or episodic_memory row it was extracted from
+	// (sleep consolidation extracts facts from each episodic summary): once that row is retired,
+	// the fact must stop surfacing, or an explicit invalidation is silently defeated at the fact
+	// layer.
+	return {
+		where: `${factScopeWhere(beam, prefix)} AND ${sourceLiveSql(`${prefix}source_msg_id`)}`,
+		params: [beam.sessionId, ...sourceLiveParams(nowIso())],
+	};
 }
 
 /**
@@ -480,7 +590,8 @@ function buildWhere(
 	options: RecallOptionsInternal,
 ): { where: string; params: DbValue[] } {
 	const prefix = tableAlias.length === 0 ? "" : `${tableAlias}.`;
-	const clauses = [`(${prefix}valid_until IS NULL OR ${prefix}valid_until > ?)`, `${prefix}superseded_by IS NULL`];
+	// The same expiry rule as fact visibility and the cache check (source-lifecycle.ts).
+	const clauses = [unexpiredSql(`${prefix}valid_until`), `${prefix}superseded_by IS NULL`];
 	const params: DbValue[] = [nowIso()];
 	const channelId = options.channelId ?? null;
 	const authorId = options.authorId ?? null;
@@ -558,7 +669,7 @@ function ftsRows(
 				`SELECT f.id, f.rank FROM fts_working f
 				 WHERE f.fts_working MATCH ?
 				   AND EXISTS (SELECT 1 FROM working_memory w WHERE w.id = f.id AND w.superseded_by IS NULL
-				       AND (w.valid_until IS NULL OR w.valid_until > ?))
+				       AND ${unexpiredSql("w.valid_until")})
 				 ORDER BY f.rank, f.id LIMIT ?`,
 				[ftsQuery(query, useSynonyms), nowIso(), limit],
 			);
@@ -568,7 +679,7 @@ function ftsRows(
 			`SELECT f.rowid, f.rank FROM fts_episodes f
 			 WHERE f.fts_episodes MATCH ?
 			   AND EXISTS (SELECT 1 FROM episodic_memory e WHERE e.rowid = f.rowid AND e.superseded_by IS NULL
-			       AND (e.valid_until IS NULL OR e.valid_until > ?))
+			       AND ${unexpiredSql("e.valid_until")})
 			 ORDER BY f.rank, f.rowid LIMIT ?`,
 			[ftsQuery(query, useSynonyms), nowIso(), limit],
 		);
@@ -778,7 +889,7 @@ function scoreCandidate(
 		score *= degradationTier === 1 ? tier1 : degradationTier === 2 ? tier2 : tier3;
 	}
 	score *= veracityWeight * currentContentAdjustment(searchableContent, options.currentSensitive === true);
-	const preview = clipRecallContent(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS);
+	const preview = clipToQueryGroups(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS, queryGroups);
 	const result: RecallResult = {
 		...candidate.row,
 		id: asString(candidate.row.id),
@@ -1112,7 +1223,8 @@ export async function recallEnhanced(
 			}
 			scope = enhancedRecallCacheScope(beam, topK, options, polyphonic);
 			const cached = cache.get(query, queryEmbedding, scope);
-			if (cached !== null) {
+			// A ranking that shows a row retired since it was ranked is recomputed, not served.
+			if (cached !== null && !rankingShowsRetiredRow(beam, cached)) {
 				const results = structuredClone(cached) as RecallResult[];
 				if (countRecalls) countRecallsKeepingCache(beam, results, runOptions, token);
 				return results;
@@ -1189,6 +1301,7 @@ async function polyphonicRecallEnhanced(
 		contextBudget: Number.POSITIVE_INFINITY,
 	});
 	const previewChars = options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS;
+	const queryGroups = expandedTokenGroups(query, options.useSynonyms !== false);
 	const results: RecallResult[] = [];
 	for (const result of fused) {
 		if (results.length >= topK) break;
@@ -1199,7 +1312,7 @@ async function polyphonicRecallEnhanced(
 		};
 		// Rows reached only through the graph/fact/temporal/vector voices are hydrated in full.
 		if (typeof mapped.truncated !== "boolean") {
-			const preview = clipRecallContent(mapped.content, previewChars);
+			const preview = clipToQueryGroups(mapped.content, previewChars, queryGroups);
 			mapped.content = preview.content;
 			mapped.truncated = preview.truncated;
 			mapped.full_length = preview.fullLength;
@@ -1236,6 +1349,34 @@ function databaseWriteToken(beam: BeamMemoryState): string {
 	const version = beam.db.query("PRAGMA data_version").get() as { data_version: number };
 	const changes = beam.db.query("SELECT total_changes() AS changes").get() as { changes: number };
 	return `${version.data_version}:${changes.changes}`;
+}
+
+/**
+ * Whether a cached ranking shows a row retired since it was ranked: a ranked working or
+ * episodic memory that is now retired in its own tier, or a ranked fact whose source is, by
+ * the same rule as fact recall. A retirement by hand is a write, which already drops the
+ * cache; the clock retires a row without one. One statement covers the whole ranking.
+ */
+function rankingShowsRetiredRow(beam: BeamMemoryState, results: readonly RecallResult[]): boolean {
+	const ranked: string[] = [];
+	for (const result of results) {
+		const tier = result.tier_label ?? result.tier;
+		if (typeof result.id !== "string" || result.id.length === 0) continue;
+		if (tier === "working" || tier === "episodic" || tier === "fact") ranked.push(result.id, tier);
+	}
+	if (ranked.length === 0) return false;
+	const now = nowIso();
+	const values = Array.from({ length: ranked.length / 2 }, () => "(?, ?)").join(",");
+	const hit = queryGet(
+		beam,
+		`WITH ranked(id, tier) AS (VALUES ${values})
+		 SELECT 1 FROM ranked r JOIN working_memory w ON r.tier = 'working' AND w.id = r.id WHERE ${retiredRowSql("w")}
+		 UNION ALL SELECT 1 FROM ranked r JOIN episodic_memory e ON r.tier = 'episodic' AND e.id = r.id WHERE ${retiredRowSql("e")}
+		 UNION ALL SELECT 1 FROM ranked r JOIN facts f ON r.tier = 'fact' AND f.fact_id = r.id WHERE NOT ${sourceLiveSql("f.source_msg_id")}
+		 LIMIT 1`,
+		[...ranked, now, now, ...sourceLiveParams(now)],
+	);
+	return hit !== null;
 }
 
 /**

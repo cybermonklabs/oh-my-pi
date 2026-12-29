@@ -13,7 +13,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { PromptCacheStatus } from "@oh-my-pi/pi-tui/status-line/host";
+import type { PromptCacheStatus } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/host";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import {
@@ -65,7 +65,13 @@ async function runProcess(
 			sessionManager,
 			authStorage,
 			modelRegistry,
-			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+			// Goal mode declares a standby `goal` tool from the first request, and Auto-QA puts `report_issue` on a roster
+			// without `bash`: with both off, each process's requests declare the tools these runs name and nothing else.
+			settings: Settings.isolated({
+				"providers.cacheRetention": "long",
+				"goal.enabled": false,
+				"dev.autoqa": false,
+			}),
 			model,
 			toolNames: inputs.tools ?? ["read", "edit"],
 			contextFiles: [{ path: tempDir.join("AGENTS.md"), content: inputs.agentsMd }],

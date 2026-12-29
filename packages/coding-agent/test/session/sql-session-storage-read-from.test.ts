@@ -264,54 +264,56 @@ for (const { adapter, url } of BACKENDS) {
 			});
 		}, 60_000);
 
-		// If this regresses, a tail or a page of a renamed session that starts at, inside or past its title slot
-		// shows bytes or a size other than the session's own text, the old title, or a chunked read or line scan of
-		// it gives other bytes than the whole read.
-		it("shows the title the store holds in a read that starts inside the title slot, and every window, chunked read and line scan agrees with readText", async () => {
+		// If this regresses, a tail or a page of a renamed session that starts at, inside or past its title slot,
+		// its head or tail slice, a chunked read or a line scan shows other bytes or another size than the session's
+		// own text, or the old title: on the store that renamed it, on one opened before the rename, or on one after.
+		it("shows the title the store holds in every window and slice of a renamed session, at, inside and past its title slot", async () => {
 			await using db = connect();
 			const storage = await db.open();
 			const path = "/sessions/p/titled.jsonl";
 			const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
+			const message = `${JSON.stringify({ type: "message", id: "m", text: "€😀 tail" })}\n`;
 			await storage.writeText(
 				path,
 				`${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" })}${header}`,
 			);
 			const writer = storage.openWriter(path);
 			db.defer(() => writer.close());
-			await writer.append(`${JSON.stringify({ type: "message", id: "m", text: "€😀 tail" })}\n`);
+			await writer.append(message);
 			await writer.close();
-			await storage.updateSessionTitle(path, { title: "New", source: "user", updatedAt: "t2" });
+			const openedBefore = await db.open(db.connect());
+			const renamed = { title: "New", source: "user" as const, updatedAt: "t2" };
+			await storage.updateSessionTitle(path, renamed);
+			// The session's text: the slot of the title it has now, then the stored bytes after the slot.
+			const text = Buffer.from(`${serializeTitleSlot(renamed)}${header}${message}`);
+			const windows: ReadonlyArray<readonly [number, number | undefined]> = [
+				[0, undefined],
+				[0, 0],
+				[0, 40],
+				[20, 30],
+				[100, 0],
+				[200, 100],
+				[255, 1],
+				[255, 10],
+				[256, undefined],
+				[256, 0],
+				[256, 8],
+				[300, 5],
+				[text.byteLength, 4],
+				[text.byteLength + 9, undefined],
+			];
+			const chunkStarts = [0, 10, 255, 256, 300] as const;
 
-			for (const view of [storage, await db.open()]) {
-				const whole = Buffer.from(await view.readText(path));
-				const windows: unknown[] = [];
-				const expected: unknown[] = [];
-				for (const [offset, maxBytes] of [
-					[0, undefined],
-					[0, 0],
-					[0, 40],
-					[20, 30],
-					[100, 0],
-					[200, 100],
-					[255, 1],
-					[255, 10],
-					[256, undefined],
-					[256, 0],
-					[256, 8],
-					[300, 5],
-					[whole.byteLength, 4],
-					[whole.byteLength + 9, undefined],
-				] as const) {
-					const end = maxBytes === undefined ? undefined : offset + maxBytes;
-					windows.push({ offset, maxBytes, read: await readSessionTextFrom(view, path, offset, maxBytes) });
-					expected.push({
-						offset,
-						maxBytes,
-						read: { text: whole.subarray(offset, end).toString("utf8"), size: whole.byteLength },
-					});
+			const views = { renamer: storage, openedBefore, openedAfter: await db.open() };
+			const seen: Record<string, unknown> = {};
+			const expected: Record<string, unknown> = {};
+			for (const [name, view] of Object.entries(views)) {
+				const reads: unknown[] = [];
+				for (const [offset, maxBytes] of windows) {
+					reads.push({ offset, maxBytes, read: await readSessionTextFrom(view, path, offset, maxBytes) });
 				}
 				const chunks: Array<{ from: number; text: string }> = [];
-				for (const from of [0, 10, 255, 256, 300]) {
+				for (const from of chunkStarts) {
 					chunks.push({
 						from,
 						text: Buffer.concat(await Array.fromAsync(view.readChunks(path, from))).toString("utf8"),
@@ -322,24 +324,36 @@ for (const { adapter, url } of BACKENDS) {
 					lines.push(line);
 					return false;
 				});
-				expect({
-					windows,
-					headSlice: (await view.readTextSlices(path, 300, 0))[0],
-					suffix: (await view.readTextSlices(path, 0, 20))[1],
+				seen[name] = {
+					windows: reads,
+					head: (await view.readTextSlices(path, 300, 0))[0],
+					tail: (await view.readTextSlices(path, 0, 20))[1],
+					whole: await view.readText(path),
 					chunks,
 					lines,
-				}).toEqual({
-					windows: expected,
-					headSlice: whole.subarray(0, 300).toString("utf8"),
-					suffix: whole.subarray(whole.byteLength - 20).toString("utf8"),
-					chunks: [0, 10, 255, 256, 300].map(from => ({ from, text: whole.subarray(from).toString("utf8") })),
-					lines: whole.toString("utf8").split("\n"),
-				});
-				expect((await readSessionTextFrom(view, path, 0, 256)).text).toContain('"title":"New"');
+				};
+				expected[name] = {
+					windows: windows.map(([offset, maxBytes]) => ({
+						offset,
+						maxBytes,
+						read: {
+							text: text
+								.subarray(offset, maxBytes === undefined ? undefined : offset + maxBytes)
+								.toString("utf8"),
+							size: text.byteLength,
+						},
+					})),
+					head: text.subarray(0, 300).toString("utf8"),
+					tail: text.subarray(text.byteLength - 20).toString("utf8"),
+					whole: text.toString("utf8"),
+					chunks: chunkStarts.map(from => ({ from, text: text.subarray(from).toString("utf8") })),
+					lines: text.toString("utf8").split("\n"),
+				};
 			}
+			expect(seen).toEqual(expected);
 		}, 60_000);
 
-		// If this regresses, a titled session whose stored body is empty (its writer emptied it after a rename)
+		// If this regresses, a titled session whose stored body is empty (its writer emptied it, then it was renamed)
 		// reads with a size under its title slot's, or a window, chunk or slice of it shows other bytes than the slot.
 		it("reads a titled session with an empty stored body as its title slot alone", async () => {
 			await using db = connect();
@@ -385,6 +399,75 @@ for (const { adapter, url } of BACKENDS) {
 			});
 		}, 60_000);
 
+		// If this regresses, a window of a session whose title has characters of several bytes, cut inside one of
+		// them where it starts or where it ends, or inside one of the stored body past the slot, shows other text than
+		// readText's bytes cut there: characters the cut does not hold, or the stored title's.
+		it("cuts a window that starts inside the title slot from the bytes of the title it shows, where a cut splits a character", async () => {
+			await using db = connect();
+			const storage = await db.open();
+			const path = "/sessions/p/split.jsonl";
+			const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
+			const body = `${header}${"€".repeat(100)}\n`;
+			await storage.writeText(
+				path,
+				`${serializeTitleSlot({ title: "Stored title", source: "auto", updatedAt: "t1" })}${body}`,
+			);
+			const renamed = { title: "Ünïcödé 😀 €€ title", source: "user" as const, updatedAt: "t2" };
+			await storage.updateSessionTitle(path, renamed);
+			const text = Buffer.from(`${serializeTitleSlot(renamed)}${body}`);
+			const emoji = text.indexOf(Buffer.from("😀"));
+			// One byte into the first "€" after the header.
+			const intoStoredChar = 256 + Buffer.byteLength(header) + 1;
+			const windows: ReadonlyArray<readonly [number, number | undefined]> = [
+				[emoji, 2],
+				[emoji + 1, 2],
+				[emoji + 1, undefined],
+				[emoji + 3, 300],
+				[200, intoStoredChar - 200],
+			];
+
+			const reads: unknown[] = [];
+			for (const [offset, maxBytes] of windows) {
+				reads.push({ offset, maxBytes, read: await readSessionTextFrom(storage, path, offset, maxBytes) });
+			}
+			expect(reads).toEqual(
+				windows.map(([offset, maxBytes]) => ({
+					offset,
+					maxBytes,
+					read: {
+						text: text.subarray(offset, maxBytes === undefined ? undefined : offset + maxBytes).toString("utf8"),
+						size: text.byteLength,
+					},
+				})),
+			);
+		}, 60_000);
+
+		// If this regresses, an untitled row starting with a UTF-8 BOM loses its leading three bytes in the backend's
+		// decode, so `readTextFrom(path, 3, 2)` slices past the decoded text and returns "" instead of "ab". A window
+		// that starts at a U+FEFF, at byte 0 or past the slot, keeps it, as a file read's does: a read from an offset
+		// takes it for the text's own character, not a byte order mark.
+		it("keeps byte offsets aligned after a leading UTF-8 BOM on untitled rows", async () => {
+			await using db = connect();
+			const storage = await db.open();
+			const shortPath = "/sessions/p/bom.jsonl";
+			await storage.writeText(shortPath, "\uFEFFabc");
+			const longPath = "/sessions/p/bom-past-slot.jsonl";
+			await storage.writeText(longPath, `${"x".repeat(300)}\uFEFFyz`);
+
+			expect({
+				afterBom: await storage.readTextFrom(shortPath, 3, 2),
+				fromBom: await storage.readTextFrom(shortPath, 0, 5),
+				pastSlot: await storage.readTextFrom(longPath, 300, 4),
+			}).toEqual({
+				afterBom: { text: "ab", size: 6 },
+				fromBom: { text: "\uFEFFab", size: 6 },
+				pastSlot: { text: "\uFEFFy", size: 305 },
+			});
+		}, 60_000);
+
+		// If this regresses, a page that starts inside the title slot and ends past a character the slot's end splits
+		// is cut from decoded text, whose replacement character takes three of its bytes: the page holds fewer stored
+		// bytes than it counts, and the next page, read from the stored offset where it ends, skips some.
 		it("reads a titled session's window as its stored bytes with the title's slot laid over them, cut there, where the cut splits a character", async () => {
 			await using db = connect();
 			const storage = await db.open();
@@ -444,150 +527,12 @@ for (const { adapter, url } of BACKENDS) {
 			expect(await readSessionTextFrom(storage, path, 6, 9)).toEqual({ text: "line\npeer", size: 21 });
 		}, 60_000);
 
-		// If this regresses, an untitled row starting with a UTF-8 BOM loses its leading three bytes in the backend's
-		// decode, so `readTextFrom(path, 3, 2)` slices past the decoded text and returns "" instead of "ab". A window
-		// that starts at a U+FEFF, at byte 0 or past the slot, keeps it, as a file read's does: a read from an offset
-		// takes it for the text's own character, not a byte order mark.
-		it("keeps byte offsets aligned after a leading UTF-8 BOM on untitled rows", async () => {
-			await using db = connect();
-			const storage = await db.open();
-			const shortPath = "/sessions/p/bom.jsonl";
-			await storage.writeText(shortPath, "\uFEFFabc");
-			const longPath = "/sessions/p/bom-past-slot.jsonl";
-			await storage.writeText(longPath, `${"x".repeat(300)}\uFEFFyz`);
-
-			expect({
-				afterBom: await storage.readTextFrom(shortPath, 3, 2),
-				fromBom: await storage.readTextFrom(shortPath, 0, 5),
-				pastSlot: await storage.readTextFrom(longPath, 300, 4),
-			}).toEqual({
-				afterBom: { text: "ab", size: 6 },
-				fromBom: { text: "\uFEFFab", size: 6 },
-				pastSlot: { text: "\uFEFFy", size: 305 },
-			});
-		}, 60_000);
-
 		it("rejects a session the store does not hold as missing", async () => {
 			await using db = connect();
 			const storage = await db.open();
 			await expect(readSessionTextFrom(storage, "/sessions/p/none.jsonl", 0)).rejects.toMatchObject({
 				code: "ENOENT",
 			});
-		}, 60_000);
-
-		// If this regresses, a tail or a page of a renamed session that starts at, inside or past its title slot, or
-		// its head or tail slice, shows other bytes or another size than the session's own text, or the old title: on
-		// the store that renamed it, on one that opened it before the rename, or on one opened after.
-		it("shows the title the store holds in every window and slice of a renamed session, at, inside and past its title slot", async () => {
-			await using db = connect();
-			const storage = await db.open();
-			const path = "/sessions/p/titled.jsonl";
-			const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
-			const message = `${JSON.stringify({ type: "message", id: "m", text: "€😀 tail" })}\n`;
-			await storage.writeText(
-				path,
-				`${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" })}${header}`,
-			);
-			const writer = storage.openWriter(path);
-			db.defer(() => writer.close());
-			await writer.append(message);
-			await writer.close();
-			const openedBefore = await db.open(db.connect());
-			const renamed = { title: "New", source: "user" as const, updatedAt: "t2" };
-			await storage.updateSessionTitle(path, renamed);
-			// The session's text: the slot of the title it has now, then the stored bytes after the slot.
-			const text = Buffer.from(`${serializeTitleSlot(renamed)}${header}${message}`);
-			const windows: ReadonlyArray<readonly [number, number | undefined]> = [
-				[0, undefined],
-				[0, 0],
-				[0, 40],
-				[20, 30],
-				[100, 0],
-				[200, 100],
-				[255, 1],
-				[255, 10],
-				[256, undefined],
-				[256, 0],
-				[256, 8],
-				[300, 5],
-				[text.byteLength, 4],
-				[text.byteLength + 9, undefined],
-			];
-
-			const views = { renamer: storage, openedBefore, openedAfter: await db.open() };
-			const seen: Record<string, unknown> = {};
-			const expected: Record<string, unknown> = {};
-			for (const [name, view] of Object.entries(views)) {
-				const reads: unknown[] = [];
-				for (const [offset, maxBytes] of windows) {
-					reads.push({ offset, maxBytes, read: await readSessionTextFrom(view, path, offset, maxBytes) });
-				}
-				seen[name] = {
-					windows: reads,
-					head: (await view.readTextSlices(path, 300, 0))[0],
-					tail: (await view.readTextSlices(path, 0, 20))[1],
-					whole: await view.readText(path),
-				};
-				expected[name] = {
-					windows: windows.map(([offset, maxBytes]) => ({
-						offset,
-						maxBytes,
-						read: {
-							text: text
-								.subarray(offset, maxBytes === undefined ? undefined : offset + maxBytes)
-								.toString("utf8"),
-							size: text.byteLength,
-						},
-					})),
-					head: text.subarray(0, 300).toString("utf8"),
-					tail: text.subarray(text.byteLength - 20).toString("utf8"),
-					whole: text.toString("utf8"),
-				};
-			}
-			expect(seen).toEqual(expected);
-		}, 60_000);
-
-		// If this regresses, a window of a session whose title has characters of several bytes, cut inside one of
-		// them where it starts or where it ends, or inside one of the stored body past the slot, shows other text than
-		// readText's bytes cut there: characters the cut does not hold, or the stored title's.
-		it("cuts a window that starts inside the title slot from the bytes of the title it shows, where a cut splits a character", async () => {
-			await using db = connect();
-			const storage = await db.open();
-			const path = "/sessions/p/split.jsonl";
-			const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
-			const body = `${header}${"€".repeat(100)}\n`;
-			await storage.writeText(
-				path,
-				`${serializeTitleSlot({ title: "Stored title", source: "auto", updatedAt: "t1" })}${body}`,
-			);
-			const renamed = { title: "Ünïcödé 😀 €€ title", source: "user" as const, updatedAt: "t2" };
-			await storage.updateSessionTitle(path, renamed);
-			const text = Buffer.from(`${serializeTitleSlot(renamed)}${body}`);
-			const emoji = text.indexOf(Buffer.from("😀"));
-			// One byte into the first "€" after the header.
-			const intoStoredChar = 256 + Buffer.byteLength(header) + 1;
-			const windows: ReadonlyArray<readonly [number, number | undefined]> = [
-				[emoji, 2],
-				[emoji + 1, 2],
-				[emoji + 1, undefined],
-				[emoji + 3, 300],
-				[200, intoStoredChar - 200],
-			];
-
-			const reads: unknown[] = [];
-			for (const [offset, maxBytes] of windows) {
-				reads.push({ offset, maxBytes, read: await readSessionTextFrom(storage, path, offset, maxBytes) });
-			}
-			expect(reads).toEqual(
-				windows.map(([offset, maxBytes]) => ({
-					offset,
-					maxBytes,
-					read: {
-						text: text.subarray(offset, maxBytes === undefined ? undefined : offset + maxBytes).toString("utf8"),
-						size: text.byteLength,
-					},
-				})),
-			);
 		}, 60_000);
 	});
 }
@@ -651,7 +596,7 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 	}, 60_000);
 
 	// If this regresses, a window of a renamed long session that starts inside its title slot (a header probe, the
-	// first page of a viewer) fetches the whole session to lay the title over its head.
+	// first page of a viewer) fetches the whole session to lay the title over its head, or shows the stored head.
 	it("fetches a titled session's window inside the title slot from the start of the session, not the whole session", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const sqlite = new SQL("sqlite::memory:");
@@ -659,8 +604,7 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 		const path = "/sessions/p/long-titled.jsonl";
 		const seeded = await SqlSessionStorage.create({ client: sqlite });
 		await seeded.refresh();
-		// ASCII lines: the slot laid over the stored head then ends between characters, so readText's bytes are
-		// the stored size (the case above covers a cut inside one).
+		// ASCII lines with no title slot of their own: the title's slot stands for their first bytes.
 		const lines = Array.from({ length: 2_000 }, (_, line) => `{"n":${line},"s":"${"x".repeat(80)}"}\n`);
 		const writer = seeded.openWriter(path);
 		cleanup.defer(() => writer.close());
@@ -668,15 +612,15 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 		await writer.close();
 		const title = { title: "Renamed long session", source: "user" as const, updatedAt: "t2" };
 		await seeded.updateSessionTitle(path, title);
-		const whole = Buffer.from(await seeded.readText(path));
+		const text = Buffer.concat([Buffer.from(serializeTitleSlot(title)), Buffer.from(lines.join("")).subarray(256)]);
 
 		const { client, bytes } = countReturnedBytes(sqlite);
 		const storage = await SqlSessionStorage.create({ client });
 		await storage.refresh();
 		const before = bytes();
 		const window = await readSessionTextFrom(storage, path, 100, 300);
-		expect(window).toEqual({ text: whole.subarray(100, 400).toString("utf8"), size: whole.byteLength });
-		// The bytes up to the window's end and the row's numbers and title, plus at most the rest of the part the
+		expect(window).toEqual({ text: text.subarray(100, 400).toString("utf8"), size: text.byteLength });
+		// The bytes up to the window's end, the row's numbers and title, and at most the rest of the part the
 		// window ends in: not the session's ~200 KB.
 		expect(bytes() - before).toBeLessThan(400 + 2 * Buffer.byteLength(lines[0] ?? "") + 200);
 	}, 60_000);

@@ -1,127 +1,77 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { afterEach, describe, expect, it } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 
-function screenHas(term: VirtualTerminal, text: string): boolean {
-	return term.getViewport().some(row => Bun.stripANSI(row).includes(text));
-}
-
-// An extension that starts a turn from `session_start` must not keep the TUI
-// from starting: the turn renders as it streams and the user can type during it.
 describe("InteractiveMode with a turn started by a session_start handler", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession;
-	let mode: InteractiveMode;
-	let term: VirtualTerminal;
-	let modelCallStarted: PromiseWithResolvers<void>;
-	let modelGate: PromiseWithResolvers<void>;
+	let h: ModeHarness | undefined;
+	let modelGate: PromiseWithResolvers<void> | undefined;
 
-	beforeAll(() => {
-		initTheme();
+	afterEach(async () => {
+		modelGate?.resolve();
+		await h?.dispose();
+		h = undefined;
 	});
 
-	beforeEach(async () => {
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-tui-startup-turn-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-		const sessionManager = SessionManager.inMemory(tempDir.path());
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("session_start", () => {
-					pi.sendUserMessage("STARTUP_ANNOUNCE");
-				});
-			},
-			tempDir.path(),
-			new EventBus(),
-			runtime,
-			"startup-turn",
-		);
-		// The startup turn's model call blocks until the test releases it.
-		modelCallStarted = Promise.withResolvers<void>();
+	it("finishes init, renders the streaming startup turn and accepts a steer during it", async () => {
+		const modelCallStarted = Promise.withResolvers<void>();
 		modelGate = Promise.withResolvers<void>();
+		const gate = modelGate.promise;
 		const mock = createMockModel({
 			handler: async () => {
 				modelCallStarted.resolve();
-				await modelGate.promise;
+				await gate;
 				return { content: ["STARTUP_REPLY"] };
 			},
 		});
-		session = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: {
-					model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
-					systemPrompt: ["Test"],
-					tools: [],
-					messages: [],
-				},
-				streamFn: mock.stream,
-			}),
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
+		const runtime = new ExtensionRuntime();
+		let extension: Extension | undefined;
+		h = await createModeHarness({
+			agent: { getApiKey: () => "test-key", streamFn: mock.stream },
+			terminal: { columns: 120, rows: 32 },
+			setup: async ({ dir, authStorage }) => {
+				authStorage.keys.setRuntime("anthropic", "test-key");
+				extension = await loadExtensionFromFactory(
+					pi => {
+						pi.on("session_start", () => {
+							pi.sendUserMessage("STARTUP_ANNOUNCE");
+						});
+					},
+					dir,
+					new EventBus(),
+					runtime,
+					"startup-turn",
+				);
+			},
+			session: ({ dir, sessionManager, modelRegistry }) => {
+				if (!extension) throw new Error("Expected startup extension");
+				return {
+					settings: Settings.isolated({ "compaction.enabled": false }),
+					extensionRunner: new ExtensionRunner([extension], runtime, dir, sessionManager, modelRegistry),
+				};
+			},
 		});
-		term = new VirtualTerminal(120, 32);
-		mode = new InteractiveMode(
-			session,
-			"test",
-			() => {},
-			undefined,
-			undefined,
-			undefined,
-			new Composer({ terminal: term }),
-		);
-	});
-
-	afterEach(async () => {
-		modelGate.resolve();
-		mode?.stop();
-		await session?.dispose();
-		authStorage?.close();
-		tempDir?.removeSync();
-		resetSettingsForTest();
-	});
-
-	it("finishes init, renders the turn as it streams and queues a steer submitted during it", async () => {
+		const { mode, session, term } = h;
 		await withTimeout(mode.init({ suppressWelcomeIntro: true }), 10_000, "init waited for the startup turn");
 		await withTimeout(modelCallStarted.promise, 10_000, "startup turn did not start");
 		expect(session.isStreaming).toBe(true);
+		await term.waitFor(rows => rows.some(row => row.includes("STARTUP_ANNOUNCE")));
+		expect(term.text()).toContain("STARTUP_ANNOUNCE");
 
-		// The turn's first event (its user message) is on screen while the model call is still open.
-		await term.waitForRender(() => screenHas(term, "STARTUP_ANNOUNCE"));
-		expect(screenHas(term, "STARTUP_ANNOUNCE")).toBe(true);
-
-		// Enter during the turn submits: the text is queued as a steer, not left in the editor until the turn ends.
-		term.sendInput("steer during the turn");
-		term.sendInput("\r");
-		await term.waitForRender(() => session.queuedMessageCount === 1);
+		term.type("steer during the turn");
+		term.press("enter");
+		await term.waitFor(() => session.queuedMessageCount === 1);
 		expect(session.queuedMessageCount).toBe(1);
-		expect(mode.editor.getExpandedText()).toBe("");
+		expect(mode.composer.text()).toBe("");
 		expect(session.isStreaming).toBe(true);
 
 		modelGate.resolve();
-		await term.waitForRender(() => screenHas(term, "STARTUP_REPLY"));
-		expect(screenHas(term, "STARTUP_REPLY")).toBe(true);
+		await term.waitFor(rows => rows.some(row => row.includes("STARTUP_REPLY")));
+		expect(term.text()).toContain("STARTUP_REPLY");
 	}, 30_000);
 });

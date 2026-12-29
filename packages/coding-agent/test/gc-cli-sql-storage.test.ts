@@ -27,6 +27,7 @@ import {
 	hashPath,
 } from "@oh-my-pi/pi-utils";
 import { agedBlob as writeAgedBlob, hashFor } from "./helpers/gc-blob-fixture";
+import { openTestSqlClient } from "./helpers/sql-session-storage";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { paddedTranscript, raceAfterFirstChunk } from "./session/chunked-read-race";
 import { cliDatabase, LEASE_BACKENDS, openLeaseDb, STILL } from "./session/sql-session-lease-fixture";
@@ -52,7 +53,7 @@ beforeEach(async () => {
 		path.join(root, "config.yml"),
 		["session:", "  storage: sql", "  sql:", `    dsnFile: ${dsnFile}`, ""].join("\n"),
 	);
-	client = new SQL(url);
+	client = openTestSqlClient(url);
 	storage = await SqlSessionStorage.create({ client });
 });
 
@@ -160,10 +161,12 @@ describe("omp gc --blobs under session.storage: sql", () => {
 	});
 
 	test("--apply deletes the blob-table rows no session names, and keeps one a transcript names and one written within the grace", async () => {
+		if (!client) throw new Error("Expected the SQL test client");
+		const sql = client;
 		await storage.writeText(parent(), transcript("root", `blob:sha256:${hashFor("named")}`));
 		await storage.drain();
 		const row = async (label: string, createdMs: number) =>
-			client?.unsafe(
+			sql.unsafe(
 				"INSERT INTO omp_session_files_blobs (sha256, content, byte_len, mime_type, created_ms) VALUES (?, ?, ?, ?, ?)",
 				[hashFor(label), Buffer.from(label), label.length, "image/png", createdMs],
 			);
@@ -177,7 +180,7 @@ describe("omp gc --blobs under session.storage: sql", () => {
 
 		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 
-		const left = ((await client?.unsafe("SELECT sha256 FROM omp_session_files_blobs")) as Array<{ sha256: string }>)
+		const left = ((await sql.unsafe("SELECT sha256 FROM omp_session_files_blobs")) as Array<{ sha256: string }>)
 			.map(found => found.sha256)
 			.sort();
 		expect(left).toEqual([hashFor("named"), hashFor("fresh")].sort());

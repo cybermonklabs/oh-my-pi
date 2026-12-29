@@ -1,0 +1,8 @@
+import {test, expect} from "bun:test";
+let n = 0;
+test("reads the device", () => {
+	n++;
+	if (n === 1) throw new Error("first attempt");
+	console.log("UNKNOWN: no device");
+	console.error(new Error("handled fallback"));
+}, { retry: 2 });

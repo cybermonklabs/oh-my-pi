@@ -202,22 +202,31 @@ function expectRestartRefusal(error: Error | undefined, prefix: string): void {
 	expect((error?.cause as Error | undefined)?.message).toMatch(KEY_REFUSAL);
 }
 /**
- * `client` whose enabling step pauses after its first fill batch's reply: `paused` resolves there, and the step goes
- * on once `release` resolves, or stops there (rejects) when `stop` is set.
+ * `client` whose enabling step pauses after its first fill batch's reply, or, with `minimumPaths`, after the first
+ * fill batch's reply that leaves at least `count` members in `key`: `paused` resolves there, and the step goes on once
+ * `release` resolves, or stops there (rejects) when `stop` is set.
  */
-function pausingFill(client: RedisClient) {
+function pausingFill(client: RedisClient, minimumPaths?: { key: string; count: number }) {
 	const paused = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const control = { stop: false, batches: 0 };
+	let hasPaused = false;
 	const proxy = new Proxy(client, {
 		get(target, property) {
 			if (property === "send")
 				return async (command: string, args: string[]) => {
 					const reply = await target.send(command, args);
-					if (command === "EVAL" && args[0].startsWith("-- OMP_FILL_INDEX\n") && ++control.batches === 1) {
-						paused.resolve();
-						await release.promise;
-						if (control.stop) throw new Error("Stopped the fill between batches");
+					if (command === "EVAL" && args[0].startsWith("-- OMP_FILL_INDEX\n")) {
+						control.batches++;
+						if (
+							!hasPaused &&
+							(!minimumPaths || Number(await target.send("ZCARD", [minimumPaths.key])) >= minimumPaths.count)
+						) {
+							hasPaused = true;
+							paused.resolve();
+							await release.promise;
+							if (control.stop) throw new Error("Stopped the fill between batches");
+						}
 					}
 					return reply;
 				};
@@ -821,7 +830,7 @@ it.skipIf(!URL)(
 		const admin = new RedisClient(URL!);
 		const stepClient = new RedisClient(URL!);
 		const prefix = `omp-test:path-overtaken:${crypto.randomUUID()}:`;
-		const pause = pausingFill(stepClient);
+		const pause = pausingFill(stepClient, { key: `${prefix}paths`, count: 3 });
 		let filling: Promise<unknown> | undefined;
 		try {
 			const older = olderBuild(admin, prefix);
@@ -829,7 +838,23 @@ it.skipIf(!URL)(
 			for (const [n, path] of files.entries()) await older.create(path, bodyOf(idOf(n), `seeded ${n}`));
 			await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 			await RedisSessionStorage.disablePathIndex({ client: admin, prefix });
-			filling = RedisSessionStorage.enablePathIndex({ client: pause.client, prefix, scanCount: 10 }).then(
+			// SCAN COUNT is a hint, not a lower bound on matching keys.
+			const batches = [files.slice(0, 2), files.slice(2, 3), files.slice(3)];
+			const client = new Proxy(pause.client, {
+				get(target, property) {
+					if (property === "scan")
+						return async (cursor: string): Promise<[string, string[]]> => {
+							const batch = Number(cursor);
+							return [
+								batch + 1 === batches.length ? "0" : String(batch + 1),
+								batches[batch].map(path => `${prefix}file:${path}`),
+							];
+						};
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			}) as RedisSessionStorageClient;
+			filling = RedisSessionStorage.enablePathIndex({ client, prefix, scanCount: 10 }).then(
 				() => undefined,
 				(error: unknown) => error,
 			);
@@ -841,7 +866,9 @@ it.skipIf(!URL)(
 			]);
 			const indexed = (await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])) as string[];
 			expect(indexed.length).toBeGreaterThan(0);
+			expect(indexed.length).toBeGreaterThanOrEqual(3);
 			await RedisSessionStorage.disablePathIndex({ client: admin, prefix });
+			for (const path of indexed.slice(0, 3)) expect(await admin.exists(`${prefix}file:${path}`)).toBe(true);
 			await older.remove(indexed[0]);
 			await older.append(indexed[1], "older append\n");
 			await older.rename(indexed[2], `${DIR}/older-renamed.jsonl`);

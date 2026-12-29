@@ -21,17 +21,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, AgentState } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import { dropToolCallReasoningDetail } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import {
 	$which,
 	ContainerPath,
-	DEEP_JSON_LEVELS,
 	isNonNullObject,
 	isRecord,
 	logger,
 	type NestedWalk,
-	nestsDeeperThan,
 	runNested,
-	stringifyDeepJson,
 } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
@@ -41,10 +40,12 @@ import { SecretValueSet } from "../secrets/placeholder";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "../secrets/placeholder-scan";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "../session/append-only-system-prompt";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
+import { isBlobRef } from "../session/blob-store";
 import type { SessionManager } from "../session/session-manager";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
+import type { OutputMeta } from "../tools/output-meta-format";
 import type { SubSession } from "../session/sub-sessions";
 import { buildSessionData, type SessionData } from "./html";
+import { jsonTextPieces, type PayloadPreparation } from "./html/payload";
 
 export { DEFAULT_SHARE_URL };
 
@@ -108,6 +109,11 @@ export interface ShareSessionResult {
 export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOptions): SessionData {
 	const data = buildSessionData(sm, options?.state);
 	const obfuscator = options?.obfuscator?.hasSecrets() ? options.obfuscator : undefined;
+	omitShareReplayProvenance(data, obfuscator !== undefined);
+	return obfuscator ? redactSessionDataForShare(obfuscator, data) : data;
+}
+
+function omitShareReplayProvenance(data: SessionData, obfuscated: boolean): void {
 	// The viewer does not need local replay provenance. Replace entries in the snapshot's array, not in the journal.
 	for (let index = 0; index < data.entries.length; index++) {
 		const entry = data.entries[index];
@@ -115,7 +121,7 @@ export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOpt
 			if (!Object.hasOwn(entry.message, "responsesReasoningEpoch")) continue;
 			const { responsesReasoningEpoch: _localEpoch, ...message } = entry.message;
 			data.entries[index] = { ...entry, message };
-		} else if (!obfuscator && entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
+		} else if (!obfuscated && entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
 			// Obfuscated shares already drop custom entry data without reading it from cold storage.
 			const prompt = entry.data;
 			if (!isRecord(prompt) || !Object.hasOwn(prompt, "reasoningBoundary")) continue;
@@ -123,20 +129,81 @@ export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOpt
 			data.entries[index] = { ...entry, data: sharedPrompt };
 		}
 	}
-	return obfuscator ? redactSessionDataForShare(obfuscator, data) : data;
 }
 
-/**
- * Redact secrets from a share snapshot. A share blob leaves the machine, so
- * every text-bearing field is rewritten through the obfuscator. The walk is
- * typed end-to-end (no generic object traversal): inline image bytes are left
- * intact (size-trimmed later by {@link stripSnapshotImages}) and opaque,
- * untyped payloads we cannot redact field-by-field (`compaction.preserveData`,
- * extension `details`/`data`, `mode_change.data`, structured output schemas,
- * subagent spawn specs) are dropped so they cannot leak.
- */
-function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): SecretValueSet {
+interface ShareArgumentsContext {
+	values: SecretValueSet;
+	sharedValues: ReadonlySet<string>;
+}
+
+type ShareEntryPreparer = (entry: SessionEntry) => Promise<SessionEntry>;
+
+function hasBlobReference(value: object): boolean {
+	const pending: object[] = [value];
+	const seen = new Set<object>();
+	while (pending.length > 0) {
+		const current = pending.pop()!;
+		if (seen.has(current)) continue;
+		seen.add(current);
+		for (const key in current) {
+			const item: unknown = Reflect.get(current, key);
+			if (typeof item === "string" && isBlobRef(item)) return true;
+			if (typeof item === "object" && item !== null) pending.push(item);
+		}
+	}
+	return false;
+}
+
+async function collectShareArguments(
+	sm: SessionManager,
+	data: SessionData,
+	o: SecretObfuscator,
+): Promise<ShareArgumentsContext> {
 	const values = new SecretValueSet();
+	for (const entry of data.entries) {
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		for (const block of entry.message.content) {
+			if (block.type !== "toolCall" || !hasBlobReference(block.arguments)) continue;
+			const [resolved] = await sm.resolveReadOnlyImages([{ arguments: block.arguments }]);
+			for (const value of collectJsonRegexSecretValues(o, resolved!.arguments as JsonValue)) values.add(value);
+		}
+	}
+	return { values, sharedValues: values };
+}
+
+function redactResolvedShareArguments(
+	o: SecretObfuscator,
+	source: SessionEntry,
+	resolved: SessionEntry,
+	values: ReadonlySet<string>,
+): SessionEntry {
+	if (
+		source.type !== "message" ||
+		source.message.role !== "assistant" ||
+		resolved.type !== "message" ||
+		resolved.message.role !== "assistant"
+	) {
+		return resolved;
+	}
+	const sourceContent = source.message.content;
+	let changed = false;
+	const content = resolved.message.content.map((block, index) => {
+		const original = sourceContent[index];
+		if (block.type !== "toolCall" || original?.type !== "toolCall" || !hasBlobReference(original.arguments)) {
+			return block;
+		}
+		changed = true;
+		return { ...block, arguments: obfuscateToolArguments(o, block.arguments, values) };
+	});
+	return changed ? { ...resolved, message: { ...resolved.message, content } } : resolved;
+}
+
+function collectShareRegexSecretValues(
+	o: SecretObfuscator,
+	data: SessionData,
+	argumentsContext?: ShareArgumentsContext,
+): SecretValueSet {
+	const values = new SecretValueSet(argumentsContext?.values);
 	const add = (value: string | undefined): void => {
 		if (value === undefined) return;
 		for (const secretValue of o.collectRegexSecretValuesForObfuscation(value)) {
@@ -176,7 +243,10 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 					if (block.type === "text") add(block.text);
 					else if (block.type === "thinking") add(block.thinking);
 					else if (block.type === "toolCall") {
-						for (const value of collectJsonRegexSecretValues(o, block.arguments as JsonValue)) values.add(value);
+						if (!argumentsContext || !hasBlobReference(block.arguments)) {
+							for (const value of collectJsonRegexSecretValues(o, block.arguments as JsonValue))
+								values.add(value);
+						}
 						add(block.intent);
 						add(block.rawBlock);
 					}
@@ -276,12 +346,21 @@ function redactShareHeader(
 	};
 }
 
-function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
-	return o.batch(() => redactSessionDataBatch(o, data));
+function redactSessionDataForShare(
+	o: SecretObfuscator,
+	data: SessionData,
+	argumentsContext?: ShareArgumentsContext,
+): SessionData {
+	return o.batch(() => redactSessionDataBatch(o, data, argumentsContext));
 }
 
-function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): SessionData {
-	const sharedRegexSecretValues = collectShareRegexSecretValues(o, data);
+function redactSessionDataBatch(
+	o: SecretObfuscator,
+	data: SessionData,
+	argumentsContext?: ShareArgumentsContext,
+): SessionData {
+	const sharedRegexSecretValues = collectShareRegexSecretValues(o, data, argumentsContext);
+	if (argumentsContext) argumentsContext.sharedValues = sharedRegexSecretValues;
 	return {
 		...data,
 		header: redactShareHeader(o, data.header, sharedRegexSecretValues),
@@ -291,12 +370,12 @@ function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): Session
 			...tool,
 			description: o.obfuscate(tool.description, sharedRegexSecretValues),
 		})),
-		entries: data.entries.map(entry => redactShareEntry(o, entry, sharedRegexSecretValues)),
+		entries: data.entries.map(entry => redactShareEntry(o, entry, sharedRegexSecretValues, argumentsContext)),
 		subSessions: data.subSessions
 			? Object.fromEntries(
 					Object.entries(data.subSessions).map(([key, sub]) => [
 						key,
-						redactShareSubSession(o, sub, sharedRegexSecretValues),
+						redactShareSubSession(o, sub, sharedRegexSecretValues, argumentsContext),
 					]),
 				)
 			: data.subSessions,
@@ -307,11 +386,12 @@ function redactShareSubSession(
 	o: SecretObfuscator,
 	sub: SubSession,
 	sharedRegexSecretValues: ReadonlySet<string>,
+	argumentsContext?: ShareArgumentsContext,
 ): SubSession {
 	return {
 		...sub,
 		header: redactShareHeader(o, sub.header, sharedRegexSecretValues),
-		entries: sub.entries.map(entry => redactShareEntry(o, entry, sharedRegexSecretValues)),
+		entries: sub.entries.map(entry => redactShareEntry(o, entry, sharedRegexSecretValues, argumentsContext)),
 	};
 }
 
@@ -319,10 +399,11 @@ function redactShareEntry(
 	o: SecretObfuscator,
 	entry: SessionEntry,
 	sharedRegexSecretValues: ReadonlySet<string>,
+	argumentsContext?: ShareArgumentsContext,
 ): SessionEntry {
 	switch (entry.type) {
 		case "message":
-			return { ...entry, message: redactShareMessage(o, entry.message, sharedRegexSecretValues) };
+			return { ...entry, message: redactShareMessage(o, entry.message, sharedRegexSecretValues, argumentsContext) };
 		case "compaction":
 			return withFields(entry, {
 				summary: o.obfuscate(entry.summary, sharedRegexSecretValues),
@@ -354,6 +435,10 @@ function redactShareEntry(
 				workPoolYieldItems: undefined,
 				// Revival-only state; it repeats the task context, plan reference and agent prompt.
 				spawnSpec: undefined,
+				// Revival-only state; it can contain unredacted prompt blocks and held setting values.
+				heldChangeBase: undefined,
+				// Source locations are local presentation metadata and can expose private paths.
+				systemPromptSources: undefined,
 				// The live build a revive reads its instruction texts from: prompt blocks, redacted as `systemPrompt` is.
 				livePromptBuild: entry.livePromptBuild && {
 					promptDigest: entry.livePromptBuild.promptDigest,
@@ -437,6 +522,7 @@ function redactShareMessage(
 	o: SecretObfuscator,
 	message: AgentMessage,
 	sharedRegexSecretValues: ReadonlySet<string>,
+	argumentsContext?: ShareArgumentsContext,
 ): AgentMessage {
 	switch (message.role) {
 		case "user":
@@ -468,8 +554,10 @@ function redactShareMessage(
 			};
 			// Drop opaque provider-replay state (encrypted reasoning / native history) the viewer
 			// never reads and we cannot redact field-by-field: `providerPayload`, any
-			// `redactedThinking` blocks, and native Anthropic server-tool blocks
-			// (`server_tool_use` input / `web_search_tool_result` encrypted_content).
+			// `redactedThinking` blocks, native Anthropic server-tool blocks
+			// (`server_tool_use` input / `web_search_tool_result` encrypted_content),
+			// chat-completions `reasoning_details` envelopes, which hold the raw reasoning text,
+			// and the encrypted entries tool calls keep from them.
 			return {
 				...current,
 				providerPayload: undefined,
@@ -481,28 +569,38 @@ function redactShareMessage(
 					message.errorDisplayMessage === undefined
 						? undefined
 						: o.obfuscate(message.errorDisplayMessage, sharedRegexSecretValues),
-				content: message.content.flatMap((block): AssistantMessage["content"] => {
-					if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];
-					if (block.type === "text") return [{ ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) }];
-					if (block.type === "thinking") {
-						return [{ ...block, thinking: o.obfuscate(block.thinking, sharedRegexSecretValues) }];
-					}
-					if (block.type === "toolCall") {
-						return [
-							{
-								...block,
-								arguments: obfuscateToolArguments(o, block.arguments, sharedRegexSecretValues),
-								intent:
-									block.intent === undefined ? undefined : o.obfuscate(block.intent, sharedRegexSecretValues),
-								rawBlock:
-									block.rawBlock === undefined
-										? undefined
-										: o.obfuscate(block.rawBlock, sharedRegexSecretValues),
-							},
-						];
-					}
-					return [block];
-				}),
+				content: dropReasoningDetailsEnvelopes(
+					message.content.flatMap((block): AssistantMessage["content"] => {
+						if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];
+						if (block.type === "text") {
+							return [{ ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) }];
+						}
+						if (block.type === "thinking") {
+							return [{ ...block, thinking: o.obfuscate(block.thinking, sharedRegexSecretValues) }];
+						}
+						if (block.type === "toolCall") {
+							return [
+								{
+									...block,
+									arguments:
+										argumentsContext && hasBlobReference(block.arguments)
+											? block.arguments
+											: obfuscateToolArguments(o, block.arguments, sharedRegexSecretValues),
+									thoughtSignature: dropToolCallReasoningDetail(block.thoughtSignature),
+									intent:
+										block.intent === undefined
+											? undefined
+											: o.obfuscate(block.intent, sharedRegexSecretValues),
+									rawBlock:
+										block.rawBlock === undefined
+											? undefined
+											: o.obfuscate(block.rawBlock, sharedRegexSecretValues),
+								},
+							];
+						}
+						return [block];
+					}),
+				),
 			};
 		}
 		case "bashExecution":
@@ -551,7 +649,24 @@ function redactShareMessage(
 
 /** Share the session; uploads to the share server unless `options.store` is `"gist"`. */
 export async function shareSession(sm: SessionManager, options?: ShareSessionOptions): Promise<ShareSessionResult> {
-	const data = buildShareSnapshot(sm, options);
+	// The share holds every entry: those before a newest compaction's cut are read too. The options, redaction among
+	// them, belong to this session, so another that replaced it during the read is not shared.
+	if (sm.isHistoryLoaded?.() === false) {
+		const sessionId = sm.getSessionId();
+		await sm.loadHistory();
+		if (sm.getSessionId() !== sessionId) throw new Error("The session changed before it was shared.");
+	}
+	const source = buildSessionData(sm, options?.state);
+	const obfuscator = options?.obfuscator?.hasSecrets() ? options.obfuscator : undefined;
+	omitShareReplayProvenance(source, obfuscator !== undefined);
+	const argumentsContext = obfuscator ? await collectShareArguments(sm, source, obfuscator) : undefined;
+	const data = obfuscator ? redactSessionDataForShare(obfuscator, source, argumentsContext) : source;
+	const prepareEntry: ShareEntryPreparer = async entry => {
+		const [resolved] = await sm.resolveReadOnlyImages([entry]);
+		return obfuscator && argumentsContext
+			? redactResolvedShareArguments(obfuscator, entry, resolved!, argumentsContext.sharedValues)
+			: resolved!;
+	};
 	const keyBytes = new Uint8Array(SHARE_KEY_BYTES);
 	crypto.getRandomValues(keyBytes);
 	const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
@@ -559,7 +674,7 @@ export async function shareSession(sm: SessionManager, options?: ShareSessionOpt
 	const base = normalizeShareServerUrl(options?.serverUrl);
 
 	if (options?.store === "gist") {
-		const forGist = await sealToFit(key, data, GIST_MAX_SEALED_BYTES);
+		const forGist = await sealToFit(key, data, GIST_MAX_SEALED_BYTES, prepareEntry);
 		const gist = await tryCreateGist(forGist.sealed);
 		if (gist) {
 			return {
@@ -571,10 +686,10 @@ export async function shareSession(sm: SessionManager, options?: ShareSessionOpt
 			};
 		}
 		// gh unusable or gist creation failed — fall back to the share server.
-		return shareViaServer(key, data, base, keyText, forGist);
+		return shareViaServer(key, data, base, keyText, forGist, prepareEntry);
 	}
 
-	return shareViaServer(key, data, base, keyText);
+	return shareViaServer(key, data, base, keyText, undefined, prepareEntry);
 }
 
 /** Strip trailing slashes so `<base>/<id>` composes cleanly. */
@@ -588,44 +703,132 @@ interface SealedSession {
 	truncated: boolean;
 }
 
-/** Seal `data`, trimming content until the sealed blob fits `maxBytes`. Exported for tests. */
-export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: number): Promise<SealedSession> {
-	// One rule for every seal: a snapshot nested past DEEP_JSON_LEVELS skips the `JSON.stringify` that takes seconds
-	// or runs out of stack on it. No trim makes a snapshot deeper. The check reads no getter and goes into no `toJSON`,
-	// so a snapshot that deep only below one is written by `stringifyDeepJson`, which falls back when `JSON.stringify`
-	// runs out of stack.
-	const json = { deep: nestsDeeperThan(data, DEEP_JSON_LEVELS) };
-	const seal = (snapshot: SessionData): Promise<Uint8Array<ArrayBuffer>> =>
-		sealSessionData(key, stringifyDeepJson(snapshot, json)!);
-	let sealed = await seal(data);
-	if (sealed.byteLength <= maxBytes) return { sealed, truncated: false };
+type ShareTrim = (value: JsonValue) => JsonValue;
 
-	// Each trim copies only the containers it changes, so `data` stays whole: the caller may re-fit it at another budget.
-	let working = stripSnapshotImages(data);
-	sealed = await seal(working);
-	if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
+/** Seal `data`, trimming content until the sealed blob fits `maxBytes`. Exported for tests. */
+export async function sealToFit(
+	key: CryptoKey,
+	data: SessionData,
+	maxBytes: number,
+	prepareEntry?: ShareEntryPreparer,
+): Promise<SealedSession> {
+	const trims: ShareTrim[] = [];
+	const attempt = async (snapshot: SessionData): Promise<{ sealed?: Uint8Array<ArrayBuffer>; bytes: number }> => {
+		// Entry arrays stay unresolved between attempts; only their surrounding metadata is trimmed here.
+		const arrays = new Set<readonly unknown[]>([snapshot.entries]);
+		for (const sub of Object.values(snapshot.subSessions ?? {})) arrays.add(sub.entries);
+		const preparation: PayloadPreparation = {
+			arrays,
+			async prepare(value) {
+				// Only the registered SessionEntry arrays use this callback.
+				const entry = value as SessionEntry;
+				let prepared = prepareEntry ? await prepareEntry(entry) : entry;
+				for (const trim of trims) prepared = trim(prepared as unknown as JsonValue) as unknown as SessionEntry;
+				return prepared;
+			},
+		};
+		const metadata: SessionData = {
+			...snapshot,
+			entries: [],
+			subSessions: snapshot.subSessions
+				? Object.fromEntries(Object.entries(snapshot.subSessions).map(([id, sub]) => [id, { ...sub, entries: [] }]))
+				: snapshot.subSessions,
+		};
+		let trimmed = metadata;
+		for (const trim of trims) trimmed = trim(trimmed as unknown as JsonValue) as unknown as SessionData;
+		trimmed.entries = snapshot.entries;
+		for (const [id, sub] of Object.entries(snapshot.subSessions ?? {}))
+			trimmed.subSessions![id].entries = sub.entries;
+		const compressed = await compressShareData(trimmed, maxBytes, preparation);
+		if (!compressed.data) return { bytes: compressed.bytes + IV_LENGTH + 16 };
+		const sealed = await sealCompressedSession(key, compressed.data);
+		return { sealed, bytes: sealed.byteLength };
+	};
+	let result = await attempt(data);
+	if (result.sealed) return { sealed: result.sealed, truncated: false };
+
+	trims.push(value => runNested(stripContainerImages(value as object, new ContainerPath())) as JsonValue);
+	result = await attempt(data);
+	if (result.sealed) return { sealed: result.sealed, truncated: true };
 
 	for (const cap of TEXT_CAPS) {
-		working = mapJsonStrings(working as unknown as JsonValue, text =>
-			text.length > cap ? `${text.slice(0, cap)}\n…[truncated for share]` : text,
-		) as unknown as SessionData;
-		sealed = await seal(working);
-		if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
+		trims.push(value =>
+			mapJsonStrings(value, text => (text.length > cap ? `${text.slice(0, cap)}\n…[truncated for share]` : text)),
+		);
+		result = await attempt(data);
+		if (result.sealed) return { sealed: result.sealed, truncated: true };
 	}
 
-	// Last resort: drop oldest entries (orphaned children render as roots).
+	let working = data;
 	while (working.entries.length > 4) {
 		working = { ...working, entries: working.entries.slice(Math.ceil(working.entries.length / 2)) };
-		sealed = await seal(working);
-		if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
+		result = await attempt(working);
+		if (result.sealed) return { sealed: result.sealed, truncated: true };
 	}
+	throw new Error(`Session too large to share: ${result.bytes} bytes sealed exceeds the ${maxBytes} byte limit`);
+}
 
-	throw new Error(`Session too large to share: ${sealed.byteLength} bytes sealed exceeds the ${maxBytes} byte limit`);
+async function compressShareData(
+	data: SessionData,
+	maxBytes: number,
+	preparation: PayloadPreparation,
+): Promise<{ data?: Uint8Array<ArrayBuffer>; bytes: number }> {
+	const stream = new CompressionStream("gzip");
+	const writer = stream.writable.getWriter();
+	const reader = stream.readable.getReader();
+	const collected = (async () => {
+		const chunks: Uint8Array[] = [];
+		let bytes = 0;
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			bytes += value.byteLength;
+			if (bytes + IV_LENGTH + 16 <= maxBytes) chunks.push(value);
+			else chunks.length = 0;
+		}
+		if (bytes + IV_LENGTH + 16 > maxBytes) return { bytes };
+		const compressed = new Uint8Array(bytes);
+		let offset = 0;
+		for (const chunk of chunks) {
+			compressed.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return { data: compressed, bytes };
+	})();
+	const encoder = new TextEncoder();
+	const buffer = new Uint8Array(64 * 1024);
+	let length = 0;
+	try {
+		for await (const piece of jsonTextPieces(data, preparation)) {
+			let rest = piece;
+			while (rest.length > 0) {
+				const { read, written } = encoder.encodeInto(rest, buffer.subarray(length));
+				length += written;
+				rest = rest.slice(read);
+				if (rest.length > 0 || length === buffer.length) {
+					await writer.write(buffer.slice(0, length));
+					length = 0;
+				}
+			}
+		}
+		if (length > 0) await writer.write(buffer.slice(0, length));
+		await writer.close();
+		return await collected;
+	} catch (error) {
+		await writer.abort(error).catch(() => undefined);
+		await collected.catch(() => undefined);
+		throw error;
+	} finally {
+		writer.releaseLock();
+		reader.releaseLock();
+	}
 }
 
 /** `[12B IV][AES-256-GCM(gzip(json))]` — decrypted and gunzipped by share-loader.js. */
-async function sealSessionData(key: CryptoKey, json: string): Promise<Uint8Array<ArrayBuffer>> {
-	const compressed = Bun.gzipSync(new TextEncoder().encode(json));
+async function sealCompressedSession(
+	key: CryptoKey,
+	compressed: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer>> {
 	const iv = new Uint8Array(IV_LENGTH);
 	crypto.getRandomValues(iv);
 	const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, compressed));
@@ -635,19 +838,7 @@ async function sealSessionData(key: CryptoKey, json: string): Promise<Uint8Array
 	return out;
 }
 
-/**
- * `snapshot` with each inline image payload replaced by a tiny placeholder
- * (an image block in an array by a text block, a `data:` URL under a key by a
- * blank image). A container nothing in which is replaced is shared with
- * `snapshot`, and `snapshot` itself is never changed. The walk keeps its own
- * stack ({@link runNested}), so it strips a snapshot of any depth a session
- * entry holds.
- */
-function stripSnapshotImages(snapshot: SessionData): SessionData {
-	return runNested(stripContainerImages(snapshot, new ContainerPath())) as SessionData;
-}
-
-/** {@link stripSnapshotImages} of `container`; `inside`, the containers it is in, makes a cycle fail instead of walking on. */
+/** Strip only image payloads; `inside` makes a cycle fail instead of walking forever. */
 function* stripContainerImages(container: object, inside: ContainerPath): NestedWalk<object> {
 	inside.enter(container);
 	if (Array.isArray(container)) {
@@ -726,11 +917,12 @@ async function shareViaServer(
 	base: string,
 	keyText: string,
 	preFit?: SealedSession,
+	prepareEntry?: ShareEntryPreparer,
 ): Promise<ShareSessionResult> {
 	const forServer =
 		preFit && preFit.sealed.byteLength <= SERVER_MAX_SEALED_BYTES
 			? preFit
-			: await sealToFit(key, data, SERVER_MAX_SEALED_BYTES);
+			: await sealToFit(key, data, SERVER_MAX_SEALED_BYTES, prepareEntry);
 	const id = await uploadToServer(forServer.sealed, base);
 	return {
 		url: `${base}/${id}#${keyText}`,

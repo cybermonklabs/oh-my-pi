@@ -8,32 +8,16 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createPrefixBindingModel } from "../helpers/Ucodingagen19";
 
 const reference = process.argv[2];
 if (reference !== "dropped" && reference !== "held") {
 	throw new Error("usage: restored-reply-release-probe <dropped|held>");
-}
-
-function createPrefixBindingModel(): Model<"anthropic-messages"> {
-	return buildModel({
-		id: "claude-fable-5-1",
-		name: "Claude Fable 5.1",
-		api: "anthropic-messages",
-		provider: "anthropic",
-		baseUrl: "https://api.anthropic.com",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 64_000,
-	});
 }
 
 function createTool(name: string): AgentTool {
@@ -74,7 +58,11 @@ function newSession(sessionManager: SessionManager): AgentSession {
 		agent,
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry: { getApiKey: async () => "test-key", selectorSuppression: () => undefined } as never,
+		modelRegistry: {
+			getApiKey: async () => "test-key",
+			find: () => undefined,
+			selectorSuppression: () => undefined,
+		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],
 		rebuildSystemPrompt: async toolNames => ({ systemPrompt: [`tools:${toolNames.join(",")}`] }),

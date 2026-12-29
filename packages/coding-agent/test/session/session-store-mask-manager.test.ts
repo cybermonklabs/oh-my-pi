@@ -6,10 +6,9 @@
  * the real values. Provider replay state is never stored half-masked: a
  * changed signed block loses its signature, a changed carrier is dropped, and
  * ciphertext, images and ids are kept byte for byte. Each session file case
- * runs against every session store backend; history.db's title index is
- * written for file storage only, and its recaps for every persisted session
- * (these cases use file storage). Whether a manager masks is the setting of
- * the session it is bound to, read at each write.
+ * runs against every session store backend; titles are indexed for file storage,
+ * and recaps are journaled for every persistent backend. Each manager reads its
+ * owning session's setting at each write.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fsSync from "node:fs";
@@ -19,7 +18,6 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import * as storeMatcher from "@oh-my-pi/pi-coding-agent/secrets/session-store-matcher";
 import { cfgSecretsMaskSessionStore } from "@oh-my-pi/pi-coding-agent/secrets/settings";
@@ -36,11 +34,12 @@ import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-age
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import * as utils from "@oh-my-pi/pi-utils";
-import { getConfigRootDir, isRecord, setAgentDir, stringifyJson, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, isRecord, setAgentDir, stringifyJson, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "../collab/helpers/in-memory-relay";
 import { failNextReads, plainYml, settledClock, sourceReadWarnings, YML_MARKER } from "../helpers/masker-sources";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { guestContext, hostContext } from "../helpers/tcodingagen21";
 
 const ENV_VALUE = "zq9-synthetic-service-4821";
 const FILE_VALUE = "file-held-token-7310";
@@ -755,10 +754,10 @@ for (const backend of backends) {
 }
 
 describe("session store masking of the history.db title and recaps", () => {
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-	const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
+	let restoreDirs: () => void;
 
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
 		// Under the test runner, history.db opens only in an agent dir the test chose.
 		setAgentDir(tmp.join("agent"));
 		closeSessionIndex();
@@ -766,15 +765,10 @@ describe("session store masking of the history.db title and recaps", () => {
 
 	afterEach(() => {
 		closeSessionIndex();
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(fallbackAgentDir);
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
+		restoreDirs();
 	});
 
-	/** history.db's title index is written only for file-backed sessions; these cases use one for the title and the recap. */
+	/** A file-backed session whose title and recaps are indexed. */
 	async function fileSession(): Promise<SessionManager> {
 		const manager = SessionManager.create(cwd, tmp.join("sessions"), new FileSessionStorage());
 		await manager.ensureOnDisk();
@@ -804,6 +798,29 @@ describe("session store masking of the history.db title and recaps", () => {
 		expect(lookupSessionTitle(id)).toBe(said(ENV_VALUE));
 		expect(listSessionRecaps({ sessionIds: [id] }).map(entry => entry.recap)).toEqual([said(FILE_VALUE)]);
 		await manager.close();
+	});
+
+	it.each([true, false])("keeps SQL recaps in their own journal, with masking %s", async maskOn => {
+		spyOn(storeMask, "processSessionStoreMasker").mockReturnValue(
+			new storeMask.SessionStoreMasker({ env: () => ({ SERVICE_API_KEY: ENV_VALUE }), agentDir: tmp.join("agent") }),
+		);
+		const store = await sqlBackend("SQLite recap", () => new SQL("sqlite::memory:")).open(tmp.path());
+		const manager = SessionManager.create(cwd, store.sessionDir, store.storage);
+		const journalPath = tmp.join("own-agent", "history.db");
+		bindSetting(manager, Settings.isolated({ "secrets.maskSessionStore": maskOn }));
+		manager.setRecapJournalPath(journalPath);
+		try {
+			await manager.ensureOnDisk();
+			manager.recordRecap(said(ENV_VALUE));
+			const query = { sessionIds: [manager.getSessionId()] };
+			expect(listSessionRecaps(query, journalPath).map(entry => entry.recap)).toEqual([
+				said(maskOn ? ENV_MARKER : ENV_VALUE),
+			]);
+			expect(listSessionRecaps(query)).toEqual([]);
+		} finally {
+			await manager.close();
+			await store.close();
+		}
 	});
 
 	it("K31: a masker build that throws skips only the history.db title and recap, and logs each skip; the rename resolves and tells its listeners", async () => {
@@ -1032,92 +1049,6 @@ describe("session store masking as the masker's sources change", () => {
 	});
 });
 
-function hostContext(manager: SessionManager): InteractiveModeContext {
-	return {
-		settings: Settings.isolated(),
-		sessionManager: manager,
-		session: {
-			isStreaming: false,
-			isAborting: false,
-			queuedMessageCount: 0,
-			sessionName: "host session",
-			model: undefined,
-			thinkingLevel: undefined,
-			subscribe: () => () => {},
-			emitNotice: () => {},
-			promptCustomMessage: () => Promise.resolve(),
-			abort: () => Promise.resolve(),
-		},
-		eventBus: undefined,
-		statusLine: {
-			setCollabStatus: () => {},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
-		},
-		ui: { requestRender: () => {} },
-		showStatus: () => {},
-		collabHost: undefined,
-	} as unknown as InteractiveModeContext;
-}
-
-function guestContext(switchSession: (replicaPath: string) => Promise<boolean>): InteractiveModeContext {
-	const ctx = {
-		// The guest's own session has the setting on.
-		settings: Settings.isolated({ "secrets.maskSessionStore": true }),
-		sessionManager: {
-			getSessionFile: () => null,
-			getSessionName: () => undefined,
-			getCwd: () => cwd,
-		},
-		session: {
-			switchSession,
-			newSession: () => Promise.resolve(),
-			messages: [],
-			agent: {
-				state: { model: undefined },
-				setModel: () => {},
-				setThinkingLevel: () => {},
-				setDisableReasoning: () => {},
-			},
-		},
-		statusContainer: { clear: () => {} },
-		pendingShellContainer: { clear: () => {} },
-		pendingMessagesContainer: { clear: () => {} },
-		compactionQueuedMessages: [],
-		streamingComponent: undefined,
-		streamingMessage: undefined,
-		transcriptMessageComponents: new WeakMap(),
-		pendingTools: new Map(),
-		eventController: {
-			handleEvent: () => Promise.resolve(),
-			takeDisplaceableComponents: () => [],
-			resetTranscriptAnchors: () => {},
-		},
-		loadingAnimation: undefined,
-		statusLine: {
-			setCollabStatus: () => {},
-			invalidate: () => {},
-			resetActiveTime: () => {},
-			markActivityEnd: () => {},
-		},
-		ui: { requestRender: () => {} },
-		chatContainer: { clear: () => {}, disposeChildren: () => {} },
-		resetObserverRegistry: () => {},
-		renderInitialMessages: () => {},
-		syncRunningSubagentBadge: () => {},
-		reloadTodos: () => Promise.resolve(),
-		showStatus: () => {},
-		updateEditorTopBorder: () => {},
-		updateEditorBorderColor: () => {},
-		collabGuest: undefined,
-		// Newer releases set the guest through this method rather than the field.
-		setCollabGuest: (guest: InteractiveModeContext["collabGuest"]) => {
-			Object.assign(ctx, { collabGuest: guest });
-		},
-	} as unknown as InteractiveModeContext;
-	return ctx;
-}
-
 describe("session store masking of the collab replica", () => {
 	it("writes the guest's replica of the host transcript with markers", async () => {
 		// The guest writes its replica under the config root; keep it in the test's temp dir.
@@ -1135,11 +1066,17 @@ describe("session store masking of the collab replica", () => {
 
 		let replica: string | undefined;
 		installInMemoryRelay();
-		const host = new CollabHost(hostContext(hostManager));
+		const host = new CollabHost(hostContext({ sessionManager: hostManager }));
 		const guest = new CollabGuestLink(
-			guestContext(async replicaPath => {
-				replica = await new FileSessionStorage().readText(replicaPath);
-				return true;
+			guestContext({
+				settings: Settings.isolated({ "secrets.maskSessionStore": true }),
+				sessionManager: { getCwd: () => cwd },
+				session: {
+					switchSession: async (replicaPath: string) => {
+						replica = await new FileSessionStorage().readText(replicaPath);
+						return true;
+					},
+				},
 			}),
 		);
 		try {
@@ -1240,7 +1177,11 @@ const KEEP_HEADER: StoredRecord = {
 	parentSession: "keep-parent-session",
 	continuationOf: "keep-continued-session",
 	previousSessionFiles: ["/srv/keep-moved/session.jsonl"],
-	seanceSource: "/srv/keep-seance/session.jsonl",
+	origin: "chrome",
+	forkTrigger: "rewind",
+	forkedAt: "keep-fork-entry",
+	branchOf: "keep-branch-session",
+	inheritedThroughEntryId: "keep-inherited-entry",
 	providerPromptCacheKey: "keep-cache-key",
 	taskPromptCacheKey: "keep-job-cache-key",
 };
@@ -1270,12 +1211,13 @@ const MODEL_USAGE_ENTRY: StoredRecord = {
 	usage: assistant([]).usage,
 	stopReason: "keep-usage-stop",
 	errorMessage: HELD,
+	judgment: { state: "keep-judgment-state", answers: { choice: HELD } },
 };
 const SERVICE_TIER_ENTRY: StoredRecord = {
 	type: "service_tier_change",
-	serviceTier: { openai: "priority", anthropic: "flex", google: "scale" },
+	serviceTier: { openai: "priority", anthropic: "flex", google: "scale", devin: "ultrafast" },
 };
-/** A scalar tier, as written before tiers per provider family: KR3 keeps only the three family keys. */
+/** A scalar tier, as written before tiers per provider family: KR3 keeps only family keys. */
 const LEGACY_SERVICE_TIER_ENTRY: StoredRecord = { type: "service_tier_change", serviceTier: HELD };
 const REMOTE_COMPACTION_SLOT: StoredRecord = {
 	provider: "keep-remote-provider",
@@ -1408,6 +1350,9 @@ const SESSION_INIT_ENTRY: StoredRecord = {
 	outputSchemaMode: "keep-schema-mode",
 	spawns: "keep-spawns",
 	advisor: "keep-advisor",
+	parentToolCallId: "keep-parent-call",
+	skills: ["keep-skill"],
+	hiddenSkills: ["keep-hidden-skill"],
 	workPoolYieldItems: [{ id: HELD, index: 0 }],
 	livePromptBuild: { promptDigest: "5d2a9c0e41b7f3a8", build: [HELD] },
 };
@@ -1437,6 +1382,7 @@ const ASSISTANT_MESSAGE: StoredRecord = messageEntry(
 		provider: "keep-provider",
 		model: "keep-model",
 		responseId: "keep-response",
+		requestId: "keep-request",
 		upstreamProvider: "keep-upstream-provider",
 		upstreamModel: "keep-upstream-model",
 		serviceTier: "keep-tier",
@@ -1757,6 +1703,7 @@ const RESPONSES_MESSAGE: StoredRecord = messageEntry(
 					namespace: "keep-function-namespace",
 					arguments: '{"query":"plain"}',
 					status: "completed",
+					encrypted_function_args: ["keep-encrypted-function-args"],
 				},
 				{
 					type: "function_call_output",
@@ -1983,7 +1930,11 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"parentSession",
 			"continuationOf",
 			"previousSessionFiles.0",
-			"seanceSource",
+			"origin",
+			"forkTrigger",
+			"forkedAt",
+			"branchOf",
+			"inheritedThroughEntryId",
 			"providerPromptCacheKey",
 			"taskPromptCacheKey",
 		],
@@ -1994,8 +1945,8 @@ const KEEP_ROWS: readonly KeepRow[] = [
 		position: "a model_usage entry",
 		record: MODEL_USAGE_ENTRY,
 		shape: "",
-		kept: ["purpose", "role", "api", "provider", "model", "stopReason"],
-		masked: ["errorMessage"],
+		kept: ["purpose", "role", "api", "provider", "model", "stopReason", "judgment.state"],
+		masked: ["errorMessage", "judgment.answers.choice"],
 	},
 	{
 		rule: "KR3",
@@ -2007,16 +1958,22 @@ const KEEP_ROWS: readonly KeepRow[] = [
 	{
 		rule: "KR3",
 		position: "a model_change entry",
-		record: { type: "model_change", model: "keep-provider/keep-model", role: "keep-model-role" },
+		record: {
+			type: "model_change",
+			model: "keep-provider/keep-model",
+			role: "keep-model-role",
+			fallback: { from: "keep-fallback-model", trigger: "request-error", reason: HELD },
+		},
 		shape: "",
-		kept: ["model", "role"],
+		kept: ["model", "role", "fallback.from", "fallback.trigger"],
+		masked: ["fallback.reason"],
 	},
 	{
 		rule: "KR3",
 		position: "a service_tier_change entry",
 		record: SERVICE_TIER_ENTRY,
 		shape: "",
-		kept: ["serviceTier.openai", "serviceTier.anthropic", "serviceTier.google"],
+		kept: ["serviceTier.openai", "serviceTier.anthropic", "serviceTier.google", "serviceTier.devin"],
 	},
 	{
 		rule: "KR3",
@@ -2099,6 +2056,9 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"outputSchemaMode",
 			"spawns",
 			"advisor",
+			"parentToolCallId",
+			"skills.0",
+			"hiddenSkills.0",
 		],
 		masked: ["systemPrompt.0", "task", "workPoolYieldItems.0.id", "livePromptBuild.build.0"],
 	},
@@ -2136,6 +2096,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"provider",
 			"model",
 			"responseId",
+			"requestId",
 			"upstreamProvider",
 			"upstreamModel",
 			"serviceTier",
@@ -2457,6 +2418,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"items.2.name",
 			"items.2.namespace",
 			"items.2.status",
+			"items.2.encrypted_function_args.0",
 			"items.3.type",
 			"items.3.call_id",
 			"items.3.output.0.type",

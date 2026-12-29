@@ -196,7 +196,7 @@ it("reads a parked SQL transcript whose init lies past its first MiB a window at
 	const timestamp = "2026-11-25T00:00:00.000Z";
 	const header = (sessionId: string) =>
 		JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: sessionId, timestamp, cwd });
-	// A record of more than a MiB before the init, as a large tool output or a seance fork's copied conversation puts one.
+	// A record of more than a MiB before the init, as a large tool output puts one.
 	const pad = JSON.stringify({
 		type: "custom",
 		customType: "pad",

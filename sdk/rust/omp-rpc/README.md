@@ -13,14 +13,14 @@ Rust client for the omp RPC protocol: JSON lines over the stdio of `omp --mode r
    - shut down with `close` (or by dropping the client)
 
    Every other frame reaches you through the event receiver as an `Event`.
+- `src/launch.rs` holds `LaunchOptions`: typed `omp --mode rpc` startup flags (`session_id`, `model`, …) that `process()` turns into the command for `Client::spawn`.
 
 ```rust
-use std::process::Command as Process;
 use omp_rpc::*;
 
-let mut process = Process::new("omp");
-process.args(["--mode", "rpc", "--no-session"]);
-let (client, events) = Client::spawn(process, ClientOptions::default())?; // waits for `ready`, negotiates v2
+// Opens the session with this id, or starts one under it; `process()` builds `omp --mode rpc ...`.
+let options = LaunchOptions { session_id: Some(host_id), ..LaunchOptions::default() };
+let (client, events) = Client::spawn(options.process(), ClientOptions::default())?; // waits for `ready`, negotiates v2
 let state = client.call(&GetStateCommand {})?;
 let turn = client.prompt_and_wait(
     &PromptCommand { message: "say hi".into(), images: None, streaming_behavior: None },
@@ -89,7 +89,7 @@ The client answers `host_tool_call` frames itself and never delivers host tool f
 
 A handler returns text or a `HostToolResultPayload`. If it returns an error or panics, the result is sent with `isError: true`. Once the server sends `host_tool_cancel`, nothing more is sent for that call: the writer checks the call's cancellation right before it writes each update or result, so even a reply already in the queue is dropped. Closing the client cancels every running call.
 
-Host tools may be mounted as `xd://` devices and invoked through `write`. The `tool_execution_update` and `tool_execution_end` events of those calls are renamed to the host tool's name.
+Host tools may be mounted as tool commands and invoked inside `bash` calls. The `tool_execution_update` and `tool_execution_end` events of those calls are renamed to the host tool's name.
 
 ## Host URIs
 
@@ -115,7 +115,7 @@ Once the server sends `host_uri_cancel`, nothing is sent for that request, even 
 
 ## Session tree
 
-`call(&GetTreeCommand {})` returns the session tree whatever its depth. Each entry nests two JSON levels under its parent, so the tree of a long session is tens of thousands of levels deep, and a `Value` that deep overflows the thread's stack when it drops by recursion. `SessionTree::tree` is therefore a `DeepJson<Vec<Map<String, Value>>>`: it derefs to the list of roots and drops it with a loop. `into_inner()` takes the list out; drop what you take out with `drop_deep`, one root at a time (`drop_deep(Value::Object(root))`), or take it apart node by node. Only the `tree` in the `data` of a `get_tree` answer may nest deeper than `serde_json` reads (128 levels), and only a successful answer to a `get_tree` call keeps it: a late answer (its call timed out) arrives as `Event::UnmatchedResponse`, and one that does not decode as `Event::Undecodable`, without that `data`, and a failed answer drops it. Any other frame that deep, or a `get_tree` answer that deep anywhere but in `data.tree` (in a member that a later duplicate replaces too), closes the client with `Error::Protocol`.
+`call(&GetTreeCommand {})` returns the session tree whatever its depth. Each entry nests two JSON levels under its parent, so the tree of a long session is tens of thousands of levels deep, and a `Value` that deep overflows the thread's stack when it drops by recursion. `SessionTree::tree` is therefore a `DeepJson<Vec<Map<String, Value>>>`: it derefs to the list of roots and drops it with a loop. `into_inner()` takes the list out; drop what you take out with `drop_deep`, one root at a time (`drop_deep(Value::Object(root))`), or take it apart node by node. Only the `tree` in the `data` of a `get_tree` answer may nest deeper than `serde_json` reads (127 levels), and only a successful answer to a `get_tree` call keeps it: a late answer (its call timed out) arrives as `Event::UnmatchedResponse`, and one that does not decode as `Event::Undecodable`, without that `data`, and a failed answer drops it. Any other frame that deep, or a `get_tree` answer that deep anywhere but in `data.tree` (in a member that a later duplicate replaces too), closes the client with `Error::Protocol`.
 
 ## Session entries and `entry_patch` records
 

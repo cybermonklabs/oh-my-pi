@@ -1,12 +1,11 @@
 /**
  * agent:// and history:// reads in a large session tree.
  *
- * Each filesystem call such a read awaits waits for a turn of the event loop.
- * In a busy process with 2,341 subagent transcripts in 360 directories one
- * turn took about 0.35 s, and a read that walked the tree waited 15 minutes to
- * 2 hours: the roster refresh after any one agent ended probed every
- * transcript again, and the agent:// lookup listed the directory of every
- * registered agent one at a time.
+ * Each filesystem call such a read awaits waits for a turn of the event loop,
+ * and in a busy process one turn can be long. So a read that walks the tree
+ * must not wait for a roster refresh that probes every transcript again after
+ * any one agent ends, nor list the directory of every registered agent one at
+ * a time.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";

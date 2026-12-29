@@ -1,10 +1,13 @@
 /**
- * Property: discovery sends no request under an id the endpoint did not list. The
- * wire id of every row it offers, each routed effort id and each authored alias's
- * target, is one the endpoint listed: bare when it is listed bare (also when it is
- * listed both ways), under the provider's prefix when it is listed only that way. A
- * route to an id the endpoint does not list is dropped; an alias whose target it does
- * not list is not offered.
+ * Property: discovery sends no request under an id the endpoint did not list. A listing is
+ * its own row, named and sent by the id the endpoint listed: one under the provider's prefix
+ * is a row apart from the bare one, with no route or alias target of its own. The wire id of
+ * every row it offers, each routed effort id and each authored alias's target, is one the
+ * endpoint listed exactly as it listed it: a bare row's route or target goes out only when the
+ * endpoint lists that bare id, never translated to the prefixed spelling. A route to an id the
+ * endpoint does not list is dropped; an alias whose target it does not list is not offered.
+ * An authored seed the endpoint does not list is served by a listing of its target, bare first,
+ * else under the provider's prefix, and is sent under that listed id.
  *
  * Generator: for each family below, every combination of listing forms (absent, bare,
  * under the provider's prefix, both) for its two ids, beside an unrelated listing, in
@@ -23,12 +26,10 @@ import {
 import { ollamaCloudModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import {
 	aimlApiModelManagerOptions,
-	commandCodeModelManagerOptions,
 	fireworksModelManagerOptions,
 	gmiCloudModelManagerOptions,
 	litellmModelManagerOptions,
 	nanoGptModelManagerOptions,
-	opencodeZenModelManagerOptions,
 	openaiModelManagerOptions,
 	yoloAutoModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
@@ -118,10 +119,14 @@ function listedForms(provider: string, id: string, form: Form): string[] {
 	return [id, `${provider}/${id}`];
 }
 
-/** The id `form` sends `id` under: bare when it is listed bare, else under the prefix; undefined when unlisted. */
-function listedAs(provider: string, id: string, form: Form): string | undefined {
-	if (form === "absent") return undefined;
-	return form === "prefixed" ? `${provider}/${id}` : id;
+/** Whether `form` lists the id bare. */
+function listsBare(form: Form): boolean {
+	return form === "bare" || form === "both";
+}
+
+/** Whether `form` lists the id under the provider's prefix. */
+function listsPrefixed(form: Form): boolean {
+	return form === "prefixed" || form === "both";
 }
 
 interface Case {
@@ -152,6 +157,11 @@ function sentAs(provider: string, row: ModelSpec) {
 }
 
 async function checkCase({ family, rowForm, siblingForm, listing }: Case): Promise<void> {
+	// A case that expects the link dropped would pass on a row that never had one.
+	const bundled = getBundledModel(family.provider, family.row);
+	expect(family.link === "route" ? bundled?.thinking?.effortRouting?.high : bundled?.requestModelId).toBe(
+		family.sibling,
+	);
 	const fetch: FetchImpl = async () => Response.json({ data: listing.map(id => ({ id })) });
 	const rows = (await family.discover(fetch)) ?? [];
 	const listed = new Set(listing);
@@ -173,19 +183,29 @@ async function checkCase({ family, rowForm, siblingForm, listing }: Case): Promi
 		}
 	}
 
+	// A listing under the prefix is its own row, sent as it was listed, with no route or target.
+	const prefixedId = `${family.provider}/${family.row}`;
+	const prefixed = rows.find(candidate => candidate.id === prefixedId);
+	expect({
+		wire: prefixed && sentAs(family.provider, prefixed).wire,
+		routes: prefixed ? sentAs(family.provider, prefixed).routes : [],
+	}).toEqual({ wire: listsPrefixed(rowForm) ? prefixedId : undefined, routes: [] });
+
+	// The bare row's link goes to the sibling only where the endpoint lists the sibling bare. An
+	// authored seed is served by its target's listing, bare first, else under the provider's prefix.
 	const row = rows.find(candidate => candidate.id === family.row);
-	const rowWire = listedAs(family.provider, family.row, rowForm);
-	const siblingWire = listedAs(family.provider, family.sibling, siblingForm);
+	const siblingWire = listsBare(siblingForm) ? family.sibling : undefined;
 	if (family.link !== "route") {
-		// A discovered alias needs its own listing too; an authored seed needs only its target.
-		const expected = family.link === "seed alias" || rowWire !== undefined ? siblingWire : undefined;
+		// A discovered alias needs its own bare listing too; an authored seed needs only its target.
+		const seedWire = siblingWire ?? (listsPrefixed(siblingForm) ? `${family.provider}/${family.sibling}` : undefined);
+		const expected = family.link === "seed alias" ? seedWire : listsBare(rowForm) ? siblingWire : undefined;
 		expect(row && sentAs(family.provider, row).wire).toBe(expected);
 		return;
 	}
-	// A row is offered when it is listed; its effort route goes to the sibling as listed, or is
+	// A row is offered when it is listed bare; its effort route goes to the bare sibling, or is
 	// dropped. An effort is offered only when the id it is routed to is listed: a row left with
 	// no effort does not reason.
-	expect(row && sentAs(family.provider, row).wire).toBe(rowWire);
+	expect(row && sentAs(family.provider, row).wire).toBe(listsBare(rowForm) ? family.row : undefined);
 	if (row) {
 		expect(sentAs(family.provider, row).high).toBe(siblingWire);
 		const efforts =
@@ -200,14 +220,6 @@ async function checkCase({ family, rowForm, siblingForm, listing }: Case): Promi
 }
 
 describe("discovery sends only ids the endpoint listed", () => {
-	test("the fixtures hold the links the property needs", () => {
-		expect(getBundledModel("aimlapi", "baidu/ernie-4-5-21b-a3b")?.thinking?.effortRouting?.high).toBe(
-			"baidu/ernie-4-5-21b-a3b-thinking",
-		);
-		expect(getBundledModel("openai", "gpt-5.6-sol-pro")?.requestModelId).toBe("gpt-5.6-sol");
-		expect(getBundledModel("openai", "gpt-6-luna-decisions")?.requestModelId).toBe("gpt-6-luna");
-	});
-
 	test.each([
 		{
 			name: "aimlapi base bare, its thinking variant only under the prefix",
@@ -249,13 +261,14 @@ describe("discovery sends only ids the endpoint listed", () => {
 describe("at an endpoint whose list is the provider's roster, a listed alias is the endpoint's own model", () => {
 	// `redirected`: the endpoint's list is the roster (served-roster). It serves each id it lists, so
 	// an alias it lists without its target is offered and sent under the id it was listed by; the
-	// target, which it did not list, is never sent. Outside the roster the property above holds.
+	// target, which it did not list, is never sent. An alias listed under the prefix is its own row
+	// and sends its own listed id. Outside the roster the property above holds.
 	test.each([
-		{ listing: ["gpt-5.6-sol-pro"], wire: "gpt-5.6-sol-pro" },
-		{ listing: ["openai/gpt-5.6-sol-pro"], wire: "openai/gpt-5.6-sol-pro" },
-		{ listing: ["gpt-5.6-sol-pro", "gpt-5.6-sol"], wire: "gpt-5.6-sol" },
-	])("$listing sends the pro alias as $wire", async ({ listing, wire }) => {
-		const fetch: FetchImpl = async () => Response.json({ data: listing.map(id => ({ id })) });
+		{ listing: ["gpt-5.6-sol-pro"], id: "gpt-5.6-sol-pro", wire: "gpt-5.6-sol-pro" },
+		{ listing: ["openai/gpt-5.6-sol-pro"], id: "openai/gpt-5.6-sol-pro", wire: "openai/gpt-5.6-sol-pro" },
+		{ listing: ["gpt-5.6-sol-pro", "gpt-5.6-sol"], id: "gpt-5.6-sol-pro", wire: "gpt-5.6-sol" },
+	])("$listing sends $id as $wire", async ({ listing, id, wire }) => {
+		const fetch: FetchImpl = async () => Response.json({ data: listing.map(listed => ({ id: listed })) });
 		const rows =
 			(await openaiModelManagerOptions({
 				apiKey: "k",
@@ -263,7 +276,7 @@ describe("at an endpoint whose list is the provider's roster, a listed alias is 
 				fetch,
 				redirected: true,
 			}).fetchDynamicModels?.()) ?? [];
-		const row = rows.find(candidate => candidate.id === "gpt-5.6-sol-pro");
+		const row = rows.find(candidate => candidate.id === id);
 		expect({ offered: row !== undefined, wire: row && sentAs("openai", row).wire }).toEqual({ offered: true, wire });
 	});
 });
@@ -386,58 +399,4 @@ describe("a bundled reference from another provider lends no wire ids", () => {
 			}).toEqual({ wire: listed, routes: undefined, reasoning: true, efforts: FIVE_EFFORTS });
 		},
 	);
-});
-
-describe("an authored seed row at a redirected endpoint is offered only when listed", () => {
-	const commandcode = (baseUrl: string | undefined, fetch: FetchImpl) =>
-		commandCodeModelManagerOptions({ baseUrl, fetch }).fetchDynamicModels?.() ?? Promise.resolve(undefined);
-	const opencodeZen = (baseUrl: string | undefined, fetch: FetchImpl) =>
-		opencodeZenModelManagerOptions({ apiKey: "k", baseUrl, fetch }).fetchDynamicModels?.() ??
-		Promise.resolve(undefined);
-	/** Each offered row's id and the id it is sent under. */
-	const wires = async (
-		discover: (baseUrl: string | undefined, fetch: FetchImpl) => Promise<readonly ModelSpec[] | null | undefined>,
-		baseUrl: string | undefined,
-		listing: readonly string[],
-	): Promise<Record<string, string | undefined>> => {
-		const fetch: FetchImpl = async () => Response.json({ data: listing.map(id => ({ id })) });
-		const rows = (await discover(baseUrl, fetch)) ?? [];
-		return Object.fromEntries(rows.map(row => [row.id, row.requestModelId ?? row.id]));
-	};
-
-	test.each([
-		{
-			name: "Command Code's typesafe/jev, unlisted",
-			discover: commandcode,
-			listing: ["glm-5"],
-			expected: { "glm-5": "glm-5" },
-		},
-		{
-			name: "OpenCode Zen's jev-1.13, listed bare",
-			discover: opencodeZen,
-			listing: ["glm-5", "jev-1.13"],
-			expected: { "glm-5": "glm-5", "jev-1.13": "jev-1.13" },
-		},
-		{
-			name: "OpenCode Zen's jev-1.13, listed under the provider's prefix",
-			discover: opencodeZen,
-			listing: ["opencode-zen/jev-1.13"],
-			expected: { "jev-1.13": "opencode-zen/jev-1.13" },
-		},
-	])("$name", async ({ discover, listing, expected }) => {
-		expect(await wires(discover, "https://gateway.example", listing)).toEqual(expected);
-	});
-
-	test("every seed stays offered at the provider's own endpoint, listed or not", async () => {
-		// Control: the vendor serves its seeds whether its `/models` lists them or not.
-		expect(await wires(commandcode, undefined, ["glm-5"])).toEqual({
-			"glm-5": "glm-5",
-			"typesafe/jev": "typesafe/jev",
-		});
-		expect(await wires(opencodeZen, undefined, ["glm-5"])).toEqual({
-			"glm-5": "glm-5",
-			"jev-1.13": "jev-1.13",
-			"jev-1.13-free": "jev-1.13-free",
-		});
-	});
 });

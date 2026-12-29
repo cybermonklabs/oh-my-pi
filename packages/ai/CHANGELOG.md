@@ -4,27 +4,20 @@
 
 ### Breaking Changes
 
-- `AssistantMessage.errorMessage` no longer includes omp's request-dump path (`raw-http-request=…`), the response's `retry-after-ms` hint or omp's provider explanations (GitHub Copilot, ClinePass, Ollama, the Anthropic replay-unsigned-thinking hint, Bedrock's `[thinking-diag]`, Cursor's end-stream diagnostic, Factory Droid's region explanation, Google Gemini CLI's account-verification explanation) or the Ollama endpoint URL; it is the provider's own text. Read the new `errorDisplayMessage` (or `errorDisplayText(message)`) for what omp shows, and the new `errorRetryAfterMs` for the delay the response's headers asked for. `errorClassificationMessage` is removed: `errorMessage` now holds that text ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
-- `finalize()` returns the provider's text as `message`, with `displayMessage` and `retryAfterMs` beside it; providers store all three with `applyFinalizeResult()`. `formatMessage` is renamed `formatDisplayMessage` and `finalizeErrorMessage` `finalizeErrorDisplayMessage`; `formatErrorMessageWithRetryAfter` and `stripRawHttpRequestDiagnostics` are removed ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
-- Added `CredentialUnavailableError`, a transient error for a configured credential source that produced no key; unlike `MissingApiKeyError`, a retry may succeed. It accepts a `cause`, and `OAuthRefreshUnavailableError` is a `CredentialUnavailableError` ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar)).
-- Added `AccountPoolUnavailableError` (a `MissingApiKeyError`) for a session restricted to an OAuth account pool none of whose accounts can serve now, the `AssistantMessage` field `credentialUnavailable` for a turn that failed because no credential could give a key (nothing was sent, so a resume can go on with it), `isAutoDisabledCredential` for tombstones of OAuth credentials a failure disabled, and `isUserRemovalCause` with the `DELETED_BY_USER` and `LOGGED_OUT_BY_USER` causes, beside the `REPLACED_BY_CAUSE_PREFIX` and `DEDUPLICATED_CAUSE_PREFIX` cause prefixes; a user's removal or logout now also marks the provider's logins a failure had already disabled ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
-- Disabled-credential summaries now include the store's account `identityKey`, locally and through the auth broker to clients that announce the `disabled-identity-key` capability, so older clients keep reading the list; `isRecoverableDisabledCredential` lets clients tell whether a later removal or replacement of the same account ended a failure-disabled login, without conflating organizations or workspace members ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
-- Added the optional `SessionsApi.permitsIdentity(provider, sessionId, identityKey)`, which tells whether an account's identity key, also that of a login a failure disabled, belongs to a session's OAuth account pool. A custom `SessionsApi` should provide it: without it, a session restricted to an account pool does not wait for such a login when its key is missing, and omp logs one warning per provider in each thread ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
 - `normalizeAnthropicToolSchema()` moved from `@oh-my-pi/pi-ai/providers/anthropic` to `@oh-my-pi/pi-ai/providers/anthropic-tool-schema`
+- `AssistantMessage.errorMessage` now holds the failure's own text, without local request-dump paths, retry-header hints, provider explanations or configured endpoint URLs. Display `errorDisplayMessage` through `errorDisplayText(message)` and read header timing from `errorRetryAfterMs`; `errorClassificationMessage` is removed ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- `finalize()` returns provider text as `message`, with `displayMessage` and `retryAfterMs`; the existing provider `applyFinalizeResult()` stores all three. `formatMessage` becomes `formatDisplayMessage`, and `finalizeErrorMessage` becomes `finalizeErrorDisplayMessage`; `formatErrorMessageWithRetryAfter` and `stripRawHttpRequestDiagnostics` are removed ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 
 ### Added
 
-- Added `@oh-my-pi/pi-ai/refusal-walk`: `RefusalWalk`, one request's candidate walk after OpenAI's `cyber_policy` refusal (it skips the remaining OpenAI and unknown-family candidates and goes on to a model of another family), and `refusalSkipsRoute(model)`, the routes such a walk skips; omp's walks and Mnemopi's extraction client share it
-- The Responses provider can replay a session's first tool declarations, reasoning and text format, with effort changes carried in `configuration_update` items; a request whose tools carry MCP credentials, or that forces a named tool on a host without named tool choice, records none. On append-only models, the first request can retry without strict tools under the usual rules. Once a prefix is recorded, a strict-schema refusal retries only if it names a strict function in the kept tool list.
-- Added **Anthropic Console** to `/login`: sign in with a Claude Console account to use Claude models billed to your Console organization, without creating an API key. Console logins sit alongside Claude Pro/Max logins for the same organization.
-- `UserMessage` has an optional `tag`, a caller correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
-- Added `isCreditBalanceTooLow` and `calculateCreditBalanceBackoffMs` for Anthropic's empty-prepaid-balance rejection, and `parseHttpErrorBody` and `httpErrorReason` for reading a provider's `<status> <JSON body>` error ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
-- Added `errorDisplayText`, `editErrorText`, `clearErrorText` and `errorRetryHeaders` for the split error fields, an optional header retry delay on `extractProviderRetryHint`, `parseRateLimitReason`, `matchesUsageLimitText`, `isUsageLimitOutcome`, `is402BillingCapBody` and `isConcurrencyCapExclusion`, and `retryAfterMs` on `RotateCredentialOptions` ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
-- `AIError.Flag.Connection` marks a failure that died on the wire with no HTTP status and no capacity signal — a cut stream, a closed socket, a truncated chunked transfer — so callers can tell it apart from a 429, a 529 or an overload
 - `AssistantMessage.continued` marks a failed turn a later turn continued from instead of sending it again (a rate limit or a cut stream after visible text, a cut stream or a reasonless abort after complete tool calls, tool calls that provably never ran, a malformed function call), set once the continuation succeeded
+- The Responses provider can replay a session's first tool declarations, reasoning and text format, with effort changes carried in `configuration_update` items; a request whose tools carry MCP credentials, or that forces a named tool on a host without named tool choice, records none. On append-only models, the first request can retry without strict tools under the usual rules. Once a prefix is recorded, a strict-schema refusal retries only if it names a strict function in the kept tool list.
+- Added `@oh-my-pi/pi-ai/refusal-walk`: `RefusalWalk`, one request's candidate walk after OpenAI's `cyber_policy` refusal (it skips the remaining OpenAI and unknown-family candidates and goes on to a model of another family), and `refusalSkipsRoute(model)`, the routes such a walk skips; omp's walks share it
+- The Responses provider can replay a session's first tool declarations, reasoning and text format, with effort changes carried in `configuration_update` items. On append-only models, the first request can retry without strict tools under the usual rules. Once a prefix is recorded, a strict-schema refusal retries only if it names a strict function in the kept tool list.
+- Added **Anthropic Console** to `/login`: sign in with a Claude Console account to use Claude models billed to your Console organization, without creating an API key. Console logins sit alongside Claude Pro/Max logins for the same organization.
 - Model usage health now names why an account is depleted (`depletedBy`: `usage`, `account-policy` or `auth`) ([#19682](https://github.com/can1357/oh-my-pi/pull/19682) by [@sjawhar](https://github.com/sjawhar))
-- Added `isImageBlock` in `types`: whether an unchecked value (persisted content, an app message field) is shaped as an image block, with an `image` type and string `data`
-- `withoutUnreplayedBlocks` and `latestHistoryRewriteAt` in `providers/transform-messages`: an assistant turn without the blocks `transformMessages` drops from it, its credential-shaped tokens redacted under the active policy, and the newest history rewrite before a turn, so callers outside `transformMessages` can count what a request sends; the reasoning `dropsForeignThinking` drops for a classifier target stays in the turn, and the tokenizer applies that rule when counting
+- `UserMessage` has an optional `tag`, a caller correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
+- `new AssistantMessageEventStream(false)` leaves thinking durations to a proxy server instead of measuring client delivery time; the default still measures direct provider events.
 - `addModelCallGuard({ refuse, settled }, scope?)` registers a check on model calls, and `runInModelCallScope(scope, fn)` runs `fn` in a scope; a guard with a scope sees only its own scope's calls and the calls made outside every scope: `stream`, `streamSimple` (and so `complete` and `completeSimple`), `generateImage`, `synthesizeSpeech` and native judgments of a catalog model consult every guard before the request is built, return a held call as an error (or reject with `ModelCallRefusedError`) without sending anything, and report how each call they let through ended
 - Added `@oh-my-pi/pi-ai/providers/anthropic-tool-schema`, which loads without the provider: `anthropicWireToolFields()`, the input schema, `strict` and `eager_input_streaming` each tool of an Anthropic request goes out with (the provider builds its tools from it); `anthropicToolsRequest()` and `anthropicEagerInputStreaming()`, what decides them for a model and endpoint; and `anthropicStrictnessHashedTools()`, the tools as a hash of the request reads them (as they are under default settings; a flag that `PI_NO_STRICT`, Claude Code's experimental-beta kill switch or the strict-tools fallback takes off counts as `null`)
 - Added `anthropicKeepsToolDeclaration()` and `anthropicDeclaredTools()` to `@oh-my-pi/pi-ai/providers/anthropic-tool-declaration`: whether a model keeps its top-level tool declaration across a conversation (never while Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` applies to its provider), and the tools a request declares there in wire order, a withdrawn tool still declared from its sent definition
@@ -38,43 +31,70 @@
 - Added `promptCacheModelKey` to `AssistantMessage`: the model the request went out as, as the host's prompt cache keys it (provider, id, wire API and endpoint), which the coding agent stamps on a main reply so a resumed session tells a cache entry another server holds from its own; no provider puts it on an upstream request (the pi-native transport forwards it to its gateway with the rest of the message)
 - Added OpenAI Responses support for prompt changes and additional tools at their position in conversation history, without rewriting the initial instructions or tool list
 - Added `isAppendOnlyModel()` to identify prefix-bound OpenAI Responses models that use the developer system role.
-- Added `DispatchHold.onDispatch`, called right after a transport puts a request the hold held on the wire (the HTTP fetch, the Responses and Codex websockets, Cursor's HTTP/2 stream, the GitLab Duo workflow socket), so a caller can tell a request that was sent from one whose payload was only built (`onPayload` runs before the hold)
+- Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes embedded in other models' reply text can move into their turns' tool results; other models' native thinking blocks are always left out
+- Added `CredentialUnavailableError`, a transient error for a configured credential source that produced no key; unlike `MissingApiKeyError`, a retry may succeed. It accepts a `cause`, and `OAuthRefreshUnavailableError` is a `CredentialUnavailableError` ([#14031](https://github.com/can1357/oh-my-pi/pull/14031), [#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar)).
+- Added `AccountPoolUnavailableError` (a `MissingApiKeyError`) for a session restricted to an OAuth account pool none of whose accounts can serve now, the `AssistantMessage` field `credentialUnavailable` for a turn that failed because no credential could give a key (nothing was sent, so a resume can go on with it), `isAutoDisabledCredential` for tombstones of OAuth credentials a failure disabled, and `isUserRemovalCause` with the `DELETED_BY_USER` and `LOGGED_OUT_BY_USER` causes, beside the `REPLACED_BY_CAUSE_PREFIX` and `DEDUPLICATED_CAUSE_PREFIX` cause prefixes; credential removals and `oauth.signOut()` now also mark the provider's logins a failure had already disabled as removed by the user ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
+- Disabled-credential summaries now include the store's account `identityKey`, locally and through the auth broker to clients that announce the `disabled-identity-key` capability, so older clients keep reading the list; `isRecoverableDisabledCredential` lets clients tell whether a later removal or replacement of the same account ended a failure-disabled login, without conflating organizations or workspace members ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
+- Added the optional `SessionsApi.permitsIdentity(provider, sessionId, identityKey)`, which tells whether an account's identity key, also that of a login a failure disabled, belongs to a session's OAuth account pool. A custom `SessionsApi` should provide it: without it, a session restricted to an account pool does not wait for such a login when its key is missing, and omp logs one warning per provider in each thread ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
+- Added `isCreditBalanceTooLow` and `calculateCreditBalanceBackoffMs` for Anthropic's empty-prepaid-balance rejection, and `parseHttpErrorBody` and `httpErrorReason` for reading a provider's `<status> <JSON body>` error ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- Added `errorDisplayText`, `editErrorText`, `clearErrorText` and `errorRetryHeaders`, header-delay inputs to retry classification and timing helpers, and `retryAfterMs` to `RotateCredentialOptions` ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- `AIError.Flag.Connection` marks a failure that died on the wire with no HTTP status and no capacity signal — a cut stream, a closed socket, a truncated chunked transfer — so callers can tell it apart from a 429, a 529 or an overload
+- Added `ContextSnapshot.imagePlaceholder` for context counts that follow the request's image policy.
+- `withoutUnreplayedBlocks` and `latestHistoryRewriteAt` in `providers/transform-messages`: an assistant turn without the blocks `transformMessages` drops from it, its credential-shaped tokens redacted under the active policy, and the newest history rewrite before a turn, so callers outside `transformMessages` can count what a request sends; the reasoning `dropsForeignThinking` drops for a classifier target stays in the turn, and the tokenizer applies that rule when counting
+- Added `isImageBlock` for unchecked persisted image blocks and `defaultImageFetch` for callers that wrap an image client's default transport.
+- Added `historyRewriteAt()` to `@oh-my-pi/pi-ai/providers/transform-messages`: the time one message rewrote the history before it, for callers that keep `latestHistoryRewriteAt` as a transcript grows
 - Added `StreamOptions.toolFreeTurn`: on Anthropic Messages with `toolChoice: "none"`, the adapter drops `tool_choice` unless the request body as finally shaped (after `onPayload`) declares a tool the provider runs itself (a gateway's own `web_search` while its header is on, a typed server tool, or `mcp_servers`)
+- Added `isEmptyErrorTurn()` to `@oh-my-pi/pi-ai/providers/transform-messages`: the rule the Anthropic provider counts request controls by, for hosts that leave such turns out of a rebuilt context
 - Added the `retryRateLimits` stream option: a caller that can send a request to another model sets it to `false`, and the Anthropic Messages, OpenAI chat-completions, OpenAI Responses and Azure OpenAI Responses providers then return an HTTP 429 after one request, with its retry hint in the error, instead of resending it first (up to 10 times on Anthropic Messages)
+- Added `handBack` to `AnthropicSlowModeRetry`: `onFailure` ends the request with its failure instead of resending it, and the wait the slow lane stated reaches the caller as `errorRetryAfterMs`. `finalize()` takes such a wait as `statedRetryAfterMs`. `statedMs` is the wait between tries that the server stated last
 - Added `retryRateLimits` to `retryTransientCompletion`'s options (a 429 ends a one-shot after one attempt) and to the auth gateway's route options, which a transport sets per request through `AuthGatewayRouter.route` when it answers a refusal by sending the request to another model
 - Added `supportsRateLimitRetryControl` for callers that need to know whether a model's provider honors the stream option; custom APIs and pi-native gateways are treated as unknown
 - Added `gatewayChatAdmission` and `gatewayCanServe` to the auth gateway: what its chat route would do with a request before sending anything (the same model admission, non-chat refusal and credential session as dispatch), and dispatch's credential decision for a model, so a transport can judge a fallback without sending to it
 
 ### Changed
 
+- Tool-call validation errors for a missing or unknown argument now list the tool's expected parameters, marking which are required ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
+- `OpenAIStrictToolsState.strictTools.disabledModelScopes` is a `Map` from each scope's key to the scope (it was a `Set` of keys)
 - Upgrade the auth broker before its clients: an older broker does not record a client's removal of a login a failure disabled, and the client now reports that with `AuthBrokerRemovalNotRecordedError` ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
 - A broker client's account pool (`OMP_AUTH_BROKER_ACCOUNT_POOL_FILE` or `accountPool`) now also filters disabled-credential tombstones: `listDisabledCredentials` lists only the disabled logins of the pool's accounts, and removing a provider or one login by id records the user's removal only on those. A broker that predates `identityKey` sends none, so with such a broker a pool rule that lists accounts hides every disabled OAuth login (fail closed): its client waits for none of them, and `/logout` and `omp usage` list none ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
-- `OpenAIStrictToolsState.strictTools.disabledModelScopes` is a `Map` from each scope's key to the scope (it was a `Set` of keys)
 
 ### Fixed
 
-- Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
-- Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
-- OpenAI Responses turns that `max_output_tokens` cuts inside a function call now end with `length` instead of running the unfinished call.
-- A request whose model has an empty or whitespace base URL now fails with "did not resolve a base URL" before anything is sent, instead of going to a relative URL: `openai-responses`, the judgment APIs (`typesafe`, `openai-decisions`, `openrouter-decisions`, `workers-ai-systemone`), and the embedding, speech, rerank, video, transcription and image runners, which share one guard (`requestBaseUrl`). For an `openai` model, `stream()`, the judgment APIs, embeddings, transcription and the hosted-image carrier resolve OpenAI's address first, so a whitespace root now goes where an empty one goes: to `OPENAI_BASE_URL`, else OpenAI's own endpoint. Every other path refuses a blank root for an `openai` model too. An image model with an empty root threw `ValidationError` "has no base URL" before; it now throws `ConfigurationError` with the message above. A model with no base URL of its own still reaches the transport's own endpoint, and a hosted image now falls back to its carrier's vendor endpoint for a whitespace carrier root as it did for an empty one. A blank Antigravity image endpoint now leaves the endpoint list, so the vendor's endpoints are tried; an empty one sent a relative request before, too.
-- Factory Droid trims its configured root, on every chat wire (completions, responses, Anthropic messages, Google generate) and on both image wires. A blank root now means Factory's own host, as an omitted one does: a whitespace root sent a relative request, or on the Anthropic wire went to `api.anthropic.com`. A trailing slash no longer doubles the separator. A Factory host root with a trailing slash or surrounding spaces is now recognised as Factory's own host, so it follows the account's region as the same root without them already did: an EU host root with a slash and a global account now goes to `api.factory.ai`, where it went to `api.eu.factory.ai`.
+- `retry.maxDelayMs` (`maxRetryDelayMs`) also bounds the wait of the chat completions, Responses and Azure transports, and of Kimi Code and Synthetic. With a value between 1 and 59999 ms, a provider that asks for a longer wait ends the call without that wait, so that a fallback can take it; without one, the turn fails instead of waiting. In the OpenAI transports the waits that no provider asked for get shorter too: at 1000, five answers of 500 are followed by waits of 0.5, 1, 1, 1 and 1 s, instead of 0.5 to 8 s. The default of 5 minutes changes nothing.
+- A `retry.maxDelayMs` of 0 or below no longer takes the waits between tries away from the Google transports.
+- Fixed a Claude account sometimes staying blocked by its exhausted 5-hour limit right after a saved reset was spent on it ([#21839](https://github.com/can1357/oh-my-pi/issues/21839)).
 - Added `responseFailure(body)`, `responseErrorCode(body)` and `responseErrorDetail(text)` (`error/http-body`): one reader decides whether a provider response body is a failure, whatever the HTTP status — a reply that failed at HTTP 200 (`status: "failed"`, or an `error` object) is one with or without a code — and reads its machine code: `cyber_policy` when the error's message is OpenAI's refusal sentence, else `error.code`, else a top-level `code`. Image (every client, including the hosted path's HTTP 200 and stream failures), embeddings, rerank, transcription, video and speech errors carry that code as their `code`, so a `cyber_policy` refusal there is recognized as one, also when its message does not name it. `ProviderResponseError` takes a `code`
 - The auth gateway reports an OpenAI `cyber_policy` refusal as HTTP 400 `invalid_request_error` whatever status it came with (`classifyGatewayError`), not as an authentication failure or a 502 a client would send again, and its message names the code (`(code=cyber_policy)`) when OpenAI's own text leaves it out, so a client reading the error body of any route (images, embeddings, speech and the other media routes included) recognizes the refusal
 - `isCyberPolicyRefusal` reads an OpenAI `cyber_policy` refusal from the error's code only: a `code` field of `cyber_policy`, the code in a code position of the text (`code=cyber_policy`, a body's `"code": "cyber_policy"`) or OpenAI's own sentence for it, never the word in a provider name, a model id or a guard's reason; the blocked-content flag of `classify` reads the same. A call a model-call guard held is no refusal and carries no blocked-content flag, whatever its reason says: `markHeldModelCall` and `isHeldModelCall` (`error/flags`) mark and read each `ModelCallRefusedError` and the failed reply a held stream ends with, `finalize` carries the mark onto a provider's output (`FinalizeResult.held`), and `classifyGatewayError` takes a failed reply itself, so the gateway answers a held call as an ordinary failure
 - Provider errors built from a response body or a stream frame take their code through the shared body reader (`responseFailure` / `responseErrorCode`), which now also reads a Responses event's `response.error` and `response.status_details.error`, an error double-wrapped by an Azure-compatible gate, and a flat `{ code, message }` frame; the error carries the code as its `code`, where the classifiers read it, so a `cyber_policy` refusal is recognized in those shapes. This covers Responses stream failures (OpenAI, Azure, the WebSocket route), Chat Completions in-band errors (nested or flat, with or without a status), in-band failure frames (`createInBandProviderError`; a refusal there carries no retry flag), OpenAI-wire HTTP errors (`OpenAIHttpError.parseEnvelope`, an error under a wrapper with its own message included), Codex HTTP errors, steering events and stream failures (`response.status_details.error` included), the reasoning-effort fallback, request rejections, pi-native gateway errors and Devin errors. `scripts/error-code-census.ts` is a partial guard: `test/error-code-census.test.ts` fails on a site it sees (a direct read of `error` or `code` from untyped data or a same-expression cast) that does not call the reader; it does not see destructuring, schema-decoded reads, a discarded reader result, a variable cast or `in`-narrowing. A model call a guard holds at a later read (a transport's send) ends on a held reply whichever transport builds it: each model call runs, first guard read included, in a scope of its own model (`runModelCall(model, fn)`), a hold marks only the call of the model it holds (a nested call's or a tool's hold leaves the outer call's own failure, a refusal included, as it is), and the assistant event stream marks a held call's failed reply (`markReplyOfHeldModelCall`); the GitLab Duo workflow marks it for a caller outside that scope too. The mark is a field of the reply, `AssistantMessage.heldByModelCallGuard` (also on a `ModelCallRefusedError`), which `isHeldModelCall` and `classifyMessage` read: every copy of a held reply and a session file keep it, and a reply written before it reads as not held. No provider request carries it: `stream` and `streamSimple` (and so `complete` and `completeSimple`), where every api gets its context, hand it a copy of each earlier reply without the field and leave the caller's reply as it is (`withoutHeldModelCallMark`). The gateway's pi-native stream, omp's own wire, carries it, so a call the gateway's guard holds is held on the client too, not a refusal; its compatible routes answer a held call as an ordinary upstream failure (HTTP 502 `upstream_error`)
-- GitLab Duo setup POSTs (the workflow's `/api/graphql`, `/direct_access` and `/workflows`, and the Messages route's `/direct_access` token request) still wait on `StreamOptions.beforeDispatch`, but no longer fire `DispatchHold.onDispatch` (via the new `withoutDispatchReport` transport helper): model dispatch is recorded only when the WebSocket sends the model frame, so an abort after `/direct_access` and before the frame does not mark the request dispatched
+- Fixed OpenAI Responses replay returning HTTP 400 (`string_above_max_length`) for valid tool calls whose arguments pass 1,048,576 characters because of insignificant whitespace by compacting whitespace outside JSON strings in the replayed arguments ([#22945](https://github.com/can1357/oh-my-pi/pull/22945) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+- Codex removes excess JSON whitespace from oversized stored function-call arguments in native history carried on user and developer messages and in the prefix sent for remote compaction, without changing what was saved.
+- Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
+- Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
+- Thinking blocks keep the provider stream's reasoning time when reasoning-markup healing re-emits them, so a signed reasoning block that arrives whole no longer shows a near-zero duration
 - An Anthropic request over a session's rebuilt conversation sends the effort and tool controls of an earlier request that failed where the live conversation sent them: a message can carry the failed turns, with their paired tool results, a rebuild left out right after it (`getLeftOutTurns`, `setLeftOutTurns` and `copyLeftOutTurns` in `utils/block-symbols`), which a conversion puts back where a later turn follows them (`messageAfterLeftOutTurns`), so the provider counts and places their controls as the live requests did
-- An Anthropic request that forces a tool on a model that takes no forced tool use (Claude Fable/Mythos 5, Opus/Sonnet 5.5), and a compaction request, send no `tool_choice` where they sent `auto`, so they read the cached conversation instead of writing it again; a model that takes a forced choice still gets it, with thinking off for that request
+- An Anthropic request that forces a tool on a model that takes no forced tool use, and a compaction request, send no `tool_choice` where they sent `auto`, so they read the cached conversation instead of writing it again; a model that takes a forced choice still gets it, with thinking off for that request
 - An Anthropic request keeps a mid-conversation `system` message as `system` when the request that ended with it got a reply with no text and no tool call (stopped or failed before it wrote any) that the conversation leaves out: it sends a short assistant turn in that reply's place, also when another hidden message starts the next turn, where it sent the message as `user` and wrote the cached conversation again from there. A message whose reply a conversion or a session rebuild left out carries a mark (`markReplyLeftOut`, `isReplyLeftOut` and `copyReplyLeftOut` in `utils/block-symbols`)
-- Codex live steering reports when the socket sends a frame, before raw-stream observers run and before the provider acknowledges it.
-- A request to Anthropic whose conversation holds a tool call nested more than about 22,500 levels deep is sent instead of failing with `Maximum call stack size exceeded`, and a frozen fallback-credit request holding one past about 16,000 levels is redeemed under `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`
+- Transcript rendering handles deeply nested tool arguments in JSON, Python-literal and Gemma formats without a call-stack overflow.
+- A request to Anthropic whose conversation holds a tool call with arguments nested between about 22,500 and 40,000 levels deep is sent instead of failing with `Maximum call stack size exceeded` (past 40,000 the request body's own JSON writer still stops), and a frozen fallback-credit request holding one past about 16,000 levels is redeemed under `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`
 - A tool call whose arguments are repaired (a coerced field) keeps an in-process caller's `Date` or `Map` beside the repaired field as it was, instead of turning it into the string or `{}` a JSON copy makes of it
-- An Anthropic turn refused with a fallback credit keeps that credit and is redeemed when its conversation, the refused answer or the server tool calls (`server_tool_use`) it echoes hold arguments nested more than about 40,000 levels deep, instead of failing with `Maximum call stack size exceeded`; a tool call whose arguments the model sends whole in one envelope, with no streamed JSON after it, is finished at any depth too
-- A tool call whose arguments nest tens of thousands of levels deep no longer fails with `Maximum call stack size exceeded` when its arguments are validated before the tool runs (a schema failure's error writes them on one line past 1,000 levels), when the repeated-tool-call guard records the turn, when a dialect transcript (as summary compaction renders one) writes it, or when an OpenAI Responses request encodes that earlier turn again, and the mock provider streams such arguments; an OpenAI Chat Completions request replays them whole, where it sent `{}` in their place
+- Requests and fallback-credit redemptions retain deeply nested tool arguments, including whole-block inputs and echoed server-tool calls, without a call-stack overflow.
 - A request to Anthropic keeps a tool call's `__proto__` argument key when it replaces a lone surrogate in another string of the same object, where it dropped that key from the request
-- Tool-call validation compares a `Date`, `Map` or class instance an in-process caller passes in the arguments by its value, as `Bun.deepEquals` does, so `uniqueItems` no longer rejects two different `Date`s
-- Tool-call validation's `uniqueItems` and `const` compare an argument object's own `__proto__` key as a key, so `uniqueItems` no longer rejects `[{"__proto__":{}},{"b":1}]` and `const: {"mode":"a"}` no longer accepts `{"__proto__":{}}`
-- Fixed side requests (`parentSessionId`, such as `/btw` and subagent progress probes) reading their parent's prompt cache cold through gateways that route a conversation to its cache by session id: the session headers, Claude `metadata.user_id`, the default prompt-cache key and OpenRouter `session_id`, and Factory Droid's `x-session-id`, `prompt_cache_key` and `safety_identifier` now carry the parent's id, while per-request ids keep the side request's own; the auth gateway's pi-native wire now forwards `parentSessionId`
+- A rate limit the Anthropic API reports in its stream (an `error` event of type `rate_limit_error`) is sent again only by the caller's retry, one request per attempt, instead of first by the provider's own backoff against the same per-minute limit
+- Streaming refusals preserve response retry and slow-mode headers. An overload before output keeps status 529; after committed content it becomes a stream truncation. Requests are not resent after an omitted server tool has run.
+- Tool-call validation, repetition detection, mock streaming and OpenAI history replay handle deeply nested arguments. Validation errors avoid quadratic indentation, and `uniqueItems` and `const` compare structured values and own `__proto__` keys correctly.
+- Request depth checks leave proxies, getters and custom JSON serializers to the writer instead of invoking them before serialization.
+- Codex live steering reports when the socket sends a frame, before raw-stream observers run and before the provider acknowledges it.
+- Dispatch observers now distinguish submitted inference requests from wait-only checks, connection handshakes and workflow setup traffic, including WebSocket and HTTP/2 sends.
+- A GitLab Duo (`gitlab-duo`) request no longer reports its `direct_access` token request to `DispatchHold.onDispatch` as a model dispatch; the token request still waits on `StreamOptions.beforeDispatch`
+- An OpenAI `cyber_policy` refusal is no longer sent again: it judges the request's content, and each copy adds a refusal to the organization's record. It is classified as blocked content instead of an account policy, so the auth retry no longer rotates it through sibling credentials (also on a 403), the credential rotation neither blocks nor switches for it, and a provider retry header cannot replay it. No transport resends it: the OpenAI and Codex HTTP retries (also when a gateway relays it as a 5xx), Codex stream recovery (WebSocket-to-SSE replay, provider-error retry, access-program replay), a native judgment's retries and the compressed-upload fallback (which resent a Codex 400 uncompressed). A provider error that carries the `cyber_policy` code keeps it in the error message. The model-call checkpoint (`addModelCallGuard`) is read when a call starts and again right before each of these sends: after a wait for a provider slot, a key or headers; every attempt of the OpenAI and Codex HTTP transports (each retry after a 408, 429 or 5xx backoff, a stream retry, a fallback, a replay-safe retry; `postOpenAIStream` takes the request's `model`); each Codex and Responses WebSocket request, a reopen included, after the attestation, connection and hook waits, and again in the same step as each frame, after its request dump (a Responses stale-anchor resend included; a WebSocket exchange that sends names its `model`; a held Codex frame leaves the socket's accepted steering to the next request); each attempt of a native judgment; a Codex live steer, which is handed back while held; every Bedrock and Ollama attempt; each Google and Vertex send (the global-endpoint retry after a regional 404 and each empty-response resend); each Cursor request, after its `onPayload` hooks and proxy tunnel (the stream retry and the HTTP/1 and wire-model fallbacks); each GitLab Duo workflow socket run (an approval's continuation and a fresh workflow after a timeout, step limit, stall or error), again when its socket opens in the same step as the goal, and each tool result returned on a live socket; and each pass of the Anthropic provider's retry loop. Other transports read it once, when their call starts. A held send ends the call with the hold's error and the output streamed before it, with its open text and thinking blocks closed (a held Cursor retry closes the ones the first request left open; GitLab Duo closes them on every error). A held empty-response resend keeps the answer before the resend: Google and Vertex reset the output only once the resend's response is accepted, so a resend held at the regional URL or at the global URL after a regional 404 keeps that answer's thinking and usage. GitLab Duo keeps a hold's error, and a `cyber_policy` refusal's, on a goal past its byte budget instead of reporting a context overflow. A Codex reopen the checkpoint holds settles the turn's steering, as a failed recovery does. `embed`, `rerank` and `submitVideo` pass the checkpoint, as `generateImage` and `synthesizeSpeech` do; `transcribeAudio` (recorded audio), `pollVideo` and `downloadVideo` (a job id only) do not
+- OAuth aliases retain their original login identity after credential reloads, including non-refreshing Z.AI Coding Plan sign-ins.
+- Anthropic requests now retain tool and effort controls across empty error turns, keeping the request prefix stable after resuming or pruning.
+- Fixed side requests (`parentSessionId`, such as `/btw` and subagent progress probes) reading their parent's prompt cache cold through gateways that route a conversation to its cache by session id: the session headers, Claude `metadata.user_id`, the default prompt-cache key and OpenRouter `session_id`, and Factory Droid's `x-session-id`, `prompt_cache_key` and `safety_identifier` now carry the parent's id, while per-request ids keep the side request's own; the auth gateway's pi-native wire no longer forwards `parentSessionId`: the client omits it and the parser strips it for both scoped and unscoped callers; trusted in-process lineage, side-request identity and ordinary explicit `promptCacheKey` values remain supported
+- Repaired tool calls where a GLM-style model dropped the `<arg_key>` opener of a following argument, so that argument no longer ends up inside the previous one ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens))
+- Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
+- Switching from another model to Claude now leaves all of the earlier model's thinking out, signed or not and other Claude models' included, preventing `Refusal (reasoning_extraction)` errors. Answers and tool calls stay, and Claude's own thinking is unchanged. Devin's Claude models and its adaptive router follow the same rule
+- Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 - A long session no longer keeps one finished request per model call in memory: clearing a pre-response guard now also takes off the abort listeners it armed, so the request body, response queue and stream behind them stop being held by the session's own abort signal. Measured against a 382 KiB prompt over 500 Anthropic calls, live heap growth fell from 447.6 ± 13.1 to 145.7 ± 4.1 KiB per call ([#TBD](https://github.com/can1357/oh-my-pi/pull/TBD) by [@sjawhar](https://github.com/sjawhar))
 - A caller's dispatch hold (`StreamOptions.beforeDispatch`) now also covers the Codex websocket — each connect attempt, each `response.create` and each `response.steer` that carries new input — the Cursor run request and every GitLab Duo workflow socket send, and a cancelled request no longer stays parked on a hold ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - A request held by its caller is no longer failed by a watchdog while it waits: the pre-response budget is a stopwatch the transport stops while it prepares and holds a request, the stream's first-event watchdog counts held time as local work, and the provider timers that used to be armed before dispatch (Anthropic, OpenAI completions and responses, Azure, Bedrock, Google, Vertex, Ollama, Cursor, Devin, Factory, OpenRouter, GitLab Duo) now follow the same rule ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
@@ -82,30 +102,564 @@
 - Several dispatch holds on one transport now act as a barrier rather than a sequence: a hold may carry a synchronous `isClosed` probe, every probe is read in the same synchronous step as the send, and a gate that closes again at any point before that step stops the request. A hold that is a plain function can only be awaited, so it gets no such guarantee ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - The dispatch sites that are not an HTTP fetch now send inside that same step too: the provider chokepoint, the Codex websocket's connect, `response.create` and `response.steer`, the GitLab Duo workflow socket and its frames, the Cursor HTTP/2 run request, the judge backends and the remote compaction requests ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - A transport derived with `withoutDispatchHold`, which carries cleanup and credential traffic, no longer runs the caller's `wrapTransport`: the wrapper is the inference request's per-request state, so sharing it would let a workflow stop spend that request's attempt budget and rebuilding it would hand cleanup traffic a counterfeit copy. A wrapper that only observes attempts no longer sees cleanup calls ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
-- Short-lived authorization is now minted inside that barrier instead of before the hold, so a long `/pause` no longer puts expired credentials on the wire: the AWS SigV4 signature for Bedrock and Mantle (also re-signed per retry attempt), Vertex access tokens on the Gemini, OpenAI and Anthropic routes, Devin's user and assignment JWTs, the Codex DeviceCheck attestation, and GitLab's `direct_access` and workflow tokens. A caller's resolved key is asked for again when a hold outlasted half of `OAUTH_REFRESH_SKEW_MS`; a static key costs nothing ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+- Short-lived authorization is now minted inside that barrier instead of before the hold, so a long `/pause` no longer puts expired credentials on the wire: the AWS SigV4 signature for Bedrock and Mantle (also re-signed per retry attempt), Vertex access tokens on the Gemini, OpenAI and Anthropic routes, Devin's user and assignment JWTs, the Codex DeviceCheck attestation, and GitLab's `direct_access` and workflow tokens. A caller's resolved key is asked for again when a hold outlasted 30 s, half the default OAuth refresh margin; a static key costs nothing ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - A Cursor tool result held by `/pause` is no longer killed as a provider stall: a semantic append keeps its held time off the idle watchdog while a heartbeat does not, and heartbeats are coalesced so a pause cannot fill the append window ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - A connection prewarm is asked once more, right before its `HEAD` reaches the wire, and dropped if the gate closed while the request was being prepared ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
-- The first-event timeout is now one budget from the moment a request goes out to its first stream event, and response headers no longer renew it: Anthropic, OpenAI completions and responses, Azure, Gemini CLI and Codex SSE gave a server that sent headers and then stayed silent up to twice the configured timeout, and now give it up at the timeout, as Bedrock, Google, Vertex and Ollama already did. Gemini CLI's replay after an empty response is bounded before headers the same way, and the documented defaults for `streamFirstEventTimeoutMs` and `streamIdleTimeoutMs` are corrected to the 300 s the code uses ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+- The first-event timeout is now one budget from the moment a request goes out to its first stream event, and response headers no longer renew it: Anthropic, OpenAI completions and responses, Azure and Codex SSE gave a server that sent headers and then stayed silent up to twice the configured timeout, and now give it up at the timeout, as Bedrock, Google, Vertex and Ollama already did, and the documented defaults for `streamFirstEventTimeoutMs` and `streamIdleTimeoutMs` are corrected to the 300 s the code uses ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - A request cancelled at any point before its send no longer reaches the wire: the signal is read in the same synchronous step as the send on every path, including a dispatch with no hold at all, and a wait on a caller's credential refresh is raced against the signal rather than awaited, so a cancelled request settles at once instead of waiting on a resolver that may never settle. The Cursor run request is no longer written into a turn cancelled just after its stream opened ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - The Codex websocket tells a raw-stream observer (`onSseEvent`) about a `response.create` or `response.steer` only after the socket took it, so an observer that pauses the session on a frame no longer lets that frame out under a closed gate, and it no longer hears of frames the socket refused. `DispatchHold` now documents which probe guarantees the transport enforces — every probe read in the same step as the wire operation, with no callback, hook or `await` in between — and which it trusts the caller for ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - The auth retry counts a key as tried only when a request sends it, so a key replaced while a request waited stays usable while a key the provider refused is still never sent again, and a credential re-resolved after a wait carries its new OAuth identity even when the bearer and credential row are unchanged, so Factory uses the refreshed organization, host and upstream. The auth gateway and `dry-balance --bench` look a token up again on a later resolution rather than returning the one they were seeded with, so a request sent after its token's expiry carries a live token instead of drawing a 401 first. `createAuthRetryKeyState()` no longer takes an initial key; drivers call `recordAuthRetryKeySent` ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - A test process used whatever auth broker the developer's environment named: with `OMP_AUTH_BROKER_URL` and `OMP_AUTH_BROKER_TOKEN` inherited, ordinary tests read that broker's credentials, wrote their own fixture credentials into it and reported usage to it, all with the developer's token. Under the test runtime `resolveAuthBrokerConfig` now resolves only a broker the test declared through the new `allowAuthBrokerForTests`, and reads no broker configuration while none is declared. A broker stays declared until every declaration of it is withdrawn, and a memo of the resolver keys on the new `getAuthBrokerDeclarationGeneration()`, so a withdrawn declaration stops the next operation from reaching that broker and a new declaration lets the next one reach it ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
-- Fixed local text deciding how a provider error is handled: a HOME or logs directory whose name holds a phrase such as `retry-after-ms=3600000`, `prompt is too long` or `usage_limit_reached` reached classification, retry timing and credential rotation through omp's request-dump line. Decisions now read only the provider's text and the response's header delay ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
-- For a tool with `lenientArgValidation` (the flag now lives on the base `Tool` type), `validateToolArguments` keeps every argument repair but puts back any unrecognized key it deleted to reach success, so a tool that owns its refusal sees every key the model wrote instead of a silently narrowed "valid" subset (a key the null-is-absent repair drops, such as a null optional field or an unknown null-valued key inside a closed nested object, stays dropped) ([#12871](https://github.com/can1357/oh-my-pi/pull/12871) by [@sjawhar](https://github.com/sjawhar)).
-- A wire failure a runtime reports only as an errno on `err.code` (`ECONNRESET`, `EPIPE`, `ECONNABORTED`, undici's `UND_ERR_SOCKET`) while leaving the message generic is now classified as a connection failure instead of going unrecognised
-- Fixed Anthropic responses through a custom `baseUrl` (a gateway in front of Anthropic) losing their server-side fallback marker and redacted thinking from the saved turn, so the next request replays that turn's reasoning instead of being refused and retried without it ([#12352](https://github.com/can1357/oh-my-pi/pull/12352) by [@sjawhar](https://github.com/sjawhar))
-- An OpenAI `cyber_policy` refusal is no longer sent again: it judges the request's content, and each copy adds a refusal to the organization's record. It is classified as blocked content instead of an account policy, so the auth retry no longer rotates it through sibling credentials (also on a 403), the credential rotation neither blocks nor switches for it, and a provider retry header cannot replay it. No transport resends it: the OpenAI and Codex HTTP retries (also when a gateway relays it as a 5xx), Codex stream recovery (WebSocket-to-SSE replay, provider-error retry, access-program replay), a native judgment's retries and the compressed-upload fallback (which resent a Codex 400 uncompressed). A provider error that carries the `cyber_policy` code keeps it in the error message. The model-call checkpoint (`addModelCallGuard`) is read when a call starts and again right before each of these sends: after a wait for a provider slot, a key or headers; every attempt of the OpenAI and Codex HTTP transports (each retry after a 408, 429 or 5xx backoff, a stream retry, a fallback, a replay-safe retry; `postOpenAIStream` takes the request's `model`); each Codex and Responses WebSocket request, a reopen included, after the attestation, connection and hook waits, and again in the same step as each frame, after its request dump (a Responses stale-anchor resend included; a WebSocket exchange that sends names its `model`; a held Codex frame leaves the socket's accepted steering to the next request); each attempt of a native judgment; a Codex live steer, which is handed back while held; every Bedrock and Ollama attempt; each Gemini CLI endpoint attempt and empty-response resend; each Google and Vertex send (the global-endpoint retry after a regional 404 and each empty-response resend); each Cursor request, after its `onPayload` hooks and proxy tunnel (the stream retry and the HTTP/1 and wire-model fallbacks); each GitLab Duo workflow socket run (an approval's continuation and a fresh workflow after a timeout, step limit, stall or error), again when its socket opens in the same step as the goal, and each tool result returned on a live socket; and each pass of the Anthropic provider's retry loop. Other transports read it once, when their call starts. A held send ends the call with the hold's error and the output streamed before it, with its open text and thinking blocks closed (a held Cursor retry closes the ones the first request left open; GitLab Duo closes them on every error). A held empty-response resend keeps the answer before the resend: Google and Vertex reset the output only once the resend's response is accepted, so a resend held at the regional URL or at the global URL after a regional 404 keeps that answer's thinking and usage; Gemini CLI resets only after the resend's read, and resends only after an answer with no content and no thinking, so it keeps that answer's usage. GitLab Duo keeps a hold's error, and a `cyber_policy` refusal's, on a goal past its byte budget instead of reporting a context overflow. A Codex reopen the checkpoint holds settles the turn's steering, as a failed recovery does. `embed`, `rerank` and `submitVideo` pass the checkpoint, as `generateImage` and `synthesizeSpeech` do; `transcribeAudio` (recorded audio), `pollVideo` and `downloadVideo` (a job id only) do not
-- A rate limit the Anthropic API reports in its stream (an `error` event of type `rate_limit_error`), before or after the response starts, now carries HTTP status 429, and an overload it reports before the response starts (`overloaded_error`) status 529, so each is retried and held on the same model as the HTTP response would be; a streamed rate limit is sent again only by the caller's retry, one request per attempt
-- Anthropic rate limits sent inside a streaming response now follow that response's `retry-after-ms`, `x-should-retry` and slow-mode headers, like a rate limit returned as an HTTP response, and are retried when they arrive after a content block that showed no output, where the turn used to fail empty
-- Fixed OpenAI Responses requests failing with `400 Unknown parameter: input[N].created_by` after a session replays stored output items: the `created_by` field that the API sets on output items (tool calls and outputs, compaction items, shell output entries) is now dropped from every replayed item, whatever its value, on the HTTP, Azure, Codex and WebSocket routes.
 - Fixed the Cowork HTTPS transport keeping the caller's abort listener after a response with no body (HEAD, 204 or 304): nothing read the response to its end, so a later abort of that signal destroyed the finished request, and its socket never returned to the keep-alive pool ([#22218](https://github.com/can1357/oh-my-pi/issues/22218))
-- Fixed Claude refusing requests (`reasoning_extraction`) after a session moved to another model and back: Claude models, Devin's included, and any model Devin's `adaptive` router picks no longer receive another model's thinking, signed or not, other Claude models' included. That model's replies and tool calls are still sent, and Claude's own thinking replays as before. The rule (`dropsForeignThinking`) follows the `classifier-cot-extraction` catalog axis, and treats a model router as possibly Claude.
 - Fixed the Cowork HTTPS transport leaving an abort listener on the caller's signal for each request that `https.request` refuses before sending it, such as one with an invalid header value; a later abort of that signal threw an uncaught `ReferenceError: Cannot access 'request' before initialization` ([#TBD](https://github.com/can1357/oh-my-pi/pull/TBD) by [@sjawhar](https://github.com/sjawhar))
-- Clearing a group of cached credential entries (a provider's sticky sessions, its cached usage reports) finds them through the cache key's index instead of reading every cached entry, and a prefix holding a character beyond U+FFFF (such as an emoji) now clears every entry that starts with it, not only the entry equal to it
+- Fixed local HOME and logs-path text changing provider-error classification, retry timing or credential rotation ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- Fixed Anthropic responses through a custom `baseUrl` (a gateway in front of Anthropic) losing their server-side fallback marker and redacted thinking from the saved turn, so the next request replays that turn's reasoning instead of being refused and retried without it ([#12352](https://github.com/can1357/oh-my-pi/pull/12352) by [@sjawhar](https://github.com/sjawhar))
+- Wire failures reported only as `err.code` (`ECONNRESET`, `EPIPE`, `ECONNABORTED`, undici's `UND_ERR_SOCKET`) now carry the connection-failure distinction as well as the transient classification.
+- A wire errno no longer makes an otherwise terminal HTTP client error retriable, including when the errno is on a nested cause.
+- For a tool with `lenientArgValidation` (the flag now lives on the base `Tool` type), `validateToolArguments` keeps every argument repair but puts back any unrecognized key it deleted to reach success, so a tool that owns its refusal sees every key the model wrote instead of a silently narrowed "valid" subset (a key the null-is-absent repair drops, such as a null optional field or an unknown null-valued key inside a closed nested object, stays dropped) ([#12871](https://github.com/can1357/oh-my-pi/pull/12871) by [@sjawhar](https://github.com/sjawhar)).
+- OpenAI Responses turns that `max_output_tokens` cuts inside a function call now end with `length` instead of running the unfinished call.
 - OpenAI Responses turns that `max_output_tokens` cuts also end with `length` when a custom tool call or a computer call arrives `incomplete`, when only the final response marks a call `incomplete`, or when a function call's only completion signal is an empty `arguments.done`. The Responses gateway now sends a cut call with status `incomplete`, so its clients do not run it. At a `length` stop from an upstream that does not mark cut calls, such as Chat Completions, it sends every call `incomplete`.
 - At a `max_output_tokens` cut, OpenAI Responses and Codex turns run their tool calls only when no two calls share an item id, a call id or an output index (and no event that names no item reaches a call in a stream of two or more calls), each call's own stream events prove it finished, and nothing marks a call cut. The final response's `output` list can only mark a call cut: it no longer finishes a call or gives it arguments. One host shape changes: a blank `arguments.done`, then an `output_item.done` that states no status, now ends the turn with `length` instead of running the call, which costs one more request. Codex still takes no `arguments.done` as proof. Upgrade a Responses gateway with or before its clients: an older gateway lists every call `completed` and sends `{}` for a call cut before its first argument, which no client can tell from a finished call.
-- At a `max_output_tokens` cut, an OpenAI Responses or Codex event that reaches a tool call by one key but names another call by another key (an argument event's `item_id`, an output item's `id` or `call_id`, the `output_index`), or a final-`output` entry that names a call by its call id or item id and another call by the other, now keeps the turn at `length`. This closes a defect release sami hotfix 3 ships: a blank `arguments.done`, then a completed `output_item.done` at the call's output index that names another call, or an `arguments.done` or item at the call's output index whose `item_id` or `call_id` names another call, ran the call with that other call's arguments. In Codex, a non-blank `arguments.done` that names the call by `item_id` or `output_index` now wins over the call's own item's arguments, as in the Responses decoder, and an `output_item.done` whose item id names no open item no longer reaches another open call by output index or as the latest item.
-- At a `max_output_tokens` cut, each routing key (an item id, a call id, `fc_` and a call id, an output index) of an OpenAI Responses or Codex turn now belongs to one tool call: the call whose item opened with it, or else the first call that an event or item naming it reached. An event or item that names a key another call owns keeps the turn at `length`, also when the call it reaches opened without that key, and so does a closed call's item that arrives again. This closes more of the defect release sami hotfix 3 ships, where each of these ran a call with another call's arguments: an `output_item.done` at the output index of a call that opened with no item id, carrying another call's item id; an `arguments.done` or argument delta with a call's item id and another call's output index, after the call opened with no output index; and an `arguments.done` at the output index of a call that opened with neither id, carrying another call's item id. A closed computer call's item that arrived again also ran the computer call twice.
+- At a `max_output_tokens` cut, an OpenAI Responses or Codex event that reaches a tool call by one key but names another call by another key (an argument event's `item_id`, an output item's `id` or `call_id`, the `output_index`), or a final-`output` entry that names a call by its call id or item id and another call by the other, now keeps the turn at `length`. This closes a defect: a blank `arguments.done`, then a completed `output_item.done` at the call's output index that names another call, or an `arguments.done` or item at the call's output index whose `item_id` or `call_id` names another call, ran the call with that other call's arguments. In Codex, a non-blank `arguments.done` that names the call by `item_id` or `output_index` now wins over the call's own item's arguments, as in the Responses decoder, and an `output_item.done` whose item id names no open item no longer reaches another open call by output index or as the latest item.
+- At a `max_output_tokens` cut, each routing key (an item id, a call id, `fc_` and a call id, an output index) of an OpenAI Responses or Codex turn now belongs to one tool call: the call whose item opened with it, or else the first call that an event or item naming it reached. An event or item that names a key another call owns keeps the turn at `length`, also when the call it reaches opened without that key, and so does a closed call's item that arrives again. This closes more of that defect, where each of these ran a call with another call's arguments: an `output_item.done` at the output index of a call that opened with no item id, carrying another call's item id; an `arguments.done` or argument delta with a call's item id and another call's output index, after the call opened with no output index; and an `arguments.done` at the output index of a call that opened with neither id, carrying another call's item id. A closed computer call's item that arrived again also ran the computer call twice.
+- A request whose model has an empty or whitespace base URL now fails with "did not resolve a base URL" before anything is sent, instead of going to a relative URL: `openai-responses`, the judgment APIs (`typesafe`, `openai-decisions`, `openrouter-decisions`, `workers-ai-systemone`), and the embedding, speech, rerank, video, transcription and image runners, which share one guard (`requestBaseUrl`). For an `openai` model, `stream()`, the judgment APIs, embeddings, transcription and the hosted-image carrier resolve OpenAI's address first, so a whitespace root now goes where an empty one goes: to `OPENAI_BASE_URL`, else OpenAI's own endpoint. Every other path refuses a blank root for an `openai` model too. An image model with an empty root threw `ValidationError` "has no base URL" before; it now throws `ConfigurationError` with the message above. A model with no base URL of its own still reaches the transport's own endpoint, and a hosted image now falls back to its carrier's vendor endpoint for a whitespace carrier root as it did for an empty one.
+- Factory Droid trims its configured root, on every chat wire (completions, responses, Anthropic messages, Google generate) and on both image wires. A blank root now means Factory's own host, as an omitted one does: a whitespace root sent a relative request, or on the Anthropic wire went to `api.anthropic.com`. A trailing slash no longer doubles the separator. A Factory host root with a trailing slash or surrounding spaces is now recognised as Factory's own host, so it follows the account's region as the same root without them already did: an EU host root with a slash and a global account now goes to `api.factory.ai`, where it went to `api.eu.factory.ai`.
+- `DispatchHold.onDispatch` receives the time the transport handed the request to its send (`sentAt`), read before the HTTP fetch, WebSocket send or HTTP/2 request is called. Synchronous work in the send or its post-send callbacks does not move that timestamp.
+- Clearing a group of cached credential entries (a provider's sticky sessions, its cached usage reports) finds them through the cache key's index instead of reading every cached entry, and a prefix holding a character beyond U+FFFF (such as an emoji) now clears every entry that starts with it, not only the entry equal to it
+- On any OpenAI Responses or Codex turn, a tool call's output item now binds only to the call its own `id` and `call_id` name, and an argument event only to the call its `item_id` names, whatever the `output_index` says; ids that name a closed call bind to none, so a closed call's item that arrives again no longer runs as a second call. When an event's or item's keys disagree (ids that name two calls, ids that name a call that opened at another output index, also once the call at the event's index closed, or ids that name no call at the output index of a call that opened with an id), no call of the turn runs: it ends with `length`, also a completed turn. A Responses call's own item also wins over an `arguments.done` that named no item while two or more calls were open. This closes a defect where each of these ran a call with another call's arguments in a completed response: an item or an `arguments.done` at one call's output index that names another call, an item that names no call at a call's output index, and two `arguments.done` events that name no item, in reverse order (upstream main has the last one too).
+- The auth gateway's `/v1/responses` stream now names each tool call by one id in every event, from `output_item.added` to `response.completed`: a Gemini call's thought signature is that id from the start, and `response.completed` reuses each streamed call's id and lists each item at its output index. A Gemini call from openai-completions, whose signature can arrive only when the call ends, is held, streams at its end and takes the next output index then; every other call streams as it comes. Before, a call whose signature arrived at its end, and every unsigned call, changed id within the stream, which the OpenAI Node SDK rejects, and the first also ended such a turn at `length` in omp's own decoder. Upgrade the gateway before its clients.
+- The auth gateway's `/v1/responses` route now adopts a client's replayed tool-call turn as the resolved model's own when a call's item id is a Gemini signature envelope (the stored per-call `extra_content`, function-level or message-level signature), as `/v1/chat/completions` already did, so the signature reaches the provider; before, the turn kept the gateway's `openai-responses` label, the signature was dropped as another model's, and Gemini answered 400 ("Function call is missing a thought_signature"). A turn whose calls carry any other item id (`fc_…`, a client's own id, a raw signature) is not adopted and replays as before, and in an adopted turn a call without an envelope carries no signature. As on the chat route, a client that switched models between turns has its earlier model's envelope-signed turns adopted too.
+
+## [19.4.8] - 2026-12-07
+
+### Added
+
+- Native judgments expose `gatewayRoute`, the provider and model that Bifrost reports actually serving the request ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
+
+### Fixed
+
+- Antigravity CLI preserves live conversations when older images are omitted to fit the provider’s image budget and reclaims idle processes to prevent runaway memory usage. Idle conversations resume on the next turn ([#21940](https://github.com/can1357/oh-my-pi/pull/21940) by [@y0usaf](https://github.com/y0usaf), [#21757](https://github.com/can1357/oh-my-pi/issues/21757), [#21784](https://github.com/can1357/oh-my-pi/pull/21784) by [@koeria](https://github.com/koeria)).
+- Switching from Cursor Agent to Claude no longer sends unsigned reasoning blocks or exposes them as assistant text ([#21933](https://github.com/can1357/oh-my-pi/issues/21933), [#21936](https://github.com/can1357/oh-my-pi/pull/21936) by [@ElNeMeR70](https://github.com/ElNeMeR70)).
+- Judgment requests and answers now preserve question IDs such as `__proto__` ([#21502](https://github.com/can1357/oh-my-pi/pull/21502) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Codex and OpenAI Responses now report cache-write token counts correctly when providers report them only by cache lifetime ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria)).
+- OpenAI-compatible Chat Completions now show tool arguments as they stream, so tool cards update immediately and subagents can start sooner ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Claude usage polling checks each account once per cycle regardless of API URL format. When the endpoint returns a rate limit, all accounts and sessions using it honor the server’s `Retry-After` delay ([#16950](https://github.com/can1357/oh-my-pi/issues/16950)).
+- Kiro GPT models now accept requests with reasoning effort without returning a schema validation error ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
+- Sessions on usage-ranked providers keep their API key until it hits a usage limit or fails authentication, and subagents start with their parent’s key. Anthropic also re-ranks keys after an hour of inactivity ([#12034](https://github.com/can1357/oh-my-pi/issues/12034), [#19974](https://github.com/can1357/oh-my-pi/pull/19974) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- GitHub Copilot’s Gemini models now retain reasoning context across tool calls ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore)).
+- Responses requests through Bedrock gateways now recover when the gateway rejects encrypted reasoning from a different account or provider ([#21372](https://github.com/can1357/oh-my-pi/pull/21372) by [@nick-maderight](https://github.com/nick-maderight)).
+- `auth.accountPolicies[].reservePct` now applies to Extra Usage on usage-billed Anthropic Enterprise and Team seats. Sessions switch to another account when the reserve is reached and skip accounts with no Extra Usage remaining ([#21384](https://github.com/can1357/oh-my-pi/pull/21384) by [@thiefjim](https://github.com/thiefjim)).
+- Amazon Ergo on Bedrock now displays reasoning summaries as thinking and preserves reasoning context for later turns ([#21439](https://github.com/can1357/oh-my-pi/pull/21439) by [@Giardi77](https://github.com/Giardi77)).
+- With an updated auth broker, a failed OAuth refresh no longer disables an account whose credentials another session has already rotated. Older brokers still exhibit the previous behavior ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
+
+## [19.4.7] - 2026-12-06
+
+### Fixed
+
+- Fixed Mistral's `model_length` finish reason surfacing as a provider error instead of a length stop ([#18486](https://github.com/can1357/oh-my-pi/pull/18486) by [@its-benjamin](https://github.com/its-benjamin))
+- Fixed tool calls whose arguments were one complete JSON object followed by stray closing braces or brackets (e.g. `{"a":1}}`) being rejected as unparseable ([#16644](https://github.com/can1357/oh-my-pi/pull/16644) by [@Komzpa](https://github.com/Komzpa))
+- GitHub Copilot Chat Completions replies now record their server-reported AI credits, and a finished Gemini reply that arrives without its billing frame counts as unknown spend ([#21875](https://github.com/can1357/oh-my-pi/issues/21875), [#21944](https://github.com/can1357/oh-my-pi/pull/21944) by [@Bensonluo](https://github.com/Bensonluo))
+- Fixed a deterministic 5xx chat-template failure ("got multiple values for keyword argument 'reasoning_effort'") exhausting the whole retry budget; the request now falls back to top-level `reasoning_effort` on the first failure ([#21672](https://github.com/can1357/oh-my-pi/issues/21672))
+- Fixed `omitThinking` not hiding thinking for Cursor models; Kimi K3 keeps its thinking because its history is rebuilt from it ([#21999](https://github.com/can1357/oh-my-pi/issues/21999), [#22002](https://github.com/can1357/oh-my-pi/pull/22002) by [@Orbsynated](https://github.com/Orbsynated))
+
+## [19.4.6] - 2026-12-06
+
+### Fixed
+
+- Fixed `SqliteAuthCredentialStore.unlock()` and `rekey()` holding the database write lock while waiting on the OS credential vault, which a pending keyring prompt could stretch indefinitely ([#21953](https://github.com/can1357/oh-my-pi/issues/21953))
+
+## [19.4.5] - 2026-12-05
+
+### Added
+
+- Added `AuthStorage.usage.setRefreshInterval()`: sets how long fetched usage reports stay fresh, or turns background usage polling off with `null` ([#21208](https://github.com/can1357/oh-my-pi/issues/21208), [#20812](https://github.com/can1357/oh-my-pi/issues/20812))
+- Added version exchange between auth-broker clients and the broker: clients log a warning when the broker runs a different omp version, and the broker logs each client's version and records it per client ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
+
+## [19.4.4] - 2026-12-04
+
+### Changed
+
+- OpenCode Zen's free-tier error now uses its new name, OpenCode Console
+
+### Fixed
+
+- Fixed requests through OpenAI-compatible relays that crash with HTTP 500 on reasoning fields: the thinking probe now settles on plain requests when only the plain check succeeds ([#21656](https://github.com/can1357/oh-my-pi/issues/21656))
+- Classify `EPROTO` and TLS handshake failures as transient transport errors so provider streams and OAuth refreshes retry instead of failing immediately ([#21689](https://github.com/can1357/oh-my-pi/pull/21689) by [@adao-max](https://github.com/adao-max)).
+- `/login openai-codex` no longer fails when port 1455 is in use: it binds the second callback port OpenAI registers for this client, 1457, the same fallback the Codex CLI uses. `auth-broker login --via` stays on the one port it tunnels. Auth rules declare such a port with `fallback-port` on `callback` ([#21434](https://github.com/can1357/oh-my-pi/pull/21434) by [@Xytronix](https://github.com/Xytronix))
+- Claude Code-mode requests to a custom Anthropic `baseUrl` no longer send the top-level `diagnostics` field that strict gateways reject with 400 "Extra inputs are not permitted" ([#21756](https://github.com/can1357/oh-my-pi/issues/21756))
+
+## [19.4.3] - 2026-12-04
+
+### Added
+
+- Capture `output_tokens_details.thinking_tokens` (and `reasoning_tokens`) from Anthropic-compatible usage payloads such as MiniMax into `usage.reasoningTokens`, and omit `tools`/`tool_choice` for `toolChoice: "none"` on Anthropic endpoints that declare `supportsNoneToolChoice: false` ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
+
+### Changed
+
+- Anthropic subscription (OAuth) requests now match Claude Code 2.1.336: its version, beta list and order, per-request attribution headers, prompt and turn fields in the billing header, `diagnostics`, and `metadata.user_id` key order. The usage probe sends only the OAuth beta, as Claude Code does.
+
+### Fixed
+
+- Preserve `clear_at: "next_user_message"` on string-content Anthropic developer turns combined with effort or tool-change controls by splitting the turn-scoped text into its own system message ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
+- Anthropic subscription replies that the server pauses (output limit, time limit, or `pause_turn`) and marks resumable now continue in the same message instead of stopping.
+- `thinkingProgressUpdates` stream option: on Claude models that write progress updates between tool calls, show those instead of thinking summaries.
+- `anthropicCacheKeepalive` stream option: keeps a Claude subscription session's 1-hour prompt cache warm while the session is active, where Anthropic offers it.
+- The Anthropic connection warm-up now probes `/api/hello` like Claude Code instead of the API root, so warm-ups no longer log a `cowork transport rejected` 404.
+
+## [19.4.2] - 2026-12-03
+
+### Breaking Changes
+
+- Replace the MCP concurrency classifier in `CursorExecHandlers` with `mcpEffect(call)`. Return the call’s `ToolEffect`, or `undefined` if the call does not execute anything.
+- `withThinkingLoopGuard` now takes the request `context`, and its dispatch receives `(context, options)`; `guardThinkingLoopStream` was removed.
+- `complete` and `completeSimple` no longer re-sample a request that ends in a thinking-loop error, and `completeSimple` no longer takes `onAttempt`. Pass `onAttempt` to `retryTransientCompletion` to see every attempt, including failed ones it retries.
+- OpenAI-compatible requests omit `top_k` unless the route advertises it or `compat.samplingParameters` explicitly includes it.
+
+### Added
+
+- The `chat-template` thinking format now sends `thinking` and `enable_thinking` together in `chat_template_kwargs` (both `false` to turn thinking off), so DeepSeek- and Qwen-style templates on vLLM/SGLang read the same switch; the template `reasoning_effort` is skipped when the model omits effort.
+- Thinking-off requests for chat-completions models marked `thinking.dialectUnverified` probe the off encodings concurrently: the resolved one, `reasoning_effort: "none"`, `chat_template_kwargs` `thinking`/`enable_thinking` false, top-level `enable_thinking: false`, and `reasoning: { enabled: false }`. The first encoding that is accepted without reasoning is cached and sent. Effort requests probe the on format within the model's known levels. Requests with `forceReasoningOff` never probe and use only cached results.
+- Export `ToolEffect` and `effectWaitsFor` so callers can determine which earlier tool calls in the same message must finish before a call can run.
+- `usage.reports()` now estimates quota status for providers without a usage endpoint. Accounts that hit a usage limit are shown as exhausted until the provider’s stated reset time; other accounts are shown at 0% used while a sibling account is blocked.
+
+### Changed
+
+- Cursor now schedules tool calls like local execution: reads can run alongside other reads, shell calls can run alongside other shell calls, reads wait for earlier shell calls, and file writes run exclusively in call order.
+- A detected thinking loop no longer fails the request: the reasoning is cut where the repetition began and the turn continues from it in a follow-up request with the same options, so the prompt cache still applies. The request fails only if the follow-up loops too.
+- A repetition stop reported by the provider is continued the same way, as a fresh follow-up with the same notice.
+- Gemini reasoning that writes 64 consecutive planning headers without a tool call is cut and continued with a reminder to call a tool, keeping the reasoning. Turn this off with `loopGuard.toolCallReminder: false`.
+
+### Fixed
+
+- Unverified models no longer repeat all reasoning-effort checks before every turn when one tier fails temporarily. Verified tiers are remembered for 30 minutes ([#21457](https://github.com/can1357/oh-my-pi/issues/21457)).
+- Codex and OpenAI Responses now count cache-write tokens correctly when the provider reports them only in per-TTL breakdowns ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria)).
+- Tool-call arguments now appear as they stream on OpenAI-compatible Chat Completions hosts, so tool cards update live and speculative subagent launches can start sooner ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Claude usage polling now checks each account only once per cycle, regardless of API URL format. A rate-limit response pauses polling for all accounts on that endpoint across sessions for the server’s `Retry-After` interval ([#16950](https://github.com/can1357/oh-my-pi/issues/16950)).
+- Fixed request validation errors when setting reasoning effort on Kiro GPT models ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
+- API-key sessions on providers that rank accounts by usage now keep their key until a usage limit or authentication failure, rather than switching as usage reports change. Subagents start with their parent’s key, and Anthropic sessions still re-rank accounts after an hour of inactivity ([#12034](https://github.com/can1357/oh-my-pi/issues/12034), [#19974](https://github.com/can1357/oh-my-pi/pull/19974) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- GitHub Copilot’s Gemini models now preserve reasoning state across tool calls ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore)).
+- Responses requests routed through Bedrock gateways now recover from encrypted reasoning account or provider mismatches by retrying once without the rejected reasoning ([#21372](https://github.com/can1357/oh-my-pi/pull/21372) by [@nick-maderight](https://github.com/nick-maderight)).
+- `auth.accountPolicies[].reservePct` now protects Extra Usage on usage-billed Anthropic Enterprise and Team seats. Sessions switch to a sibling account when the reserve threshold is reached and skip accounts with exhausted Extra Usage before sending a request ([#21384](https://github.com/can1357/oh-my-pi/pull/21384) by [@thiefjim](https://github.com/thiefjim)).
+- With an updated auth broker, a failed OAuth refresh no longer disables an account whose credentials another session has already rotated, even if the client hasn’t received the update. Older brokers still disable the account in this case ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
+- Workers AI System One decision models such as Clef no longer require `CLOUDFLARE_ACCOUNT_ID` when the configured base URL has no `<account>` placeholder, and can read unwrapped System One responses from proxies ([#21462](https://github.com/can1357/oh-my-pi/pull/21462) by [@asuffield](https://github.com/asuffield)).
+- Antigravity CLI sessions now keep the active conversation when stale or uneventful tool results are pruned, preventing history replay from truncating the latest prompt ([#21491](https://github.com/can1357/oh-my-pi/issues/21491)).
+- Requests rejected by Google Vertex’s 30 MB size limit now trigger context compaction instead of ending the session, including when OpenRouter relays the error.
+- A failed request whose error carries no message (an Anthropic `error` frame without a payload, an error with an empty message, a thrown `undefined`) now reports a cause, naming the provider, HTTP status and error code, instead of an empty error ([#21436](https://github.com/can1357/oh-my-pi/pull/21436) by [@Xytronix](https://github.com/Xytronix))
+
+## [19.4.1] - 2026-12-01
+
+### Added
+
+- Thinking blocks in streamed replies now include a `duration` field giving the model's thinking time in milliseconds. Saved replies keep this value.
+
+### Fixed
+
+- The auth-gateway now passes structured `response_format` (`json_schema`/`json_object`) through to Chat Completions upstreams. If an upstream can't honor it, the gateway returns a 400 error instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815)).
+- `omp usage` now reports quota for the key that requests actually use. Before, it checked the stored login key even when a `models.yml` key or `--api-key` overrode it ([#16084](https://github.com/can1357/oh-my-pi/pull/16084)).
+- When Claude retries after a `reasoning_extraction` refusal, it no longer resends `<think>…</think>` reasoning that another model put at the start of its reply. GPT sometimes does this on the Codex endpoint ([#21112](https://github.com/can1357/oh-my-pi/pull/21112) by [@Mannan-Goyal](https://github.com/Mannan-Goyal)).
+- GPT-6.2 on `openai-codex` now keeps its earlier reasoning and prompt cache on side requests and on turns sent in full after a reconnect. Side requests include subagent completion probes, `/btw`, and composer predictions ([#20995](https://github.com/can1357/oh-my-pi/issues/20995), [#21228](https://github.com/can1357/oh-my-pi/pull/21228) by [@alphastorm](https://github.com/alphastorm)).
+- Logging in again now clears a block on an account that its organization rejected (`oauth_not_allowed_for_organization`) or that hit an auth or account-policy error. A renewed account no longer has to wait out the seven-day block. If Anthropic still refuses the account, the next request blocks it again ([#21258](https://github.com/can1357/oh-my-pi/issues/21258)).
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added `POST /v1/spotlight` to `omp auth-gateway`, forwarding Stencil Spotlight ranking to Stencil Cloud under the gateway's stencil.so credential so credential-free omp can rank through it. Scoped clients need `stencil/*` in `models` to call it.
+
+### Fixed
+
+- Compaction and other one-shot requests now retry transient network failures such as `ETIMEDOUT` instead of stopping ([#21111](https://github.com/can1357/oh-my-pi/pull/21111) by [@Maziar123](https://github.com/Maziar123)).
+- A Devin per-model rate limit now blocks only that model until its stated reset, instead of marking every Devin model as out of usage while the account still has quota ([#21057](https://github.com/can1357/oh-my-pi/pull/21057) by [@Xytronix](https://github.com/Xytronix)).
+- Devin sessions now switch to another stored login when the current one has used up its weekly quota and has no on-demand balance ([#20524](https://github.com/can1357/oh-my-pi/pull/20524) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed Devin Gemini models (e.g. `devin/gemini-4-neon`) losing their thought signatures during tool loops, which often caused empty stops ([#19840](https://github.com/can1357/oh-my-pi/issues/19840)).
+- OAuth credentials formatted by other tools no longer cause refresh timeouts or lost tokens. Failed saves no longer retry for 60 seconds when no other process is refreshing ([#20601](https://github.com/can1357/oh-my-pi/issues/20601), [#20602](https://github.com/can1357/oh-my-pi/pull/20602) by [@noahgaertner](https://github.com/noahgaertner)).
+- Sessions now recover on their own when the auth broker URL returns an error, such as a proxy's 403 during a DNS outage, instead of failing until restart ([#19236](https://github.com/can1357/oh-my-pi/issues/19236)).
+- Opening the credential store at startup no longer fails with `database is locked` while another process is writing to the agent database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- `<think>` or `</think>` inside inline code or code blocks is no longer mistaken for the start or end of a thinking block.
+- Thinking-loop detection now catches real loops in languages written without spaces between words, such as Chinese, Japanese, and Thai. It no longer interrupts valid reasoning that repeats English tool or metric names ([#20096](https://github.com/can1357/oh-my-pi/issues/20096)).
+- Anthropic requests now use `HTTPS_PROXY`, `https_proxy`, and `ALL_PROXY` without requiring `PI_PROXY` ([#21006](https://github.com/can1357/oh-my-pi/issues/21006)).
+- Anthropic sessions no longer rebuild the whole prompt cache when a tool-heavy turn follows a pause of more than about 4.5 minutes ([#20606](https://github.com/can1357/oh-my-pi/pull/20606) by [@Phantasma98](https://github.com/Phantasma98)).
+- Requests now switch to another account or a fallback model when a provider rejects them for insufficient credit ([#20403](https://github.com/can1357/oh-my-pi/pull/20403) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Context-window overflow errors now trigger compaction and a retry whenever the provider's error code identifies the overflow, even if the error message wording is unfamiliar ([#20401](https://github.com/can1357/oh-my-pi/pull/20401) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Image references that can't be resolved are now replaced with text placeholders instead of causing invalid image requests in OpenAI Responses, Chat Completions, and Cursor ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
+- OpenAI Chat Completions now keeps declared tool calls and their results when replaying history, including tools with dotted names such as `power.state` ([#20633](https://github.com/can1357/oh-my-pi/pull/20633) by [@joshuaswarren](https://github.com/joshuaswarren)).
+- Replaying stored OpenAI Responses output no longer fails with an unknown-parameter error for `created_by` on OpenAI, Azure, Codex, or WebSocket routes ([#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
+- Claude usage reports now label premium Team seats as "Team 5x" instead of "Max 5x" ([#20677](https://github.com/can1357/oh-my-pi/pull/20677) by [@ndecool](https://github.com/ndecool)).
+- Z.AI account ranking now handles usage reports that have multiple quota meters or no absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
+- Pi-native streaming now honors a configured `Authorization` header regardless of capitalization and falls back to the API key when the header is missing or empty ([#20472](https://github.com/can1357/oh-my-pi/pull/20472) by [@enieuwy](https://github.com/enieuwy)).
+- Requests canceled while they are being prepared are no longer sent, even when a custom `fetch` ignores abort signals ([#20673](https://github.com/can1357/oh-my-pi/pull/20673) by [@sjawhar](https://github.com/sjawhar)).
+
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- Removed `KnownProvider` and `OAuthProvider`. Use `Provider` and `OAuthProviderId`, respectively; provider IDs are plain strings.
+- Rename OpenAI `promptCache.breakpoint` from `latest-stable-message` to `message-boundaries` in your configuration. Explicit caching now marks the leading instructions, each user message, and each consecutive group of tool outputs so later requests can reuse cached prefixes. Nested gateway cache markers are rejected ([#12880](https://github.com/can1357/oh-my-pi/pull/12880) by [@ZenAlexa](https://github.com/ZenAlexa)).
+- Import the `SPEECH_FORMATS` value from `@oh-my-pi/pi-catalog/types`. The `SpeechFormat` type is still exported by this package ([#19183](https://github.com/can1357/oh-my-pi/pull/19183) by [@Xytronix](https://github.com/Xytronix)).
+
+### Added
+
+- Added encryption at rest for SQLite credentials, backed by the OS credential vault. Set `encrypt: true` on `SqliteAuthCredentialStore.open()` or `.unlock()` to enable it, or `encrypt: false` to decrypt existing credentials and stop using the vault. The `"auto"` mode preserves an existing store’s mode and encrypts a new store only if the vault is available without prompting. Local `agent.db` uses `"auto"` unless overridden by `auth.encrypt` or `OMP_AUTH_ENCRYPT`. macOS builds without a Team ID signature do not access the vault.
+- `omp usage` now reports Venice USD and DIEM balances, available bundled credits, and the DIEM epoch reset with a regular API key ([#20701](https://github.com/can1357/oh-my-pi/pull/20701) by [@dagurval](https://github.com/dagurval)).
+- Added xAI speech-to-text transcription (`xai-stt`), including through the authentication gateway ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix)).
+- Mock provider responses can set `upstreamModel` to report a serving model different from the one requested ([#20466](https://github.com/can1357/oh-my-pi/pull/20466) by [@byhow](https://github.com/byhow)).
+- Devin models now support the `priority` service tier for faster inference at the corresponding priority price.
+- `synthesizeSpeech` uses the model’s configured voice when none is requested. Use `speechModelSupportsFormat` to check which audio formats a model supports via `Model.speechFormats` ([#19183](https://github.com/can1357/oh-my-pi/pull/19183) by [@Xytronix](https://github.com/Xytronix)).
+- Added `kimi-code-global` support for streaming and quota reporting through Kimi Code’s global region ([#15889](https://github.com/can1357/oh-my-pi/pull/15889) by [@z80dev](https://github.com/z80dev), [#20509](https://github.com/can1357/oh-my-pi/pull/20509) by [@digi4care](https://github.com/digi4care)).
+- Added the `onDiscardedAttempt` stream callback to track attempts discarded during safe retries that may still incur charges. Attempts with neither token usage nor charges are omitted ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw)).
+- Factory Droid now supports `xhigh` thinking on Gemini models that offer it, such as Gemini 4 Neon ([#19841](https://github.com/can1357/oh-my-pi/issues/19841)).
+- Set `PI_ANTHROPIC_OAUTH_CALLBACK_PORT` to override the Anthropic OAuth callback port. The default is `54545`; use `0` to select a free port automatically ([#14135](https://github.com/can1357/oh-my-pi/issues/14135)).
+- Added the `sign-out` provider hook and `OAuthApi.signOut`. Removing a login now runs the provider’s hook to clear secrets stored outside the credential store and revoke the OAuth grant.
+
+### Changed
+
+- GitHub Copilot now distinguishes AI-credit billing from premium-request billing. Claude and GPT replies record server-reported AI-credit charges and their token-type breakdown in `usage.aiu`, or set `usage.aiuMissing` when no charge was reported. AI-credit accounts show “AI Credits” in quota reports and omit `usage.premiumRequests` estimates; request-billed accounts retain their existing reporting, and accounts with unknown billing still retain the estimate ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw), [#20807](https://github.com/can1357/oh-my-pi/pull/20807) by [@wapenshaw](https://github.com/wapenshaw)).
+- GitHub Copilot’s `gpt-6.2-sol` now defaults to detailed reasoning summaries to avoid blank summaries. Explicit settings still take precedence ([#20804](https://github.com/can1357/oh-my-pi/pull/20804) by [@wapenshaw](https://github.com/wapenshaw)).
+- xAI text-to-speech now supports configurable playback speed, PCM output, and inputs up to 60,000 characters.
+- The tool-call loop guard now catches repeated calls that differ only in numeric arguments when the assistant repeats its text, without interrupting pagination or work across distinct file paths ([#13426](https://github.com/can1357/oh-my-pi/pull/13426) by [@nick-maderight](https://github.com/nick-maderight)).
+
+### Fixed
+
+- Codex accounts with only a weekly quota are no longer deprioritized by the 85% short-window usage guard ([#20958](https://github.com/can1357/oh-my-pi/issues/20958)).
+- Codex now fires `after_provider_response` for extensions, providing SSE response metadata and one upgrade notification per WebSocket connection ([#20952](https://github.com/can1357/oh-my-pi/issues/20952)).
+- OpenAI Responses retries after an empty completion keep their original provider session without restoring it for subsequent turns after a model switch ([#20858](https://github.com/can1357/oh-my-pi/pull/20858) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Fixed DeepSeek requests failing after a tool result quoted reserved chat-template tokens ([#20832](https://github.com/can1357/oh-my-pi/pull/20832) by [@dany-on-demand](https://github.com/dany-on-demand)).
+- Usage checks no longer send private gateway credentials to a built-in provider’s public quota service.
+- Authentication-gateway (`pi-native`) requests no longer send unsupported options, including `providerOptions`, `cwd`, and fallback-credit replay bodies.
+- Speech synthesis now raises `ProviderHttpError` if a successful HTTP response contains JSON instead of audio, using the reported error status or `502` if none is provided ([#19183](https://github.com/can1357/oh-my-pi/pull/19183) by [@Xytronix](https://github.com/Xytronix)).
+- `omp usage` now reports Kimi Code plan limits for API-key-only logins, including global-region keys ([#12405](https://github.com/can1357/oh-my-pi/pull/12405) by [@evanmaranzano](https://github.com/evanmaranzano), [#20509](https://github.com/can1357/oh-my-pi/pull/20509) by [@digi4care](https://github.com/digi4care)).
+- Signing back in to an MCP OAuth server now clears the disabled credential left by a failed refresh ([#20627](https://github.com/can1357/oh-my-pi/issues/20627)).
+- Fixed GitHub Copilot Claude replies being replaced by a cached-data-not-found placeholder ([#20678](https://github.com/can1357/oh-my-pi/issues/20678)).
+- `/session pin` now preserves the selected account even when automatic account selection is already in progress ([#20634](https://github.com/can1357/oh-my-pi/issues/20634), [#20638](https://github.com/can1357/oh-my-pi/pull/20638) by [@roboomp](https://github.com/roboomp)).
+- OpenAI Responses and Codex now record provider-reported `input_transformations` on the message ([#19721](https://github.com/can1357/oh-my-pi/issues/19721)).
+- Vertex AI API-key requests now honor `GOOGLE_CLOUD_PROJECT`, allowing access to models published only in the global location ([#18827](https://github.com/can1357/oh-my-pi/issues/18827)).
+- Fixed OAuth login on Android and Termux when the app cannot enumerate network interfaces ([#16127](https://github.com/can1357/oh-my-pi/issues/16127)).
+- Anthropic streaming rate limits now report HTTP `429` even after text has started streaming. Overload errors before output report `529` ([#20835](https://github.com/can1357/oh-my-pi/pull/20835) by [@sjawhar](https://github.com/sjawhar)).
+- The tool-call loop guard now stops repeated turns that call only nonexistent tools, even when the tool names or arguments vary ([#10876](https://github.com/can1357/oh-my-pi/issues/10876)).
+- OpenCode Zen free models now show an explanation and point to `/model` instead of rejecting and disabling stored keys. Those keys remain usable for paid models ([#12306](https://github.com/can1357/oh-my-pi/issues/12306)).
+- Fixed Anthropic rejecting follow-up requests after an interrupted Claude turn replayed unsigned reasoning as plain text ([#19740](https://github.com/can1357/oh-my-pi/issues/19740)).
+- Authentication-gateway requests now honor configured `Authorization` headers regardless of capitalization and fall back to the API key if the header is empty or absent ([#20472](https://github.com/can1357/oh-my-pi/pull/20472) by [@enieuwy](https://github.com/enieuwy)).
+- Inference requests canceled while their bodies are being prepared are no longer sent.
+- Reasoning-loop detection now handles Chinese, Japanese, Thai, and other unspaced writing systems without mistaking recurring English terms for loops ([#20096](https://github.com/can1357/oh-my-pi/issues/20096)).
+- Claude usage reports now label premium Team seats “Team 5x” rather than “Max 5x.”
+- OpenCode Go usage limits remain visible when using first-party models such as Gemini and Jev.
+- Devin sessions now switch to another stored login when the active login has exhausted its weekly quota and has no on-demand balance, instead of continuing to fail requests ([#20524](https://github.com/can1357/oh-my-pi/pull/20524) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Removed
+
+- Removed the paused Google Antigravity provider (`google-antigravity`) and the Gemini CLI Cloud Code Assist transport (`google-gemini-cli`). Gemini remains available through a Gemini API key or Vertex AI.
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Fast-tier requests now prefer eligible credentials, including Codex plans with Ultrafast, Claude accounts with fast mode, and stored or environment API keys. Eligible accounts continue serving on paid overage and within their reserve, while normal load balancing resumes when the requested tier is unavailable or refused.
+
+### Changed
+
+- Embeddings, transcription, and video errors now present upstream error messages clearly when available instead of exposing raw JSON response bodies.
+
+### Fixed
+
+- Fixed Codex requests incorrectly sending a service tier to accounts whose plans do not support it.
+- Successful OAuth token refreshes now restore normal account selection after a temporary refresh outage.
+
+## [19.2.0] - 2026-11-25
+
+### Breaking Changes
+
+- maxInFlightRequests limits are now scoped per process unless the host configures a ProviderSlotBroker; the previous cross-process lease-directory mechanism has been removed.
+
+### Added
+
+- Added ProviderSlotBroker support through configureProviderSlotBroker(broker), allowing hosts such as coding-agent to coordinate maxInFlightRequests limits across processes.
+- Added AssistantMessage.errorFromAgentLoop to distinguish errors caused by the agent loop from errors returned by the provider.
+- OpenAI- and Anthropic-compatible requests to custom hosts now include an x-session-id header when the host does not provide its own session header, preserving conversation affinity through gateways and proxies. Official OpenAI, Anthropic, and Codex APIs are unchanged.
+- Added an "Anthropic (Claude Pro/Max, 1-year token)" login that lasts a year instead of 30 days and never refreshes; image uploads to Anthropic's Files API stay with the regular login.
+- Added regional and custom endpoint selection to /login otari, storing non-US endpoints with the account so EU and self-hosted deployments do not need OTARI_BASE_URL configured separately.
+
+### Changed
+
+- Requests waiting for maxInFlightRequests capacity now begin immediately when capacity is released, rather than relying on periodic polling.
+- omp auth-gateway now preserves Codex session and thread headers and uses Claude Code and OpenCode session identifiers for prompt-cache affinity, improving cache reuse through the gateway.
+- Anthropic (Claude Pro/Max) logins now refresh the way Claude Code 2.1.332 does and are disabled only when Anthropic rejects the refresh token with `invalid_grant`; a failed background refresh no longer fails requests while the access token is still valid, and a 403 "OAuth token has been revoked" refreshes the same login before switching accounts.
+- Reduced CPU spent scanning streamed DeepSeek prose and long inline code spans that quote template tokens.
+
+### Fixed
+
+- Fixed generate_image edits through OpenAI-compatible gateways that rejected the documented JSON image-edit format.
+- Anthropic OAuth accounts explicitly rejected by an organization are now excluded from account rotation for seven days, including across sessions and restarts.
+- Fixed text-encoded tool calls from DeepSeek, Kimi K2, and Qwen models on OpenRouter Responses-compatible routes, allowing them to stream as normal tool calls instead of failing or triggering retries.
+- Fixed GitHub Copilot Gemini requests failing when MCP tool schemas contain union types such as ["string", "null"].
+- Reduced duplicate retries for openai-completions streams that receive an HTTP 500 response.
+- Fixed omp usage for Synthetic weekly-only plans so it displays weekly credit usage and the next regeneration time.
+- Fixed antigravity-cli quota exhaustion and unavailable-model handling so affected accounts are correctly rotated or blocked and reported reset times are honored.
+- Fixed Gemini models on OpenRouter losing reasoning during long tool-call loops.
+- Fixed prompt-cache misses for /btw and other side turns on OpenCode Go and Zen.
+- Fixed antigravity-cli losing conversation context during OAuth refreshes and when restoring saved turns after generation metadata compaction.
+
+## [19.1.1] - 2026-11-23
+
+### Added
+
+- Added `AssistantMessage.requestId`, populated from Anthropic’s `request-id` response header, so failed or refused requests retain the identifier needed for Anthropic support.
+- Added `GET /v1/pi/models` to `omp auth-gateway`, serving the gateway's model catalog (limits, thinking levels, pricing) to pi-native clients.
+
+### Changed
+
+- Devin account selection now prioritizes logins with remaining daily or weekly quota, then accounts funded by on-demand balance, while skipping accounts with no available capacity. Devin logins also track email, user ID, and organization so separate organizations are distinguishable in `omp usage` and `auth.accountPolicies`; existing logins must be reauthenticated to populate this information.
+- Billing failures from providers are now treated as usage limits, allowing retries to rotate accounts and continue through the model fallback chain.
+- Provider usage reports registered by extensions now persist across omp processes, avoiding unnecessary repeated usage-endpoint checks.
+- Requests that stall during provider operations are now classified as timeouts, allowing automatic fallback to another model.
+- Reduced idle memory usage by loading prompt-perturbation data only when perturbation is enabled for a request.
+
+### Fixed
+
+- Fixed split tool-call handling so models configured with `splitToolCalls` receive each tool call together with its corresponding result in the correct message order.
+- Fixed `apple/on-device` finish-reason handling so requests no longer emit spurious stderr warnings and correctly report recognized stop or length completions.
+- Improved local validation for empty Anthropic requests by reporting the model, provider, and received message count instead of an opaque provider error.
+- Fixed OpenAI and Codex requests failing on MCP tool schemas containing unsupported unescaped character patterns.
+- OpenRouter Responses requests that end in an unbilled encrypted reasoning item now surface the underlying provider failure instead of completing silently.
+- Fixed preservation of Gemini thought signatures across tool calls when using Portkey or the authentication gateway.
+- Fixed the thinking-loop guard incorrectly retrying final answers containing long Markdown tables or similarly shaped JSON records.
+- Fixed strict tool-schema conversion so object properties that accept arbitrary fields are not incorrectly restricted to empty objects.
+- Fixed `antigravity-cli` models failing to receive images returned by tools such as `read`.
+- Fixed transient proxy errors from disrupting snapshot streaming and disabling usage reporting for the remainder of the process.
+- Fixed concurrent Antigravity CLI sessions for the same account failing during credential staging.
+- Fixed OpenAI Codex WebSocket continuations so sticky turn routing information is preserved for subsequent requests.
+- Improved recovery from a corrupt `agent.db` so readable provider credentials are restored where possible and disabled credentials remain disabled.
+
+## [19.1.0] - 2026-11-21
+
+### Added
+
+- Added provider hooks (`setProviderHooks` in `@oh-my-pi/pi-ai/provider-hooks`), which replace a provider's stream adapter or image generation while its models keep their api.
+- Added opt-in prompt perturbation: model-visible prompt prose and tool descriptions use a per-install wording chosen from a committed paraphrase pool covering every static system- and tool-prompt line. Models enable it with the `prompt-perturbation` KDL axis; `OMP_PROMPT_PERTURBATION=1`/`0` forces it on or off.
+
+### Changed
+
+- The Cursor provider forwards `bash` instead of `write` so staged previews can be finalized
+- Increased provider stream watchdog defaults from 5 to 15 minutes, preventing slow one-shot completions from being interrupted prematurely.
+- Extended Gemini reasoning-stream protection to allow longer planning sequences before interruption.
+
+### Fixed
+
+- Broker-backed credential stores now detect a login the broker stores but does not serve and keep it in the local `agent.db` (`HybridAuthCredentialStore`) instead of losing it on the next snapshot; a broker-only `RemoteAuthCredentialStore` fails the upload with `AuthBrokerUnservedProviderError`.
+- OpenAI Codex requests no longer send the `session_id` and `conversation_id` headers; the session goes out only as `session-id`, like the Codex CLI, so proxies that reject underscore header names (Envoy, nginx defaults) pass them ([#20018](https://github.com/can1357/oh-my-pi/issues/20018))
+- Preserved the intended conversation structure when a user message follows a tool result for models that fold user messages after tool results.
+- LiteLLM requests now rotate to another configured API key when a 422 budget-exceeded response disables the current key. ([#19860](https://github.com/can1357/oh-my-pi/issues/19860))
+- GPT-6.2 system prompts are now sent as leading developer messages through third-party Responses proxies, enabling prompt caching and avoiding unnecessary full-rate input charges on subsequent turns. ([openai/codex#62312](https://github.com/openai/codex/issues/62312))
+- Improved thinking-mode detection across request formats, avoiding unnecessary retries and correctly remembering formats accepted or rejected by the server. ([#19758](https://github.com/can1357/oh-my-pi/pull/19758) by [@eggpeat](https://github.com/eggpeat))
+- Auth refresh failures that could cause an access token to expire before the next retry are now surfaced with a warning instead of remaining visible only in debug logs. ([#19590](https://github.com/can1357/oh-my-pi/pull/19590) by [@will-bogusz](https://github.com/will-bogusz))
+- Chat Completions now preserve reasoning returned only in `reasoning_details`, including reasoning from Bifrost Gemini. ([#19595](https://github.com/can1357/oh-my-pi/pull/19595) by [@Xytronix](https://github.com/Xytronix))
+- Antigravity quota exhaustion is now reported as a 429 rate-limit error, allowing configured retries, credential rotation, and model fallback behavior to apply correctly instead of treating the response as assistant text. ([#19382](https://github.com/can1357/oh-my-pi/pull/19382) by [@gimso2x](https://github.com/gimso2x))
+- Anthropic requests now preserve prompt caching when tools are activated later in a conversation, avoiding unnecessary system-prompt and transcript cache rewrites. ([#19826](https://github.com/can1357/oh-my-pi/issues/19826))
+
+## [19.0.1] - 2026-11-19
+
+### Fixed
+
+- Fixed GIF images failing Liquid AI judgments with HTTP 422; they are now sent as PNG ([#19757](https://github.com/can1357/oh-my-pi/pull/19757) by [@alphastorm](https://github.com/alphastorm))
+- Anthropic strict-tool fallback now treats a Vertex org-policy rejection of `structured_outputs` (`allowedPartnerModelFeatures` / "disallowed feature structured_outputs") as a strict-tools rejection, retries once without `strict`, and pins `strictToolsDisabled` ([#19576](https://github.com/can1357/oh-my-pi/issues/19576)) ([#19655](https://github.com/can1357/oh-my-pi/pull/19655) by [@koeria](https://github.com/koeria))
+- Kiro requests rejected with `Input is too long.` or `CONTENT_LENGTH_EXCEEDS_THRESHOLD` can now recover through conversation compaction ([#19723](https://github.com/can1357/oh-my-pi/pull/19723) by [@emotionbug](https://github.com/emotionbug))
+- Kiro thinking off now turns reasoning off instead of running the model's default effort; models that cannot disable reasoning use their lowest effort ([#19722](https://github.com/can1357/oh-my-pi/pull/19722) by [@emotionbug](https://github.com/emotionbug))
+- Kiro `/usage` shows purchased add-on credits, and an account whose plan credits are spent keeps serving while add-on credits remain ([#19724](https://github.com/can1357/oh-my-pi/pull/19724) by [@emotionbug](https://github.com/emotionbug))
+- Kiro Identity Center logins in AWS GovCloud (US) now list profiles in `us-gov-west-1` and `us-gov-east-1` instead of the commercial regions, which reject GovCloud tokens ([#19726](https://github.com/can1357/oh-my-pi/pull/19726) by [@TechDufus](https://github.com/TechDufus))
+- Statusless gateway errors reading `stream interrupted` now retry like `stream was interrupted` instead of ending the turn ([#19709](https://github.com/can1357/oh-my-pi/issues/19709)).
+
+## [19.0.0] - 2026-11-18
+
+### Added
+
+- Added a `prewarm` stream option for Anthropic Messages requests to refresh prompt caches without generating billable output; it is rejected for budget thinking, forced tool choice, and structured output.
+- Claude usage reports now include the account subscription plan in `metadata.subscriptionPlan`, supporting Max 5x, Max 20x, Pro, Team, and Enterprise plans.
+- Added `retryUnreachableBroker` and `onBrokerRetry` options to `discoverAuthStorage`, allowing hosts to control startup retries for temporarily unavailable authentication brokers and display retry status.
+
+### Fixed
+
+- Fixed Claude account failover after a shared weekly usage limit recovers, ensuring accounts become available again when usage reporting no longer shows that window.
+- Authentication broker startup now tolerates temporary broker restarts and connection interruptions by retrying for up to 30 seconds, while still failing immediately for rejected tokens or malformed snapshots.
+- Improved authentication broker compatibility across client and broker versions by tolerating unknown credential, usage, and observed-usage fields and values.
+- Fixed Codex Spark usage meters so reports that identify the meter only by `metered_feature` remain correctly scoped to the Spark model.
+- Fixed Antigravity CLI requests for models whose available IDs include effort suffixes, such as resolving `gemini-4-hydrogen` when only `gemini-4-hydrogen-high` is offered.
+
+## [18.22.2] - 2026-11-18
+
+### Added
+
+- Added the native Kiro provider: sign in with AWS IAM Identity Center, AWS Builder ID, Google, GitHub, or a Kiro API key (`KIRO_API_KEY`), stream responses with reasoning, tool calls, and images, and report Kiro credits in `/usage` ([#18955](https://github.com/can1357/oh-my-pi/pull/18955) by [@Xytronix](https://github.com/Xytronix), based on [#14215](https://github.com/can1357/oh-my-pi/pull/14215) by [@ajdiyassin](https://github.com/ajdiyassin))
+- Added a `definitive` option to `OAuthError`; `isDefinitiveOAuthFailure` now takes the error object and disables a credential marked definitive without matching its message ([#18955](https://github.com/can1357/oh-my-pi/pull/18955) by [@Xytronix](https://github.com/Xytronix))
+- `buildAnthropicSearchHeaders` takes `extraBetas`, request-specific betas sent beside the web search beta ([#18125](https://github.com/can1357/oh-my-pi/pull/18125) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `omitDemotedReasoning` to `StreamOptions`: an Anthropic request leaves out other models' reasoning that it would otherwise replay as text, and a refused request reports how many such blocks it carried in `demotedReasoningBlocks` ([#10407](https://github.com/can1357/oh-my-pi/issues/10407)) ([#17610](https://github.com/can1357/oh-my-pi/pull/17610) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed shutting down or cancelling an omp session making every other session sharing the agent directory see its OAuth accounts as depleted for 5 minutes; still-valid tokens are also served during shutdown ([#19607](https://github.com/can1357/oh-my-pi/issues/19607))
+- OAuth accounts refreshed through an auth broker keep their stored routing metadata (such as an API endpoint) in the key built for the request, instead of losing it after the first refresh ([#18955](https://github.com/can1357/oh-my-pi/pull/18955) by [@Xytronix](https://github.com/Xytronix), based on [#14215](https://github.com/can1357/oh-my-pi/pull/14215) by [@ajdiyassin](https://github.com/ajdiyassin))
+- Fenced (```thinking) reasoning with very long unbroken lines no longer slows down as it streams ([#19493](https://github.com/can1357/oh-my-pi/pull/19493) by [@H4vC](https://github.com/H4vC))
+- Fixed Anthropic requests that replay a signed server-compaction block still asking for a message thread, which the API refuses (`thread_unsupported_request`), so every such request first paid a rejected round trip before resending without the thread ([#19473](https://github.com/can1357/oh-my-pi/pull/19473) by [@alphastorm](https://github.com/alphastorm))
+- Anthropic requests whose connection drops before any response now say how long after the request started it dropped and whether the request body was still uploading or had all been written to the socket, with its size, instead of a bare "Connection error." ([#18624](https://github.com/can1357/oh-my-pi/pull/18624) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Anthropic requests dropping the reasoning of earlier non-Claude turns signed in under another credential, or kept through a compaction; it is now replayed like other models' reasoning ([#7241](https://github.com/can1357/oh-my-pi/issues/7241)) ([#17610](https://github.com/can1357/oh-my-pi/pull/17610) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [18.22.1] - 2026-11-17
+
+### Added
+
+- Added support for request-specific Anthropic beta headers through the `extraBetas` option in `buildAnthropicSearchHeaders`.
+- Added `omitDemotedReasoning` to `StreamOptions`, allowing Anthropic requests to omit other models' reasoning that would otherwise be replayed as text; refused requests report the omitted block count in `demotedReasoningBlocks`.
+- Usage reports can now include the credential ID used by API-key or OAuth credentials, and `AuthStorage.sessions.sticky` provides a read-only lookup for the credential serving a session.
+- Added `riskAcknowledgement` to `OAuthPrompt`, allowing hosts to display login-warning acceptance text even when they decline input before the authorization URL is shown.
+- `remoteCompaction: { api: "anthropic-messages", enabled: true }` opts an Anthropic model at a gateway `baseUrl` outside the known deployments into on-demand compaction; `enabled` alone keeps such a gateway excluded, and a reroute away from the configured endpoint still has to reach a known deployment. `isBuiltinApi()` tells a built-in request adapter from an extension's custom api ([#19580](https://github.com/can1357/oh-my-pi/pull/19580) by [@ryanskidmore](https://github.com/ryanskidmore))
+
+### Changed
+
+- OpenAI Codex requests now track the latest compatible `@openai/codex` client version automatically, with an optional `PI_AI_CODEX_CLIENT_VERSION` override, so newly available Codex models can be used without updating omp.
+- Updated OpenAI Codex request formatting and ChatGPT token-refresh reporting to match Codex CLI 0.169.
+- Updated Claude Code and Gemini CLI client version identifiers to 2.1.326 and 0.68.0, respectively.
+
+### Fixed
+
+- Fixed OpenAI Decisions usage accounting for gateways that report `prompt_tokens` and `completion_tokens` instead of `input_tokens` and `output_tokens`.
+- Improved streaming performance for fenced thinking content containing very long unbroken lines.
+- Fixed Anthropic requests replaying signed server-compaction blocks with unsupported thread metadata, avoiding a rejected request before retrying.
+- Improved diagnostics for Anthropic connections that drop before a response by reporting elapsed time, upload state, and request size.
+- Fixed Anthropic conversations losing reasoning from earlier non-Claude turns or turns retained through compaction.
+- Fixed credential rotation and retry timing for custom providers using the Zhipu Coding Plan endpoint so Beijing-time quota resets are honored.
+- Fixed Claude Fable and Mythos usage-limit errors so rotation selects a sibling account with available quota when possible.
+- Invalid Antigravity CLI tool arguments now return validation errors and the expected schema to the model instead of ending the turn.
+- Abandoned Antigravity CLI login directories without credentials are automatically cleaned up after 24 hours.
+- Improved reliability of managed Antigravity CLI downloads on slow connections and provided more useful progress and timeout errors.
+- Fixed Antigravity CLI host tools with mixed-type union schemas being published incorrectly, allowing subagents to submit results.
+- Fixed Codex assistant messages in the `partial_answer` phase losing their phase when stored and replayed.
+
+## [18.22.0] - 2026-11-16
+
+### Fixed
+
+- Fixed slow streaming of Gemma tool calls with large arguments.
+
+## [18.21.0] - 2026-11-16
+
+### Added
+
+- Added automatic detection of thinking capabilities for previously unknown models, with persistent results and support for alternate effort and token-budget request formats.
+
+## [18.20.3] - 2026-11-16
+
+### Breaking Changes
+
+- Removed the public `isXdDevicePath` export from `providers/cursor-pi-args`. Ranged reads of `xd://` documents now use the standard line-selector behavior.
+
+### Fixed
+
+- Fixed rate-limit handling for Mistral and other OpenAI-compatible providers so requests with no available allowance fail immediately with an actionable error suggesting a model or plan change.
+- Fixed Anthropic OAuth requests for pooled Claude accounts to report accurate device and account information, including after credentials are rotated during a request.
+
+## [18.20.2] - 2026-11-14
+
+### Added
+
+- Added the Antigravity CLI ACP provider with managed installation, Google sign-in, refreshable distributed credentials, host tools, and retained conversations across tool steps and history changes.
+
+## [18.20.1] - 2026-11-14
+
+### Added
+
+- Added `setUnpausedProviders()` to `@oh-my-pi/pi-ai/oauth`, allowing applications to re-enable providers paused by authentication rules; loaded credential pools and extension logins recognize the change on their next read.
+
+### Changed
+
+- Updated Vertex AI Gemini requests to use the v1beta1 API, restoring support for long Gemini responses.
+- Improved Google Antigravity quota recovery so Gemini 4 Argon access can resume after quota or plan changes when shared Gemini capacity is available.
+- Improved Amazon Bedrock region selection to honor a configured regional endpoint before falling back to `us-east-1`.
+
+### Fixed
+
+- Fixed Gemini 4 responses that exceed a single output segment across Google, Vertex AI, Gemini CLI, and Antigravity, ensuring long responses continue generating and are delivered as one complete reply.
+- Fixed Cursor conversations so hook-added prompt content remains in the current user message and conversation context is correctly preserved across turns.
+- Fixed Amazon Bedrock streaming so malformed responses fail promptly and interrupted responses are retried rather than treated as complete.
+- Fixed Claude account recovery when usage reports contain only one shared usage window.
+- Fixed OpenRouter conversations with Kimi and DeepSeek so reasoning context is preserved when switching models.
+- Fixed Xiaomi MiMo Token Plan authentication to use the correct regional endpoint, including for models loaded from bundled or cached configuration.
+- Fixed Perplexity sign-in in the login flow and setup wizard, including email-code and browser-based SSO authentication.
+- Stopped native judges from retrying gateway errors caused by exhausted upstream credentials while retaining retries for other transient 502 errors.
+- Fixed simple completion and authenticated gateway chat routes so supported providers receive stop-sequence and frequency-penalty settings.
+- Fixed Muse sessions after credential changes, key rotation, or idle resume so subsequent turns can continue normally.
+
+## [18.20.0] - 2026-11-12
+
+### Added
+
+- Added the `google-decisions` judgment API for Google's Gemini Decisions API (`gemini-decision-1`), with text and image input ([#19060](https://github.com/can1357/oh-my-pi/pull/19060) by [@kevcube](https://github.com/kevcube))
+- Added `apiKey` to successful `OAuthAccessResolution` results from `oauth.accessById()` and `oauth.accessAll()`: the key normal requests send for that account, which differs from `accessToken` for providers with structured credentials ([#19030](https://github.com/can1357/oh-my-pi/pull/19030) by [@Xytronix](https://github.com/Xytronix))
+- Added an optional `exemptionAlias` to `ToolCallLoopGuard` so transport calls can match the dispatched tool's name in `exemptTools` ([#18860](https://github.com/can1357/oh-my-pi/issues/18860))
+- Added the `liquid-systemone` judgment API for Liquid AI's decision models, which rejects image sets over Liquid's 10,000 32×32-patch request cap before sending ([#18076](https://github.com/can1357/oh-my-pi/issues/18076), [#18100](https://github.com/can1357/oh-my-pi/pull/18100) by [@SuperUserA](https://github.com/SuperUserA))
+- Added the `nace-systemone` judgment API for Nace's Drex decision models, which sends images as Drex's top-level `images` data URLs and replaces the base64 image, audio, video and PDF data URLs that Drex rejects in judged text with a description ([#18950](https://github.com/can1357/oh-my-pi/pull/18950) by [@alphastorm](https://github.com/alphastorm))
+
+### Fixed
+
+- Fixed a spent Codex account retrying every minute for days when its siblings were only refused the requested model: their short model-policy blocks no longer count as a sibling becoming available, so the usage-limit wait follows the spent account's reset and model fallback can take over ([#17637](https://github.com/can1357/oh-my-pi/issues/17637), [#19019](https://github.com/can1357/oh-my-pi/pull/19019) by [@wolfiesch](https://github.com/wolfiesch))
+- Auth-gateway client tokens (`serve --clients`) can no longer set who a request is from, who pays, or how the gateway reaches the provider: chat routes drop their request headers, `userProfileId`, `initiatorOverride`, `metadata`, `serviceTier`, `cacheRetention` and the other gateway-only options, while the gateway token keeps them ([#19067](https://github.com/can1357/oh-my-pi/pull/19067) by [@alphastorm](https://github.com/alphastorm))
+- Fixed the auth gateway's `/v1/pi/stream` dropping `taskBudget`, `include` and `anthropicPrefixMismatchBehavior`, which its other chat routes accept ([#19067](https://github.com/can1357/oh-my-pi/pull/19067) by [@alphastorm](https://github.com/alphastorm))
+- Fixed requests to Vertex AI Mistral partner models (`mistral-medium-3`, `mistral-small-2503`, `codestral-2`) failing because they were sent in Anthropic's request format ([#19010](https://github.com/can1357/oh-my-pi/issues/19010), [#19022](https://github.com/can1357/oh-my-pi/pull/19022) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+- Added Gemini's `xhigh` thinking level, sent on the Gemini API and Vertex for models whose ladder exposes it (Gemini 4 Hydrogen).
+- Fixed omp failing to start with `ENOTDIR: not a directory, stat '~/.aws/credentials'` when `~/.aws` is a file instead of a directory ([#19083](https://github.com/can1357/oh-my-pi/pull/19083) by [@iamshatter](https://github.com/iamshatter))
+
+## [18.19.0] - 2026-11-12
+
+### Added
+
+- Added the `liquid-systemone` judgment API for Liquid AI decision models, including validation that rejects image sets exceeding Liquid’s 10,000 32×32-patch request limit before submission.
+
+### Fixed
+
+- Fixed Gemini CLI and Antigravity responses losing or misordering thought signatures and reply text, including responses that follow tool calls.
+- Fixed Gemini CLI and Antigravity merging reply text around a thought signature, dropping signatures at the start of a reply or after a tool call, and placing a thought ahead of reply text that streamed before it ([#18942](https://github.com/can1357/oh-my-pi/pull/18942) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+- Fixed Google Antigravity judging Gemini models by quota buckets they do not consume: Gemini 3.x requests ignore the Gemini 4 Argon weekly bucket, and Argon requests ignore `gemini-weekly`, so an exhausted or low bucket no longer blocks, reserves, or caps an account for the other models ([#16104](https://github.com/can1357/oh-my-pi/issues/16104)).
+
+## [18.18.9] - 2026-11-11
+
+- Fixed Anthropic OAuth turns ending on a model-specific `404 not_found_error` instead of switching to another logged-in Anthropic account that serves the model while keeping the denied account available for other models ([#18799](https://github.com/can1357/oh-my-pi/issues/18799), [#18807](https://github.com/can1357/oh-my-pi/pull/18807) by [@alphastorm](https://github.com/alphastorm))
+
+### Added
+
+- Added `SOFYA_API_KEY` as the env key for the `sofya` provider ([#18185](https://github.com/can1357/oh-my-pi/pull/18185) by [@yusufgurdogan](https://github.com/yusufgurdogan))
+
+### Fixed
+
+- Devin requests no longer send `temperature: 0`: the catalog's `temperature-floor` raises it to `0.0001`, so session titles and Mnemopi memory extraction work on Devin instead of failing with Cascade's opaque `invalid_argument` and silently falling back to another model ([#18423](https://github.com/can1357/oh-my-pi/issues/18423))
+- Auth-gateway `/v1/messages` now answers `400 invalid_request_error` for `output_config.format` (and the pre-GA `output_format`) instead of returning 200 with output the schema never constrained, so structured-output clients fall back to prompt-side schemas ([#18842](https://github.com/can1357/oh-my-pi/issues/18842))
+- Auth-gateway requests denied only the requested model (Codex ChatGPT account, Cursor plan) now switch to another account and keep the denied one usable for other models, instead of marking a working credential suspect; gateway rotation now follows the same rules as local sessions, including waiting out a sibling's short usage block
+
+## [18.18.8] - 2026-11-11
+
+- Fixed provider in-flight lock cleanup failures being swallowed silently — they are now logged instead of ignored ([#18654](https://github.com/can1357/oh-my-pi/pull/18654) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+- Fixed Claude account-wide usage blocks outliving recovery when the account has no running 5-hour window: `/usage` answers `five_hour: null` with no `session` row, and healing and saved-reset clearing treated that as an incomplete report, so a stale block idled a healthy account until its weekly reset and could leave a turn with no account to switch to after a real 429 ([#18801](https://github.com/can1357/oh-my-pi/pull/18801) by [@baekjosh](https://github.com/baekjosh))
+- A usage-limited request now moves to another account whose old block live usage shows has lifted, instead of ending the turn because every other account looked blocked ([#18801](https://github.com/can1357/oh-my-pi/pull/18801))
+
+### Fixed
+
+- Fixed concurrent OAuth requests rejected as `claude_code_version_too_old` failing instead of retrying with the required version ([#18651](https://github.com/can1357/oh-my-pi/issues/18651))
+- Chat Completions gateway requests preserve explicit tool strict-mode choices, so Codex tools can omit optional arguments when callers set `strict: false` ([#18672](https://github.com/can1357/oh-my-pi/pull/18672) by [@0xeb](https://github.com/0xeb)).
+
+## [18.18.7] - 2026-11-10
+
+### Added
+
+- LiteLLM usage adapter (`@oh-my-pi/pi-ai/usage/litellm`) reporting a gateway's key and user USD budgets ([#17873](https://github.com/can1357/oh-my-pi/pull/17873) by [@maykonmichel](https://github.com/maykonmichel))
+- `UsageApi.replaceConfiguredProviders` registers configuration-sourced usage providers between runtime overrides and the built-in resolver, and `UsageProvider.usesRequestKey` makes aggregate usage probe only the key inference would send ([#17873](https://github.com/can1357/oh-my-pi/pull/17873) by [@maykonmichel](https://github.com/maykonmichel))
+
+### Changed
+
+- Providers with a `login-warning` auth rule show their account risk before a new login and start it only after the user answers `yes`; any other answer or a cancel stores nothing, and their login-list entry is marked "(at your own risk)" ([#18499](https://github.com/can1357/oh-my-pi/issues/18499))
+
+### Fixed
+
+- Claude Fable launch resets now report the Fable weekly limit they clear instead of an unknown window ([#18661](https://github.com/can1357/oh-my-pi/pull/18661) by [@TheAifam5](https://github.com/TheAifam5))
 
 ## [18.18.4] - 2026-11-09
 
@@ -1820,223 +2374,4 @@
 
 - Anthropic OAuth requests now reproduce Cowork's current `claude-desktop` request profile, including client/runtime metadata, beta selection, system and billing attestation, the 64K output cap, and stable HTTP/1.1 header ordering.
 
-## [17.2.0] - 2026-07-30
-
-### Added
-
-- Added first-class parentTurnId support for nested Codex requests, allowing stream options and metadata helpers to accept and safely propagate the initiating turn's ID.
-- Added preservation of the Codex `encrypted_function_args` plaintext-collaboration marker on replayed function calls, keeping server-marked plaintext tool arguments from being reinterpreted as encrypted on subsequent turns.
-- Added interactive Exa API-key login through `/login exa`, opening the official API-key dashboard and saving pasted keys to the credential store ([#1798](https://github.com/can1357/oh-my-pi/issues/1798)).
-- Cursor's modern exec wire protocol is now handled end to end. `agent.proto` models the frames current Cursor CLI builds emit — the seven Pi tools (`ExecServerMessage` 45-51), hooks, subagents, allowlist prechecks, MCP state, smart-mode classification, canvas diagnostics, conversation search, agent-store conflicts and git diff — and every one of them gets a typed answer. The Pi frames run their local equivalents (`read`/`bash`/`edit`/`write`/`grep`/`glob`); the rest answer with the error, not-found or empty-but-valid variant that is actually true of this client. Frames this build cannot name at all now raise `ExecClientControlMessage.throw` with `unknown_exec_variant`, and recognised frames with no truthful answer (`git_diff_request`, whose `GetDiffResponse` has no error variant) raise `exec_variant_unsupported`, instead of a silent ack that leaves the server waiting.
-- `lsp` is advertised in the MCP tool catalog again. It was filtered out as a Cursor-native tool, but the native `diagnostics` frame covers one of roughly ten LSP actions, so the other nine were unreachable.
-- Added `pinSessionOAuthAccount` support for backdating the sticky's last-use timestamp (`options.lastUsedAtMs`), so pins restored from persisted sessions keep the provider's warm-window semantics: resumes inside the prompt-cache TTL reuse the account, stale resumes still re-rank.
-
-### Changed
-
-- Codex turn metadata now reserves the codex-rs `code_mode_tool_names` key, preventing caller-supplied client metadata extras from colliding with the core-owned field.
-- Codex SSE requests to the official endpoint now use zstd-compressed bodies by default to match the official client, which can be disabled with PI_CODEX_ZSTD=0.
-- API-key validation now preserves provider HTTP status and retry headers, allowing authentication, rate-limit, and server failures to retain their original error classifications.
-- The Cursor Pi arg translation (`piReadPath`, `piJoinPath`, `piLsPath`, `piEscapeRegexLiteral`, `piLimit`) moved to `providers/cursor-pi-args`, re-exported from `providers/cursor/exec-modern` so existing imports are unaffected. The legacy pi shim shares these helpers and is compiled into the bundled virtual module registry, where a nested `providers/<dir>/<mod>` specifier is unresolvable under bunfs — and importing them from the exec module would drag the whole protobuf graph in for two string functions.
-
-### Fixed
-
-- Fixed Novita login rejecting valid API keys belonging to Developer and Basic team members by validating against the chat completions endpoint instead of the billing balance endpoint.
-- Fixed Cursor resource_exhausted errors being incorrectly classified as QUOTA_EXHAUSTED (which caused 30-minute credential blocks), mapping them to MODEL_CAPACITY_EXHAUSTED with a shorter backoff instead.
-- Fixed a crash in Amazon Bedrock and Devin providers when Context.systemPrompt is passed as a bare string.
-- Fixed aborted usage-limit recovery incorrectly blocking credentials or waiting on local usage fetches after the session had already changed.
-- Fixed Codex WebSocket sessions echoing stale or missing turn states by capturing x-codex-turn-state refreshes from response metadata event headers.
-- Fixed Harmony-dialect models (e.g., gpt-5.x, openai-codex) failing with invalid_prompt or "Request blocked" errors by escaping reserved control tokens in untrusted user and tool-result text.
-- Fixed named forced tool_choice not being enforced on string-only OpenAI-compatible hosts (such as llama.cpp and LM Studio) by narrowing the advertised tools to the forced tool.
-- Fixed direct Anthropic Claude Opus requests failing with HTTP 400 when the endpoint rejects strict tool fields.
-- Fixed usage-based credential ranking for Anthropic accounts where a missing long-window (7-day) metric was incorrectly treated as a short-window metric.
-- Fixed legacy Codex usage blocks continuing to gate all models after per-meter backoff was introduced, splitting the old shared scope into independent chat and spark blocks while maintaining backward compatibility with older clients and database schemas.
-- Fixed Anthropic retry loops ignoring `maxRetryDelayMs` for long server `retry-after` hints, so over-budget delays surface immediately without losing response details or abort cleanup ([#7003](https://github.com/can1357/oh-my-pi/issues/7003)).
-- Added interactive xAI API-key login with key validation through the xAI models endpoint.
-- Fixed Google Gemini and Vertex tool declarations carrying numeric, boolean, object-valued, or mixed `enum` arrays that the Google Schema wire type cannot represent. Unsupported enums are omitted while valid string enums remain constrained.
-- Umans usage provider: fetches `GET /v1/usage` and surfaces the rolling 5h request window + concurrency limits in `/usage`, `omp usage`, and the TUI status bar.
-- Fixed ranged legacy Cursor reads reporting the returned window byte length as the full file size.
-- Updated the Cursor client build advertisement to activate the modern exec-frame protocol handled by this provider.
-- Fixed a windowed Cursor `read` reporting the window's line count as the file's. `total_lines` and `file_size` were derived from the payload, which is the whole file only for an unranged read — a 20-line page of a 100-line file answered `total_lines: 20`, which a paginating server reads as the end of the file. The count now comes from the read's own record of the file (`details.meta.truncation.totalLines`), falling back to counting the payload when the read returned the file whole.
-- Fixed a `pi_grep` that hit the native backend's internal match ceiling answering as an unqualified success. `GrepTool` folds that cap into the flat `details.truncated` alone, setting neither `details.truncation` nor `perFileLimitReached` — the two fields the Pi result was built from — so the one truncation a caller can neither detect nor page around was the one it was never told about. The flat flag is now translated into a `PiTruncation`, and only when no specific cap already reported itself.
-- Fixed a `pi_grep` frame's `context` and `limit` vanishing from the transcript. The bridge honors both by building a scoped `grep`, but neither is expressible in the model-facing schema, so the synthesized block recorded a plain pattern/path search — replaying a context-widened or capped search as an ordinary grep sitting beside output no ordinary grep produces. Both are now recorded on the block.
-- Fixed a Cursor MCP resource listing shrinking to a count in the transcript. The full URI/name/mime catalog goes out on the wire, but the paired local result recorded `Listed N MCP resource(s)` — and rebuilt history is serialized from that result, so one reload later the model knew it had seen N resources and could name none of them. The paired result now lists what the answer carried.
-- Fixed the `pi_read` range translation padding the slice it asks for. `piReadPath` composed a plain `:N+K` selector, which the local `read` tool expands by one leading and three trailing context line — so a frame naming offset 5/limit 20 received lines 4-27. Ranged Pi reads now compose `:raw:N+K`; the wire result is an opaque output string, so the line-number gutter `raw` also drops carries nothing the contract needs.
-- Fixed four Cursor exec frames answering with a result whose oneof was never set. In proto3 that is not an empty result — the server reads it as "the tool ran and produced nothing", indistinguishable from real success. `listMcpResourcesExecResult`, `readMcpResourceExecResult`, `recordScreenResult` and `computerUseResult` now send `ListMcpResourcesSuccess{resources: []}`, `ReadMcpResourceNotFound{uri}`, `RecordScreenFailure` and `ComputerUseError` respectively.
-- The MCP resource frames now answer from the host instead of a fixed verdict. `CursorExecHandlers` gained `listMcpResources`/`readMcpResource`, so a host holding live MCP connections advertises them; the empty catalog and `not_found` above remain the answer when no handler is supplied. A handler that throws surfaces as `ListMcpResourcesError`/`ReadMcpResourceError` rather than collapsing into "none exist", which the model cannot retry. A read carrying `download_path` forwards it and answers with `ReadMcpResourceSuccess.download_path` and no content, which is what that mode means.
-- Fixed Cursor `connect_scm` calls losing their repository and settling on a fabricated verdict. The target rides in the `ConnectScmArgs.target` oneof, so reading a flat `github` property always saw `undefined`; and the authoritative `success`/`error`/`rejected` result only arrives on the completion frame, so answering at the announcement persisted a fixed failure for every call — including the ones the server went on to accept. The block now opens on the start frame and settles from the completion's decoded result.
-- Fixed interleaved Cursor tool calls corrupting each other. The stream decoder tracked a single "current" block and settled it on any `toolCallCompleted`, ignoring the envelope's `call_id`: a completion for one call closed whichever block happened to be open and paired it with the wrong result, and `start A, start B` orphaned A entirely so its own completion settled B while A was never paired — which strips the whole interaction from every rebuilt transcript. Open blocks are now retained per envelope `call_id`, and end-of-stream closes all of them rather than only the last.
-- Fixed a Cursor `search_conversations` call leaving no transcript block. The frame is answered from a fixed verdict, so nothing downstream pairs a result for it, and an unpaired call takes its whole interaction out of every rebuilt transcript.
-- Fixed a Cursor `read_mcp_resource` call leaving no transcript block. The frame runs locally — and in download mode writes a workspace file — but synthesized no tool call and paired no result, so the read was invisible in the UI and absent from every rebuilt history; a resource download could mutate the workspace with nothing on record. The frame now synthesizes a `read_mcp_resource` block (not `read`: it is a remote MCP operation, and the name drives rendering and prune semantics) and pairs a result on success, not-found and error alike. Frames answered without a handler still synthesize nothing, since nothing ran.
-- Fixed a Cursor `list_mcp_resources` call leaving no transcript block. The model consumed the catalog, but the frame synthesized no tool call and paired no result — its streamed `ListMcpResourcesToolCall` announcement was equally unrecognized — so the listing was invisible in the UI and absent from every rebuilt history. Frames a handler answered now synthesize a `list_mcp_resources` block and pair a result derived from the same answer that went on the wire; frames answered from the fixed no-handler catalog still synthesize nothing, since nothing ran.
-- Fixed an unavailable `pi_edit`/`pi_write` answering with the error variant. Both results model refusal and failure as separate oneof cases, and a denial reported as `error` reads as "the tool ran and broke" — inviting a retry of an operation that was never permitted. A frame whose tool is not granted, or whose handler produced nothing, now answers with `PiEditExecRejected`/`PiWriteExecRejected`; execution failures keep the error variant.
-- Fixed a Cursor MCP approval probe actually running the tool. A modern `mcpArgs` frame carrying `smart_mode_approval_only` asks only whether a call would be permitted, not for the call itself. The decoder dropped the flag, so the frame ran a side-effecting MCP tool the user had not been asked about, then ran it again when the real call followed. The flag is now carried through and the probe is answered from the host's policy without executing: approved only for a definite allow, refused for a deny, for a mode that demands a prompt the frame cannot raise, and for a tool the session does not have. No transcript block is synthesized either, since nothing ran.
-- Fixed the Cursor stream's end-of-transport cleanup erasing the arguments of every block still open. Blocks whose args arrive whole (todo, connect-SCM, MCP) never feed the streamed partial-JSON buffer, and reparsing an absent buffer yields `{}`, so a truncated or disconnected turn rebuilt those calls with no arguments at all. Only blocks that actually streamed their args are reparsed now.
-- Fixed a Cursor stream dying mid-turn stranding the call it left open. `connect_scm` and native todo blocks are stamped resolved the moment they open, so the agent loop synthesizes no placeholder and only their completion frame pairs a result — a transport that closed first left the card animating and the call unpaired, which takes the whole interaction out of every rebuilt transcript. The terminal-error path now closes open blocks and pairs those server-owned calls with an interrupted result; the flush ran only on clean completion before, which is not the path a dying stream takes. Exec-settled MCP blocks are left alone, since the dispatch that ran them owns their result.
-- Fixed the Pi exec frames displaying a different operation than the one they run. The provider synthesized its transcript block from a second, hand-rolled translation of the frame args, so `pi_read`'s `offset`/`limit` were shown as a whole-file read, `pi_grep`'s `literal` pattern as an unescaped regex, and `pi_find`'s path/glob join differed from the executed one. Both sides now share a single translation.
-- Fixed the streamed `pi_*_tool_call` announcements that modern builds send alongside each exec frame being unrecognized. The exec channel already synthesizes those blocks when it runs the tool; the duplicate was avoided only because the decoder recognized none of the variants, which would have started double-rendering as soon as any one was added.
-- Fixed `pi_bash` results reaching Cursor clipped with no truncation notice. Two truncation records exist locally: `read`/`grep` set `details.truncation`, which carries an explicit `truncated` flag, while `bash` sets `details.meta.truncation`, whose record has no such flag — its presence is the signal. `piTruncation` read only the first shape and required the flag, so every real Bash truncation was dropped and the server was told the clipped output was complete. Both shapes now translate, and an explicit `truncated: false` still suppresses the field.
-
-## [17.1.8] - 2026-07-28
-
-### Fixed
-
-- Fixed an HTTP 400 error when resuming or replaying OpenAI history after an interrupted native Computer Use turn.
-- Fixed connection 404 errors when using Google Vertex AI in multi-region locations (eu and us) by correctly resolving regional endpoint (REP) hosts.
-- Fixed a resource leak in SqliteAuthCredentialStore.close() where unclosed prepared statements kept the SQLite connection alive, preventing database file cleanup (especially on Windows where files remained locked).
-
-## [17.1.7] - 2026-07-27
-
-### Changed
-
-- Upstream `403 Forbidden` responses (e.g. Anthropic `permission_error` plan/model denials, Copilot model-policy rejections) now rotate through sibling credentials like usage limits do, instead of failing the session on the first denied account. The denied credential is soft-blocked for 60s and re-validated — never removed — and the original 403 surfaces only once every sibling has been tried.
-- Usage report filtering in the auth-broker remote store is memoized per (reports, snapshot) with a precomputed per-provider OAuth credential map, replacing an O(reports × credentials) scan on every credential-selection and status refresh
-- Cursor and Devin Connect-frame readers no longer copy every stream chunk through `Buffer.concat` when the pending buffer is empty
-
-## [17.1.6] - 2026-07-27
-
-### Added
-
-- Added `getProxyForUrl()` for transports that need provider-specific and standard proxy environment resolution with `NO_PROXY` support ([#6770](https://github.com/can1357/oh-my-pi/issues/6770)).
-- Added SiliconFlow and SiliconFlow (China) to the built-in API-key login provider catalog so `omp login siliconflow` / `omp login siliconflow-cn` stores a reusable credential validated against each region's `/v1/models` endpoint.
-
-## [17.1.5] - 2026-07-27
-
-### Fixed
-
-- Fixed OpenAI Responses replay treating a tool output as paired with a matching call that appeared later in the input, or a tool call as paired with an earlier output. Pair repair now respects wire order before preserving or synthesizing each side.
-- Fixed adaptive-thinking Anthropic models omitting the interleaved-thinking beta on signature-enforcing proxies, which caused persisted interleaved assistant turns to fail on replay ([#6717](https://github.com/can1357/oh-my-pi/issues/6717)).
-- Kimi Code now sends its session-stable prompt cache key on both supported transports: `prompt_cache_key` for OpenAI-compatible requests and `metadata.user_id` for Anthropic-compatible requests. Explicit keys survive side-channel session IDs, while `cacheRetention: "none"` still disables automatic affinity ([#6049](https://github.com/can1357/oh-my-pi/issues/6049)).
-- Fresh encrypted auth-broker snapshot caches are revalidated within a short startup budget, so one-shot clients see newly imported or revoked credentials immediately when the broker is reachable while retaining cache fallback for transport and server failures.
-- Fixed custom `anthropic-messages` endpoints dropping native web-search call/result blocks in the leaked-thinking wrapper, preserving signed continuation history in source order without carrying a preceding text signature onto later unsigned blocks ([#6703](https://github.com/can1357/oh-my-pi/issues/6703)).
-
-## [17.1.4] - 2026-07-26
-
-### Added
-
-- MiniMax Token Plan accounts now report quota in `omp usage`. `GET /v1/token_plan/remains` returns one bucket per plan quota, each carrying a rolling interval window and a weekly window, so `minimax-code` surfaces real remaining percentages instead of an empty report. A model the plan does not include comes back looking like an untouched quota; those buckets are dropped from the report and named in its metadata. The mainland id `minimax-code-cn` is untouched.
-- OAuth logins now stamp `authorizedAt` (epoch ms of the interactive login) on the stored credential, and every refresh-persist path preserves it. Anthropic expires the whole OAuth grant family ~30 days after authorization regardless of refresh-token rotation (observed as `invalid_grant: "Refresh token expired"` on the latest rotated token, exactly 30 days after login, across four production accounts), so the login anchor is what makes re-login deadlines computable. Exported `ANTHROPIC_OAUTH_GRANT_TTL_MS` alongside the anthropic OAuth flow.
-- Added `GET /v1/credentials/disabled` to the auth broker and `AuthBrokerClient.listDisabledCredentials`: disabled-credential tombstones (`DisabledCredentialSummary` — identity, verbatim disable cause, disable timestamp; never token material) so auto-disabled accounts stay visible to clients instead of silently vanishing from the snapshot. `AuthStorage.listDisabledCredentials` serves the same data locally from SQLite; clients of brokers predating the endpoint get an empty list (404 mapped, no error).
-- Added `AuthStorage.revalidateCredentials()` and the optional `AuthCredentialStore.refreshSnapshot` hook: remote broker stores re-fetch `GET /v1/snapshot` on demand so callers pairing live per-credential data with stored identities (`omp usage`) never render against the up-to-an-hour-stale disk-cached snapshot; local SQLite stores are always current and only reload.
-- Added an optional per-request `codexSseMaxAttempts` stream option to bound Codex SSE pre-response retries while preserving the six-attempt default when omitted.
-- Fixed Cursor requests failing with `Connect error internal: Unable to parse image: ...` whenever the session history contained an image: `rootPromptMessagesJson` image parts now embed a `data:<mime>;base64,` URI instead of bare base64, matching the convention used by the OpenAI-completions provider ([#6564](https://github.com/can1357/oh-my-pi/pull/6564)).
-
-### Fixed
-
-- Fixed OpenAI Responses native history replay sending output-only `status` fields back as input, preventing `input[N].status` failures in long-running sessions. ([#6513](https://github.com/can1357/oh-my-pi/pull/6513) by [@Ant39140](https://github.com/Ant39140))
-- Cursor no longer discards a local tool result when the transport fails mid-execution. The provider waits for in-flight exec dispatches before pushing `done`, but the error path skipped that wait, so a handler decoded from the last chunk landed its result after the Agent had already finalized the call from the terminal error and cleared its buffer — losing the real outcome of a tool that may already have run side effects. Both exits now drain the same barrier.
-- Cursor exec handlers returning the bare-result form no longer record a failed call as successful. When an SDK handler returns only a protocol result (no paired `toolResult`), the synthesized transcript entry was always `"Tool produced no transcript result"` with `isError: false`, even for a `rejected` or `error` result — so Cursor saw a failure while the rebuilt transcript showed success. The synthesized entry now derives its state and message from the result's own oneof variant — including MCP, where an application-level tool failure rides inside the `success` variant as `is_error` rather than as a separate variant.
-- Fixed Cursor models silently failing to maintain the todo list. Cursor resolves its native `update_todos`/`read_todos` tools server-side, but the bridge looked for them under flattened `updateTodosToolCall`/`readTodosToolCall` properties, which a decoded `agent.v1.ToolCall` never has — the variant only arrives through the `tool` oneof — so no native todo call was ever recognized. The synthesized `todo` tool call was also emitted as locally runnable with a `{todos}` payload the local tool's schema rejects, so any update that did surface ended as a validation error and local todo state never followed Cursor's. Todo calls are now read from the oneof, both native todo blocks are marked as already-resolved, and local state is mirrored from the server's confirmed success snapshot (leaving state untouched on `UpdateTodosError`). `TODO_STATUS_CANCELLED` now maps to `abandoned` instead of reverting the task to `pending`.
-- Hardened Cursor todo mirroring against partial `read_todos` responses: a read narrowed by `status_filter`/`id_filter`, or one returning fewer rows than the server's own `total_count`, is a subset rather than the list, and is no longer treated as authoritative. Previously such a response would have deleted every task it omitted.
-- Fixed an empty `update_todos` response whose `total_count` is nonzero being mirrored as an authoritative clear, deleting every local task at once. The count-mismatch guard skipped empty responses entirely; only a matching zero count is a genuine clear now. An empty `read_todos` stays refused outright, since proto3 decodes an unset `total_count` as `0` and it cannot be told apart from a filtered read that matched nothing.
-- Fixed a Cursor todo call being left unpaired when the completion frame carried no `tool_call` at all. `ToolCallCompletedUpdate.tool_call` is optional, but the block was already marked as server-resolved by the started frame, so nothing emitted a placeholder for it and every transcript rebuild stripped the interaction. It now settles as "nothing to mirror", the same as a refused snapshot.
-- Fixed local Cursor exec calls (`read`/`write`/`grep`/`delete`/`bash`/`lsp`/MCP) vanishing from rebuilt transcripts when the tool produced no result. The assistant block is synthesized and marked server-resolved before the handler runs, so the three result-less paths — no handler installed, a handler returning nothing, and a thrown handler — left the call unpaired. Each now pairs a result carrying the same text the server receives.
-- Fixed Cursor MCP tool calls being unrecognized on the wire. `ToolCall.tool` is a protobuf oneof, so a decoded message exposes the variant as `{ case, value }` and never as a flat `mcpToolCall` property — the same trap that made native todo calls invisible while hand-shaped fixtures kept passing. Both the streamed start and the completion arg merge now go through a shared selector.
-- Fixed a streamed Cursor MCP block being named from `name` while its paired result used `toolName`, so the two disagreed whenever the server sent different values. Both now prefer `toolName`.
-- Fixed the Cursor stream emitting `done` while a tool handler decoded from the final chunk was still running. Server messages are dispatched fire-and-forget so the socket keeps draining, but nothing waited for them: when an exec request, `turnEnded` and the stream close arrived in one chunk, the turn finished before the handler produced its result, and the result missed the buffer drain that pairs it with its call. In-flight dispatches are now awaited after the transport completes.
-- Fixed a server-resolved Cursor todo call leaving its transcript block stuck pending: the synthetic completion was emitted under a freshly generated id instead of the streamed call id the interactive transcript filed the block under, so the card animated indefinitely. The settled call id is now handed to the sync handler.
-- Fixed server-resolved Cursor todo blocks disappearing from rebuilt transcripts: nothing produced a `toolResult` for them, and `buildSessionContext` strips any `toolCall` left unpaired, so the interaction vanished on reload, branch switch, or transcript rebuild. The result the host builds is now persisted verbatim — it carries the `details.phases` the todo renderer rebuilds the list from, which a summary-only result would have replayed as `0 tasks`.
-- Fixed a refused or failed Cursor todo call leaving its card animating forever. Only a successful snapshot settled the block, so a `read_todos` narrowed by a filter and a server `UpdateTodosError` both went unanswered — no `tool_execution_end`, and no `toolResult` to keep the block from being stripped on rebuild. Every completed native todo call now settles. A server error is carried through as a failed result rather than collapsed into the benign "nothing to mirror" case, which would have replayed the failure as a success.
-- Hardened Cursor todo mirroring against snapshots whose rows collide on content. Cursor's wire model identifies todos by `id` and can represent two rows sharing the same text; the local list is keyed by content alone and the `todo` tool rejects a duplicate outright, so importing such a pair would leave every task-targeted `done`/`drop`/`rm` resolving to the first row and the second unreachable. The snapshot is now refused like any other that cannot be represented locally — local state is left untouched and the call still settles as a no-op.
-- Hardened Cursor todo mirroring against ambiguous empty `read_todos` responses. `total_count` is a proto3 scalar, so an unset field decodes as `0` and is indistinguishable from a genuinely empty list; accepting `todos=[]` + `total_count=0` would clear every local task. Empty and mismatched reads are now refused — `update_todos` remains the authoritative clear path.
-- Fixed refused Cursor todo results claiming `"No todo changes"`. A server-accepted `update_todos` can still be declined locally (content collision, etc.), so the persisted fallback now reads `"Todo snapshot not mirrored"` instead of implying the remote call changed nothing.
-- Hardened Cursor todo mirroring against snapshots carrying unresolved `TodoItem.dependencies`. The wire model blocks a row behind other rows by `id`; the local list has no ids and no edges, so an imported dependent row files as plain `pending` and `nextActionableTask` then offers work the server considers blocked. Snapshots with an edge pointing at a row that is not yet `completed`/`abandoned` are now refused like any other that cannot be represented locally. Edges whose blockers already finished constrain nothing and still mirror.
-- Extended the Cursor todo `total_count` mismatch guard to `update_todos`. A partial or size-limited merge response is as incomplete as a filtered read, but the check only applied to reads, so an update returning fewer rows than its own count was mirrored as the full list and deleted every task it omitted. An empty update still syncs — it remains the authoritative clear path, unlike an ambiguous empty read.
-- Hardened Cursor todo mirroring against rows with empty `content`. `content` is a proto3 string, so a missing or default value arrives as `""`; the local list is keyed by content and rejects a falsy one before lookup, leaving the imported row unreachable to every task-targeted `done`/`drop`/`rm`. Such snapshots are now refused like any other that cannot be represented locally.
-- Fixed a deterministic circular-import TDZ that crashed `packages/catalog`'s test process with `ReferenceError: Cannot access 'claudeCodeVersion' before initialization`: `registry/oauth/anthropic.ts` imported `claudeCodeVersion` from `providers/anthropic.ts`, which transitively pulls the registry back in (`providers/anthropic` → `stream` → `registry` → `registry/oauth/anthropic`), so the module-level `claude-code/${claudeCodeVersion}` bootstrap user-agent const read the binding while `providers/anthropic.ts` was still mid-initialization. `claudeCodeVersion` now lives in a zero-import leaf module (`providers/claude-code-fingerprint.ts`) that `providers/anthropic.ts`, `registry/oauth/anthropic.ts`, and `usage/claude.ts` all import from, removing the cycle at the source rather than deferring the read.
-- Fixed a circular initialization between the Anthropic provider and OAuth registry that could throw before `claudeCodeVersion` was initialized when package tests or consumers loaded modules in parallel ([#6628](https://github.com/can1357/oh-my-pi/pull/6628) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).
-- Stopped the account-level Codex `rate_limit.limit_reached` flag from being applied to individual chat windows. Codex reports one shared flag for the whole account, so a window with real headroom was marked `exhausted` because a different window (or a separate metered feature) was at its limit, which over-blocked sibling accounts during credential selection. Each window's status now reflects only its own usage
-- Scoped Codex reactive backoff per meter: a `usage_limit_reached` from a Spark request no longer persists a block that ordinary chat requests honour, and the reverse. Blocks written before scoping used a shared scope meaning "block everything", so requests still honour it and reconciliation still heals it
-- Implemented `scopeLimits` for the Codex ranking strategy so a request gates only on the windows it actually consumes: `-spark` models spend the Spark meter and every other model spends the 5h/weekly chat windows, instead of OR-ing every window and meter into one provider-wide block
-- Fixed native Anthropic adaptive-only models (Opus 4.6+, Sonnet 4.6+, Fable/Mythos 5) keeping thinking ON when reasoning was meant to be off. `mapOptionsForApi` never consulted `disableReasoning` on the Anthropic branch, so a caller-side disable left adaptive thinking at full effort; and `disableThinkingIfToolChoiceForced` deleted `output_config.effort` alongside `thinking`, which for adaptive-only models silently re-enabled adaptive thinking (a bare omission defaults to adaptive-ON). Both paths now omit `thinking` and pin the lowest adaptive effort, so `disableReasoning` and forced `tool_choice` turns (e.g. the delivery reviewer's `report_delivery`) actually suppress reasoning instead of returning a thinking block with `end_turn` ([#6589](https://github.com/can1357/oh-my-pi/issues/6589)).
-- Fixed Bedrock Converse dropping captured Claude thinking signatures when replaying application-inference-profile ARN models, restoring adaptive-thinking multi-turn conversations ([#6610](https://github.com/can1357/oh-my-pi/issues/6610)).
-- Fixed the `alibaba-token-plan` login only supporting the international Singapore endpoint, which rejected China (Beijing) Token Plan `sk-sp-` keys with `401 invalid_api_key`. Login now selects a region (International / China (Beijing) / Custom), validates the key against that region's `/models` endpoint, and stores the chosen base URL in the credential so inference and discovery both target it ([#6682](https://github.com/can1357/oh-my-pi/issues/6682)).
-- Fixed statusless provider capacity errors such as `no_capacity` and high-demand responses being treated as terminal instead of retryable. ([#6503](https://github.com/can1357/oh-my-pi/issues/6503))
-- Fixed QwenCloud Token Plan quota reporting to call the current console usage RPC and document how to capture its optional Cookie during login.
-- Fixed Cursor exec-channel MCP calls such as `web_search` omitting `toolCall` blocks when no interaction block arrives, which rendered their tool cards below the final assistant answer or dropped them on transcript replay. ([#6501](https://github.com/can1357/oh-my-pi/issues/6501))
-- Fixed Claude scoped weekly limits (e.g. `Claude 7 Day (Fable)`) with `is_active: false` being dropped by the `/usage` parser, rendering as `not reported` in `omp usage` despite carrying real utilization. Live payloads mark only the currently binding limit active — an account pinned at a 100% Fable cap reports its 77% shared weekly row as inactive too — so `is_active` signals severity ranking, not bucket existence, and is now ignored. Exhaustion gating is unchanged: tier rows still hard-block only at confirmed 100% with a future reset.
-- Fixed a TDZ crash (`Cannot access 'claudeCodeVersion' before initialization`) when `providers/anthropic` was the first module loaded: `providers/anthropic` → `stream` → `registry` → `registry/oauth/anthropic` circled back into the still-initializing provider module. The Claude Code fingerprint constants now live in the leaf module `providers/claude-code-fingerprint` (star re-exported from `providers/anthropic`, so import paths are unchanged).
-
-## [17.1.3] - 2026-07-24
-
-### Fixed
-
-- Fixed Cursor sessions exposing `ast_edit` (and other staged-preview `xd://` devices) without a reachable resolver: the built-in `write` tool — which carries the `xd://resolve` / `xd://reject` transport that finalizes a staged preview — was filtered out of Cursor's forwarded catalog, so previews could never be resolved and the session aborted after three forced `write` turns. `write` is now re-included in the forwarded catalog whenever pi-agent devices are advertised ([#6536](https://github.com/can1357/oh-my-pi/issues/6536)).
-- Fixed OpenAI Responses and chat-completions streams honoring per-model first-event watchdog policy, allowing local llama.cpp-style backends to process arbitrarily large prompts without a premature client cancellation ([#6524](https://github.com/can1357/oh-my-pi/issues/6524)).
-
-## [17.1.2] - 2026-07-24
-
-### Added
-
-- Added `GET /v1/usage/history` to the auth broker (recorded usage-limit snapshots with `sinceMs`/`provider` filters) and `AuthBrokerClient.fetchUsageHistory` — in broker deployments the broker host performs every upstream usage fetch, so its durable history is the only complete utilization record
-- Added per-client burn tracking to the auth broker: clients batch observed request usage per (provider, model) and flush it to `POST /v1/usage/observed` every 10 seconds (install id as client key, hostname as display name); the broker persists 5-minute buckets in `client_usage`/`clients` and serves aggregates from `GET /v1/usage/clients`. Brokers without the endpoint disable reporting for the process lifetime
-
-### Changed
-
-- Renamed the Z.AI feature quota row to `ZAI Zread Quota` (tier/id slug `zread`), replacing the 74-char `ZAI Web Search / Reader / Zread Quota (web-search-reader-zread)` title that wrapped `omp usage` rows
-
-### Fixed
-
-- Fixed every Claude (`anthropic-messages`) model on the `opencode-zen` provider failing with `401 Missing API key`: the gateway requires `x-api-key`, so `opencode-zen` now uses X-Api-Key auth like `opencode-go`/`umans` instead of bearer-only, and no longer sends the `context_management` field its Anthropic proxy rejects on thinking requests ([#6510](https://github.com/can1357/oh-my-pi/issues/6510)).
-- Fixed Anthropic native server-tool blocks being dropped from persisted assistant turns, preserving signed web-search continuations in their original response order ([#6495](https://github.com/can1357/oh-my-pi/issues/6495))
-
-## [17.1.1] - 2026-07-24
-
-### Added
-
-- Added `setCodexAttestationProvider` API for injecting `x-oai-attestation` headers in ChatGPT-OAuth Codex requests
-- Added OAuth account session pinning and active status tracking in storage
-- Added OpenAI Responses native computer-use transport, including batched actions and exact `computer_call`/`computer_call_output` replay with pending/acknowledged safety checks and `image_url`/`file_id` output references. Models without native support receive the same action surface as a regular function tool; provider-specific tool-choice forcing is used where supported.
-- Added `PI_CODEX_RESPONSES_LITE` to override the catalog-selected Codex Responses transport for diagnostics (`1`/`true` forces Lite; `0`/`false` forces the standard body).
-- Added caller-owned `cachedContent` on `google-generative-ai` and `google-vertex` GenerateContent options: pass an opaque cache resource name through the shared builder (blank values rejected); no create/refresh/delete lifecycle and no guessed model/project/location validation; existing `cachedContentTokenCount` → `Usage.cacheRead` normalization is unchanged.
-- Added Anthropic extra-usage reporting across `omp usage`, interactive `/usage`, and ACP `/usage`: the OAuth usage endpoint's authoritative `spend` payload (or legacy `extra_usage` fallback when absent) is normalized into a `Claude Extra Usage` USD row; capped accounts show limit/remaining/fractions and status, while uncapped spend exposes only its absolute used amount—rendered as `$… used` in CLI/TUI and `123.45 usd used` in ACP—without a fabricated cap, percentage, or status. ([#5575](https://github.com/can1357/oh-my-pi/issues/5575))
-- Added process-scoped OAuth account pools for trusted auth-broker clients via `OMP_AUTH_BROKER_ACCOUNT_POOL_FILE`, consistently filtering snapshots, streaming updates, refreshes, and usage reports to selected OAuth identities while leaving API-key credentials and the shared encrypted snapshot cache unrestricted.
-- Added opt-in Vercel AI Gateway automatic prompt caching for OpenAI Chat Completions while preserving `only` and `order` routing preferences.
-- Added Vercel AI Gateway Responses cache anchors and cache lifetimes, emitted only with automatic caching.
-- Added opt-in OpenAI GPT-5.6 explicit prompt-cache controls for Responses and Chat Completions. Existing requests remain implicit; the policy marks at most one existing stable-history block and is rejected locally on unsupported explicit routes.
-- Forwarded `statefulResponses` through `streamSimple`, so diagnostic callers can explicitly disable OpenAI Responses `previous_response_id` chaining.
-- Added native QwenCloud Token Plan API-key login, model discovery, and an optional interactive console-Cookie prompt for 5-hour and 7-day quota reporting ([#6151](https://github.com/can1357/oh-my-pi/issues/6151)).
-- Added model-scoped usage health and same-provider reselection for native coding-plan credential pools, preserving OAuth/login-pool precedence, scoped broker blocks, sibling rotation state, and conservative unknown-account handling while excluding ordinary configured API keys ([#5018](https://github.com/can1357/oh-my-pi/issues/5018)).
-
-### Fixed
-
-- Fixed stateful OpenAI Responses explicit cache breakpoints being restored onto edited historical messages, ensuring full replays recompute the latest stable cache boundary.
-- Fixed ChatGPT Codex standard and Lite transports rejecting or hiding native computer-use payloads by unrolling the tool definition, forced choice, `computer_call`, and `computer_call_output` into ordinary function-tool forms.
-
-## [17.1.0] - 2026-07-24
-
-### Added
-
-- Added support for caller-owned `cachedContent` on Google Generative AI and Google Vertex AI `GenerateContent` options, allowing passing of opaque cache resource names.
-- Added Anthropic extra-usage reporting across CLI, interactive, and ACP usage endpoints, normalizing the authoritative `spend` payload into a 'Claude Extra Usage' USD row with accurate limit, remaining, and status details.
-- Added process-scoped OAuth account pools for trusted auth-broker clients via `OMP_AUTH_BROKER_ACCOUNT_POOL_FILE` to filter snapshots, updates, refreshes, and usage reports to selected OAuth identities.
-- Added opt-in Vercel AI Gateway automatic prompt caching for OpenAI Chat Completions, including support for cache anchors and cache lifetimes.
-- Added opt-in explicit prompt-cache controls for OpenAI GPT-5.6+ Responses and Chat Completions, supporting stable boundary selection, stateful Responses markers, and future GPT-5.x/6.x models.
-- Added support for forwarding `statefulResponses` through `streamSimple` to allow diagnostic callers to explicitly disable OpenAI Responses `previous_response_id` chaining.
-- Added native QwenCloud Token Plan support, including API-key login, model discovery, and an optional interactive console-Cookie prompt for quota reporting.
-- Added interactive Meta Model API key login and support for `MODEL_API_KEY` and `META_API_KEY` environment variables.
-- Added model-scoped usage health tracking and same-provider reselection for native coding-plan credential pools.
-
-### Fixed
-
-- Fixed AWS Bedrock cache checkpoints to use resolved model compatibility, falling back to the provider-default 5-minute cache for unsupported 1-hour retentions, emitting AWS-recommended explicit checkpoints for Nova models (Lite, Micro, Pro, Premier, Nova 2 Lite), and honoring configured checkpoint maxima.
-- Fixed Pi-native and compatibility-wrapper requests dropping cache controls required by `omp bench --cache` to preserve explicit prompt-cache affinity and allow disabling OpenAI Responses chaining.
-- Fixed outbound credential-pattern redaction running unconditionally; it is now opt-in via `configureCredentialRedaction` and disabled by default.
-- Fixed SuperGrok (`xai-oauth`) `/usage` reporting for unified-billing accounts by falling back to the default monthly limit and usage payload when credit usage percentages are absent.
-- Fixed sessions wedging with a `400 Invalid signature in thinking block` error when switching Anthropic-compatible providers by stripping signatures whose issuing provider differs from the target.
-- Fixed OAuth callback servers aborting login on premature invalid callbacks, and restricted `localhost` callback listeners to the IPv4 loopback interface.
-- Fixed Google Gemini CLI and Antigravity OAuth login hanging indefinitely during Cloud Code Assist project provisioning by introducing request timeouts, cancellation checks, and bounded polling.
-
-## [17.0.9] - 2026-07-23
-
-### Added
-
-- Added Synthetic (synthetic.new) usage provider: `/usage` now reports the rolling 5-hour request limit and weekly credit quota via `GET /v2/quotas`, including per-tick regeneration rates in the window labels.
-- Added optional `UsageWindow.resetLabel` so rolling windows can render their countdown with an accurate verb (e.g. "tick in 12m" / "regen in 51m" instead of "resets in") — both quota windows on Synthetic regenerate incrementally rather than hard-resetting.
-
-### Fixed
-
-- Fixed GitHub Copilot OpenAI-compatible requests being rejected when the session's native OpenAI service tier was set to `priority` ([#5160](https://github.com/can1357/oh-my-pi/pull/5160) by [@audreyt](https://github.com/audreyt)).
-- Fixed OpenAI Responses token-cap truncations suppressing fully streamed function and custom tool calls whose inputs are complete.
-- Added SuperGrok (`xai-oauth`) usage tracking for weekly credits, product limits, and positive on-demand caps.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@7cb42eda8937](https://github.com/cybermonklabs/oh-my-pi/blob/7cb42eda8937a0e5e47c00b40bf390a7b1f950c8/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@18b6e96cb664](https://github.com/can1357/oh-my-pi/blob/18b6e96cb664018b3154b5176f04bfa0740a36e3/packages/ai/CHANGELOG.md).

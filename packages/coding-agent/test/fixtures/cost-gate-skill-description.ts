@@ -15,8 +15,9 @@ import { createSkillDescriptionCompressor } from "../../src/extensibility/skill-
 import { CostCapError, CostGate } from "../../src/session/cost-gate";
 import { SessionManager } from "../../src/session/session-manager";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { recordLaunchedDaemons } from "./daemon-harness";
 
-// Run as `bun <this-file> supplied|root|metered|queued`, not under `bun test`:
+// Run as `OMP_DAEMON_DIR=<a test's daemon dir> bun <this-file> supplied|root|metered|queued`, not under `bun test`:
 // the SDK intentionally disables its description store in Bun's test runtime.
 const mode = Bun.argv[2];
 if (mode !== "supplied" && mode !== "root" && mode !== "metered" && mode !== "queued")
@@ -39,6 +40,8 @@ try {
 		// Metered mode's 1.25 response crosses this, so the gate's warning marks the moment it was recorded.
 		"session.warnCost": 1,
 		"marketplace.autoUpdate": "off",
+		// MCP tools present as eval namespaces, so their routing hint is the model request under test.
+		"mcp.evalNamespaces": true,
 		"providers.maxInFlightRequests": mode === "queued" ? { denied: 1 } : {},
 	});
 	settings.setModelRole("default", "denied/probe");
@@ -81,10 +84,7 @@ try {
 	const model = registry.find("denied", "probe");
 	if (!model) throw new Error("Missing synthetic model");
 	const waiting = Promise.withResolvers<void>();
-	if (mode === "queued") {
-		__providerInFlightForTesting.setRoot(path.join(dir.path(), "leases"));
-		configureProviderMaxInFlightRequests({ denied: 1 });
-	}
+	if (mode === "queued") configureProviderMaxInFlightRequests({ denied: 1 });
 	const first =
 		mode === "queued"
 			? streamSimple(
@@ -122,6 +122,7 @@ try {
 		releaseFirst.resolve();
 		await first;
 		if (!(await compression)) throw new Error("Queued compression was not refused by its cost gate");
+		await recordLaunchedDaemons();
 		console.log(JSON.stringify({ calls, spent: gate.spent }));
 	} else {
 		const { session } = await createAgentSession({
@@ -137,26 +138,30 @@ try {
 			enableMCP: false,
 			enableLsp: false,
 			skipPythonPreflight: true,
-			cacheWarming: false,
+			cacheWarming: "off",
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
-			skills: [
+			skills: [],
+			customTools: [
 				{
-					name: "attribution",
+					name: "mcp__attribution_check",
+					label: "attribution/check",
 					description:
-						"An uncached synthetic skill description to trigger background compression without any provider network admission.",
-					filePath: path.join(dir.path(), "SKILL.md"),
-					baseDir: dir.path(),
-					source: "native:project",
+						"An uncached synthetic MCP tool description to trigger background hint compression without any provider network admission.",
+					parameters: { type: "object", properties: {}, additionalProperties: true },
+					mcpServerName: "attribution",
+					mcpToolName: "check",
+					async execute() {
+						return { content: [{ type: "text" as const, text: "ok" }] };
+					},
 				},
 			],
 		});
-		// Background compression finishes after startup returns. Wait for the gate to record its
-		// cost, the property under test, however long that takes on this machine: a cost that is
-		// never recorded leaves this fixture running with no report, and the test fails at its timeout.
+		// Wait for the cost being tested; the parent test bounds a fixture that never records it.
 		if (mode === "metered") await recorded.promise;
 		await session.dispose();
+		await recordLaunchedDaemons();
 		console.log(JSON.stringify({ calls, spent: session.costGate.spent }));
 	}
 } finally {

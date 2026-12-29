@@ -346,8 +346,8 @@ function omittedDetail(type: string, bytes: number | null): string {
 
 /**
  * `entry` without a compaction's resume record: its copies hold entries the host sends guests none of (extension
- * state, the system prompt of `session_init`), and a guest resumes nothing from the host's record. Both send paths
- * take their entries through it (`entryForGuests` in host.ts), and so does {@link serializeReplicatedEntry}.
+ * state, the system prompt of `session_init`), and a guest resumes nothing from the host's record. The welcome
+ * snapshot takes its entries through it in host.ts, and the live path through {@link serializeReplicatedEntry}.
  */
 export function withoutResumeRecord(entry: ReplicatedEntry): ReplicatedEntry {
 	if (entry.type !== "compaction" || !("resume" in entry)) return entry;
@@ -364,14 +364,13 @@ export function withoutResumeRecord(entry: ReplicatedEntry): ReplicatedEntry {
  * the keys, or a payload that is not serializable at all — the entry is
  * replaced by a `custom_message` that keeps `id`/`parentId`/`timestamp`, so
  * the guest's branch chain stays connected and the substitution is visible in
- * the replica. A `custom_message` is the carrier because the guest stores it
- * as an ordinary entry, and because it survives the replica JSONL load that
- * the snapshot path performs.
+ * the replica. A `custom_message` is the carrier because the guest's live
+ * entry path only special-cases `message`/`compaction`/`branch_summary`, and
+ * because it survives the replica JSONL load that the snapshot path performs.
  *
- * Both paths bring the placeholder into the guest's model context: the
- * snapshot loads the replica through the normal session machinery, and a live
- * `custom_message` makes the guest rebuild its context from the replica. That
- * is deliberate: the guest's model is told the content was dropped instead of
+ * The snapshot path loads the replica through the normal session machinery, so
+ * on that path the placeholder does reach the guest's model context. That is
+ * deliberate: the guest's model is told the content was dropped instead of
  * silently reasoning over a gap in the transcript.
  *
  * Typed on the host's own entry union rather than the wire skeleton: the

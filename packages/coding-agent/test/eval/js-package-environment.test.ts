@@ -10,23 +10,25 @@ import type { JsExecutorOptions } from "../../src/eval/js/executor";
 import { installJsPackages, resolveJsPackageEnvironment } from "../../src/eval/js/package-installer";
 import * as workerClient from "../../src/subprocess/worker-client";
 import type { ToolSession } from "../../src/tools";
+import { beginSettingsTest, restoreEnvValue, restoreSettingsTestState } from "../helpers/settings-test-state";
 import {
 	BELOW_TOOL_SCORE,
 	BELOW_TOOL_SCORE_TIMEOUT_MS,
 	belowToolScore,
 } from "../../../utils/test/helpers/tool-process";
-import { beginSettingsTest, restoreEnvValue, restoreSettingsTestState } from "../helpers/settings-test-state";
 
-/** The timeout of a case that runs an installer: its launch, its run and the lock around it. */
+/** Bounds a real install, its launch and the lock around it. */
 const INSTALL_TIMEOUT_MS = 30_000;
 
-function makeSession(cwd: string, evalSessionId: string, options?: { autoProvision?: boolean }): ToolSession {
-	return {
+/** Executor options for a fresh eval session rooted at `cwd`. */
+function evalOptions(cwd: string, prefix: string, autoProvision = true): JsExecutorOptions {
+	const sessionId = `${prefix}:${crypto.randomUUID()}`;
+	const session: ToolSession = {
 		cwd,
 		hasUI: false,
 		settings: Settings.isolated({
 			"async.enabled": false,
-			"eval.autoProvision": options?.autoProvision ?? true,
+			"eval.autoProvision": autoProvision,
 			"task.isolation.enabled": false,
 			"task.enableLsp": true,
 		}),
@@ -37,13 +39,10 @@ function makeSession(cwd: string, evalSessionId: string, options?: { autoProvisi
 		getActiveModelString: () => "p/active",
 		getModelString: () => "p/fallback",
 		getArtifactsDir: () => null,
-		getSessionId: () => evalSessionId,
-		getEvalSessionId: () => evalSessionId,
+		getSessionId: () => sessionId,
+		getEvalSessionId: () => sessionId,
 	};
-}
-
-function executorOptions(session: ToolSession, sessionId: string): JsExecutorOptions {
-	return { cwd: session.cwd, sessionId, session };
+	return { cwd, sessionId, session };
 }
 
 function canResolve(specifier: string, fromDir: string): boolean {
@@ -229,13 +228,11 @@ describe("persistent JavaScript package environments", () => {
 
 	it("refuses an implicit managed environment bootstrap when auto-provisioning is disabled", async () => {
 		using workspace = TempDir.createSync("@omp-js-package-policy-");
-		const sessionId = `js-package-policy:${crypto.randomUUID()}`;
-		const session = makeSession(workspace.path(), sessionId, { autoProvision: false });
 		const environment = resolveJsPackageEnvironment(workspace.path());
 		managedRoots.push(environment.root);
 
 		const result = await executeJs("", {
-			...executorOptions(session, sessionId),
+			...evalOptions(workspace.path(), "js-package-policy", false),
 			packages: ["package-that-must-not-be-fetched"],
 		});
 		expect(result.exitCode).toBe(1);
@@ -257,16 +254,14 @@ describe("persistent JavaScript package environments", () => {
 		await Bun.write(path.join(scriptDir.path(), "sibling.ts"), "export const amount = 2;\n");
 		await Bun.write(filename, source);
 
-		const sessionId = `js-file:${crypto.randomUUID()}`;
-		const session = makeSession(workspace.path(), sessionId);
-		const options = executorOptions(session, sessionId);
+		const options = evalOptions(workspace.path(), "js-file");
 		await executeJs("var fileSeed = 10;", options);
 		const first = await executeJs(source, { ...options, filename });
 		const second = await executeJs(source, { ...options, filename });
-		expect(first.exitCode).toBe(0);
-		expect(second.exitCode).toBe(0);
-		expect(first.output).not.toContain(source);
-		expect(second.output).not.toContain(source);
+		for (const result of [first, second]) {
+			expect(result.exitCode).toBe(0);
+			expect(result.output).not.toContain(source);
+		}
 
 		const reloadSource = "fileLoadedValue += 1; fileLoadedValue;";
 		await Bun.write(filename, reloadSource);
@@ -281,21 +276,18 @@ describe("persistent JavaScript package environments", () => {
 		// Dynamic import is the behavior under test: a static import would be
 		// resolved by this test module's own dependency graph.
 		using workspace = TempDir.createSync("@omp-js-package-missing-");
-		// The eval falls back to the managed environment, which lives under the agent dir (by default in HOME), so a
-		// `node_modules` beside HOME would supply the package. Root the agent dir in the workspace instead.
+		// The eval falls back to the managed environment, which lives under the agent cache dir (the agent dir, by
+		// default in HOME, unless XDG caching is on), so a `node_modules` beside it would supply the package. Root
+		// the agent dir in the workspace instead; a custom agent dir never takes the XDG location.
 		const settingsState = beginSettingsTest();
 		setAgentDir(workspace.join("agent"));
 		try {
-			const sessionId = `js-package-missing:${crypto.randomUUID()}`;
-			const session = makeSession(workspace.path(), sessionId);
 			// The package must be missing from both roots the eval resolves from: the project and its fallback.
 			const { packageRoot } = resolveJsPackageEnvironment(workspace.path());
 			if (packageRoot === undefined) throw new Error("The managed JS package environment has no fallback root");
 			const specifier = ompOnlyPackage(workspace.path(), packageRoot);
-			const result = await executeJs(
-				`await import(${JSON.stringify(specifier)})`,
-				executorOptions(session, sessionId),
-			);
+			const options = evalOptions(workspace.path(), "js-package-missing");
+			const result = await executeJs(`await import(${JSON.stringify(specifier)})`, options);
 			expect(result.exitCode).toBe(1);
 			expect(result.output).toContain("JS package environment fallback");
 		} finally {

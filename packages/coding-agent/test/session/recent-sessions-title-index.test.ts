@@ -1,18 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { getRecentSessions } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
-	closeSessionIndex,
 	listSessionTitles,
 	lookupSessionTitle,
 	recordSessionTitles,
 } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { useAgentDir } from "../helpers/settings-test-state";
+import { useTempAgentDir, writeJsonl } from "../helpers/session-dirs-3";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 /** A read of a session file's bytes: the storage method, the file, and the byte offsets or windows it asked for. */
@@ -72,46 +69,21 @@ class ReadCountingStorage extends FileSessionStorage {
  * no other read, a legacy file's first listing scan backfills its index row, and ordering follows file mtime.
  */
 describe("recent sessions title index", () => {
-	let testAgentDir: string;
-	let cwd: string;
-	let agentState: AsyncDisposableStack;
-
-	beforeEach(async () => {
-		await using acquired = new AsyncDisposableStack();
-		agentState = acquired;
-		testAgentDir = acquired.adopt(fs.mkdtempSync(path.join(os.tmpdir(), "omp-recent-titles-")), dir =>
-			removeSyncWithRetries(dir),
-		);
-		cwd = path.join(testAgentDir, "cwd");
-		fs.mkdirSync(cwd, { recursive: true });
-		useAgentDir(acquired, testAgentDir);
-		acquired.defer(closeSessionIndex);
-		closeSessionIndex();
-		agentState = acquired.move();
-	});
-
-	afterEach(async () => {
-		await agentState.disposeAsync();
-	});
-
-	async function createTitledSession(title: string): Promise<{ sessionDir: string; sessionFile: string }> {
-		const session = SessionManager.create(cwd);
-		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-		await session.setSessionName(title, "user");
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const sessionFile = session.getSessionFile();
-		if (!sessionFile) throw new Error("session did not materialize");
-		await session.close();
-		return { sessionDir: path.dirname(sessionFile), sessionFile };
-	}
+	const dirs = useTempAgentDir("omp-recent-titles-");
 
 	// If this regresses, the welcome screen lists a file its open rejects, under a title only history.db still holds.
 	it("lists an indexed session by its current title and drops it once its file holds no header", async () => {
-		const { sessionDir, sessionFile } = await createTitledSession("Indexed title");
+		const session = SessionManager.create(dirs.cwd);
+		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		await session.setSessionName("Indexed title", "user");
+		session.appendMessage(makeAssistantMessage());
+		await session.flush();
+		const sessionFile = session.getSessionFile()!;
+		await session.close();
+		const sessionDir = path.dirname(sessionFile);
 
 		const listed = await getRecentSessions(sessionDir);
-		expect(listed.map(session => ({ path: session.path, name: session.name }))).toEqual([
+		expect(listed.map(recent => ({ path: recent.path, name: recent.name }))).toEqual([
 			{ path: sessionFile, name: "Indexed title" },
 		]);
 
@@ -121,68 +93,33 @@ describe("recent sessions title index", () => {
 		expect(await getRecentSessions(sessionDir)).toEqual([]);
 	});
 
-	// If this regresses, a session titled before history.db existed never gains an index row, so every welcome
-	// render keeps scanning its file instead of reading only its header.
-	it("names an unindexed legacy file on its first listing scan and backfills its index row", async () => {
-		const sessionDir = SessionManager.getDefaultSessionDir(cwd);
-		fs.mkdirSync(sessionDir, { recursive: true });
-		const id = Bun.randomUUIDv7();
-		const legacyFile = path.join(sessionDir, `2024-01-01T00-00-00-000Z_${id}.jsonl`);
-		const header = {
-			type: "session",
-			version: 4,
-			id,
-			timestamp: "2024-01-01T00:00:00.000Z",
-			cwd,
-			title: "Legacy title",
-		};
-		fs.writeFileSync(legacyFile, `${JSON.stringify(header)}\n`);
-		expect(lookupSessionTitle(id)).toBeUndefined();
-
-		const recent = await getRecentSessions(sessionDir);
-		expect(recent.map(session => ({ path: session.path, name: session.name }))).toEqual([
-			{ path: legacyFile, name: "Legacy title" },
-		]);
-		expect(lookupSessionTitle(id)).toBe("Legacy title");
-	});
-
-	it("orders by file mtime, enforces the limit, and names untitled sessions from their first prompt", async () => {
-		const sessionDir = SessionManager.getDefaultSessionDir(cwd);
-		fs.mkdirSync(sessionDir, { recursive: true });
-		const writeSession = (name: string, title: string | undefined, firstMessage: string, mtime: Date): string => {
+	it("header-scans unindexed files in mtime order up to the limit, naming untitled ones by first prompt, and backfills the index", async () => {
+		const sessionDir = SessionManager.getDefaultSessionDir(dirs.cwd);
+		const writeSession = async (timestamp: string, title: string | undefined, prompt: string) => {
 			const id = Bun.randomUUIDv7();
-			const file = path.join(sessionDir, `${name}_${id}.jsonl`);
-			const header = { type: "session", version: 4, id, timestamp: mtime.toISOString(), cwd, title };
-			const message = {
-				type: "message",
-				id: "m1",
-				parentId: null,
-				message: { role: "user", content: firstMessage, timestamp: 1 },
-			};
-			fs.writeFileSync(file, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
-			fs.utimesSync(file, mtime, mtime);
-			return file;
+			const file = await writeJsonl(path.join(sessionDir, `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`), [
+				{ type: "session", version: 4, id, timestamp, cwd: dirs.cwd, title },
+				{ type: "message", id: "m1", parentId: null, message: { role: "user", content: prompt, timestamp: 1 } },
+			]);
+			fs.utimesSync(file, new Date(timestamp), new Date(timestamp));
+			return { id, file };
 		};
+		await writeSession("2024-01-01T00:00:00.000Z", "Oldest", "old prompt");
+		const middle = await writeSession("2024-02-01T00:00:00.000Z", undefined, "middle prompt");
+		const newest = await writeSession("2024-03-01T00:00:00.000Z", "Newest", "new prompt");
+		expect(lookupSessionTitle(newest.id)).toBeUndefined();
 
-		writeSession("2024-01-01T00-00-00-000Z", "Oldest", "old prompt", new Date("2024-01-01T00:00:00Z"));
-		const middle = writeSession(
-			"2024-02-01T00-00-00-000Z",
-			undefined,
-			"middle prompt",
-			new Date("2024-02-01T00:00:00Z"),
-		);
-		const newest = writeSession("2024-03-01T00-00-00-000Z", "Newest", "new prompt", new Date("2024-03-01T00:00:00Z"));
-
-		const recent = await getRecentSessions(sessionDir, 2);
-		expect(recent.map(s => s.path)).toEqual([newest, middle]);
-		expect(recent[0].name).toBe("Newest");
-		expect(recent[1].name).toBe("middle prompt");
+		expect(await getRecentSessions(sessionDir, 2)).toMatchObject([
+			{ path: newest.file, name: "Newest" },
+			{ path: middle.file, name: "middle prompt" },
+		]);
+		expect(lookupSessionTitle(newest.id)).toBe("Newest");
 	});
 
 	// If this regresses, the welcome screen's cost grows with the session directory instead of its limit: it reads
 	// files it never shows, or the tail and lines of a row whose indexed title its header already confirms.
 	it("reads one 4 KiB header prefix for each of the four newest indexed sessions and no other file", async () => {
-		const sessionDir = SessionManager.getDefaultSessionDir(cwd);
+		const sessionDir = SessionManager.getDefaultSessionDir(dirs.cwd);
 		fs.mkdirSync(sessionDir, { recursive: true });
 		const titles = new Map<string, string>();
 		const files: string[] = [];
@@ -192,7 +129,7 @@ describe("recent sessions title index", () => {
 			const mtime = new Date(`2024-01-01T00:${minute}:00.000Z`);
 			const file = path.join(sessionDir, `2024-01-01T00-${minute}-00-000Z_${id}.jsonl`);
 			const title = `Indexed ${index}`;
-			const header = { type: "session", version: 4, id, timestamp: mtime.toISOString(), cwd, title };
+			const header = { type: "session", version: 4, id, timestamp: mtime.toISOString(), cwd: dirs.cwd, title };
 			const message = {
 				type: "message",
 				id: "m1",

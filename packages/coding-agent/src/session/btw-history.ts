@@ -1,13 +1,13 @@
-import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwLatestTurn } from "@oh-my-pi/pi-tui/overlays/btw-history";
+import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwLatestTurn } from "./btw-history-model";
 import { acquireFileLock, type FileLockHandle, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import type { SessionStoreMask } from "../secrets/session-store-mask";
 import { writeFileAtomically } from "../utils/atomic-file";
-import type { SideConversationNotices } from "./agent-session-types";
+import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 import { maskBtwRecord, maskStoredData } from "./session-entry-mask";
+import type { SideConversationNotices } from "./agent-session-types";
 
 export {
 	type BtwHistoryRecord,
@@ -17,7 +17,7 @@ export {
 	getBtwRecordInject,
 	getBtwTurns,
 	getBtwTurnKey,
-} from "@oh-my-pi/pi-tui/overlays/btw-history";
+} from "./btw-history-model";
 
 const imageSchema = type({ type: "'image'", data: "string", mimeType: "string" });
 const turnFields = {
@@ -34,14 +34,12 @@ const recordSchema = type({
 	...turnFields,
 	id: "string > 0",
 	leafId: "string | null",
-	// `title` lives in the `entry-<id>.title` sidecar and the turns' notices in `entry-<id>.notices`: older builds
-	// reject unknown record keys.
+	// `title` lives in the `entry-<id>.title` sidecar: older builds reject unknown record keys.
 	"followUps?": turnSchema.array(),
 	"+": "reject",
 });
 
 const safeIntegerSchema = "0 <= number.integer <= 9007199254740991";
-/** {@link SideConversationNotices}: what a follow-up needs to replay each notice; other keys of a message are kept. */
 const noticesSchema = type({
 	promptDigest: "string",
 	baseLength: safeIntegerSchema,
@@ -91,10 +89,7 @@ function titleFileName(id: string): string {
 	return `entry-${id}.title`;
 }
 
-/**
- * The notices file of topic `id`: the {@link SideConversationNotices} its turns sent, as JSON. No `.json` suffix:
- * older builds read every `.json` name as a record, and one that is not would fail their whole history.
- */
+/** No JSON suffix: older readers treat every JSON file as a topic record. */
 function noticesFileName(id: string): string {
 	return `entry-${id}.notices`;
 }
@@ -134,10 +129,7 @@ async function readTitle(filePath: string): Promise<string | undefined> {
 	}
 }
 
-/**
- * A missing or unreadable notices file only loses the notices' places: the topic's next follow-up tells what is due
- * after its replayed turns, as a topic saved before the file existed does.
- */
+/** A missing or unreadable sidecar loses notice placement, not the topic. */
 async function readNotices(filePath: string): Promise<SideConversationNotices | undefined> {
 	try {
 		const stat = await fs.lstat(filePath);
@@ -175,7 +167,6 @@ export class BtwHistoryStore {
 	readonly #storeMask: (() => SessionStoreMask | null) | undefined;
 	readonly #records = new Map<string, BtwHistoryRecord>();
 	readonly #revisions = new Map<string, string>();
-	/** The notices each topic's turns sent, from its `entry-<id>.notices` file; topics that sent none have no entry. */
 	readonly #notices = new Map<string, SideConversationNotices>();
 	readonly #leases = new Map<string, FileLockHandle>();
 	#snapshot: readonly BtwHistoryRecord[] = Object.freeze([]);
@@ -241,16 +232,10 @@ export class BtwHistoryStore {
 		return this.#snapshot;
 	}
 
-	/** The notices topic `id`'s turns sent, to pass to its next turn; undefined when they sent none. */
 	getNotices(id: string): SideConversationNotices | undefined {
 		return this.#notices.get(id);
 	}
 
-	/**
-	 * Save `record`. `notices`, the ones its finished turn returned (`EphemeralTurnResult.notices`), replace the topic's
-	 * `entry-<id>.notices` file, written before the record as the title is, and removed when they are empty; without
-	 * them the file stays as it is.
-	 */
 	upsert(record: BtwHistoryRecord, notices?: SideConversationNotices): Promise<void> {
 		return this.#upsert(record, false, notices);
 	}
@@ -309,8 +294,6 @@ export class BtwHistoryStore {
 				if (title === undefined) await fs.rm(titlePath, { force: true });
 				else await writeFileAtomically(titlePath, mask?.maskText(title) ?? title);
 			}
-			// The notices go before the record, as the title does. A turn that kept none drops the file, and a vanished
-			// record's leftover file must not place a new topic's notices.
 			const noticesPath = path.join(directory, noticesFileName(snapshot.id));
 			if (noticesContent) await writeFileAtomically(noticesPath, noticesContent);
 			else if (notices || !stored) await fs.rm(noticesPath, { force: true });

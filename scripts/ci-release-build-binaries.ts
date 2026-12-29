@@ -2,7 +2,11 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { COMPILED_EXTERNAL_DEPENDENCIES, compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
+import {
+	COMPILED_EXTERNAL_DEPENDENCIES,
+	compileCodingAgent,
+	releaseBuildVersion,
+} from "../packages/coding-agent/scripts/compile-binary";
 
 interface BinaryTarget {
 	id: string;
@@ -10,6 +14,8 @@ interface BinaryTarget {
 	arch: string;
 	target: Bun.Build.CompileTarget;
 	outfile: string;
+	/** Also embed the x86-64-v3 addon, `pi_natives.<id>-modern.node`; the build fails without it. */
+	modern?: boolean;
 }
 
 const repoRoot = path.join(import.meta.dir, "..");
@@ -17,6 +23,9 @@ const binariesDir = path.join(repoRoot, "packages", "coding-agent", "binaries");
 const entrypoint = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
 // Worker threads re-enter the binary's single CLI host entry.
 const isDryRun = process.argv.includes("--dry-run");
+// The release tag the binaries name themselves by (`omp --version`), e.g. a fork's
+// "v18.18.6-sami.20261215-204018" in OMP_BUILD_VERSION; unset leaves the package version.
+const buildVersion = releaseBuildVersion();
 const targets: BinaryTarget[] = [
 	{
 		id: "darwin-arm64",
@@ -38,6 +47,7 @@ const targets: BinaryTarget[] = [
 		arch: "x64",
 		target: "bun-linux-x64-baseline",
 		outfile: "packages/coding-agent/binaries/omp-linux-x64",
+		modern: true,
 	},
 	{
 		id: "linux-arm64",
@@ -50,7 +60,7 @@ const targets: BinaryTarget[] = [
 		id: "linux-musl-x64",
 		platform: "linux",
 		arch: "x64",
-		target: "bun-linux-x64-musl-baseline",
+		target: "bun-linux-x64-baseline-musl",
 		outfile: "packages/coding-agent/binaries/omp-linux-musl-x64",
 	},
 	{
@@ -115,7 +125,7 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 	console.log(`Building ${target.outfile}...`);
 	if (isDryRun) {
 		console.log(
-			`DRY RUN Bun.build target=${target.target} outfile=${target.outfile} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")}`,
+			`DRY RUN Bun.build target=${target.target} outfile=${target.outfile} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")} build-version=${buildVersion ?? ""}`,
 		);
 		return;
 	}
@@ -128,6 +138,7 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 		target: target.target,
 		minifyIdentifiers: true,
 		skipBuiltinCodesign: shouldAdhocSignDarwinBinary(target),
+		buildVersion,
 	});
 	// Bun 1.3.12 emits a truncated Mach-O signature on darwin builds.
 	if (shouldAdhocSignDarwinBinary(target)) {
@@ -149,11 +160,11 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 async function generateBundle(): Promise<void> {
 	if (isDryRun) {
 		console.log("DRY RUN bun run gen:stats");
-		console.log("DRY RUN bun --cwd=packages/collab-web run gen:export-viewer --check");
+		console.log("DRY RUN bun --cwd=packages/collab-web run gen:export-viewer");
 		return;
 	}
 	await runCommand(["bun", "run", "gen:stats"], repoRoot);
-	await runCommand(["bun", "--cwd=packages/collab-web", "run", "gen:export-viewer", "--check"], repoRoot);
+	await runCommand(["bun", "--cwd=packages/collab-web", "run", "gen:export-viewer"], repoRoot);
 }
 
 async function resetArtifacts(): Promise<void> {

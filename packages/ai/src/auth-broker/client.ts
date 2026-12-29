@@ -7,8 +7,9 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
-import { readSseEvents } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, readSseEvents, VERSION } from "@oh-my-pi/pi-utils";
 import type { AuthCredential, DisabledCredentialSummary, OAuthRefreshReason } from "../auth-storage";
+import { AuthBrokerError, AuthBrokerStreamUnsupportedError } from "../error";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -17,6 +18,7 @@ import type {
 	CredentialBlockRequest,
 	CredentialBlockResponse,
 	CredentialBlocksDeleteResponse,
+	CredentialDisableIfMatchesRequest,
 	CredentialDisableRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
@@ -31,8 +33,12 @@ import type {
 	UsageStaleResponse,
 } from "./types";
 import {
+	AUTH_BROKER_BEARER_REJECTED_HEADER,
 	AUTH_BROKER_CAPABILITIES_HEADER,
+	AUTH_BROKER_CAPABILITY_BEARER_RETIRED,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
+	AUTH_BROKER_CLIENT_VERSION_HEADER,
+	AUTH_BROKER_VERSION_HEADER,
 	AUTH_BROKER_CAPABILITY_DISABLED_IDENTITY_KEY,
 } from "./types";
 import { parseGenerationTag } from "./protocol";
@@ -71,11 +77,74 @@ const RESPONSE_SCHEMAS = {
 
 type AuthBrokerResponseSchemaName = keyof typeof RESPONSE_SCHEMAS;
 
+interface BearerRecovery {
+	source: () => Promise<string>;
+	used: boolean;
+	/** Set when `source` threw during recovery: a credential problem, not a transport failure. */
+	failed?: boolean;
+}
+
+/**
+ * Whether `response` is a 401 the broker marked, for a request whose bearer comes from a source and that has not
+ * been sent again yet. Decided in the continuation of the fetch, so any other answer, and every answer in static
+ * mode, is handled there as on a client without a source.
+ */
+function recoversBearer(recovery: BearerRecovery | undefined, response: Response): recovery is BearerRecovery {
+	return (
+		recovery !== undefined &&
+		!recovery.used &&
+		response.status === 401 &&
+		response.headers.get(AUTH_BROKER_BEARER_REJECTED_HEADER) === "1"
+	);
+}
+
+/** The caller's signal, which also ends `timeoutMs` from now. */
+function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
+/**
+ * Read the bearer from `source` until `signal` ends: the caller's signal, with a timeout when the read has one.
+ * A stalled read must not outlive either, and a read whose `signal` has already ended does not start. Whichever
+ * comes first decides the outcome: the source's bearer or its error, which propagates as it is, or the end of
+ * `signal`, an {@link AuthBrokerError} that says whether the caller aborted or the timeout passed. The read keeps
+ * running after `signal` ends, and its outcome stays observed.
+ */
+async function readBearer(
+	source: () => Promise<string>,
+	signal: AbortSignal | undefined,
+	callerSignal: AbortSignal | undefined,
+): Promise<string> {
+	if (!signal) return source();
+	// Decided when `signal` ends. A caller signal aborts the composite `signal` at once, so the caller ended the
+	// read exactly when its own signal is aborted by then; a caller abort after the timeout changes nothing.
+	const ending = (): AuthBrokerError =>
+		new AuthBrokerError(callerSignal?.aborted ? "Auth broker request aborted" : "Auth broker bearer read timed out", {
+			cause: signal.reason,
+		});
+	if (signal.aborted) throw ending();
+	const ended = Promise.withResolvers<never>();
+	const onAbort = (): void => ended.reject(ending());
+	// Listening before the source runs: a source may abort the caller itself before it returns.
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		// A source that throws before it returns reaches the race below like one whose promise rejects.
+		const read = Promise.try(source);
+		void read.catch(() => {});
+		// `ended` first: when the source aborted the caller before it returned, both have settled and the abort,
+		// which came first, decides.
+		return await Promise.race([ended.promise, read]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
 export interface AuthBrokerClientOptions {
 	/** Base URL (e.g. `https://broker.tailnet:8765`). Trailing slashes are trimmed. */
 	url: string;
-	/** Bearer token used for everything except `healthz`. */
-	token: string;
+	/** Bearer, or an async source read before each authenticated request or stream connection. */
+	token: string | (() => Promise<string>);
 	/** Per-request timeout in milliseconds. Default 10s. */
 	timeoutMs?: number;
 	/** Retry connection errors this many times. Default 1. */
@@ -84,26 +153,33 @@ export interface AuthBrokerClientOptions {
 	fetchImpl?: typeof fetch;
 }
 
-export class AuthBrokerError extends Error {
-	readonly status: number | undefined;
-	readonly body: string | undefined;
-	constructor(message: string, opts: { status?: number; body?: string; cause?: unknown } = {}) {
-		super(message, { cause: opts.cause });
-		this.name = "AuthBrokerError";
-		this.status = opts.status;
-		this.body = opts.body;
+/**
+ * Whether a 404 body is the broker's own unknown-route answer
+ * (`{"error":"No route: …"}`), which every broker version returns for an
+ * endpoint it lacks. A reverse proxy with no route yet (e.g. while the broker
+ * container starts) answers 404 with its own body; that is transient, not a
+ * missing endpoint.
+ */
+export function isBrokerNoRouteBody(body: string | undefined): boolean {
+	if (!body) return false;
+	try {
+		const parsed: unknown = JSON.parse(body);
+		return isRecord(parsed) && typeof parsed.error === "string" && parsed.error.startsWith("No route: ");
+	} catch {
+		return false;
 	}
 }
 
 /**
- * Thrown when a broker responds 404 to `GET /v1/snapshot/stream` — old
- * brokers that predate the SSE endpoint. Callers (`RemoteAuthCredentialStore`)
- * detect this sentinel to fall back to long-polling permanently.
+ * Read a response body. A connection that drops mid-body is a transport
+ * failure like a refused connection, so it carries no HTTP status (callers
+ * retry those) even though the status line arrived.
  */
-export class AuthBrokerStreamUnsupportedError extends AuthBrokerError {
-	constructor(message = "Auth broker does not support /v1/snapshot/stream") {
-		super(message, { status: 404 });
-		this.name = "AuthBrokerStreamUnsupportedError";
+async function readResponseBody(response: Response): Promise<string> {
+	try {
+		return await response.text();
+	} catch (cause) {
+		throw new AuthBrokerError("Auth broker response body was cut off", { cause });
 	}
 }
 
@@ -125,10 +201,20 @@ const DISABLED_CREDENTIALS_CAPABILITIES = `${AUTH_BROKER_CAPABILITY_CODEX_METER_
 
 export class AuthBrokerClient {
 	readonly #baseUrl: string;
-	readonly #token: string;
+	readonly #token: AuthBrokerClientOptions["token"];
 	readonly #timeoutMs: number;
 	readonly #maxRetries: number;
 	readonly #fetch: typeof fetch;
+	/**
+	 * Set when the broker URL answers an HTTP error. A reverse proxy or CDN that a stale DNS answer
+	 * routed a pooled keep-alive connection to keeps answering it after DNS and the broker recover,
+	 * and draining the error body returns that socket to the pool (#19236). The next request goes out
+	 * with `Connection: close`, so the pooled connection it rides is dropped after it; the request
+	 * after that connects anew (fresh DNS) and that connection is pooled until the next error.
+	 */
+	#dropConnection = false;
+	/** Last broker version seen in a response header; a change to a version unlike ours warns once. */
+	#brokerVersion: string | undefined;
 
 	constructor(opts: AuthBrokerClientOptions) {
 		this.#baseUrl = opts.url.replace(/\/+$/, "");
@@ -169,7 +255,7 @@ export class AuthBrokerClient {
 		if (response.status === 304) {
 			return { status: 304, generation: etagGeneration ?? opts.ifGenerationGt ?? 0 };
 		}
-		const text = await response.text();
+		const text = await readResponseBody(response);
 		const raw = this.#parseJson(text, response.status);
 		const validated = snapshotResponseSchema(raw);
 		if (validated instanceof type.errors) {
@@ -187,27 +273,53 @@ export class AuthBrokerClient {
 	 * a full `snapshot`; subsequent frames are `entry` upserts / refreshes or
 	 * `removed` deletes. Caller controls lifecycle via `opts.signal`.
 	 *
-	 * Throws {@link AuthBrokerStreamUnsupportedError} when the broker responds
-	 * 404 — older brokers predate this endpoint and the caller should fall back
-	 * to long-polling for the remainder of its lifetime.
+	 * Throws {@link AuthBrokerStreamUnsupportedError} when the broker itself
+	 * answers 404 — older brokers predate this endpoint and the caller should
+	 * fall back to long-polling for the remainder of its lifetime. Any other 404
+	 * (a proxy without a route yet) is an ordinary {@link AuthBrokerError}.
+	 *
+	 * A client whose bearer comes from a source announces {@link AUTH_BROKER_CAPABILITY_BEARER_RETIRED}. When
+	 * the broker sends `retired` and closes the stream, the stream ends without an error, and the caller
+	 * reconnects at once with the source's current bearer.
 	 */
 	async *openSnapshotStream(opts: { signal?: AbortSignal } = {}): AsyncGenerator<SnapshotStreamEvent> {
-		const url = `${this.#baseUrl}/v1/snapshot/stream`;
-		const headers: Record<string, string> = {
-			Accept: "text/event-stream",
-			Authorization: `Bearer ${this.#token}`,
-			[AUTH_BROKER_CAPABILITIES_HEADER]: AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
-		};
 		if (opts.signal?.aborted) {
 			throw new AuthBrokerError("Auth broker request aborted", { cause: opts.signal.reason });
 		}
+		const url = `${this.#baseUrl}/v1/snapshot/stream`;
+		const token = this.#token;
+		const headers: Record<string, string> = {
+			[AUTH_BROKER_CLIENT_VERSION_HEADER]: VERSION,
+			Accept: "text/event-stream",
+			Authorization: `Bearer ${typeof token === "string" ? token : await readBearer(token, opts.signal, opts.signal)}`,
+			[AUTH_BROKER_CAPABILITIES_HEADER]:
+				typeof token === "string"
+					? AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES
+					: `${AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES},${AUTH_BROKER_CAPABILITY_BEARER_RETIRED}`,
+		};
 		// No timeout: this connection is intentionally long-lived. Caller's signal
 		// is the only cancel path.
-		const response = await this.#fetch(url, { method: "GET", headers, signal: opts.signal });
+		const init = {
+			method: "GET",
+			headers: this.#withConnection(headers),
+			signal: opts.signal,
+			redirect: typeof token === "string" ? undefined : ("error" as const),
+		};
+		const recovery: BearerRecovery | undefined =
+			typeof token === "string" ? undefined : { source: token, used: false };
+		const first = await this.#fetch(url, init);
+		const response = recoversBearer(recovery, first)
+			? await this.#recoverRejectedBearer(url, init, first, recovery, opts.signal)
+			: first;
+		if (!response.ok) this.#dropConnection = true;
 		if (response.status === 404) {
 			// Drain the body so the socket can be reused; tiny payload.
-			await response.text().catch(() => {});
-			throw new AuthBrokerStreamUnsupportedError();
+			const text = await response.text().catch(() => "");
+			if (isBrokerNoRouteBody(text)) throw new AuthBrokerStreamUnsupportedError();
+			throw new AuthBrokerError(`Auth broker stream failed: ${response.status} ${response.statusText}`, {
+				status: response.status,
+				body: text,
+			});
 		}
 		if (!response.ok) {
 			const text = await response.text().catch(() => "");
@@ -227,10 +339,21 @@ export class AuthBrokerClient {
 				body: contentType ?? "",
 			});
 		}
+		this.#noteBrokerVersion(response.headers);
 
 		let sawFirstEvent = false;
+		let retired = false;
 		for await (const sse of readSseEvents(response.body, opts.signal)) {
 			if (sse.event === null && sse.data === "") continue; // keepalive comment frames
+			// Only a client that announced the capability gets this event, after its snapshot; the broker closes
+			// the stream after it, so nothing later is read.
+			if (recovery && sse.event === "retired") {
+				if (!sawFirstEvent) {
+					throw new AuthBrokerError("Auth broker stream did not start with snapshot", { body: sse.data });
+				}
+				retired = true;
+				break;
+			}
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(sse.data);
@@ -255,6 +378,7 @@ export class AuthBrokerClient {
 			}
 			yield event;
 		}
+		if (retired) return;
 		if (!opts.signal?.aborted) {
 			throw new AuthBrokerError(
 				sawFirstEvent
@@ -299,12 +423,22 @@ export class AuthBrokerClient {
 		return this.#request<UsageHistoryResponse>("GET", path, { schema: "usageHistoryResponseSchema", signal });
 	}
 
-	/** Report this client's batched observed request usage for per-install burn tracking. */
-	reportClientUsage(report: ClientUsageReportRequest, signal?: AbortSignal): Promise<ClientUsageReportResponse> {
+	/**
+	 * Report batched observed request usage for per-install burn tracking. A
+	 * `relayed` report (the auth-gateway's, for its callers) carries no
+	 * `x-omp-version`: that header names this process, and the broker records it
+	 * on the report's `clients` row.
+	 */
+	reportClientUsage(
+		report: ClientUsageReportRequest,
+		signal?: AbortSignal,
+		opts: { relayed?: boolean } = {},
+	): Promise<ClientUsageReportResponse> {
 		return this.#request<ClientUsageReportResponse>("POST", "/v1/usage/observed", {
 			body: report,
 			schema: "clientUsageReportResponseSchema",
 			signal,
+			relayed: opts.relayed,
 		});
 	}
 
@@ -348,6 +482,36 @@ export class AuthBrokerClient {
 			schema: "credentialDisableResponseSchema",
 			signal,
 		});
+	}
+
+	/**
+	 * Compare-and-set disable: the broker disables the row only while it still
+	 * matches `expectedData` (the serialized credential this client mirrors).
+	 * `"mismatch"` when the broker refused (409) because the row changed. Against
+	 * brokers predating the route (404 no-route), falls back to the unconditional
+	 * {@link disableCredential} and reports `"disabled"`.
+	 */
+	async disableCredentialIfMatches(
+		id: number,
+		expectedData: string,
+		cause: string,
+		signal?: AbortSignal,
+	): Promise<"disabled" | "mismatch"> {
+		const body: CredentialDisableIfMatchesRequest = { cause, expectedData };
+		try {
+			await this.#request<CredentialDisableResponse>("POST", `/v1/credential/${id}/disable-if-matches`, {
+				body,
+				schema: "credentialDisableResponseSchema",
+				signal,
+			});
+			return "disabled";
+		} catch (error) {
+			if (!(error instanceof AuthBrokerError)) throw error;
+			if (error.status === 409) return "mismatch";
+			if (error.status !== 404 || !isBrokerNoRouteBody(error.body)) throw error;
+		}
+		await this.disableCredential(id, cause, signal);
+		return "disabled";
 	}
 
 	/**
@@ -427,11 +591,12 @@ export class AuthBrokerClient {
 			body?: unknown;
 			headers?: Record<string, string>;
 			signal?: AbortSignal;
+			relayed?: boolean;
 			timeoutMs?: number;
 		},
 	): Promise<t> {
 		const response = await this.#fetchRaw(method, path, opts);
-		const text = await response.text();
+		const text = await readResponseBody(response);
 		const raw = this.#parseJson(text, response.status);
 		const validated = RESPONSE_SCHEMAS[opts.schema](raw);
 		if (validated instanceof type.errors) {
@@ -441,6 +606,13 @@ export class AuthBrokerClient {
 			});
 		}
 		return validated as t;
+	}
+
+	/** `headers`, with `Connection: close` once after an error answer; see {@link #dropConnection}. */
+	#withConnection(headers: Record<string, string>): Record<string, string> {
+		if (!this.#dropConnection) return headers;
+		this.#dropConnection = false;
+		return { ...headers, Connection: "close" };
 	}
 
 	#parseJson(text: string, status: number): unknown {
@@ -455,6 +627,45 @@ export class AuthBrokerClient {
 		}
 	}
 
+	/**
+	 * Send `init` once more with the bearer `recovery` reads now, after `response`, a 401 that the broker marked
+	 * ({@link recoversBearer}): it rejected the bearer before any mutation the request asked for ran. The reread and
+	 * the replay each end with `callerSignal`, and also `timeoutMs` after they start when a timeout is given: the
+	 * first attempt may have spent its own, as a snapshot long-poll does when the broker rejects it at the end of its
+	 * wait. A source that fails sets `recovery.failed`, and its error propagates as it is.
+	 */
+	async #recoverRejectedBearer(
+		url: string,
+		init: RequestInit & { headers: Record<string, string> },
+		response: Response,
+		recovery: BearerRecovery,
+		callerSignal: AbortSignal | undefined,
+		timeoutMs?: number,
+	): Promise<Response> {
+		// The rejection is an error answer, so the next request drops its pooled connection, also one sent while the
+		// bearer is read again.
+		this.#dropConnection = true;
+		let bearer: string;
+		try {
+			// The reread ends with the caller, and with a timeout of its own when the request has one.
+			const readSignal = timeoutMs === undefined ? callerSignal : withTimeout(callerSignal, timeoutMs);
+			bearer = await readBearer(recovery.source, readSignal, callerSignal);
+		} catch (error) {
+			recovery.failed = true;
+			void response.body?.cancel().catch(() => {});
+			throw error;
+		}
+		const authorization = `Bearer ${bearer}`;
+		if (authorization === init.headers.Authorization || callerSignal?.aborted) return response;
+		recovery.used = true;
+		// Not awaited: the rejection's body must not hold up the replay or spend its deadline.
+		void response.body?.cancel().catch(() => {});
+		const signal = timeoutMs === undefined ? callerSignal : withTimeout(callerSignal, timeoutMs);
+		// The replay is sent with Connection: close in any case; it takes the flag if no other request took it first.
+		const headers = { ...this.#withConnection(init.headers), Authorization: authorization, Connection: "close" };
+		return this.#fetch(url, { ...init, headers, signal });
+	}
+
 	async #fetchRaw(
 		method: "GET" | "POST" | "DELETE",
 		path: string,
@@ -462,6 +673,8 @@ export class AuthBrokerClient {
 			auth?: boolean;
 			body?: unknown;
 			signal?: AbortSignal;
+			/** Sent for another client: omit this process's version header. */
+			relayed?: boolean;
 			headers?: Record<string, string>;
 			timeoutMs?: number;
 		},
@@ -469,7 +682,9 @@ export class AuthBrokerClient {
 		const auth = opts.auth ?? true;
 		const url = `${this.#baseUrl}${path}`;
 		const headers: Record<string, string> = { Accept: "application/json", ...opts.headers };
-		if (auth) headers.Authorization = `Bearer ${this.#token}`;
+		if (!opts.relayed) headers[AUTH_BROKER_CLIENT_VERSION_HEADER] = VERSION;
+		const token = this.#token;
+		if (auth && typeof token === "string") headers.Authorization = `Bearer ${token}`;
 		let payload: string | undefined;
 		if (opts.body !== undefined) {
 			payload = JSON.stringify(opts.body);
@@ -482,18 +697,38 @@ export class AuthBrokerClient {
 			throw new AuthBrokerError("Auth broker request aborted", { cause: opts.signal.reason });
 		}
 
+		const recovery: BearerRecovery | undefined =
+			auth && typeof token !== "string" ? { source: token, used: false } : undefined;
+		// In rotating mode do not retry a mutation whose transport failed after an unknown outcome.
+		const maxRetries = recovery && method !== "GET" ? 0 : this.#maxRetries;
+		const timeoutMs = opts.timeoutMs ?? this.#timeoutMs;
+
 		let lastError: unknown;
-		for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
-			const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? this.#timeoutMs);
-			const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
+		for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+			// The bearer read has a timeout of its own: a slow read must not spend the transport's, which a
+			// long-poll needs whole to receive the broker's answer at the end of its wait.
+			if (recovery) {
+				const bearer = await readBearer(recovery.source, withTimeout(opts.signal, timeoutMs), opts.signal);
+				headers.Authorization = `Bearer ${bearer}`;
+			}
+			// Each attempt, and the replay after a marked bearer rejection, gets its own timeout from when it is sent.
+			const signal = withTimeout(opts.signal, timeoutMs);
 			try {
-				const response = await this.#fetch(url, {
+				const init = {
 					method,
-					headers,
+					headers: this.#withConnection(headers),
 					body: payload,
 					signal,
-				});
+					// A client that reads its bearer from a source follows no redirect, even on a request without a bearer.
+					redirect: typeof token === "string" ? undefined : ("error" as const),
+				};
+				const first = await this.#fetch(url, init);
+				const response = recoversBearer(recovery, first)
+					? await this.#recoverRejectedBearer(url, init, first, recovery, opts.signal, timeoutMs)
+					: first;
+				this.#noteBrokerVersion(response.headers);
 				if (!response.ok && response.status !== 304) {
+					this.#dropConnection = true;
 					let text = "";
 					try {
 						text = await response.text();
@@ -511,6 +746,8 @@ export class AuthBrokerClient {
 				return response;
 			} catch (error) {
 				lastError = error;
+				// The bearer source failed while recovering a rejection: report it as it is, without a retry.
+				if (recovery?.failed) throw error;
 				// Caller-driven abort wins over retry — the caller said stop.
 				if (opts.signal?.aborted) {
 					if (error instanceof AuthBrokerError && error.status !== undefined) throw error;
@@ -520,11 +757,23 @@ export class AuthBrokerClient {
 					// HTTP errors (4xx/5xx) don't retry — caller knows what to do.
 					throw error;
 				}
-				if (attempt >= this.#maxRetries) break;
+				if (attempt >= maxRetries) break;
 			}
 		}
-		throw new AuthBrokerError(`Auth broker request failed after ${this.#maxRetries + 1} attempt(s)`, {
+		throw new AuthBrokerError(`Auth broker request failed after ${maxRetries + 1} attempt(s)`, {
 			cause: lastError,
+		});
+	}
+
+	#noteBrokerVersion(headers: Headers): void {
+		const brokerVersion = headers.get(AUTH_BROKER_VERSION_HEADER);
+		if (!brokerVersion || brokerVersion === this.#brokerVersion) return;
+		this.#brokerVersion = brokerVersion;
+		if (brokerVersion === VERSION) return;
+		logger.warn("auth-broker runs a different omp version than this client", {
+			url: this.#baseUrl,
+			brokerVersion,
+			clientVersion: VERSION,
 		});
 	}
 }

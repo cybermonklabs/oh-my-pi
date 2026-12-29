@@ -6,14 +6,13 @@ import { Output, ResultImages, ResultText } from "./parts";
 import type { ToolRenderer, ToolRenderProps } from "./types";
 import { argsDigest, DEEP_ARGS_LEVELS } from "./util";
 
-/** Characters of arguments nested past {@link DEEP_ARGS_LEVELS} levels the card shows, on one line. */
 const DEEP_ARGS_CHARS = 2_000;
 
 function Summary({ args }: ToolRenderProps): ReactNode {
 	return <span>{argsDigest(args)}</span>;
 }
 
-/** `args` as the card shows them: indented JSON, or for arguments nested past {@link DEEP_ARGS_LEVELS} levels the start of their one-line JSON. */
+/** Indent ordinary arguments; show only the bounded JSON head of deeply nested ones. */
 function argsText(args: unknown): string {
 	if (nestsDeeperThan(args, DEEP_ARGS_LEVELS)) {
 		const head = stringifyJsonIteratively(args, { limit: DEEP_ARGS_CHARS }) ?? "";

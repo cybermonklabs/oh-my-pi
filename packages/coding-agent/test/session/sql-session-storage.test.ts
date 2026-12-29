@@ -1,16 +1,13 @@
 /**
- * Functional tests for {@link SqlSessionStorage}. Driven by a real
- * `Bun.SQL` SQLite instance (in-memory) so the storage exercises actual
- * SQL execution, not a hand-rolled mock. PostgreSQL/MySQL statements are
- * covered by the dialect-specific query suite below, which inspects the
- * statements built at construction, and live by
- * sql-session-storage-dialects.test.ts when a server is configured.
+ * Functional tests for {@link SqlSessionStorage} against a real in-memory `Bun.SQL` SQLite instance.
+ * PostgreSQL/MySQL statements are covered by capturing the SQL the query builder renders,
+ * and live by sql-session-storage-dialects.test.ts when a server is configured.
  */
 
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { listAllSessions } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionReadConflictError, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { copyTranscriptTree } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import { pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
@@ -33,6 +30,20 @@ const SQLITE_SCHEMA = [
 	`CREATE INDEX omp_session_files_rhash ON omp_session_files_refs (sha256)`,
 ];
 
+const NO_FULL_CONTENT_SELECT = /SELECT\s+content\s+AS\s+content/i;
+
+let clients: SQL[] = [];
+afterEach(async () => {
+	await Promise.all(clients.map(client => client.end()));
+	clients = [];
+});
+
+function newClient(): SQL {
+	const client = new SQL("sqlite::memory:");
+	clients.push(client);
+	return client;
+}
+
 /** A store with every row loaded: a store loads none when it opens, and the cases read paths synchronously. */
 async function createLoaded(options: Parameters<typeof SqlSessionStorage.create>[0]): Promise<SqlSessionStorage> {
 	const storage = await SqlSessionStorage.create(options);
@@ -40,42 +51,181 @@ async function createLoaded(options: Parameters<typeof SqlSessionStorage.create>
 	return storage;
 }
 
-async function createSqlite(): Promise<{ client: InstanceType<typeof SQL>; storage: SqlSessionStorage }> {
-	const client = new SQL("sqlite::memory:");
-	const storage = await createLoaded({ client });
-	return { client, storage };
+async function createSqlite(): Promise<{ client: SQL; storage: SqlSessionStorage }> {
+	const client = newClient();
+	return { client, storage: await createLoaded({ client }) };
 }
 
+/** Open a SQLite store whose client is released even if its initialization fails. */
+async function openSqlite(cleanup: AsyncDisposableStack): Promise<{ client: SQL; storage: SqlSessionStorage }> {
+	const client = new SQL("sqlite::memory:");
+	cleanup.defer(() => client.end());
+	return { client, storage: await createLoaded({ client }) };
+}
+
+async function selectRows(client: SQL, sql: string, values?: unknown[]): Promise<unknown[]> {
+	return (await client.unsafe(sql, values)) as unknown[];
+}
+
+interface CapturedQuery {
+	sql: string;
+	values: unknown[] | undefined;
+	/**
+	 * The transaction that sent it, numbered from 1 in `transaction()` and `reserve()` call order (on
+	 * PostgreSQL each transaction of the store is one reserved connection); `null` for the bare client.
+	 */
+	transaction: number | null;
+}
+
+/** What the stub answers inside a transaction to the store's read of `default_transaction_read_only`. */
+interface FakeServer {
+	/** The session's own value; no row unless `resetVal` is set too. */
+	setting?: string;
+	/** The default the session started from; no row unless `setting` is set too. */
+	resetVal?: string;
+	/** MySQL's packet ceiling, including the statement's headroom. */
+	maxPacket?: number;
+}
+
+const READ_ONLY_READ = "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'";
+/** The stub's probe finds none of the opening's conditional parameters, so every opening holds none of them. */
+const NONE: ReadonlySet<string> = new Set();
+/** What every PostgreSQL read transaction sends before its work; the opening locks search_path to pg_catalog. */
+const READ_OPENING = pgOpening("read", NONE);
+/** What every PostgreSQL write transaction sends before its work. */
+const WRITE_OPENING = [pgOpening("write", NONE), READ_ONLY_READ];
+/** What every PostgreSQL start-up transaction sends before its work. */
+const START_UP_OPENING = [...WRITE_OPENING, expect.stringMatching(/^SELECT pg_advisory_xact_lock\(\d+\)$/)];
 /**
- * Wrap a SQLite client so every statement the storage issues is recorded;
- * `onRows` sees the rows of each statement run on the client itself, outside
- * a transaction.
+ * An append's check of the read-only default: on one the store honours it casts its mark to an integer, which
+ * fails with SQLSTATE 22P02 and a message that quotes the mark.
  */
-function recordQueries(
-	client: InstanceType<typeof SQL>,
-	onRows?: (query: string, rows: unknown[]) => void,
-): { client: SqlSessionStorageClient; queries: string[] } {
-	const queries: string[] = [];
-	const wrapped: SqlSessionStorageClient = {
-		options: client.options,
-		async unsafe(query, values) {
-			queries.push(query);
-			const rows = await client.unsafe(query, values);
-			onRows?.(query, rows);
-			return rows;
+const READ_ONLY_MARK = "omp_read_only_default";
+const READ_ONLY_CHECK =
+	"SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' " +
+	`THEN '${READ_ONLY_MARK}' ELSE '0' END AS integer) FROM pg_catalog.pg_settings ` +
+	"WHERE name = 'default_transaction_read_only'";
+/** An append's first round trip on a store that claims nothing: its opening and its read-only check, in one query. */
+const APPEND_OPENING = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
+
+/**
+ * Records every rendered query; forwards to `real` when given (Postgres/MySQL can't run in-process, so they get a
+ * stub). `onRows` sees the rows of each statement `real` runs on the client itself, outside a transaction.
+ */
+function capturingClient(
+	adapter: string,
+	real?: SQL,
+	server: FakeServer = {},
+	onRows?: (sql: string, rows: unknown[]) => void,
+): { client: SqlSessionStorageClient; queries: CapturedQuery[] } {
+	const queries: CapturedQuery[] = [];
+	let transactions = 0;
+	const handle = (
+		transaction: number | null,
+		executor?: SqlSessionStorageTransaction,
+	): SqlSessionStorageTransaction => {
+		// Whether an error aborted this transaction: its COMMIT then answers ROLLBACK, as PostgreSQL's does.
+		let aborted = false;
+		return {
+			async unsafe(sql, values) {
+				queries.push({ sql, values, transaction });
+				if (executor) {
+					const rows = await executor.unsafe(sql, values);
+					if (transaction === null) onRows?.(sql, rows);
+					return rows;
+				}
+				if (sql === "COMMIT" && aborted) return Object.assign([], { command: "ROLLBACK" });
+				// An append's first round trip: a simple query of several statements answers one result each.
+				if (values === undefined && sql.startsWith(APPEND_OPENING)) {
+					if (server.setting === "on" && server.resetVal === "on") {
+						aborted = true;
+						throw Object.assign(new Error(`invalid input syntax for type integer: "${READ_ONLY_MARK}"`), {
+							name: "PostgresError",
+							errno: "22P02",
+							severity: "ERROR",
+						});
+					}
+					return sql.split("; ").map(() => []);
+				}
+				// The append statement: values path, the expected size (null), mtime and the bytes' length first.
+				if (sql.startsWith("WITH size AS MATERIALIZED ")) {
+					return [{ size: null, byte_len: Number(values?.[3]), locked: null }];
+				}
+				if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
+					return [{ setting: server.setting, reset_val: server.resetVal }];
+				}
+				if (sql === "SELECT @@max_allowed_packet AS max_packet") {
+					return [{ max_packet: server.maxPacket ?? 64 * 1024 * 1024 }];
+				}
+				// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
+				// as docs/session.md gives them.
+				if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
+					const table = String(values?.[0]);
+					if (table.endsWith("_ids")) return [{ name: "path" }];
+					return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
+				}
+				if (sql.includes("information_schema.columns") && String(values?.[0]).endsWith("_ids")) {
+					return [{ column_name: "path" }, { column_name: "session_id" }];
+				}
+				if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
+				// A PostgreSQL title update answers the row it updated: the path it was bound.
+				if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
+					return [{ path: values?.at(-1) }];
+				}
+				return [];
+			},
+		};
+	};
+	const bare = handle(null, real);
+	const client: SqlSessionStorageClient = {
+		options: real ? real.options : { adapter },
+		unsafe: (sql, values) => bare.unsafe(sql, values),
+		async transaction(callback) {
+			const transaction = ++transactions;
+			return real
+				? real.transaction(executor => callback(handle(transaction, executor)))
+				: callback(handle(transaction));
 		},
-		transaction(callback) {
-			return client.transaction(async transaction =>
-				callback({
-					unsafe(query, values) {
-						queries.push(query);
-						return transaction.unsafe(query, values);
-					},
-				}),
-			);
+		// Each PostgreSQL reservation runs one transaction; real clients keep their own connection.
+		async reserve() {
+			const transaction = ++transactions;
+			if (!real) return { ...handle(transaction), release() {}, async close() {} };
+			const connection = await real.reserve();
+			return {
+				...handle(transaction, connection),
+				release: () => connection.release(),
+				close: () => connection.close(),
+			};
 		},
 	};
-	return { client: wrapped, queries };
+	return { client, queries };
+}
+
+const SESSION_HEADER = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
+
+/** The first line every reader of `storage` gives `path`: its text, its head slice and its line scan. */
+async function headsOf(storage: SqlSessionStorage, path: string): Promise<Record<string, string>> {
+	const firstLine = (text: string): string => text.split("\n")[0] ?? "";
+	let scanned = "";
+	await storage.scanLines(path, line => {
+		scanned = line;
+		return true;
+	});
+	return {
+		readText: firstLine(await storage.readText(path)),
+		readTextSlices: firstLine((await storage.readTextSlices(path, 4096, 0))[0]),
+		scanLines: scanned,
+	};
+}
+
+/** `line` as the first line of every reader {@link headsOf} asks. */
+function everywhere(line: string): Record<string, string> {
+	return { readText: line, readTextSlices: line, scanLines: line };
+}
+
+/** The title slot `update` makes, as a line. */
+function slotLine(update: SessionTitleUpdate): string {
+	return serializeTitleSlot(update).slice(0, -1);
 }
 
 describe("SqlSessionStorage (SQLite backend)", () => {
@@ -85,19 +235,14 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 
 		expect(storage.existsSync("/sessions/p/a.jsonl")).toBe(true);
 		expect(await storage.readText("/sessions/p/a.jsonl")).toBe("line1\nline2\n");
-
 		expect(await readStoredSessions(client, "omp_session_files")).toEqual([
 			{ path: "/sessions/p/a.jsonl", content: "line1\nline2\n" },
 		]);
-
-		const stat = storage.statSync("/sessions/p/a.jsonl");
-		expect(stat.size).toBe(12);
-		expect(typeof stat.mtimeMs).toBe("number");
-		await client.end();
+		expect(storage.statSync("/sessions/p/a.jsonl").size).toBe(12);
 	});
 
-	it("refresh() loads metadata without reading session content", async () => {
-		const client = new SQL("sqlite::memory:");
+	it("createTable: false skips DDL and refresh() loads metadata without reading session content", async () => {
+		const client = newClient();
 		for (const ddl of SQLITE_SCHEMA) await client.unsafe(ddl);
 		await client.unsafe(`INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, '', ?, ?)`, [
 			"/sessions/p/huge.jsonl",
@@ -108,162 +253,114 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			"/sessions/p/huge.jsonl",
 			"0123456789",
 		]);
+		const { client: wrapped, queries } = capturingClient("sqlite", client);
 
-		const { client: wrapped, queries } = recordQueries(client);
 		const storage = await createLoaded({ client: wrapped, createTable: false });
 		expect(storage.statSync("/sessions/p/huge.jsonl").size).toBe(10);
-		expect(queries.filter(query => /\bcontent\b/i.test(query))).toEqual([]);
-		await client.end();
+		expect(queries.some(q => q.sql.startsWith("CREATE TABLE"))).toBe(false);
+		expect(queries.filter(q => /\bcontent\b/i.test(q.sql))).toEqual([]);
+
+		await storage.writeText("/s/x.jsonl", "ok");
+		expect(await storage.readText("/s/x.jsonl")).toBe("ok");
 	});
 
 	it("listFilesSync returns only direct children matching the glob", async () => {
-		const { client, storage } = await createSqlite();
-		await storage.writeText("/dir/a.jsonl", "x");
-		await storage.writeText("/dir/b.jsonl", "y");
-		await storage.writeText("/dir/sub/c.jsonl", "z"); // nested — not a direct child
-		await storage.writeText("/dir/note.bak", "skip");
-
+		const { storage } = await createSqlite();
+		for (const path of ["/dir/a.jsonl", "/dir/b.jsonl", "/dir/sub/c.jsonl", "/dir/note.bak"]) {
+			await storage.writeText(path, "x");
+		}
 		expect(storage.listFilesSync("/dir", "*.jsonl").sort()).toEqual(["/dir/a.jsonl", "/dir/b.jsonl"]);
 		expect(storage.listFilesSync("/dir", "*.bak")).toEqual(["/dir/note.bak"]);
-		await client.end();
 	});
 
 	it("listAllSessions finds SQL-only sessions across every project directory", async () => {
-		const { client, storage } = await createSqlite();
+		const { storage } = await createSqlite();
 		await storage.writeText("/sessions/projA/a.jsonl", '{"type":"session","id":"session-a","cwd":"/work/a"}\n');
 		await storage.writeText("/sessions/projB/b.jsonl", '{"type":"session","id":"session-b","cwd":"/work/b"}\n');
 
 		const sessions = await listAllSessions(storage, "/sessions");
 
 		expect(sessions.map(session => session.id).sort()).toEqual(["session-a", "session-b"]);
-		await client.end();
 	});
 
-	it("writer.append appends to SQL after drain", async () => {
+	it("writer appends reach SQL; flags='w' truncates the existing row", async () => {
 		const { client, storage } = await createSqlite();
+
 		const writer = storage.openWriter("/sessions/p/session.jsonl");
 		await writer.append('{"type":"session"}\n');
 		await writer.append('{"type":"message"}\n');
-
-		// Reads await queued appends and fetch content from SQL.
 		expect(await storage.readText("/sessions/p/session.jsonl")).toBe('{"type":"session"}\n{"type":"message"}\n');
-
 		await storage.drain();
 		expect(await readStoredSession(client, "omp_session_files", "/sessions/p/session.jsonl")).toBe(
 			'{"type":"session"}\n{"type":"message"}\n',
 		);
-
 		await writer.close();
-		await client.end();
-	});
 
-	it("flags='w' truncates both mirror and SQL row", async () => {
-		const { client, storage } = await createSqlite();
 		await storage.writeText("/sessions/p/keep.jsonl", "old content\n");
-
-		const writer = storage.openWriter("/sessions/p/keep.jsonl", { flags: "w" });
-		await writer.append("fresh\n");
-		await writer.close();
-
+		const truncating = storage.openWriter("/sessions/p/keep.jsonl", { flags: "w" });
+		await truncating.append("fresh\n");
+		await truncating.close();
 		expect(await storage.readText("/sessions/p/keep.jsonl")).toBe("fresh\n");
 		expect(await readStoredSession(client, "omp_session_files", "/sessions/p/keep.jsonl")).toBe("fresh\n");
-		await client.end();
 	});
 
 	it("statSync mtimes are strictly monotonic across rapid writes", async () => {
-		const { client, storage } = await createSqlite();
-		await storage.writeText("/s/a", "1");
-		await storage.writeText("/s/b", "2");
-		await storage.writeText("/s/c", "3");
-		const a = storage.statSync("/s/a").mtimeMs;
-		const b = storage.statSync("/s/b").mtimeMs;
-		const c = storage.statSync("/s/c").mtimeMs;
+		const { storage } = await createSqlite();
+		for (const path of ["/s/a", "/s/b", "/s/c"]) await storage.writeText(path, "1");
+		const [a, b, c] = ["/s/a", "/s/b", "/s/c"].map(path => storage.statSync(path).mtimeMs);
 		expect(b).toBeGreaterThan(a);
 		expect(c).toBeGreaterThan(b);
-		await client.end();
 	});
 
 	it("drain() surfaces writer errors so background failures are observable", async () => {
-		const client = new SQL("sqlite::memory:");
-		const storage = await createLoaded({ client });
+		const { client, storage } = await createSqlite();
 		const writer = storage.openWriter("/sessions/p/fail.jsonl");
-
-		// Force a SQL error: drop the table so the next append throws.
 		await client.unsafe("DROP TABLE omp_session_files");
 		void writer.append("doomed\n").catch(() => {});
 
 		await expect(storage.drain()).rejects.toThrow();
-		expect(writer.getError()).toBeDefined();
-		await client.end();
+		expect(writer.getError()).toBeInstanceOf(Error);
 	});
 
-	it("deleteSessionWithArtifacts removes JSONL plus any sidecar keys", async () => {
+	it.each(["s1", "odd%_#name"])("deleteSessionWithArtifacts removes JSONL plus sidecar keys (%s)", async name => {
 		const { client, storage } = await createSqlite();
-		await storage.writeText("/sessions/p/s1.jsonl", "session\n");
-		await storage.writeText("/sessions/p/s1/draft.txt", "draft body");
-		await storage.writeText("/sessions/p/s1/sub/notes", "more");
-		await storage.writeText("/sessions/p/other.jsonl", "untouched\n");
+		const doomed = [`/sessions/p/${name}.jsonl`, `/sessions/p/${name}/draft.txt`, `/sessions/p/${name}/sub/notes`];
+		for (const path of [...doomed, "/sessions/p/other.jsonl"]) await storage.writeText(path, "x");
 
-		await storage.deleteSessionWithArtifacts("/sessions/p/s1.jsonl");
+		await storage.deleteSessionWithArtifacts(doomed[0]);
 
-		expect(storage.existsSync("/sessions/p/s1.jsonl")).toBe(false);
-		expect(storage.existsSync("/sessions/p/s1/draft.txt")).toBe(false);
-		expect(storage.existsSync("/sessions/p/s1/sub/notes")).toBe(false);
-		expect(storage.existsSync("/sessions/p/other.jsonl")).toBe(true);
-
-		const remaining = (await client.unsafe(`SELECT path FROM omp_session_files ORDER BY path`)) as Array<{
-			path: string;
-		}>;
-		expect(remaining.map(r => r.path)).toEqual(["/sessions/p/other.jsonl"]);
-		await client.end();
-	});
-
-	it("rename moves content and mtime atomically inside the mirror and the DB", async () => {
-		const { client, storage } = await createSqlite();
-		await storage.writeText("/sessions/p/orig.jsonl", "payload\n");
-		const originalMtime = storage.statSync("/sessions/p/orig.jsonl").mtimeMs;
-
-		await storage.rename("/sessions/p/orig.jsonl", "/sessions/p/renamed.jsonl");
-		expect(storage.existsSync("/sessions/p/orig.jsonl")).toBe(false);
-		expect(await storage.readText("/sessions/p/renamed.jsonl")).toBe("payload\n");
-		expect(storage.statSync("/sessions/p/renamed.jsonl").mtimeMs).toBe(originalMtime);
-
-		expect(await readStoredSessions(client, "omp_session_files")).toEqual([
-			{ path: "/sessions/p/renamed.jsonl", content: "payload\n" },
+		for (const path of doomed) expect(storage.existsSync(path)).toBe(false);
+		expect(await selectRows(client, `SELECT path FROM omp_session_files`)).toEqual([
+			{ path: "/sessions/p/other.jsonl" },
 		]);
-		await client.end();
 	});
 
-	it("rename overwrites an existing destination (parity with fs.rename)", async () => {
+	it("rename moves content and mtime over an existing destination; same-path keeps the row; missing → ENOENT", async () => {
 		const { client, storage } = await createSqlite();
 		await storage.writeText("/sessions/p/a.jsonl", "from-a\n");
 		await storage.writeText("/sessions/p/b.jsonl", "from-b\n");
+		const originalMtime = storage.statSync("/sessions/p/a.jsonl").mtimeMs;
 
 		await storage.rename("/sessions/p/a.jsonl", "/sessions/p/b.jsonl");
 		expect(storage.existsSync("/sessions/p/a.jsonl")).toBe(false);
+		expect(storage.statSync("/sessions/p/b.jsonl").mtimeMs).toBe(originalMtime);
+		await storage.rename("/sessions/p/b.jsonl", "/sessions/p/b.jsonl");
 		expect(await storage.readText("/sessions/p/b.jsonl")).toBe("from-a\n");
 		expect(await readStoredSessions(client, "omp_session_files")).toEqual([
 			{ path: "/sessions/p/b.jsonl", content: "from-a\n" },
 		]);
-		await client.end();
+
+		await client.unsafe(`DELETE FROM omp_session_files`);
+		await expect(storage.rename("/sessions/p/b.jsonl", "/sessions/p/b.jsonl")).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+		await expect(storage.rename("/sessions/p/missing.jsonl", "/sessions/p/new.jsonl")).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+		await expect(storage.unlink("/sessions/p/ghost.jsonl")).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
-	it("rename to the same path preserves the row", async () => {
-		const { client, storage } = await createSqlite();
-		const sessionPath = "/sessions/p/same.jsonl";
-		await storage.writeText(sessionPath, "keep-me\n");
-
-		await storage.rename(sessionPath, sessionPath);
-
-		expect(storage.existsSync(sessionPath)).toBe(true);
-		expect(await storage.readText(sessionPath)).toBe("keep-me\n");
-
-		await client.unsafe(`DELETE FROM omp_session_files WHERE path = ?`, [sessionPath]);
-		await expect(storage.rename(sessionPath, sessionPath)).rejects.toMatchObject({ code: "ENOENT" });
-		await client.end();
-	});
-
-	it("rename rolls back destination deletion when moving the source fails", async () => {
+	it("rename failures leave the destination intact (rolled back move, externally deleted source)", async () => {
 		const { client, storage } = await createSqlite();
 		const source = "/sessions/p/source.jsonl";
 		const destination = "/sessions/p/destination.jsonl";
@@ -275,44 +372,19 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		);
 
 		await expect(storage.rename(source, destination)).rejects.toThrow("move rejected");
-
 		expect(await storage.readText(source)).toBe("source\n");
 		expect(await storage.readText(destination)).toBe("destination\n");
-		await client.end();
-	});
 
-	it("rename rejects an externally deleted source without deleting the destination", async () => {
-		const { client, storage } = await createSqlite();
-		const source = "/sessions/p/source.jsonl";
-		const destination = "/sessions/p/destination.jsonl";
-		await storage.writeText(source, "source\n");
-		await storage.writeText(destination, "destination\n");
 		await client.unsafe(`DELETE FROM omp_session_files WHERE path = ?`, [source]);
-
 		await expect(storage.rename(source, destination)).rejects.toMatchObject({ code: "ENOENT" });
-
 		expect(await storage.readText(destination)).toBe("destination\n");
 		expect(await readStoredSessions(client, "omp_session_files")).toEqual([
 			{ path: destination, content: "destination\n" },
 		]);
-		await client.end();
-	});
-
-	it("rename rejects a missing source, including a same-path rename", async () => {
-		const { client, storage } = await createSqlite();
-
-		await expect(storage.rename("/sessions/p/missing.jsonl", "/sessions/p/new.jsonl")).rejects.toMatchObject({
-			code: "ENOENT",
-		});
-		await expect(storage.rename("/sessions/p/missing.jsonl", "/sessions/p/missing.jsonl")).rejects.toMatchObject({
-			code: "ENOENT",
-		});
-		await client.end();
 	});
 
 	it("refresh() reloads the mirror from SQL after out-of-band writes", async () => {
 		const { client, storage } = await createSqlite();
-		// Simulate a peer process inserting directly.
 		await client.unsafe(`INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, ?, ?, ?)`, [
 			"/peer/x.jsonl",
 			"from peer\n",
@@ -322,22 +394,24 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		expect(storage.existsSync("/peer/x.jsonl")).toBe(false);
 
 		await storage.refresh();
-		expect(storage.existsSync("/peer/x.jsonl")).toBe(true);
 		expect(await storage.readText("/peer/x.jsonl")).toBe("from peer\n");
-		await client.end();
 	});
 
-	it("readTextSlices returns byte windows from the head and tail", async () => {
-		const { client, storage } = await createSqlite();
-		await storage.writeText("/sessions/p/big.jsonl", "abcdefghij");
+	it("readTextSlices returns head/tail byte windows via bounded SQL substrings", async () => {
+		const { client, queries } = capturingClient("sqlite", newClient());
+		const storage = await createLoaded({ client });
+		const path = "/sessions/p/big.jsonl";
+		await storage.writeText(path, "abcdefghij");
 
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 4, 0))[0]).toBe("abcd");
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 100, 0))[0]).toBe("abcdefghij");
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 0, 0))[0]).toBe("");
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 0, 3))[1]).toBe("hij");
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 0, 100))[1]).toBe("abcdefghij");
-		expect(await storage.readTextSlices("/sessions/p/big.jsonl", 4, 3)).toEqual(["abcd", "hij"]);
-		await client.end();
+		queries.length = 0;
+		expect(await storage.readTextSlices(path, 4, 3)).toEqual(["abcd", "hij"]);
+		expect(queries).toHaveLength(1);
+		expect(queries[0].sql).toContain("substr(cast(content AS blob)");
+		expect(queries[0].sql).not.toMatch(NO_FULL_CONTENT_SELECT);
+
+		expect((await storage.readTextSlices(path, 100, 0))[0]).toBe("abcdefghij");
+		expect((await storage.readTextSlices(path, 0, 0))[0]).toBe("");
+		expect((await storage.readTextSlices(path, 0, 100))[1]).toBe("abcdefghij");
 	});
 
 	it("readChunks streams the parts in start_offset order, a part per chunk, from any offset", async () => {
@@ -405,7 +479,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 
 	it("readChunks reads many small appended parts in a few queries, not one per few parts", async () => {
 		const raw = new SQL("sqlite::memory:");
-		const { client, queries } = recordQueries(raw);
+		const { client, queries } = capturingClient("sqlite", raw);
 		const storage = await createLoaded({ client });
 		const path = "/sessions/p/appended.jsonl";
 		// About 4 MiB in 4,000 parts.
@@ -451,7 +525,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		const raw = new SQL("sqlite::memory:");
 		let paged = 0;
 		let pages = 0;
-		const { client } = recordQueries(raw, (query, rows) => {
+		const { client } = capturingClient("sqlite", raw, {}, (query, rows) => {
 			if (!query.startsWith("SELECT start_offset, content FROM")) return;
 			pages++;
 			for (const row of rows as Array<{ content: string }>) paged += Buffer.byteLength(row.content);
@@ -499,7 +573,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		// start, whole or cut.
 		let from = 0;
 		let reach = 0;
-		const { client } = recordQueries(raw, (query, rows) => {
+		const { client } = capturingClient("sqlite", raw, {}, (query, rows) => {
 			for (const row of rows as Array<Record<string, unknown>>) {
 				// An empty head (a read from at or past the row's own bytes) returned no byte, so it reaches nowhere.
 				if (query.startsWith("SELECT byte_len, ") && row.head instanceof Uint8Array && row.head.byteLength > 0) {
@@ -576,7 +650,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			Buffer.byteLength(legacy),
 		]);
 		let fetched = 0;
-		const { client } = recordQueries(raw, (_query, rows) => {
+		const { client } = capturingClient("sqlite", raw, {}, (_query, rows) => {
 			for (const row of rows as Array<Record<string, unknown>>) {
 				for (const value of Object.values(row)) {
 					if (typeof value === "string") fetched += Buffer.byteLength(value);
@@ -698,8 +772,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 	});
 
 	it("persists title updates as indexed fields across storage reloads", async () => {
-		const client = new SQL("sqlite::memory:");
-		const storage = await createLoaded({ client });
+		const { client, storage } = await createSqlite();
 		const sessionPath = "/sessions/p/titled.jsonl";
 		const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
 		await storage.writeText(
@@ -738,24 +811,129 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		await client.end();
 	});
 
-	it("readTextSlices uses bounded SQL byte substrings instead of a full content select", async () => {
-		const sqlite = new SQL("sqlite::memory:");
-		const { client, queries } = recordQueries(sqlite);
-		const storage = await createLoaded({ client });
-		await storage.writeText("/sessions/p/big.jsonl", "abcdefghij");
+	// If this regresses, a store that opened a session before another store renamed or cleared its title shows the
+	// old title until it refreshes, a cleared title shows the one the stored head carries, or a row written before
+	// title metadata existed shows a title it never had.
+	it("reads another store's rename and clear without a refresh, and a row without title metadata as stored", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, storage } = await openSqlite(cleanup);
+		const peer = await createLoaded({ client });
+		const sessionPath = "/s/peer.jsonl";
+		const old: SessionTitleUpdate = { title: "Old", source: "auto", updatedAt: "t1" };
+		await storage.writeText(sessionPath, `${serializeTitleSlot(old)}${SESSION_HEADER}`);
+		await peer.refresh();
+		const before = await headsOf(peer, sessionPath);
+		const renamed: SessionTitleUpdate = { title: "New", source: "user", updatedAt: "t2" };
+		await storage.updateSessionTitle(sessionPath, renamed);
+		const afterRename = await headsOf(peer, sessionPath);
+		const cleared: SessionTitleUpdate = { title: "", source: "user", updatedAt: "t3" };
+		await storage.updateSessionTitle(sessionPath, cleared);
+		const afterClear = await headsOf(peer, sessionPath);
 
-		queries.length = 0;
-		expect(await storage.readTextSlices("/sessions/p/big.jsonl", 4, 3)).toEqual(["abcd", "hij"]);
-		expect(queries).toHaveLength(1);
-		expect(queries[0]).toContain("substr(cast(content AS blob)");
-		expect(queries[0]).not.toMatch(/SELECT\s+content\s+AS\s+content/i);
-		await sqlite.end();
-	});
+		// Rows as a build before title metadata wrote them: NULL title columns, the content in the row itself, and
+		// its byte_len, as start-up measures it.
+		const storedSlot = serializeTitleSlot({ title: "Stored", source: "auto", updatedAt: "t0" });
+		for (const [rowPath, content] of [
+			["/s/stored-slot.jsonl", `${storedSlot}${SESSION_HEADER}`],
+			["/s/legacy.jsonl", SESSION_HEADER],
+		]) {
+			await client.unsafe(`INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, ?, ?, ?)`, [
+				rowPath,
+				content,
+				1,
+				Buffer.byteLength(content),
+			]);
+		}
+		await peer.refresh();
+		expect({
+			before,
+			afterRename,
+			afterClear,
+			storedSlot: await headsOf(peer, "/s/stored-slot.jsonl"),
+			legacy: await peer.readText("/s/legacy.jsonl"),
+			legacyHeads: await headsOf(peer, "/s/legacy.jsonl"),
+		}).toEqual({
+			before: everywhere(slotLine(old)),
+			afterRename: everywhere(slotLine(renamed)),
+			afterClear: everywhere(slotLine(cleared)),
+			storedSlot: everywhere(storedSlot.slice(0, -1)),
+			legacy: SESSION_HEADER,
+			legacyHeads: everywhere(SESSION_HEADER.slice(0, -1)),
+		});
+	}, 30_000);
+
+	// If this regresses, the title of what a path held before shows over what it holds next: after a rewrite with
+	// no title slot, after its writer empties it, or on the path a session was moved onto.
+	it("carries no earlier title over a rewrite without one, a truncation, or a move onto a titled path", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, storage } = await openSqlite(cleanup);
+		const peer = await createLoaded({ client });
+		const titled = `${serializeTitleSlot({ title: "Before", source: "user", updatedAt: "t1" })}${SESSION_HEADER}`;
+		for (const sessionPath of ["/s/rewritten.jsonl", "/s/truncated.jsonl", "/s/target.jsonl"]) {
+			await storage.writeText(sessionPath, titled);
+			await storage.updateSessionTitle(sessionPath, { title: "Renamed before", source: "user", updatedAt: "t2" });
+		}
+		await storage.writeText("/s/moved.jsonl", SESSION_HEADER);
+
+		await storage.writeText("/s/rewritten.jsonl", SESSION_HEADER);
+		const writer = storage.openWriter("/s/truncated.jsonl", { flags: "w" });
+		cleanup.defer(() => writer.close());
+		await writer.append(SESSION_HEADER);
+		await writer.close();
+		await storage.rename("/s/moved.jsonl", "/s/target.jsonl");
+		await storage.drain();
+
+		await peer.refresh();
+		const header = everywhere(SESSION_HEADER.slice(0, -1));
+		for (const view of [storage, peer]) {
+			expect({
+				rewritten: await headsOf(view, "/s/rewritten.jsonl"),
+				truncated: await headsOf(view, "/s/truncated.jsonl"),
+				target: await headsOf(view, "/s/target.jsonl"),
+			}).toEqual({ rewritten: header, truncated: header, target: header });
+		}
+	}, 30_000);
+
+	// If this regresses, a title update the database never stored shows on this store (or its time does) until a
+	// refresh, or a later update after a failed one is lost on another store.
+	it("keeps the durable title and time on this store and another when a title write fails before it commits, and a later one wins", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, storage } = await openSqlite(cleanup);
+		const peer = await createLoaded({ client });
+		const sessionPath = "/s/failed-title.jsonl";
+		const durable: SessionTitleUpdate = { title: "Durable", source: "auto", updatedAt: "t1" };
+		await storage.writeText(sessionPath, `${serializeTitleSlot(durable)}${SESSION_HEADER}`);
+		await peer.refresh();
+		const before = storage.statSync(sessionPath).mtimeMs;
+
+		await client.unsafe(
+			`CREATE TRIGGER reject_title_write BEFORE UPDATE OF title ON omp_session_files ` +
+				`BEGIN SELECT RAISE(ABORT, 'title write refused'); END`,
+		);
+		await expect(
+			storage.updateSessionTitle(sessionPath, { title: "Lost", source: "user", updatedAt: "t2" }),
+		).rejects.toThrow("title write refused");
+		const afterFailure = {
+			local: await headsOf(storage, sessionPath),
+			peer: await headsOf(peer, sessionPath),
+			time: storage.statSync(sessionPath).mtimeMs,
+		};
+		await client.unsafe("DROP TRIGGER reject_title_write");
+		const later: SessionTitleUpdate = { title: "Later", source: "user", updatedAt: "t3" };
+		await storage.updateSessionTitle(sessionPath, later);
+		expect({
+			afterFailure,
+			afterLater: { local: await headsOf(storage, sessionPath), peer: await headsOf(peer, sessionPath) },
+		}).toEqual({
+			afterFailure: { local: everywhere(slotLine(durable)), peer: everywhere(slotLine(durable)), time: before },
+			afterLater: { local: everywhere(slotLine(later)), peer: everywhere(slotLine(later)) },
+		});
+	}, 30_000);
 
 	it("warms the index and takes a slice in as many queries at 10,000 parts as at 10", async () => {
 		const counts: Array<{ warm: number; slice: number }> = [];
 		for (const partCount of [10, 10_000]) {
-			const sqlite = new SQL("sqlite::memory:");
+			const sqlite = newClient();
 			await SqlSessionStorage.create({ client: sqlite });
 			// Seed the same append layout directly: one real part per line, at its UTF-8 byte offset.
 			// The query-count check below measures opening and slicing, not 10,000 append transactions.
@@ -786,79 +964,74 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			}>;
 			expect(Number(seeded.count)).toBe(partCount);
 
-			const { client, queries } = recordQueries(sqlite);
+			const { client, queries } = capturingClient("sqlite", sqlite);
 			const storage = await createLoaded({ client });
 			const warm = queries.length;
 			const [head, tail] = await storage.readTextSlices("/sessions/p/long.jsonl", 4096, 4096);
 			expect(head.startsWith('{"n":0,"s":"😀"}\n{"n":1,')).toBe(true);
 			expect(tail.endsWith(`{"n":${partCount - 2},"s":"😀"}\n{"n":${partCount - 1},"s":"😀"}\n`)).toBe(true);
 			counts.push({ warm, slice: queries.length - warm });
-			await sqlite.end();
 		}
 		expect(counts[1]).toEqual(counts[0]);
 	});
 
-	it("custom table name is honored", async () => {
-		const client = new SQL("sqlite::memory:");
+	it("honors a custom table name and rejects unsafe identifiers", async () => {
+		const client = newClient();
 		const storage = await createLoaded({ client, table: "agent_sessions" });
 		await storage.writeText("/sessions/p/x.jsonl", "hello\n");
 		expect(await readStoredSessions(client, "agent_sessions")).toEqual([
 			{ path: "/sessions/p/x.jsonl", content: "hello\n" },
 		]);
-		await client.end();
-	});
-
-	it("rejects table names that aren't safe identifiers", async () => {
-		const client = new SQL("sqlite::memory:");
 		await expect(SqlSessionStorage.create({ client, table: "drop table users; --" })).rejects.toThrow(
 			/table name must match/,
 		);
-		await client.end();
 	});
 
 	it("refuses table names too long to leave room for the _parts table", async () => {
-		const client = new SQL("sqlite::memory:");
+		const client = newClient();
 		await expect(SqlSessionStorage.create({ client, table: "t".repeat(58) })).rejects.toThrow(
 			/table name must match/,
 		);
 		const storage = await createLoaded({ client, table: "t".repeat(57) });
 		await storage.writeText("/s/x.jsonl", "ok\n");
 		expect(await readStoredSession(client, "t".repeat(57), "/s/x.jsonl")).toBe("ok\n");
-		await client.end();
 	});
+});
 
-	it("LIKE special chars in artifact paths don't blow up the prefix sweep", async () => {
-		const { client, storage } = await createSqlite();
-		// Path containing `%`, `_`, and the escape char `#`.
-		await storage.writeText("/sessions/p/odd%_#name.jsonl", "session\n");
-		await storage.writeText("/sessions/p/odd%_#name/draft.txt", "sidecar");
-		await storage.writeText("/sessions/p/sibling.jsonl", "untouched");
+describe("SqlSessionStorage (blob size bounds)", () => {
+	// Under 128 bytes, two part keys, a parted blob's list of parts can be exactly as long as the blob (64 bytes a part
+	// at 64, for one), and the reader would give the list back as the blob.
+	it.each([0, -1, 0.5, 1.5, 64, 127, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+		"rejects invalid maxBlobBytes (%s) before querying the database",
+		async maxBlobBytes => {
+			const { client, queries } = capturingClient("sqlite");
+			await expect(SqlSessionStorage.create({ client, maxBlobBytes })).rejects.toThrow(
+				/maxBlobBytes must be an integer of at least 128/,
+			);
+			expect(queries).toEqual([]);
+		},
+	);
 
-		await storage.deleteSessionWithArtifacts("/sessions/p/odd%_#name.jsonl");
-		expect(storage.existsSync("/sessions/p/odd%_#name.jsonl")).toBe(false);
-		expect(storage.existsSync("/sessions/p/odd%_#name/draft.txt")).toBe(false);
-		expect(storage.existsSync("/sessions/p/sibling.jsonl")).toBe(true);
+	it.each([512 * 1024, 1024 * 1024, 1024 * 1024 + 127])(
+		"refuses blob writes when MySQL max_allowed_packet (%s) leaves under 128 bytes for a chunk",
+		async maxPacket => {
+			const { client, queries } = capturingClient("mysql", undefined, { maxPacket });
+			const storage = await createLoaded({ client });
+			const writeStart = queries.length;
+			const data = Buffer.from("blob");
+			const hash = new Bun.SHA256().update(data).digest("hex");
+			storage.blobTier.store(hash, data, "image/png");
 
-		const remaining = (await client.unsafe(`SELECT path FROM omp_session_files`)) as Array<{ path: string }>;
-		expect(remaining.map(r => r.path)).toEqual(["/sessions/p/sibling.jsonl"]);
-		await client.end();
-	});
-
-	it("unlink on a missing key throws ENOENT", async () => {
-		const { client, storage } = await createSqlite();
-		await expect(storage.unlink("/sessions/p/ghost.jsonl")).rejects.toMatchObject({ code: "ENOENT" });
-		await client.end();
-	});
-
-	it("createTable: false skips the DDL (consumer manages migrations)", async () => {
-		const client = new SQL("sqlite::memory:");
-		// Pre-create the tables with the documented schema.
-		for (const ddl of SQLITE_SCHEMA) await client.unsafe(ddl);
-		const storage = await createLoaded({ client, createTable: false });
-		await storage.writeText("/s/x.jsonl", "ok");
-		expect(await storage.readText("/s/x.jsonl")).toBe("ok");
-		await client.end();
-	});
+			await expect(storage.writeText("/s/refused.jsonl", `blob:sha256:${hash}\n`)).rejects.toThrow(
+				/max_allowed_packet must exceed 1048576 bytes.*blob chunk/,
+			);
+			expect(
+				queries
+					.slice(writeStart)
+					.filter(query => /^INSERT INTO omp_session_files(?:_blobs|_parts)?\b/.test(query.sql)),
+			).toEqual([]);
+		},
+	);
 });
 
 describe("SqlSessionStorage (SQLite concurrency)", () => {
@@ -876,11 +1049,10 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 			{ path: "/sessions/p/first.jsonl", content: lines.join("") },
 			{ path: "/sessions/p/second.jsonl", content: lines.join("") },
 		]);
-		await client.end();
 	});
 
 	it("keeps a title update that races a create-if-missing which conflicts and rolls back", async () => {
-		const client = new SQL("sqlite::memory:");
+		const client = newClient();
 		// `stale` loads before the sessions below exist, so each of its creates conflicts.
 		const stale = await createLoaded({ client });
 		const storage = await createLoaded({ client });
@@ -914,7 +1086,6 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 			expect(JSON.parse(titleLine)).toMatchObject({ type: "title", title: `New ${n}`, source: "user" });
 			expect(await reloaded.readText(`/sessions/p/taken-${n}.jsonl`)).toBe("taken\n");
 		}
-		await client.end();
 	});
 
 	it("lets clients of one file in one process take turns without waiting out the busy timeout", async () => {
@@ -922,9 +1093,10 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		const file = dir.join("sessions.sqlite");
 		const replacerClient = new SQL(`sqlite:${file}`);
 		const appenderClient = new SQL(`sqlite:${file}`);
+		clients.push(replacerClient, appenderClient);
 		const replacer = await createLoaded({ client: replacerClient });
 		// A wrapper around the second client still shares the file's turn.
-		const appender = await createLoaded({ client: recordQueries(appenderClient).client });
+		const appender = await createLoaded({ client: capturingClient("sqlite", appenderClient).client });
 		// The store set its busy timeout, so a collision here would block the thread for 5 s.
 		const [busy] = (await replacerClient.unsafe("PRAGMA busy_timeout")) as Array<{ timeout: number }>;
 		expect(busy?.timeout).toBe(5000);
@@ -953,14 +1125,13 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		expect(await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/appended.jsonl")).toBe(
 			lines.join(""),
 		);
-		await replacerClient.end();
-		await appenderClient.end();
 	});
 
 	it("waits for another process's write lock on the same SQLite file instead of failing", async () => {
 		using dir = TempDir.createSync("@omp-sql-session-sqlite-processes-");
 		const url = `sqlite:${dir.join("sessions.sqlite")}`;
 		const client = new SQL(url);
+		clients.push(client);
 		const storage = await createLoaded({ client });
 		// A real delay: SQLite's busy timeout waits on the wall clock, and while
 		// it waits this process's only thread is blocked, so it cannot tell the
@@ -998,7 +1169,6 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		await storage.refresh();
 		expect(await storage.readText("/sessions/p/mine.jsonl")).toBe("mine\n");
 		expect(await storage.readText("/sessions/p/other.jsonl")).toBe("other\n");
-		await client.end();
 	});
 });
 
@@ -1009,116 +1179,6 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 // run. (Live PostgreSQL/MySQL coverage is env-gated in
 // sql-session-storage-dialects.test.ts.)
 // ---------------------------------------------------------------------------
-
-interface CapturedQuery {
-	sql: string;
-	values: unknown[] | undefined;
-	/**
-	 * The transaction that sent it, numbered from 1 in `transaction()` and `reserve()` call order (on
-	 * PostgreSQL each transaction of the store is one reserved connection); `null` for the bare client.
-	 */
-	transaction: number | null;
-}
-
-/** What the stub answers inside a transaction to the store's read of `default_transaction_read_only`. */
-interface FakeServer {
-	/** The session's own value; no row unless `resetVal` is set too. */
-	setting?: string;
-	/** The default the session started from; no row unless `setting` is set too. */
-	resetVal?: string;
-}
-
-const READ_ONLY_READ = "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'";
-/** The stub's probe finds none of the opening's conditional parameters, so every opening holds none of them. */
-const NONE: ReadonlySet<string> = new Set();
-/** What every PostgreSQL read transaction sends before its work; the opening locks search_path to pg_catalog. */
-const READ_OPENING = pgOpening("read", NONE);
-/** What every PostgreSQL write transaction sends before its work. */
-const WRITE_OPENING = [pgOpening("write", NONE), READ_ONLY_READ];
-/** What every PostgreSQL start-up transaction sends before its work. */
-const START_UP_OPENING = [...WRITE_OPENING, expect.stringMatching(/^SELECT pg_advisory_xact_lock\(\d+\)$/)];
-/**
- * An append's check of the read-only default: on one the store honours it casts its mark to an integer, which
- * fails with SQLSTATE 22P02 and a message that quotes the mark.
- */
-const READ_ONLY_MARK = "omp_read_only_default";
-const READ_ONLY_CHECK =
-	"SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' " +
-	`THEN '${READ_ONLY_MARK}' ELSE '0' END AS integer) FROM pg_catalog.pg_settings ` +
-	"WHERE name = 'default_transaction_read_only'";
-/** An append's first round trip on a store that claims nothing: its opening and its read-only check, in one query. */
-const APPEND_OPENING = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
-
-function capturingClient(
-	adapter: "postgres" | "mysql",
-	server: FakeServer = {},
-): {
-	client: SqlSessionStorageClient;
-	queries: CapturedQuery[];
-} {
-	const queries: CapturedQuery[] = [];
-	let transactions = 0;
-	const handle = (transaction: number | null): SqlSessionStorageTransaction => {
-		// Whether an error aborted this transaction: its COMMIT then answers ROLLBACK, as PostgreSQL's does.
-		let aborted = false;
-		return {
-			async unsafe(sql, values) {
-				queries.push({ sql, values, transaction });
-				if (sql === "COMMIT" && aborted) return Object.assign([], { command: "ROLLBACK" });
-				// An append's first round trip: a simple query of several statements answers one result each.
-				if (values === undefined && sql.startsWith(APPEND_OPENING)) {
-					if (server.setting === "on" && server.resetVal === "on") {
-						aborted = true;
-						throw Object.assign(new Error(`invalid input syntax for type integer: "${READ_ONLY_MARK}"`), {
-							name: "PostgresError",
-							errno: "22P02",
-							severity: "ERROR",
-						});
-					}
-					return sql.split("; ").map(() => []);
-				}
-				// The append statement: values path, the expected size (null), mtime and the bytes' length first.
-				if (sql.startsWith("WITH size AS MATERIALIZED ")) {
-					return [{ size: null, byte_len: Number(values?.[3]), locked: null }];
-				}
-				if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
-					return [{ setting: server.setting, reset_val: server.resetVal }];
-				}
-				// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
-				// as docs/session.md gives them.
-				if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-					const table = String(values?.[0]);
-					if (table.endsWith("_ids")) return [{ name: "path" }];
-					return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
-				}
-				if (sql.includes("information_schema.columns") && String(values?.[0]).endsWith("_ids")) {
-					return [{ column_name: "path" }, { column_name: "session_id" }];
-				}
-				if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
-				// A PostgreSQL title update answers the row it updated: the path it was bound.
-				if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
-					return [{ path: values?.at(-1) }];
-				}
-				return [];
-			},
-		};
-	};
-	const bare = handle(null);
-	const client: SqlSessionStorageClient = {
-		options: { adapter },
-		unsafe: (sql, values) => bare.unsafe(sql, values),
-		async transaction(callback) {
-			transactions += 1;
-			return callback(handle(transactions));
-		},
-		// PostgreSQL: each connection the store reserves runs one of its transactions.
-		async reserve() {
-			transactions += 1;
-			return { ...handle(transactions), release() {}, async close() {} };
-		},
-	};
-	return { client, queries };
-}
 
 /** The statements of `queries`, after checking that one transaction, not the bare client, sent them all. */
 function inOneTransaction(queries: CapturedQuery[]): string[] {
@@ -1210,7 +1270,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 
 	it("PostgreSQL refuses to write when the session keeps a read-only default it started with", async () => {
 		const server: FakeServer = { setting: "on", resetVal: "on" };
-		const { client, queries } = capturingClient("postgres", server);
+		const { client, queries } = capturingClient("postgres", undefined, server);
 		// Start-up refuses before it waits for the start-up lock or makes a table, and rolls its transaction back.
 		await expect(SqlSessionStorage.create({ client })).rejects.toThrow("default_transaction_read_only");
 		expect(inOneTransaction(queries.slice(queries.findIndex(query => query.sql === WRITE_OPENING[0])))).toEqual([
@@ -1243,7 +1303,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		{ setting: "on", resetVal: "off" },
 	] satisfies FakeServer[]) {
 		it(`PostgreSQL writes when setting is ${server.setting} and reset_val is ${server.resetVal}`, async () => {
-			const { client, queries } = capturingClient("postgres", server);
+			const { client, queries } = capturingClient("postgres", undefined, server);
 			const storage = await createLoaded({ client });
 
 			const [made, ...more] = queries.filter(q => q.sql.includes("CREATE TABLE"));
@@ -1339,34 +1399,11 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		expect(storage.adapter).toBe("mysql");
 	});
 
-	it("rejects clients reporting an unknown adapter without an override", async () => {
-		const client: SqlSessionStorageClient = {
-			options: { adapter: "weirdb" },
-			async unsafe() {
-				return [];
-			},
-			async transaction(callback) {
-				return callback(client);
-			},
-		};
-		await expect(SqlSessionStorage.create({ client })).rejects.toThrow(/unable to infer adapter/);
-	});
-
-	it("explicit `adapter` option overrides the reported adapter", async () => {
-		const client: SqlSessionStorageClient = {
-			options: { adapter: "" }, // empty / missing
-			async unsafe() {
-				return [];
-			},
-			async transaction(callback) {
-				return callback(client);
-			},
-			// The store runs every PostgreSQL statement on a reserved connection.
-			async reserve() {
-				return { unsafe: async () => [], release() {}, async close() {} };
-			},
-		};
-		const storage = await createLoaded({ client, adapter: "postgres" });
+	it("rejects an unknown reported adapter unless `adapter` overrides it", async () => {
+		await expect(SqlSessionStorage.create({ client: capturingClient("weirdb").client })).rejects.toThrow(
+			/unable to infer adapter/,
+		);
+		const storage = await createLoaded({ client: capturingClient("").client, adapter: "postgres" });
 		expect(storage.adapter).toBe("postgres");
 	});
 });

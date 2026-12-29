@@ -2,9 +2,14 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentIdentity } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { type ConfiguredThinkingLevel, modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
-import { logger, normalizePathForComparison, prompt } from "@oh-my-pi/pi-utils";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import {
+	assertModelFitsTaskEffortCeiling,
+	effortCeilingFor,
+	modelSupportsEffortCeiling,
+	type ThinkingLevelCeiling,
+} from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import { isRecord, logger, normalizePathForComparison, prompt } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -13,28 +18,31 @@ import {
 	resolveAgentAdvisorRolePattern,
 } from "../config/model-resolver";
 import { formatModelRoleAlias } from "../config/model-roles";
-import { lookup as lookupSetting, settingValuesEqual } from "../config/registry";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { KeptOverlayLayers, Settings } from "../config/settings";
 import type { EvalToolDescriptor } from "../eval/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
+import { loadSkills, type Skill } from "../extensibility/skills";
 import { extensionPathKey, importExtensionModule } from "../extensibility/extensions/loader";
 import type { ExtensionPathEntry, ExtensionScope } from "../extensibility/extensions/types";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import unavailableCustomToolsPrompt from "../prompts/system/unavailable-custom-tools.md" with { type: "text" };
-import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
+import type { ColdReviveOptions, PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentAncestors, bareAgentId, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { discoverSessionExtensionPaths } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AuthStorage } from "../session/auth-storage";
+import { sessionFactsReducer } from "../session/open-facts";
 import {
 	formatRetryFallbackBaseSelector,
 	getRetryFallbackRole,
 	installRetryFallbackRole,
 	retryFallbackThinkingLevel,
 } from "../session/retry-fallback-chains";
-import { extractSessionInit, type PersistedSessionInit, SessionManager } from "../session/session-manager";
+import type { PersistedSessionInit } from "../session/session-entries";
+import { extractSessionInit, SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { RemoteAgentSession } from "../thread/remote-agent-session";
@@ -55,8 +63,7 @@ import {
 	PerCallModelUnavailableError,
 	parentModelGrantPattern,
 } from "./model-approval";
-import { type RestoredSeanceSession, restoreSeanceSession } from "./seance";
-import { cfgTaskAgentIdleTtlMs, cfgTaskMaxEffort, cfgTaskMaxRuntimeMs } from "./settings";
+import { cfgTaskMaxEffort, cfgTaskMaxRuntimeMs } from "./settings";
 import {
 	jsonValue,
 	readSpawnSpec,
@@ -68,6 +75,7 @@ import {
 	type SpawnSpecSettings,
 	type SubagentSpawnSpec,
 	spawnSpecSettings,
+	SUBAGENT_CACHE_WARMING,
 } from "./spawn-spec";
 import { subagentLiveInputs, subagentSpawnerPolicy } from "./structured-subagent";
 import { RevivedModels, reopenParkedSubagent, type SubagentLegacyRevive, switchedOrHeldModel } from "./subagent-revive";
@@ -87,6 +95,7 @@ import {
 	captureSubagentSettings,
 	compactionThresholdSettings,
 	createSubagentSettings,
+	MEMORY_OFF_SETTINGS,
 	restoreSubagentSettings,
 	SUBAGENT_OVERLAY_SETTINGS,
 	type SubagentOverlayOverrides,
@@ -99,11 +108,10 @@ const UNAVAILABLE_CUSTOM_TOOLS_NOTICE = "unavailable-custom-tools";
 /**
  * Ambient context the reviver needs at revive time. The top-level session is kept LIVE and read at each
  * revive rather than snapshotted, so a later `/new` or cwd move is followed. A revived subagent builds in the
- * cwd its record's header holds, as the reopened session manager reads it, where its tools run; a seance
- * consult builds in the cwd its record holds. A revive takes the artifact manager of its live parent
- * session (the root's where the parent is not live) where its spawn passed one (a spec names the live inputs
- * its spawn passed; a record with no spawn spec always takes it) and where that manager can reach the main
- * thread; a seance consult takes none. Auth/models/settings are process-stable and captured by reference.
+ * cwd its record's header holds, as the reopened session manager reads it, where its tools run.
+ * A revive takes the artifact manager of its live parent session (the root's where the parent is not live)
+ * where its spawn passed one (a spec names its live inputs; a record with no spawn spec always takes it)
+ * and where that manager can reach the main thread. Auth/models/settings are process-stable and held by reference.
  */
 export interface PersistedSubagentReviveContext {
 	session: AgentSession;
@@ -124,11 +132,11 @@ export interface PersistedSubagentReviveContext {
 	subagentEventBus?: EventBus;
 	/**
 	 * MCP manager owned by the top-level session, for a host that keeps MCP per
-	 * session instead of in the process-global {@link MCPManager.instance} (ACP:
-	 * servers come from the client, never from workspace `.mcp.json`). Read on
-	 * every revive because the host connects its servers after this factory is
-	 * built. When supplied, revived agents use exactly this manager and never
-	 * discover MCP config themselves, even when it returns `undefined`.
+	 * session instead of in the process-global {@link MCPManager.instance}.
+	 * Read on every revive because the host may connect its servers after this
+	 * factory is built. Revived agents use exactly this manager, including
+	 * the host's explicit ACP server opt-ins, and never discover additional
+	 * MCP config themselves, even when it returns `undefined`.
 	 */
 	mcpManager?: () => MCPManager | undefined;
 	/** Storage holding the top-level session's subagent transcripts; defaults to the configured session storage. */
@@ -138,7 +146,7 @@ export interface PersistedSubagentReviveContext {
 /** The live inputs a cold revive takes from the live parent session; the reviving thread adds its own. */
 export type ColdReviveLiveInputs = Omit<
 	SubagentLiveInputs,
-	"assertDispatchModel" | "customTools" | "oauthAccountPools" | "seance" | "storeMaskCwd"
+	"assertDispatchModel" | "customTools" | "oauthAccountPools" | "storeMaskCwd"
 >;
 
 /**
@@ -248,18 +256,24 @@ export interface PersistedReviveSpec {
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
 	readonly storage?: SessionStorage;
-	/** The cwd its file's header holds, as the factory read it. */
+	/**
+	 * Where its tools run: the cwd its file's header holds, as the factory read it, or the launch directory when the
+	 * top-level session was resumed there and that cwd is the project it recorded ({@link resumedCwd}).
+	 */
 	readonly storedCwd: string;
-	/** The live tool directory for a child that shares the explicitly resumed root's recorded cwd. */
-	readonly resumeCwd?: string;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
-	/** The consulted source of a persisted seance session. */
-	readonly restoredSeance: RestoredSeanceSession | undefined;
 	/** The live top-level session revived agents join (parent grants of its direct children). */
 	readonly root: AgentSessionHandle;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
+	/**
+	 * Id of the main session whose subagent tree the revived agent and its spawns join: the one its record names
+	 * (a restored agent's, or one spawned before a `/new`), else {@link root}'s.
+	 */
+	readonly rootSessionId: string;
+	/** Only children that shared the recorded project inherit the launch directory. */
+	readonly resumeCwd?: { recorded: string; launch: string };
 	/** The root session's settings, which the subagent settings of a record with no spawn spec build on. */
 	readonly settings: Settings;
 	readonly prepared: PreparedColdRevive;
@@ -271,13 +285,12 @@ export interface PersistedReviveSpec {
 	 */
 	readonly hostMcp: { readonly manager: MCPManagerApi | undefined } | undefined;
 	/**
-	 * The factory that built this revive, handed to the revived agent's own extension
-	 * `agents` actions so its persisted children stay cold-revivable without a
-	 * process-global factory (ACP). Crosses to a worker as a callback into main.
+	 * Cold-revive support for the revived agent's own extension `agents` actions: the factory that built this
+	 * revive and the TTL its root's scope fixes, so its persisted children stay revivable without a
+	 * process-global factory (ACP). `undefined` when the root has no scope: those actions then revive through
+	 * the global factory at its live TTL. The factory crosses to a worker as a callback into main.
 	 */
-	readonly reviverFactory: PersistedSubagentReviverFactory;
-	/** Idle TTL for agents {@link reviverFactory} cold-revives through those actions. */
-	readonly agentIdleTtlMs: number;
+	readonly agentActionsScope: ColdReviveOptions | undefined;
 }
 
 /** A cold revive before the main thread prepared it. */
@@ -315,24 +328,7 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 	};
 }
 
-/**
- * The prompt a cold revive sends as its fixed prompt: the newest `session_init` prompt, or, when the session parked
- * holding a settings change that a sync has set back since, the base that change was withheld from
- * ({@link PersistedSessionInit.heldChangeBase}). Each setting the change held then reads, under `settings`, the value
- * that base was built with, so the stored build would list tools and agents the revived session's settings no
- * longer give, on every request it makes. A setting this process does not know, or a credential, keeps the build.
- */
-export function revivedSystemPrompt(init: PersistedSessionInit, settings: Settings): string[] {
-	const held = init.heldChangeBase;
-	if (!held || held.settings.length === 0) return init.systemPrompt;
-	for (const record of held.settings) {
-		const setting = lookupSetting(record.id);
-		if (!setting || setting.isCredential || !settingValuesEqual(record.value, setting.get(settings))) {
-			return init.systemPrompt;
-		}
-	}
-	return held.systemPrompt;
-}
+const RETIRED_CONSULT_REVIVAL_REASON = "historical-session consultation was removed";
 
 /**
  * Build the factory the {@link AgentLifecycleManager} uses to cold-revive a
@@ -358,63 +354,32 @@ export function createPersistedSubagentReviverFactory(
 	// persisted children. Reuse this exact factory (anchored to the same
 	// ambient top-level `ctx` for every generation) so the whole persisted
 	// subtree stays cold-revivable, however deep.
-	const idleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(ctx.settings)) || 0);
 	const factory: PersistedSubagentReviverFactory = async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
 		const storage = ctx.storage ?? defaultSessionStorage();
 		const peek = await SessionManager.peekSessionInit(sessionFile, storage);
+		if (peek?.retiredConsult) {
+			return { refused: RETIRED_CONSULT_REVIVAL_REASON };
+		}
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
 		if (!peek?.init) return undefined;
 		const init = peek.init;
-		let restoredSeance: RestoredSeanceSession | undefined;
-		if (peek.seanceSource !== undefined) {
-			try {
-				restoredSeance = await restoreSeanceSession({
-					init,
-					cwd: peek.cwd,
-					modelRegistry: ctx.modelRegistry,
-				});
-			} catch (error) {
-				logger.warn("Unable to restore persisted seance session", {
-					sessionFile,
-					error: error instanceof Error ? error.message : String(error),
-				});
-				return undefined;
-			}
-			if (!restoredSeance) return undefined;
-		}
 		// Isolated runs are never resumable: their worktree is merged + cleaned,
 		// and the parent was told messaging is impossible. A retained workspace
 		// (capture/persist failure) still exists on disk and would pass the cwd
 		// probe below, so gate on the stamped contract instead — otherwise a
 		// restart + peer message revives the agent outside isolation, in the
 		// parent cwd, contradicting the delivery notice.
-		if (init.isolated) return undefined;
+		if (peek.init.isolated) return { refused: "it ran isolated, and isolated runs are not resumable by design" };
 		try {
-			await fs.stat(restoredSeance?.cwd ?? peek.cwd);
+			await fs.stat(peek.cwd);
 		} catch {
 			return undefined;
 		}
-		// taskDepth drives real capability gating (task-spawn allowance, memory
-		// startup, …); derive it from the recorded parent chain, which keeps a
-		// parent that ended since, rather than assuming a fixed level. The chain's
-		// root is either the literal MAIN_AGENT_ID or (ACP) an unregistered
-		// top-level session id such as `acp:<session-id>` — ACP hosts several
-		// concurrent top-level sessions, none of which is ever itself an AgentRef
-		// (only subagents/advisors are registered) — so neither root is itself a
-		// subagent generation. Stop at the owning session's own root (MAIN_AGENT_ID
-		// or this ctx's own agent id) rather than only the literal "Main" id, or an
-		// ACP-rooted direct child is counted at depth 2 instead of 1 and every
-		// subsequent child spawn is rejected by the default `task.maxRecursionDepth`.
-		// A non-root ancestor with no registered ref is a real generation: one that
-		// ended, or one the persisted scan chose not to register (an incomplete
-		// mid-spawn stub it recursed past without adding — see
-		// registerPersistedSubagentsFromDir's `metadata.incomplete` branch).
-		// agentAncestors lists it, so it counts, or a descendant beneath that gap
-		// undercounts its true depth and can out-spawn `task.maxRecursionDepth`.
+		// Count the recorded ancestry, including unregistered intermediate parents, up to this session's root.
 		const rootAgentId = ctx.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		let taskDepth = 1;
 		for (const ancestorId of agentAncestors(registry, ref)) {
@@ -423,34 +388,30 @@ export function createPersistedSubagentReviverFactory(
 		}
 		return async expectedRef => {
 			// Live state is read per revive, so a later `/new`, cwd move or registry change is followed.
-			const manager = ctx.session.sessionManager;
+			const root = ctx.session;
+			const manager = root.sessionManager;
 			const recordedCwd =
-				resumedSessionFile && !restoredSeance && manager.getSessionFile() === resumedSessionFile
+				manager.keptCwd || (resumedSessionFile && manager.getSessionFile() === resumedSessionFile)
 					? manager.getRecordedCwd()
 					: undefined;
-			const launchCwd = manager.getCwd();
-			const resumeCwd =
-				recordedCwd &&
-				normalizePathForComparison(peek.cwd) === normalizePathForComparison(recordedCwd) &&
-				normalizePathForComparison(launchCwd) !== normalizePathForComparison(peek.cwd)
-					? launchCwd
-					: undefined;
+			const resumeCwd = recordedCwd ? { recorded: recordedCwd, launch: manager.getCwd() } : undefined;
 			const target: ColdReviveTarget = {
 				id: ref.id,
 				displayName: ref.displayName,
 				parentId: ref.parentId,
 				sessionFile,
 				storage,
-				storedCwd: peek.cwd,
-				resumeCwd,
+				storedCwd: resumedCwd(peek.cwd, resumeCwd),
 				taskDepth,
-				restoredSeance,
-				root: ctx.session,
+				root,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
+				rootSessionId: expectedRef.history?.rootSessionId ?? manager.getSessionId(),
+				resumeCwd,
 				settings: ctx.settings,
 				hostMcp: ctx.mcpManager ? { manager: ctx.mcpManager() } : undefined,
-				reviverFactory: factory,
-				agentIdleTtlMs: idleTtlMs,
+				agentActionsScope: root.agentActionsScope
+					? { reviverFactory: factory, idleTtlMs: root.agentActionsScope.idleTtlMs }
+					: undefined,
 			};
 			const spec: PersistedReviveSpec = { ...target, prepared: await prepareColdRevive(ctx, target, init) };
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker), except one that builds on
@@ -462,6 +423,32 @@ export function createPersistedSubagentReviverFactory(
 		};
 	};
 	return factory;
+}
+
+/**
+ * The fixed skill list of a revived subagent whose spawn narrowed it with an agent `skills` allowlist: the skills a
+ * fresh discovery finds under the names recorded in `session_init.skills`, with those in `hiddenSkills` kept
+ * unlisted. A skill removed since the spawn is dropped. The discovery runs outside createAgentSession's
+ * extension-root scope, so it takes the live owner's roots, as `rediscoverHostSkills` does, to find skills of
+ * explicit and configured extension packages.
+ */
+async function narrowedSkills(
+	names: readonly string[],
+	hidden: readonly string[] | undefined,
+	discovery: { cwd: string; settings: Settings; extensionRoots: EffectiveExtensionRoots },
+): Promise<Skill[]> {
+	if (names.length === 0) return [];
+	const kept = new Set(names);
+	const unlisted = new Set(hidden);
+	const { skills } = await loadSkills({
+		...cfgSkills.get(discovery.settings),
+		cwd: discovery.cwd,
+		disabledExtensions: cfgDisabledExtensions.get(discovery.settings),
+		extensionRoots: discovery.extensionRoots,
+	});
+	return skills
+		.filter(skill => kept.has(skill.name))
+		.map(skill => (unlisted.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
 }
 
 /**
@@ -494,17 +481,23 @@ export async function prepareColdRevive(
 		},
 		parts.liveInputs,
 		target.hostMcp,
-		// A seance consult takes the seance isolation, whatever directory its source ran in.
-		target.restoredSeance ? undefined : (target.resumeCwd ?? target.storedCwd),
+		target.storedCwd,
 	);
 	const settingsParent = coldReviveSettingsParent(target, parts, live);
+	if (init.skills !== undefined) {
+		live.skills = await narrowedSkills(init.skills, init.hiddenSkills, {
+			cwd: target.storedCwd,
+			settings: settingsParent,
+			extensionRoots: live.extensionRoots?.() ?? root.effectiveExtensionRoots,
+		});
+	}
 	const modelRegistry = live.modelRegistry;
 	const models = new RevivedModels(modelRegistry, settingsParent);
 	// The overlay the chain is read from is restored only where the revive walks the chain.
 	const chain = (): string[] => retryFallbackChain(target.id, parts.settings, init, settingsParent);
 	let model: ExplicitBuildModel | undefined;
 	let grants: PerCallGrantInputs | undefined;
-	if (isPerCallRecord(parts, init) && !target.restoredSeance) {
+	if (isPerCallRecord(parts, init)) {
 		const identity = parts.model ? parts.model.model : init.perCallModelIdentity;
 		const level = parts.thinking ? parts.thinking.thinkingLevel : init.perCallThinkingLevel;
 		if (!identity || level === undefined) {
@@ -700,9 +693,15 @@ async function parentEvalCustomTools(
 	}
 }
 
-/** The spawn spec of a cold revive's record, part by part, as stored; a seance consult's record holds none. */
+/** The spawn spec of a cold revive's record, part by part, as stored. */
 function coldReviveSpecParts(target: ColdReviveTarget, init: PersistedSessionInit): SpawnSpecParts {
-	return target.restoredSeance ? { stored: false } : readSpawnSpec(init);
+	const parts = readSpawnSpec(init);
+	if (parts.processLocal) {
+		throw new Error(
+			`Cannot revive subagent "${target.id}" from its transcript: its spawn used process-local schemas or settings that JSON cannot preserve. Its original process must perform the warm revive.`,
+		);
+	}
+	return parts;
 }
 
 /**
@@ -723,7 +722,30 @@ function coldReviveSettings(target: ColdReviveTarget, stored: SpawnSpecSettings)
 		});
 		return undefined;
 	}
-	if (kept.dropped) {
+	// `memory: false` writes only these disabling values. A stored overlay cannot opt back in,
+	// even though the settings definitions also accept enabling values.
+	let dropped = kept.dropped;
+	for (const layer of [kept.layers.global, kept.layers.overrides]) {
+		const memory = layer.memory;
+		if (
+			isRecord(memory) &&
+			memory.backend !== undefined &&
+			memory.backend !== MEMORY_OFF_SETTINGS["memory.backend"]
+		) {
+			delete memory.backend;
+			dropped = true;
+		}
+		const autolearn = layer.autolearn;
+		if (
+			isRecord(autolearn) &&
+			autolearn.enabled !== undefined &&
+			autolearn.enabled !== MEMORY_OFF_SETTINGS["autolearn.enabled"]
+		) {
+			delete autolearn.enabled;
+			dropped = true;
+		}
+	}
+	if (dropped) {
 		logger.warn("Revived subagent's stored settings hold values no spawn writes; they read through to the parent", {
 			subagent: target.id,
 		});
@@ -764,7 +786,7 @@ const KEPT_LIVE_INPUTS: Partial<Record<SpawnLiveInputName, true>> = {
  * session's without their explicit list, so what the subagent and its own subagents discover still holds to the
  * owner's mode and configured list. A root built without a tool session (a host's root) gives its own objects, as
  * cold revives took them before spawn specs. Where the cwd of the session they come from is not `storedCwd`, the
- * stored session's (undefined for a seance consult), that session's own tool sources serve another directory: its
+ * stored session's, that session's own tool sources serve another directory: its
  * custom-tool paths and its MCP manager do not pass, so the SDK discovers the custom tools and the project's MCP
  * servers in the stored directory; of its extensions only the explicit (configured included) and inline ones stay,
  * beside those discovery finds in the stored directory under the root session's extension policy
@@ -817,6 +839,7 @@ async function coldReviveLiveInputs(
 			// Owner policy, read when the session asks, never extension authority from a transcript.
 			extensionRoots: () => root.effectiveExtensionRoots,
 			preloadedPreparedExtensions: root.preparedExtensions,
+			allowRestrictedExtensionTools: root.allowRestrictedExtensionTools,
 			mcpManager: elsewhere ? undefined : MCPManager.instance(),
 			subagentEventBus: ctx.subagentEventBus,
 			settingsParent: ctx.settings,
@@ -932,8 +955,7 @@ function retryFallbackChain(
  * it, after its discovery ran; else the first model of the subagent's retry-fallback chain that the live
  * retry walk would switch to (its provider enabled and credentialed, within the effort ceiling); else
  * `fallback`, the live parent's (or the root's) model. Each move is logged with the spawn's own message for
- * a model the registry does not know. A named model held to its own list (`held`) takes no `fallback`: the
- * revive is refused where neither it nor a model of its chain can serve.
+ * a model the registry does not know.
  */
 async function chooseColdReviveModel(args: {
 	id: string;
@@ -943,7 +965,7 @@ async function chooseColdReviveModel(args: {
 	chain: () => readonly string[];
 	models: RevivedModels;
 	modelRegistry: ModelRegistry;
-	ceiling: Effort | undefined;
+	ceiling: ThinkingLevelCeiling | undefined;
 	fallback: Model | undefined;
 	/** The spawn held its named model to its own list (`task.namedModelFallback` off). */
 	held: boolean;
@@ -961,9 +983,10 @@ async function chooseColdReviveModel(args: {
 	};
 	for await (const { candidate, model } of args.models.chainModels(args.chain(), identity, known)) {
 		if (!model || !modelRegistry.hasConfiguredAuth(model)) continue;
-		if (ceiling && !modelSupportsEffortCeiling(model, ceiling)) continue;
+		const candidateCeiling = effortCeilingFor(ceiling, model);
+		if (candidateCeiling && !modelSupportsEffortCeiling(model, candidateCeiling)) continue;
 		moved(model);
-		const thinkingLevel = retryFallbackThinkingLevel(model, candidate.thinkingLevel ?? level, ceiling);
+		const thinkingLevel = retryFallbackThinkingLevel(model, candidate.thinkingLevel ?? level, candidateCeiling);
 		return { kind: "model", model, thinkingLevel };
 	}
 	if (args.held) {
@@ -989,7 +1012,7 @@ async function choosePerCallModel(args: {
 	chain: () => readonly string[];
 	models: RevivedModels;
 	modelRegistry: ModelRegistry;
-	ceiling: Effort | undefined;
+	ceiling: ThinkingLevelCeiling | undefined;
 	approve: (model: Model) => void;
 }): Promise<ExplicitBuildModel> {
 	const { id, identity, level, modelRegistry, approve } = args;
@@ -1023,7 +1046,11 @@ async function choosePerCallModel(args: {
 				: String(refusal)
 			: args.models.notFoundMessage(identity);
 		logger.warn(reason, { subagent: id, model: formatModelStringWithRouting(model) });
-		const thinkingLevel = retryFallbackThinkingLevel(model, candidate.thinkingLevel ?? level, args.ceiling);
+		const thinkingLevel = retryFallbackThinkingLevel(
+			model,
+			candidate.thinkingLevel ?? level,
+			effortCeilingFor(args.ceiling, model),
+		);
 		return { kind: "model", model, thinkingLevel };
 	}
 	if (refusal !== undefined) throw refusal;
@@ -1105,30 +1132,61 @@ function perCallApproval(
 }
 
 /**
+ * `cwd`, or the launch directory when the top-level session was resumed there (`--resume-in-cwd`) and `cwd` is
+ * the project it recorded: only children that shared the recorded project inherit the launch directory.
+ */
+function resumedCwd(cwd: string, resumeCwd: PersistedReviveSpec["resumeCwd"]): string {
+	if (!resumeCwd) return cwd;
+	const recorded = normalizePathForComparison(resumeCwd.recorded);
+	return normalizePathForComparison(cwd) === recorded && normalizePathForComparison(resumeCwd.launch) !== recorded
+		? resumeCwd.launch
+		: cwd;
+}
+
+/**
  * Rebuild the persisted subagent of `spec` on the calling thread (main, or the pooled
  * worker that will home it) and claim `expectedRef` for it.
  */
 export async function revivePersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
-	const { prepared, restoredSeance } = spec;
+	const { prepared } = spec;
 	const reopened = await reopenParkedSubagent(spec.id, spec.sessionFile, spec.storage);
-	const init = extractSessionInit(reopened.getEntries());
+	if (reopened.getHeader()?.seanceSource !== undefined) {
+		await reopened.close();
+		throw new Error(`Cannot revive subagent "${spec.id}": ${RETIRED_CONSULT_REVIVAL_REASON}.`);
+	}
+	// Through the session's facts, as the warm revive reads it: a transcript of a MiB or more reopens from its newest
+	// compaction's cut, and its entry list refuses to answer for the entries before it.
+	const newestInit = reopened.readReducer(sessionFactsReducer).sessionInit;
+	const init = newestInit ? extractSessionInit([newestInit]) : null;
 	if (!init) {
 		await reopened.close();
 		throw new Error(
 			`Cannot revive subagent "${spec.id}": session file "${spec.sessionFile}" has no persisted session contract. The agent was not revived.`,
 		);
 	}
-	if (spec.resumeCwd !== undefined) {
-		if (normalizePathForComparison(reopened.getCwd()) !== normalizePathForComparison(spec.storedCwd)) {
-			await reopened.close();
-			throw new Error(`Cannot revive subagent "${spec.id}": its recorded directory changed during revival.`);
-		}
-		reopened.setCwdWithoutRelocation(spec.resumeCwd);
+	// A child of a session resumed in the launch directory that shared its recorded project runs there too.
+	const launchCwd = resumedCwd(reopened.getCwd(), spec.resumeCwd);
+	// The main thread prepared the live inputs (MCP manager, custom-tool paths, extensions, skills) for the directory
+	// the header it read selected; a header that changed since then selects another one.
+	if (
+		spec.resumeCwd !== undefined &&
+		normalizePathForComparison(launchCwd) !== normalizePathForComparison(spec.storedCwd)
+	) {
+		await reopened.close();
+		throw new Error(`Cannot revive subagent "${spec.id}": its recorded directory changed during revival.`);
 	}
+	if (launchCwd !== reopened.getCwd()) reopened.setCwdWithoutRelocation(launchCwd);
 	// Where the subagent's tools run, as the reopened manager reads it: the build and the tools share one directory.
 	const cwd = reopened.getCwd();
 	// The settings overlay as the main thread checked it, once per revive; the other parts as the record holds them.
-	const parts: SpawnSpecParts = { ...coldReviveSpecParts(spec, init), settings: prepared.settings };
+	let storedParts: SpawnSpecParts;
+	try {
+		storedParts = coldReviveSpecParts(spec, init);
+	} catch (error) {
+		await reopened.close();
+		throw error;
+	}
+	const parts: SpawnSpecParts = { ...storedParts, settings: prepared.settings };
 	const settingsParent = coldReviveSettingsParent(spec, parts, prepared.live);
 	const { spawnSpec, legacy } = coldReviveSpawnSpec(spec, parts, init, settingsParent, cwd);
 	const approve = prepared.grants
@@ -1142,14 +1200,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		assertDispatchModel: approve
 			? perCallModelAssertion(approve, () => liveEffortCeiling(spawnSpec.thinkingLevelCeiling, settingsParent))
 			: undefined,
-		// A seance consult keeps its own artifacts and its isolation.
-		parentArtifactManager: restoredSeance ? undefined : prepared.live.parentArtifactManager,
 		// The output files go to the parent's artifacts directory, so the root session's secrets mask them.
 		storeMaskCwd: spec.settings.getCwd(),
-		// A revived agent joins the root session's tree its record names (a restored agent's, or one spawned before
-		// a `/new`), else the live root's, and so do its spawns.
-		rootSessionId: expectedRef.history?.rootSessionId ?? spec.root.sessionManager.getSessionId(),
-		seance: restoredSeance ? {} : undefined,
 	};
 	const model = await coldReviveModel(spec, init, { spec: spawnSpec, live, sessionManager: reopened });
 	const session = await buildSubagentSession({
@@ -1161,11 +1213,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		prewalkTarget: prepared.prewalkTarget,
 		revive: {
 			heldInit: init,
-			// Chosen under the settings the build gives the revived subagent.
-			heldSystemPrompt: settings => revivedSystemPrompt(init, settings),
 			expectedAgentRef: expectedRef,
 			legacy,
-			agentActionsScope: { reviverFactory: spec.reviverFactory, idleTtlMs: spec.agentIdleTtlMs },
+			agentActionsScope: spec.agentActionsScope,
 		},
 	});
 	if (spawnSpec.perCallModel) {
@@ -1175,11 +1225,24 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		if (identity !== expected) {
 			await session.dispose();
 			throw new PerCallModelError(
-				`Cannot revive subagent "${spec.id}": its per-call model ${expected} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
+				`Cannot revive subagent "${spec.id}": its per-call model${expected ? ` ${expected}` : ""} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
 			);
 		}
 		// An explicit unset selector must not inherit a new default while reviving.
 		if (!parts.thinking && init.perCallThinkingLevel === null) session.setThinkingLevel(undefined);
+	}
+	// The ceiling cannot clamp a model with no effort at or below it, the narrower of the stored and the live one, so
+	// the revive fails there, as its spawn does, instead of sending its first request above task.maxEffort.
+	if (session.model) {
+		try {
+			assertModelFitsTaskEffortCeiling(
+				session.model,
+				liveEffortCeiling(spawnSpec.thinkingLevelCeiling, settingsParent),
+			);
+		} catch (error) {
+			await session.dispose();
+			throw error;
+		}
 	}
 	if (prepared.unavailableTools.length > 0) {
 		// After the transcript, so the held prompt, the tool list and the conversation keep their bytes.
@@ -1196,7 +1259,6 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 }
 
 /**
- * The model of the build. A seance consult starts on its source run's patterns, never on a switched model.
  * A prepared model (a spec's, a per-call worker's) holds unless a session-local switch since the spawn takes
  * its place, as {@link switchedOrHeldModel} decides for both revives. A record whose spec gives no model
  * starts on the record's patterns, the switched model first.
@@ -1206,9 +1268,7 @@ async function coldReviveModel(
 	init: PersistedSessionInit,
 	build: Pick<SubagentBuildInput, "spec" | "live" | "sessionManager">,
 ): Promise<ColdReviveBuildModel> {
-	const { prepared, restoredSeance } = spec;
-	// A seance fork's selections belong to its source run, never to the consult.
-	if (restoredSeance) return { kind: "legacy", modelPattern: restoredSeance.modelPattern };
+	const { prepared } = spec;
 	if (prepared.model) return switchedOrHeldModel(build, prepared.model, prepared.discoveryRan);
 	const switched = build.sessionManager.getSessionLocalModelChange()?.model;
 	const spawnModelPattern =
@@ -1221,14 +1281,14 @@ async function coldReviveModel(
 			switched === undefined
 				? spawnModelPattern
 				: [switched, ...(spawnModelPattern === undefined ? [] : [spawnModelPattern].flat())],
-		modelPatternAuthFallback: init.resolvedModel,
+		modelPatternParentFallback: init.resolvedModel,
 	};
 }
 
 /**
  * The spawn spec the build starts from: each part of the record's spec, and for each part it lacks (every
- * part of a record an older omp wrote, or of a seance consult) or holds in a shape no spawn writes what the
- * cold revive built before spawn specs, with the values every spawn gives (`cacheWarming: false`). The build runs
+ * part of a record an older omp wrote) or holds in a shape no spawn writes what the
+ * cold revive built before spawn specs, with the values every spawn gives (`cacheWarming: "streaming"`). The build runs
  * in `cwd`, the stored session's cwd. A stored value never widens what the live process allows, except the values
  * that the cold revive also took from the stored session before spawn specs existed, which the `spawnSpec`
  * paragraph of `docs/session.md` lists with what the stored cwd chooses. The other fields of a stored part that
@@ -1241,20 +1301,17 @@ function coldReviveSpawnSpec(
 	settingsParent: Settings,
 	cwd: string,
 ): { spawnSpec: SubagentSpawnSpec; legacy: SubagentLegacyRevive | undefined } {
-	const { id, displayName, restoredSeance } = spec;
+	const { id, displayName } = spec;
 	const agentName = persistedAgentName(displayName, init);
 	const legacyAgent = persistedAgentDefinition(displayName, init);
 	// Older session files persisted the synthetic xd:// write transport in the
 	// enabled set. A read-only agent definition could never grant full write,
 	// so remove that transport name before replaying tools as explicit grants.
-	const legacyToolNames = restoredSeance
-		? restoredSeance.toolNames
-		: init.readOnly === true && init.tools.includes("write")
-			? init.tools.filter(name => name !== "write")
-			: init.tools;
+	const legacyToolNames =
+		init.readOnly === true && init.tools.includes("write") ? init.tools.filter(name => name !== "write") : init.tools;
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
-	const restricted = restoredSeance !== undefined || init.restrictToolNames === true;
+	const restricted = init.restrictToolNames === true;
 	const tools = parts.tools ?? {
 		toolNames: legacyToolNames,
 		mountedToolNames: init.mountedTools ?? [],
@@ -1271,7 +1328,7 @@ function coldReviveSpawnSpec(
 	const perCall = isPerCallRecord(parts, init);
 	const legacy: SubagentLegacyRevive = {};
 	if (!parts.tools) {
-		legacy.tools = { mountedToolNames: restoredSeance ? undefined : init.mountedTools, keepDevices: !restoredSeance };
+		legacy.tools = { mountedToolNames: init.mountedTools, keepDevices: true };
 	}
 	if (!parts.prompt) legacy.replayPrompt = true;
 	// Only a record with no spec keeps the workspace roots its header holds; a malformed policy part does not.
@@ -1280,7 +1337,7 @@ function coldReviveSpawnSpec(
 		? {
 				...parts.policy,
 				// The constant every spawn writes.
-				cacheWarming: false,
+				cacheWarming: SUBAGENT_CACHE_WARMING,
 				// The stored session's cwd, where its tools run, never the stored policy's.
 				cwd,
 				// Never shallower than the live parent chain, so `task.maxRecursionDepth` holds.
@@ -1297,11 +1354,11 @@ function coldReviveSpawnSpec(
 						: spec.prepared.parentPolicy?.additionalDirectories,
 			}
 		: {
-				cwd: restoredSeance?.cwd ?? cwd,
+				cwd,
 				enableLsp: spec.prepared.live.policy.enableLsp,
 				// The constant every spawn writes, for a record with no spec and for a spec whose policy part is
 				// missing or malformed alike.
-				cacheWarming: false,
+				cacheWarming: SUBAGENT_CACHE_WARMING,
 				...(restricted ? { enableIrc: false, enableMCP: false } : { enableMCP: !spec.prepared.live.mcpManager }),
 				// Mirrors the task executor's own internal-spawner opt-in: `initializeExtensions`
 				// re-runs `discoverStartupSkillPaths()` once session_start fires, and without
@@ -1317,10 +1374,11 @@ function coldReviveSpawnSpec(
 		v: SPAWN_SPEC_VERSION,
 		model: parts.model?.model ?? null,
 		thinkingLevel: parts.thinking?.thinkingLevel ?? null,
-		// A per-call model keeps the live task.maxEffort ceiling the spawn ran under.
+		// A per-call model, and an effort hint whose record marks that it held to task.maxEffort, keep the live
+		// ceiling the spawn ran under; an unmarked record carries none.
 		thinkingLevelCeiling: parts.thinking
 			? parts.thinking.thinkingLevelCeiling
-			: perCall
+			: perCall || init.taskEffortCeiling === true
 				? cfgTaskMaxEffort.get(settingsParent)
 				: undefined,
 		perCallModel: perCall,
@@ -1352,6 +1410,8 @@ function coldReviveSpawnSpec(
 			agentId: id,
 			parentAgentId: spec.parentId,
 			parentTaskPrefix: bareAgentId(id, spec.parentId),
+			// The tree the record names (a restored agent's, or one spawned before a `/new`), else the live root's.
+			rootSessionId: spec.rootSessionId,
 		},
 		// The session drives the registry status and the wake frames of this id: the ref's, never the record's.
 		prompt: parts.prompt
@@ -1363,6 +1423,7 @@ function coldReviveSpawnSpec(
 					planReference: "",
 					planReferencePath: "",
 					worktree: "",
+					cwd,
 					structured,
 					outputSchemaOverridesAgent: false,
 					ircEnabled: false,
@@ -1383,7 +1444,6 @@ function coldReviveSpawnSpec(
 					agent: { name: legacyAgent.name, description: legacyAgent.description, source: legacyAgent.source },
 					completionProbe: isCompletionProbeEnabled(spec.settings, spec.taskDepth - 1),
 					...softRequestBudgetFor(agentName, spec.settings),
-					structured,
 					outputSchema: jsonValue(init.outputSchema),
 					outputSchemaMode: init.outputSchemaMode,
 					// Anchor artifacts to the revived ref's own dir (its parent's children

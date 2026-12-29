@@ -4,8 +4,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { SQL } from "bun";
 import { assistant, RefusingSqlClient, storedSqlContent } from "../helpers/refusing-session-stores";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { useAgentDir } from "../helpers/settings-test-state";
 import {
 	type GatedClient,
@@ -172,7 +172,7 @@ it("a failed close retains its key until a later successful store write sends th
 	await using db = await openLeaseDb("sqlite", "sqlite");
 	await using cleanup = new AsyncDisposableStack();
 	useAgentDir(cleanup, db.dir.join("agent"));
-	const client = new RefusingSqlClient(new SQL(db.dsn));
+	const client = new RefusingSqlClient(openTestSqlClient(db.dsn));
 	try {
 		const storage = await SqlSessionStorage.create({ client });
 		const manager = SessionManager.create(db.dir.path(), db.dir.join("held"), storage, { suppressBreadcrumb: true });
@@ -209,7 +209,7 @@ for (const present of [false, true]) {
 		const file = db.dir.join("unknown.jsonl");
 		const original = transcript(ID, "hidden existing transcript");
 		if (present) await writer.writeText(file, original);
-		const client = new RefusingSqlClient(new SQL(db.dsn));
+		const client = new RefusingSqlClient(openTestSqlClient(db.dsn));
 		try {
 			const storage = await SqlSessionStorage.create({ client, table: db.table });
 			expect(storage.isLoaded(file)).toBe(false);
@@ -228,7 +228,7 @@ for (const present of [false, true]) {
 
 it("a cached absent path is still refreshed before open and an outage is not treated as a first-write refusal", async () => {
 	await using db = await openLeaseDb("sqlite", "sqlite");
-	const client = new RefusingSqlClient(new SQL(db.dsn));
+	const client = new RefusingSqlClient(openTestSqlClient(db.dsn));
 	try {
 		const storage = await SqlSessionStorage.create({ client });
 		const file = db.dir.join("cached-absent.jsonl");
@@ -254,7 +254,7 @@ it("terminal entry release ends a plain failed close's key hold, after preservin
 	await using db = await openLeaseDb("sqlite", "sqlite");
 	await using cleanup = new AsyncDisposableStack();
 	useAgentDir(cleanup, db.dir.join("agent"));
-	const client = new RefusingSqlClient(new SQL(db.dsn));
+	const client = new RefusingSqlClient(openTestSqlClient(db.dsn));
 	try {
 		const storage = await SqlSessionStorage.create({ client });
 		const manager = SessionManager.create(db.dir.path(), db.dir.join("discarded"), storage, {

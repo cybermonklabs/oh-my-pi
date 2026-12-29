@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # A test job's host: the reference tools (tools.sh's tarball) unpacked at /, the locales and the
 # terminfo entry the tests read, fs.protected_* as a hardened host sets them, a temporary
-# directory per user on a loop-mounted XFS with reflinks (pi-iso and pi-vcs clone with FICLONE),
-# a directory per user where names fold, on a loop-mounted ext4 with casefold (pi-builtins'
+# directory per user on a loop-mounted XFS with reflinks (omp-iso and omp-vcs clone with FICLONE),
+# a directory per user where names fold, on a loop-mounted ext4 with casefold (omp-builtins'
 # check_folded_sources tests run their host half there: nextest.sh SC_FOLDED), and the
 # sticky-directory FIFO the FIFO tests open as the runner's user (PI_TEST_STICKY_FIFO:
 # mode 0666, uid 65534, in a 1777 directory of root's, as sami-rust-test.yml's rust_test sets it up).
@@ -29,8 +29,9 @@ sudo mkdir -p /mnt/sc
 sudo mount -o loop "$RUNNER_TEMP/sc-reflink.img" /mnt/sc
 sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /mnt/sc/tmp-runner
 sudo install -d -o root -g root -m 0755 /mnt/sc/tmp-root
-echo probe > /mnt/sc/tmp-runner/p && cp --reflink=always /mnt/sc/tmp-runner/p /mnt/sc/tmp-runner/p2 ||
+if ! echo probe > /mnt/sc/tmp-runner/p || ! cp --reflink=always /mnt/sc/tmp-runner/p /mnt/sc/tmp-runner/p2; then
 	fail "/mnt/sc takes no reflink"
+fi
 rm -f /mnt/sc/tmp-runner/p /mnt/sc/tmp-runner/p2
 # Names fold in /mnt/sc-fold/tmp-<user>: `chattr +F` on an empty directory of an ext4 made with
 # casefold, so what is made in it folds too. No filesystem here has both reflinks and casefold,
@@ -80,13 +81,14 @@ done
 for l in en_US.utf8 sv_SE.utf8 de_DE.utf8; do
 	locale -a | grep -qx "$l" || fail "the locale $l is not generated"
 done
+# shellcheck disable=SC2016 # zsh expands its own parameter expressions
 mb=$(env LANG=en_US.UTF-8 /bin/zsh -fc 'print ${#${:-é漢}}')
 [ "$mb" = 2 ] || fail "zsh in en_US.UTF-8 counts 'é漢' as '$mb' characters, not 2"
 infocmp xterm-256color > /dev/null 2>&1 || fail "no terminfo entry xterm-256color"
 r=$(/opt/sc-ref/bin/rsync --version | head -n 1)
 case "$r" in "rsync  version 3.5.1  protocol version 33"*) ;; *) fail "the reference rsync is '$r'" ;; esac
 j=$(/opt/sc-ref/bin/jj --version)
-case "$j" in "jj 0.46.0"*) ;; *) fail "the reference jj is '$j'" ;; esac
+case "$j" in "jj 0.47.1"*) ;; *) fail "the reference jj is '$j'" ;; esac
 b=$(/bin/bash --version | head -n 1)
 echo "HOST zsh=[$v] rsync=[$r] jj=[$j] bash=[$b] locales en_US sv_SE de_DE; /mnt/sc xfs reflink; /mnt/sc-fold ext4 casefold; sticky FIFO $fifo refused; fs.protected_fifos=$(cat /proc/sys/fs/protected_fifos) uid=$(id -u) cpus=$(nproc) image=${ImageOS:-?}/${ImageVersion:-?} kernel=$(uname -r)"
 echo "HOST / $(stat -c '%U:%G %a' /) /usr $(stat -c '%U:%G %a' /usr) /usr/bin/zsh $(stat -c '%U:%G %a' /usr/bin/zsh)"

@@ -27,7 +27,7 @@ import { lstatPath, readLinkTarget, readRegularFile, readRegularFileText } from 
  *
  * A start looks at the listed files, and at the two ways a build takes in a file
  * no listed file names:
- * - a directory a build script scans (`crates/pi-shell/build.rs` compiles every
+ * - a directory a build script scans (`crates/shell/build.rs` compiles every
  *   `src/minimizer/defs/*.toml`): the directories each crate's `BUILD.bazel`
  *   gives its `cargo_build_script` through a `glob()`, which Bazel requires and
  *   Cargo's `rerun-if-changed` matches. The record keeps each glob's patterns and

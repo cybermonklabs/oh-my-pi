@@ -1,0 +1,11 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+checking filesystem... done: 3 files read
+(pass) reads the files [59.38ms]
+(pass) passes plain [0.03ms]
+
+ 2 pass
+ 0 fail
+ 2 expect() calls
+Ran 2 tests across 1 file. [238.00ms]

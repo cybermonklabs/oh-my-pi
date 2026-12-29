@@ -16,13 +16,18 @@ import {
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type {
+	SessionEntry,
+	SessionMessageEntry,
+	UsageStatistics,
+	WritableEntry,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SESSION_TAIL_APPEND_CHUNK_BYTES, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
-	SESSION_HEADER_PREFIX_BYTES,
+	SessionLeaseLostError,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -243,8 +248,9 @@ class FullConflictStorage extends ControlledRewriteStorage {
  * write to a path and can hold the next `remove()` until released, then
  * remove the paths, fail, or remove only the first path and then fail. The
  * next `readFull()` can fail, as a connection that failed the remove can
- * still be failing for the readback after it, and the next `append()` can
- * fail, as a backend that rejects one turn and then recovers.
+ * still be failing for the readback after it, the next `append()` can
+ * fail, as a backend that rejects one turn and then recovers, and the next
+ * `writeFull()` can fail at once or be held until it fails.
  */
 class HeldRemoveBackend implements SessionStorageBackend {
 	readonly files = new Map<string, string>();
@@ -281,6 +287,21 @@ class HeldRemoveBackend implements SessionStorageBackend {
 
 	/** The next `append()` throws ECONNRESET without storing the line. */
 	failNextAppend = false;
+
+	/** The next `writeFull()` throws ECONNRESET without storing the content, as a first publish that fails. */
+	failNextWrite = false;
+
+	#heldWrite: { started: PromiseWithResolvers<void>; failure: PromiseWithResolvers<Error> } | undefined;
+
+	/**
+	 * Hold the next `writeFull()` until `fail(error)`, which makes it throw `error` without storing the content, as
+	 * a publish the store refuses only some time after it was queued; `started` resolves once it waits.
+	 */
+	holdNextWrite(): { started: Promise<void>; fail: (error: Error) => void } {
+		const held = { started: Promise.withResolvers<void>(), failure: Promise.withResolvers<Error>() };
+		this.#heldWrite = held;
+		return { started: held.started.promise, fail: error => held.failure.resolve(error) };
+	}
 
 	async init(): Promise<void> {}
 
@@ -319,6 +340,16 @@ class HeldRemoveBackend implements SessionStorageBackend {
 		_title?: unknown,
 		expectedSize?: number | null,
 	): Promise<void> {
+		const held = this.#heldWrite;
+		if (held) {
+			this.#heldWrite = undefined;
+			held.started.resolve();
+			throw await held.failure.promise;
+		}
+		if (this.failNextWrite) {
+			this.failNextWrite = false;
+			throw Object.assign(new Error("ECONNRESET: synthetic publish failure"), { code: "ECONNRESET" });
+		}
 		this.#wrote(path);
 		const current = this.files.get(path);
 		const actualSize = current === undefined ? null : Buffer.byteLength(current, "utf8");
@@ -372,14 +403,14 @@ class ParkingIndexedStorage extends IndexedSessionStorage {
 		return { started: parked.started.promise, release: () => parked.release.resolve() };
 	}
 
-	override async drain(): Promise<void> {
+	override async drain(path?: string): Promise<void> {
 		const parked = this.#parkedDrain;
 		if (parked) {
 			this.#parkedDrain = undefined;
 			parked.started.resolve();
 			await parked.release.promise;
 		}
-		await super.drain();
+		await super.drain(path);
 	}
 }
 
@@ -532,12 +563,13 @@ function failNextFileWrite(): void {
 	});
 }
 
-function firstUserEntry(manager: SessionManager): SessionEntry & { type: "message" } {
+/** The first user entry, writable: these tests edit it in place and announce the edit themselves. */
+function firstUserEntry(manager: SessionManager): WritableEntry<SessionMessageEntry> {
 	const entry = manager
 		.getEntries()
 		.find(candidate => candidate.type === "message" && candidate.message.role === "user");
 	if (!entry || entry.type !== "message") throw new Error("Expected a user entry");
-	return entry;
+	return entry as WritableEntry<SessionMessageEntry>;
 }
 
 describe("session turns while every full rewrite fails", () => {
@@ -958,7 +990,7 @@ describe("a dropped session file", () => {
 	/** Journal unlinked, artifact cleanup failed, `run` in the window, then /delete's newSession(). */
 	async function dropWithFailedArtifactCleanup(run: (manager: SessionManager) => Promise<void>): Promise<void> {
 		const { storage, manager, sessionDir, sessionFile } = await fileSession();
-		await manager.saveArtifact("payload", "bash");
+		await manager.saveArtifact("payload");
 		const parked = storage.parkAfterNextUnlink();
 		const rm = spyOn(fsp, "rm").mockRejectedValueOnce(new Error("EBUSY: synthetic rm failure"));
 		const drop = manager.dropSession(sessionFile);
@@ -1012,7 +1044,7 @@ describe("a dropped session file", () => {
 
 	it("ends persistence after an artifact cleanup failure: later turns, flushSync() and close() write nothing (C4)", async () => {
 		const { storage, manager, sessionFile } = await fileSession();
-		await manager.saveArtifact("payload", "bash");
+		await manager.saveArtifact("payload");
 		const rewritesBefore = storage.fullRewrites;
 		const rm = spyOn(fsp, "rm").mockRejectedValueOnce(new Error("EBUSY: synthetic rm failure"));
 		try {
@@ -1660,6 +1692,107 @@ describe("a restored snapshot taken while an entry missed the journal", () => {
 	});
 });
 
+describe("an indexed snapshot restored after its first publish failed", () => {
+	it("has close() publish the retained entries although restoreState cleared the failure and left no frontier", async () => {
+		const backend = new HeldRemoveBackend();
+		const storage = new ParkingIndexedStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		managers.push(manager);
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a session file path");
+		const failed = Promise.withResolvers<void>();
+		manager.onPersistenceError(() => failed.resolve());
+		backend.failNextWrite = true;
+		manager.appendMessage(assistantMessage("kept"));
+		// The publish's rejected confirmation reaches the manager; then its drained error is consumed.
+		await failed.promise;
+		await storage.drain().catch(() => undefined);
+		expect(manager.getPersistenceFailure()?.message).toContain("ECONNRESET");
+		expect(backend.files.has(sessionFile)).toBe(false);
+		manager.restoreState(manager.captureState());
+		expect(manager.getPersistenceFailure()).toBeUndefined();
+
+		manager.seal();
+		await expect(manager.close()).resolves.toBeUndefined();
+		await storage.drain();
+		expect(backend.files.has(sessionFile)).toBe(true);
+		const reopened = await reopenFromBackend(backend, sessionFile);
+		expect(reopened.getBranch().some(entry => entry.type === "message" && entry.message.role === "assistant")).toBe(
+			true,
+		);
+	});
+});
+
+describe("a parent-lease refusal on indexed storage, for a subagent transcript the manager writes", () => {
+	/** A parent session's artifacts directory: a transcript under it is a subagent's (see `sessionLeaseRoot`). */
+	const parentStem = "/sessions/proj/2026-11-17T00-00-00-000Z_Parent";
+
+	it("does not stop the sealed transcript's owed publish at close when it is a refusal of a file the manager left", async () => {
+		const backend = new HeldRemoveBackend();
+		const storage = new ParkingIndexedStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		managers.push(manager);
+		const earlierFile = manager.getSessionFile();
+		if (!earlierFile) throw new Error("Expected a session file path");
+		const earlierId = manager.getSessionId();
+		// The earlier session's first publish is queued, and the store holds it.
+		const earlierPublish = backend.holdNextWrite();
+		manager.appendMessage(assistantMessage("in the earlier session"));
+		await earlierPublish.started;
+		// newSession() does not wait for that publish; the successor starts lazy, so nothing of it is stored yet.
+		const subagentFile = await manager.newSession({ sessionDir: parentStem, drop: true });
+		if (!subagentFile) throw new Error("Expected a subagent transcript path");
+		expect(subagentFile.startsWith(`${parentStem}${path.sep}`)).toBe(true);
+		// The subagent transcript's first publish fails, so close owes its whole body.
+		const failed = Promise.withResolvers<void>();
+		manager.onPersistenceError(() => failed.resolve());
+		backend.failNextWrite = true;
+		manager.appendMessage(assistantMessage("the subagent's answer"));
+		await failed.promise;
+		manager.seal();
+		// Only now does the lease fence refuse the earlier session's publish.
+		earlierPublish.fail(new SessionLeaseLostError(earlierFile, earlierId));
+		await storage.drain(earlierFile).catch(() => undefined);
+
+		await expect(manager.close()).resolves.toBeUndefined();
+		expect(backend.files.has(earlierFile)).toBe(false);
+		const reopened = await reopenFromBackend(backend, subagentFile);
+		expect(reopened.getBranch().some(entry => entry.type === "message" && entry.message.role === "assistant")).toBe(
+			true,
+		);
+	});
+
+	it("does not outlive the transcript's file: one the manager left and adopted again publishes at close", async () => {
+		const { backend, storage, manager, sessionFile: earlierFile } = await indexedSession();
+		const subagentFile = await manager.newSession({ sessionDir: parentStem, drop: true });
+		if (!subagentFile) throw new Error("Expected a subagent transcript path");
+		// The lease fence refuses the subagent transcript's first publish: nothing of it is stored.
+		const refused = backend.holdNextWrite();
+		manager.appendMessage(assistantMessage("refused for the parent's lease"));
+		await refused.started;
+		refused.fail(new SessionLeaseLostError(subagentFile, "Parent"));
+		await storage.drain(subagentFile);
+		expect(backend.files.has(subagentFile)).toBe(false);
+		// The manager goes back to the earlier session, then adopts the subagent transcript's path again: a fresh
+		// transcript there, whose first write the store refuses as full.
+		await manager.setSessionFile(earlierFile);
+		const header = backend.holdNextWrite();
+		const adopted = manager.setSessionFile(subagentFile);
+		await header.started;
+		header.fail(Object.assign(new Error("ENOSPC: synthetic full store"), { code: "ENOSPC" }));
+		await adopted;
+		expect(manager.getSessionFile()).toBe(subagentFile);
+		expect(manager.getPersistenceFailure()?.message).toContain("ENOSPC");
+
+		manager.seal();
+		await expect(manager.close()).resolves.toBeUndefined();
+		expect(backend.files.has(subagentFile)).toBe(true);
+		expect((await reopenFromBackend(backend, subagentFile)).getSessionId()).toBe(manager.getSessionId());
+	});
+});
+
 describe("a clone taken before its original heals an entry that missed the journal", () => {
 	it("saves the clone's next turn after the heal while every full rewrite fails", async () => {
 		const { storage, manager, sessionDir, sessionFile } = await fileSession();
@@ -1866,7 +1999,7 @@ describe("a turn appended after another writer's entries", () => {
 		resumed.appendMessage(userTurn("latest turn"));
 		await expect(resumed.flush()).resolves.toBeUndefined();
 		expect(storage.bytesRead).toBeGreaterThan(0);
-		expect(storage.bytesRead).toBeLessThanOrEqual(SESSION_HEADER_PREFIX_BYTES + appendedBytes);
+		expect(storage.bytesRead).toBeLessThanOrEqual(64 * 1024 + appendedBytes);
 		const reopened = await reopen(first.sessionFile, first.sessionDir);
 		expect(userTurnsOf(reopened.getBranch())).toEqual(["before", "latest turn"]);
 		expect(reopened.getEntries()).toContainEqual(

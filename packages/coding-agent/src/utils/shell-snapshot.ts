@@ -296,8 +296,7 @@ async function createSnapshot(
 				spawnEnv[key] = value;
 			}
 		}
-		// The user's shell runs their rc files for the bash tool: a tool process, whose script first sets
-		// its OOM adjustment.
+		// The script sets the shell's own adjustment before sourcing the user's rc files.
 		const child = Bun.spawn([shell, "-c", toolShellScript(script)], {
 			cwd: getSafeProjectCwd(),
 			env: spawnEnv,

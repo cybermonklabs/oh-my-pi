@@ -20,7 +20,7 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "./helpers/settings-test-state";
 import { getHistoryDbPath } from "@oh-my-pi/pi-utils/dirs";
-import { SQL } from "bun";
+import { openTestSqlClient } from "./helpers/sql-session-storage";
 import { cliDatabase, LEASE_BACKENDS } from "./session/sql-session-lease-fixture";
 
 const CLI_ENTRY = path.join(import.meta.dir, "..", "src", "cli.ts");
@@ -141,12 +141,22 @@ describe("omp render keeps the rendered session's history", () => {
 		};
 		const full = await render(false);
 		const collapsed = await render(true);
-		expect(full.stdout).toContain("OLD-HISTORY");
-		expect(full.stdout).toContain("LIVE-TAIL");
-		expect(collapsed.stdout).not.toContain("OLD-HISTORY");
-		expect(full.rows).toBeGreaterThan(collapsed.rows);
-		expect(full.paint, full.stderr).toBeGreaterThan(collapsed.paint);
-		expect(full.repaint, full.stderr).toBeGreaterThan(collapsed.repaint);
+		expect(
+			{
+				fullShows: ["OLD-HISTORY", "LIVE-TAIL"].filter(marker => full.stdout.includes(marker)),
+				collapsedShowsOld: collapsed.stdout.includes("OLD-HISTORY"),
+				moreRows: full.rows > collapsed.rows,
+				morePaintBytes: full.paint > collapsed.paint,
+				moreRepaintBytes: full.repaint > collapsed.repaint,
+			},
+			`full:\n${full.stderr}\ncollapsed:\n${collapsed.stderr}`,
+		).toEqual({
+			fullShows: ["OLD-HISTORY", "LIVE-TAIL"],
+			collapsedShowsOld: false,
+			moreRows: true,
+			morePaintBytes: true,
+			moreRepaintBytes: true,
+		});
 	}, 60_000);
 
 	for (const { name, backend } of KINDS) {
@@ -183,7 +193,7 @@ describe("omp render keeps the rendered session's history", () => {
 					if (backend) {
 						await Bun.write(dsnFile, `${database}\n`);
 						env.OMP_SESSION_SQL_DSN_FILE = dsnFile;
-						const client = new SQL(database);
+						const client = openTestSqlClient(database);
 						try {
 							const storage = await SqlSessionStorage.create({ client });
 							await storage.writeText(sessionPath, content);
@@ -214,7 +224,7 @@ describe("omp render keeps the rendered session's history", () => {
 					expect(historyRows(agentDir, id)).toEqual({ history: 1, titles: 1 });
 					if (backend) {
 						// The working copy was a row too; only the session itself is left.
-						const client = new SQL(database);
+						const client = openTestSqlClient(database);
 						try {
 							const storage = await SqlSessionStorage.create({ client });
 							// A store loads no row when it opens: every row, to see that only the session is left.

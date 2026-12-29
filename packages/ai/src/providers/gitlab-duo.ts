@@ -9,7 +9,7 @@ import {
 	fetchAuthorizedAtWire,
 	type WireAuthorization,
 	withoutDispatchHold,
-	withoutDispatchReport,
+	withoutDispatchObservation,
 } from "../utils/transport-fetch";
 import { createProviderErrorMessage } from "./error-message";
 import type { OpenAICompletionsOptions } from "./openai-completions";
@@ -178,12 +178,7 @@ export function streamGitLabDuo(
 				throw new AIError.ConfigurationError(`Missing GitLab Duo API route for model: ${model.id}`);
 			}
 
-			// The token request waits on the caller's dispatch hold like the request it authorizes, but it carries no
-			// conversation: only the Messages request reports a model dispatch.
-			const directAccess = await getDirectAccessToken(
-				apiKey,
-				options.fetch ? withoutDispatchReport(options.fetch) : undefined,
-			);
+			const directAccess = await getDirectAccessToken(apiKey, withoutDispatchObservation(options.fetch ?? fetch));
 			const headers = {
 				...directAccess.headers,
 				...options.headers,
@@ -213,9 +208,12 @@ export function streamGitLabDuo(
 							minP: options.minP,
 							presencePenalty: options.presencePenalty,
 							repetitionPenalty: options.repetitionPenalty,
+							stopSequences: options.stopSequences,
 							maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
 							signal: options.signal,
 							cacheRetention: options.cacheRetention,
+							omitDemotedReasoning: options.omitDemotedReasoning,
+							relocateDemotedReasoning: options.relocateDemotedReasoning,
 							headers,
 							maxRetryDelayMs: options.maxRetryDelayMs,
 							retryRateLimits: options.retryRateLimits,
@@ -276,6 +274,8 @@ export function streamGitLabDuo(
 								minP: options.minP,
 								presencePenalty: options.presencePenalty,
 								repetitionPenalty: options.repetitionPenalty,
+								stopSequences: options.stopSequences,
+								frequencyPenalty: options.frequencyPenalty,
 								maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
 								signal: options.signal,
 								cacheRetention: options.cacheRetention,
@@ -292,8 +292,6 @@ export function streamGitLabDuo(
 								onSseEvent: options.onSseEvent,
 								fetch: wireFetch,
 								reasoning: reasoningEffort,
-								// OpenAICompletionsOptions carries no forceReasoningOff; fold it
-								// like the azure-openai-responses mapping does.
 								disableReasoning: options.disableReasoning || options.forceReasoningOff,
 								toolChoice: options.toolChoice,
 								waitForTerminalDrain: options.waitForTerminalDrain,

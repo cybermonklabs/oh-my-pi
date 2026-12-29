@@ -5,6 +5,7 @@
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { type AiuCall, callAiu } from "./aiu-billing";
 import { setOwnField } from "./cold-entries";
 import type { SessionEntry, UsageStatistics } from "./session-entries";
 import { pastReducerBound, type SessionReducer } from "./session-reducers";
@@ -22,6 +23,8 @@ export function emptyUsageStatistics(): UsageStatistics {
 		premiumRequests: 0,
 		cost: 0,
 		subagentCost: 0,
+		aiuNano: 0,
+		aiuUnknownCalls: 0,
 	};
 }
 
@@ -57,10 +60,10 @@ function addUsage(target: UsageStatistics, usage: Usage | undefined): void {
 }
 
 /**
- * Add `entry`'s usage to `totals`, as the session's entry index (`SessionEntryIndex`) sums it. With `counted`, the
- * origins already counted, a recovery copy's usage (`copyOf`, which `SessionManager.appendEntryCopies` writes) counts
- * once per origin, `copyOf ?? id`, as journal-wide totals count it: the first entry of each origin is counted, and
- * its origin added to `counted`.
+ * Add `entry`'s usage to `totals`, as the session's entry index (`SessionEntryIndex`) sums it, with the AI credits
+ * its call was charged ({@link callAiu}). With `counted`, the origins already counted, a recovery copy's usage
+ * (`copyOf`, which `SessionManager.appendEntryCopies` writes) counts once per origin, `copyOf ?? id`, as
+ * journal-wide totals count it: the first entry of each origin is counted, and its origin added to `counted`.
  */
 export function addEntryUsage(totals: UsageStatistics, entry: SessionEntry, counted?: Record<string, true>): void {
 	const usage = entryUsage(entry);
@@ -76,6 +79,16 @@ export function addEntryUsage(totals: UsageStatistics, entry: SessionEntry, coun
 	if (entry.type === "message" && entry.message.role === "toolResult") {
 		totals.subagentCost += usage.cost.total;
 	}
+	// Credits count only where calls are recorded; a reset fork's copies had theirs cleared.
+	const call: AiuCall | undefined =
+		entry.type === "model_usage"
+			? entry
+			: entry.type === "message" && entry.message.role === "assistant"
+				? entry.message
+				: undefined;
+	const aiu = call ? callAiu(call) : undefined;
+	if (aiu === "unknown") totals.aiuUnknownCalls++;
+	else if (aiu !== undefined) totals.aiuNano += aiu;
 }
 
 /** Whether `entry` bounds the model calls a context's usage window counts before its first kept entry. */
@@ -284,7 +297,7 @@ export interface UsageReducerAnswer {
  */
 export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer> = {
 	id: "core.usage",
-	version: 4,
+	version: 5,
 	scope: "file",
 	retains:
 		"the usage totals with the origins they counted, packed, and the side calls from the newest usage window " +

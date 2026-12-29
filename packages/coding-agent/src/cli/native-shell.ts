@@ -1,5 +1,5 @@
 /**
- * `omp zsh|bash|sh [args...]`: the pi-shell engine as a process shell, run
+ * `omp zsh|bash|sh [args...]`: the shell engine as a process shell, run
  * in this process through the native `runShellMain`.
  *
  * The argv after `omp` reaches the shell untouched (`omp zsh --help`, `-c`,
@@ -19,8 +19,7 @@ export function isNativeShell(word: string | undefined): word is string {
 
 /**
  * Run the shell `argv[0]` names with the rest of `argv` as its command line,
- * then exit the process with its status. A shell that died of a signal ends
- * the process by that signal inside `runShellMain`, as the real shell's does.
+ * then exit the process with its status.
  */
 export async function runNativeShell(argv: string[]): Promise<never> {
 	// Command boundary: only the shell path loads the native addon here.

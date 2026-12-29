@@ -111,7 +111,7 @@ export type HindsightSessionStateProtocol = {
 	"recallWait.record": RpcMethod<[outcome: RecallWaitOutcome], number | undefined>;
 };
 
-/** A parent Mnemopi state's fields (read live) and its scoped-bank operations; sync ones are `callSync`. */
+/** A parent Mnemopi state's fields (read live) and its scoped-bank operations; bank targets resolve with `callSync`. */
 export type MnemopiSessionStateProtocol = {
 	sessionId: RpcMethod<[], string>;
 	config: RpcMethod<[], MnemopiBackendConfig>;
@@ -122,6 +122,7 @@ export type MnemopiSessionStateProtocol = {
 	getScopedRecallTargets: RpcMethod<[], MnemopiBankTarget[]>;
 	getGlobalRetainTarget: RpcMethod<[], MnemopiBankTarget>;
 	getScopedMemory: RpcMethod<[id: string], MnemopiScopedMemoryHit | null>;
+	hasScopedMemory: RpcMethod<[id: string], boolean>;
 	editScopedMemory: RpcMethod<
 		[op: MnemopiMemoryEditOperation, id: string, options?: MnemopiMemoryEditOptions],
 		MnemopiMemoryEditResult

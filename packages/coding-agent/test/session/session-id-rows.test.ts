@@ -23,6 +23,7 @@ import {
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { MySqlTestIsolation } from "../helpers/sql-session-storage";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient, SQL } from "bun";
 import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
@@ -1162,7 +1163,7 @@ describe("session id rows", () => {
 		adapter: SqlSessionStorageAdapter;
 		url: string | undefined;
 		cIndex?: boolean;
-		isolation?: string;
+		isolation?: MySqlTestIsolation;
 	}> = [
 		{ name: "postgres with the C index", adapter: "postgres", url: POSTGRES_URL, cIndex: true },
 		{ name: "postgres without the C index", adapter: "postgres", url: POSTGRES_URL, cIndex: false },
@@ -1176,107 +1177,99 @@ describe("session id rows", () => {
 		it.skipIf(!url)(
 			`keeps the id row of a file another store writes at the path of an older id row while a ${kind} waits for it, on ${name}`,
 			async () => {
-				await using db = await openLeaseDb(adapter, url ?? "");
+				await using db = await openLeaseDb(adapter, url ?? "", { isolation });
 				const ids = `${db.table}_ids`;
-				const [before] = isolation ? await db.sql("SELECT @@global.transaction_isolation AS level") : [];
-				if (isolation) await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${isolation}`);
-				try {
-					await (await db.open({ claims: false })).drain();
-					if (adapter === "postgres" && !cIndex) await db.sql(`DROP INDEX ${`${ids}_cpath`.slice(0, 63)}`);
-					let deleterHook: HookedClient | undefined;
-					let writerHook: HookedClient | undefined;
-					const deleter = await db.open({
-						claims: false,
-						wrap: client => {
-							deleterHook = hooked(client);
-							return deleterHook.client;
-						},
-					});
-					const writer = await db.open({
-						claims: false,
-						wrap: client => {
-							writerHook = hooked(client);
-							return writerHook.client;
-						},
-					});
-					const session = sessionPath(1, ID_S);
-					const stem = session.slice(0, -".jsonl".length);
-					const back = `${stem}/Back.jsonl`;
-					const body = `${header(SUB2)}${turn("written again")}`;
-					await deleter.writeText(session, `${header(ID_S)}${turn("s")}`);
-					await deleter.writeText(`${stem}/One.jsonl`, `${header(SUB)}${turn("one")}`);
-					if (kind === "delete of the path") await deleter.writeText(back, `${header(SUB3)}${turn("older")}`);
-					await deleter.drain();
-					// An older build deleted Back.jsonl: its session row and parts are gone, and its id row stays. (The
-					// delete of the path is a store's that still lists it.)
-					if (kind === "delete of the path") {
-						await db.sql(`DELETE FROM ${db.table}_parts WHERE path = @1`, [back]);
-						await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [back]);
-					} else {
-						await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [back, SUB3]);
-					}
-					// A statement of this test's stores waits for a lock (another transaction's), until `settled` settles;
-					// at most 10 s, as the server's state is read by polling it. MariaDB refreshes INNODB_TRX only when
-					// it was not read for 0.1 s, so it is read at most every 0.15 s.
-					const lockWait = async (settled: Promise<unknown>): Promise<void> => {
-						let done = false;
-						void settled.then(
-							() => (done = true),
-							() => (done = true),
-						);
-						const query =
-							adapter === "postgres"
-								? "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE @1"
-								: "SELECT count(*) AS n FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE @1";
-						for (const deadline = Date.now() + 10_000; !done && Date.now() < deadline;) {
-							const [row] = await db.sql(query, [`%${db.table}%`]);
-							if (Number(row?.n) > 0) return;
-							await Bun.sleep(adapter === "postgres" ? 5 : 150);
-						}
-					};
-					const holding = Promise.withResolvers<void>();
-					const release = Promise.withResolvers<void>();
-					const started = Promise.withResolvers<{ writing: Promise<void> }>();
-					// The writer holds its transaction open after its id row's upsert, before its next statement.
-					writerHook?.arm(new RegExp(`^INSERT INTO \\S*${ids}\\b`), async () => {
-						writerHook?.arm(/./, async () => {
-							holding.resolve();
-							await release.promise;
-						});
-					});
-					// The delete, after its statements on the session table, lets the writer write the file again first:
-					// until it holds its id row, or waits for a lock of the delete's (a gap the delete holds).
-					deleterHook?.arm(new RegExp(`\\b${ids}\\b`), async () => {
-						const writing = writer.writeText(back, body);
-						started.resolve({ writing });
-						await Promise.race([holding.promise, lockWait(holding.promise)]);
-					});
-					const deleting =
-						kind === "directory delete" ? deleter.deleteSessionWithArtifacts(session) : deleter.unlink(back);
-					const { writing } = await started.promise;
-					await Promise.race([holding.promise, deleting]);
-					// Then the delete reaches the id row the writer holds, and waits for it; or it is done.
-					await lockWait(deleting);
-					release.resolve();
-					await writing;
-					await writer.drain();
-					await deleting;
-					await deleter.drain();
-					const stored = (await db.row(back))?.content;
-					const rows = (await db.sql(`SELECT path, session_id FROM ${ids} WHERE path = @1`, [back])).map(row => [
-						String(row.path),
-						String(row.session_id),
-					]);
-					console.log("OLDER_ROW_RACE", kind, name, JSON.stringify({ stored: stored !== undefined, rows }));
-					// The file is stored with its row, or (a delete that waited for the writer's session row) gone with it.
-					expect({ stored, rows }).toEqual(
-						stored === undefined ? { stored, rows: [] } : { stored: body, rows: [[back, SUB2]] },
-					);
-				} finally {
-					if (isolation) {
-						await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${String(before?.level).replace("-", " ")}`);
-					}
+				await (await db.open({ claims: false })).drain();
+				if (adapter === "postgres" && !cIndex) await db.sql(`DROP INDEX ${`${ids}_cpath`.slice(0, 63)}`);
+				let deleterHook: HookedClient | undefined;
+				let writerHook: HookedClient | undefined;
+				const deleter = await db.open({
+					claims: false,
+					wrap: client => {
+						deleterHook = hooked(client);
+						return deleterHook.client;
+					},
+				});
+				const writer = await db.open({
+					claims: false,
+					wrap: client => {
+						writerHook = hooked(client);
+						return writerHook.client;
+					},
+				});
+				const session = sessionPath(1, ID_S);
+				const stem = session.slice(0, -".jsonl".length);
+				const back = `${stem}/Back.jsonl`;
+				const body = `${header(SUB2)}${turn("written again")}`;
+				await deleter.writeText(session, `${header(ID_S)}${turn("s")}`);
+				await deleter.writeText(`${stem}/One.jsonl`, `${header(SUB)}${turn("one")}`);
+				if (kind === "delete of the path") await deleter.writeText(back, `${header(SUB3)}${turn("older")}`);
+				await deleter.drain();
+				// An older build deleted Back.jsonl: its session row and parts are gone, and its id row stays. (The
+				// delete of the path is a store's that still lists it.)
+				if (kind === "delete of the path") {
+					await db.sql(`DELETE FROM ${db.table}_parts WHERE path = @1`, [back]);
+					await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [back]);
+				} else {
+					await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [back, SUB3]);
 				}
+				// A statement of this test's stores waits for a lock (another transaction's), until `settled` settles;
+				// at most 10 s, as the server's state is read by polling it. MariaDB refreshes INNODB_TRX only when
+				// it was not read for 0.1 s, so it is read at most every 0.15 s.
+				const lockWait = async (settled: Promise<unknown>): Promise<void> => {
+					let done = false;
+					void settled.then(
+						() => (done = true),
+						() => (done = true),
+					);
+					const query =
+						adapter === "postgres"
+							? "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE @1"
+							: "SELECT count(*) AS n FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE @1";
+					for (const deadline = Date.now() + 10_000; !done && Date.now() < deadline;) {
+						const [row] = await db.sql(query, [`%${db.table}%`]);
+						if (Number(row?.n) > 0) return;
+						await Bun.sleep(adapter === "postgres" ? 5 : 150);
+					}
+				};
+				const holding = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const started = Promise.withResolvers<{ writing: Promise<void> }>();
+				// The writer holds its transaction open after its id row's upsert, before its next statement.
+				writerHook?.arm(new RegExp(`^INSERT INTO \\S*${ids}\\b`), async () => {
+					writerHook?.arm(/./, async () => {
+						holding.resolve();
+						await release.promise;
+					});
+				});
+				// The delete, after its statements on the session table, lets the writer write the file again first:
+				// until it holds its id row, or waits for a lock of the delete's (a gap the delete holds).
+				deleterHook?.arm(new RegExp(`\\b${ids}\\b`), async () => {
+					const writing = writer.writeText(back, body);
+					started.resolve({ writing });
+					await Promise.race([holding.promise, lockWait(holding.promise)]);
+				});
+				const deleting =
+					kind === "directory delete" ? deleter.deleteSessionWithArtifacts(session) : deleter.unlink(back);
+				const { writing } = await started.promise;
+				await Promise.race([holding.promise, deleting]);
+				// Then the delete reaches the id row the writer holds, and waits for it; or it is done.
+				await lockWait(deleting);
+				release.resolve();
+				await writing;
+				await writer.drain();
+				await deleting;
+				await deleter.drain();
+				const stored = (await db.row(back))?.content;
+				const rows = (await db.sql(`SELECT path, session_id FROM ${ids} WHERE path = @1`, [back])).map(row => [
+					String(row.path),
+					String(row.session_id),
+				]);
+				console.log("OLDER_ROW_RACE", kind, name, JSON.stringify({ stored: stored !== undefined, rows }));
+				// The file is stored with its row, or (a delete that waited for the writer's session row) gone with it.
+				expect({ stored, rows }).toEqual(
+					stored === undefined ? { stored, rows: [] } : { stored: body, rows: [[back, SUB2]] },
+				);
 			},
 			60_000,
 		);

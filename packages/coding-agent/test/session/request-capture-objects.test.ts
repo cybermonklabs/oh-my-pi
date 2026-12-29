@@ -12,7 +12,7 @@ const metadata = {
 	headers: { "content-type": "application/json" },
 } as const;
 const destination = { bucket: "fixture-captures", prefix: "fixture" };
-const session = "test-session";
+const session = "0194416d-1cdd-7000-8000-000000000001";
 const prefix = `${destination.prefix}/${session}/`;
 
 function fakeObjects(beforeWrite?: (name: string) => void, beforeRead?: (name: string) => Promise<void>) {
@@ -55,6 +55,15 @@ function fakeObjects(beforeWrite?: (name: string) => void, beforeRead?: (name: s
 		},
 	};
 }
+
+test.each([
+	"synthetic-legacy-id",
+	"00000000-0000-4000-8000-000000000001",
+	"0194416d-1cdd-7000-7000-000000000001",
+	`${session}\n`,
+])("the object writer rejects a non-v7 session ID %j", sessionId => {
+	expect(() => new RequestCaptureObjects(destination, sessionId)).toThrow("Invalid request capture session ID");
+});
 
 test("a resumed session reuses shared chunks and both manifests reassemble exactly", async () => {
 	const cloud = fakeObjects();

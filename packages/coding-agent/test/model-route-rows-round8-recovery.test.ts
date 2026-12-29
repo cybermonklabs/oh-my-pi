@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the eighth review of the member (87d725fd, Kimi K3.1 Pro) that
+ * Model-route regression tests (round 8) that
  * concern the record site after a failure (`TurnRecovery.#routeAfterFailure`): finding 2 (each failure that
  * starts a walk cools the failed route for a fixed time: one with no other route, one whose walk finds no route,
  * and a classifier refusal) and finding 3 (the first run after the requested model's cooldown ends goes back to
@@ -63,7 +63,7 @@ function expectFiveMinuteCooldown(route: string, from: number, to: number): void
 	expect(rows.isCooling(route)).toBe(false);
 }
 
-describe("c-member-tests rows: review round 8 of the member (87d725fd), recovery", () => {
+describe("model-route rows: review round 8, recovery", () => {
 	it("round 8, Kimi finding 2 (cool the failed route when no other route exists): a 502 on Sol with no fallback and retry.maxRetries 0 ends the turn after its one request, and Sol cools for five minutes", async () => {
 		const { live, requests } = rows.session({ model: rows.sol, maxRetries: 0, answer: () => BAD_GATEWAY });
 

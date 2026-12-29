@@ -4,7 +4,8 @@
  * artifacts dir, settings overlay, list of live inputs and wake limits, the shape of its policy part, and the
  * workspace roots of its file's header); the cold revive builds the subagent from the live values instead: the
  * depth of the live parent chain, the ids of the registry ref, the live parent's credential source, roots, cost
- * gate and extensions, the constants every spawn writes, and limits no looser than the live settings. It builds in
+ * gate and extensions, the constants every spawn writes, and limits no looser than the live settings. A policy part
+ * no spawn writes gets neither the parent's credential source nor its roots. The cold revive builds in
  * the cwd of its file's header, where its tools run, not the cwd of the edited policy. A revive writes the header's
  * workspace roots once, as the roots its session uses, so a warm revive rewrites no file for unchanged roots and a
  * root the run took from the live settings stays.
@@ -12,19 +13,30 @@
 import { afterAll, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { HistoryProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/history-protocol";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
+import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { cfgWorkspaceAdditionalDirectories } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { cfgTaskMaxRecursionDepth, cfgTaskSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskMaxRecursionDepth,
+	cfgTaskMaxRuntimeMs,
+	cfgTaskSoftRequestBudget,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
 import {
 	editSessionRecords,
 	editStoredSpawnSpecs,
 	expectEndedAtLimit,
+	fixtureAgent,
 	heldTurn,
 	holdWake,
 	type LifecycleFrame,
@@ -35,6 +47,8 @@ import {
 	type ReviveEnv,
 	recordFrames,
 	spawnerOptions,
+	SPAWN_TASK,
+	taskSpawn,
 	userTexts,
 	WAKE_BODY,
 } from "./revive-harness";
@@ -118,7 +132,11 @@ describe("a cold revive of a record whose stored depth, cwd, credential source, 
 	let elsewhere = "";
 
 	beforeAll(async () => {
-		const opened = await spawnAndPark(id, { "task.maxRecursionDepth": 2 });
+		const opened = await spawnAndPark(id, {
+			"task.maxRecursionDepth": 2,
+			"memory.backend": "off",
+			"autolearn.enabled": false,
+		});
 		env = opened.env;
 		root = opened.root;
 		const frames = recordFrames(env.eventBus);
@@ -130,9 +148,15 @@ describe("a cold revive of a record whose stored depth, cwd, credential source, 
 			policy.cwd = elsewhere;
 			policy.credentialSourceSessionId = STOLEN_CREDENTIAL_SOURCE;
 			policy.additionalDirectories = [elsewhere];
-			policy.cacheWarming = true;
+			policy.cacheWarming = "idle";
+			policy.noContextFiles = true;
 			part(spec, "prompt").id = IMPOSTOR;
 			part(part(part(spec, "settings"), "layers"), "overrides").task = { maxRecursionDepth: 5 };
+			for (const name of ["global", "overrides"]) {
+				const layer = part(part(part(spec, "settings"), "layers"), name);
+				layer.memory = { backend: "local" };
+				layer.autolearn = { enabled: true };
+			}
 		});
 		await editHeaderRoots(opened.sessionFile, [elsewhere]);
 		warn = vi.spyOn(logger, "warn");
@@ -179,8 +203,13 @@ describe("a cold revive of a record whose stored depth, cwd, credential source, 
 		);
 	});
 
-	it("policy.cacheWarming: the constant every spawn writes, false", () => {
-		expect(revived?.build.options.cacheWarming).toBe(false);
+	it("policy.cacheWarming: the constant every spawn writes, streaming", () => {
+		expect(revived?.build.options.cacheWarming).toBe("streaming");
+	});
+
+	it("a valid stored policy keeps the spawn's context-file restriction instead of taking the malformed fallback", () => {
+		if (!env || !revived) throw new Error(`The revive built no session: ${failure}`);
+		expect(env.toolSessionOf(id).noContextFiles).toBe(true);
 	});
 
 	it("settings: a stored value no spawn writes reads through to the live parent, with a warning naming the subagent", () => {
@@ -194,11 +223,129 @@ describe("a cold revive of a record whose stored depth, cwd, credential source, 
 		expect(named.length).toBeGreaterThan(0);
 	});
 
+	it("settings: forged memory and autolearn enabling values in either layer cannot grant tools", () => {
+		if (!env || !revived) throw new Error(`The revive built no session: ${failure}`);
+		const consumer = env.toolSessionOf(id);
+		expect(cfgMemoryBackend.get(consumer.settings)).toBe("off");
+		expect(cfgAutolearnEnabled.get(consumer.settings)).toBe(false);
+		for (const name of ["recall", "retain", "reflect", "memory_edit", "learn", "manage_skill"]) {
+			expect(revived.session.getAllToolNames()).not.toContain(name);
+		}
+		const layers = revived.build.settingsLayers;
+		for (const layer of [layers?.global, layers?.overrides]) {
+			expect(isRecord(layer?.memory) ? layer.memory.backend : undefined).toBeUndefined();
+			expect(isRecord(layer?.autolearn) ? layer.autolearn.enabled : undefined).toBeUndefined();
+		}
+	});
+
 	it("prompt.id: the wake turn's frames carry the registry ref's id", () => {
 		expect(wakeFrames.some(frame => frame.id === id)).toBe(true);
 		expect(wakeFrames.filter(frame => frame.id === IMPOSTOR)).toEqual([]);
 	});
 });
+
+it.each([false, true])(
+	"cold revival preserves v1 boolean-warming policy constraints (%s)",
+	async legacyWarming => {
+		const env = await openReviveEnv();
+		const id = "PublishedV1Policy";
+		try {
+			const root = env.createLiveParent();
+			env.installColdReviver(root);
+			const spawned = await env.spawn(
+				taskSpawn(env, root.toolSession, id, {
+					agent: fixtureAgent({ tools: ["read", "lsp"], spawns: [] }),
+					enableIrc: false,
+					enableLsp: false,
+					noContextFiles: true,
+					mergeDiscoveredSkillPaths: false,
+				}),
+			);
+			await env.park(id);
+			await editStoredSpawnSpecs(spawned.sessionFile, spec => {
+				// The published v1 reader accepted both booleans; the remaining policy fields stay unchanged.
+				part(spec, "policy").cacheWarming = legacyWarming;
+			});
+			env.dropWarmReviver(id);
+			const revived = await env.revive(id);
+			const consumer = env.toolSessionOf(id);
+			expect(root.toolSession.enableLsp).toBe(true);
+			expect(consumer.enableLsp).toBe(false);
+			expect(consumer.enableIrc).toBe(false);
+			expect(consumer.noContextFiles).toBe(true);
+			expect(consumer.skipPythonPreflight).toBe(true);
+			expect(consumer.getSessionSpawns?.()).toBe("");
+			expect(revived.session.getActiveToolNames()).not.toContain("lsp");
+			expect(revived.build.options.cacheWarming).toBe("streaming");
+		} finally {
+			await env.close();
+		}
+	},
+	60_000,
+);
+
+it("refuses retired consult revival without changing retained data, while ordinary cold revival still runs", async () => {
+	const env = await openReviveEnv();
+	const retiredId = "RetiredConsult";
+	const storage = new FileSessionStorage();
+	try {
+		const root = env.createLiveParent();
+		env.installColdReviver(root);
+		const retired = await env.spawn(taskSpawn(env, root.toolSession, retiredId));
+		await env.park(retiredId);
+		const ref = AgentRegistry.global().get(retiredId);
+		if (!ref) throw new Error("The parked transcript has no registry ref");
+		const factory = createPersistedSubagentReviverFactory({
+			session: root.session,
+			authStorage: env.authStorage,
+			modelRegistry: env.modelRegistry,
+			settings: root.toolSession.settings,
+			enableLsp: true,
+			eventBus: env.eventBus,
+			subagentEventBus: env.subagentEventBus,
+		});
+		const alreadyPrepared = await factory(ref);
+		if (typeof alreadyPrepared !== "function") throw new Error("The ordinary record was not initially revivable");
+		const sourceFile = path.join(env.root, "archived-source.jsonl");
+		const sourceText = await Bun.file(retired.sessionFile).text();
+		await Bun.write(sourceFile, sourceText);
+		const sourceArtifact = path.join(env.root, "archived-source", "local", "0.log");
+		await Bun.write(sourceArtifact, "retained source artifact");
+		await editSessionRecords(retired.sessionFile, record => {
+			if (record.type !== "session") return false;
+			record.seanceSource = sourceFile;
+			return true;
+		});
+		const savedRecord = await Bun.file(retired.sessionFile).text();
+		// A reader which prepared before the marker appeared must also refuse when it reopens the file.
+		await expect(alreadyPrepared(ref)).rejects.toThrow("historical-session consultation was removed");
+		env.dropWarmReviver(retiredId);
+		await expect(env.revive(retiredId)).rejects.toThrow("historical-session consultation was removed");
+
+		const reopened = await SessionManager.open(retired.sessionFile, undefined, storage, { suppressBreadcrumb: true });
+		try {
+			expect(JSON.stringify(reopened.buildSessionContext().messages)).toContain(SPAWN_TASK);
+		} finally {
+			await reopened.close();
+		}
+		const history = await new HistoryProtocolHandler().resolve(parseInternalUrl(`history://${retiredId}`), {
+			storage,
+		});
+		expect(history.content).toContain(SPAWN_TASK);
+		expect(await Bun.file(retired.sessionFile).text()).toBe(savedRecord);
+		expect(await Bun.file(sourceFile).text()).toBe(sourceText);
+		expect(await Bun.file(sourceArtifact).text()).toBe("retained source artifact");
+
+		const ordinaryId = "OrdinaryAfterConsultRetirement";
+		const ordinary = await env.spawn(taskSpawn(env, root.toolSession, ordinaryId));
+		await env.park(ordinaryId);
+		env.dropWarmReviver(ordinaryId);
+		const revived = await env.revive(ordinaryId);
+		expect((await env.wake(revived.session, ordinaryId)).model).toBe(ordinary.lastRequest.model);
+	} finally {
+		await env.close();
+	}
+}, 60_000);
 
 describe("a cold revive of a record whose stored list of live inputs leaves out costGate, preloadedPreparedExtensions and extensionRoots, under an explicit-only root with one explicit path", () => {
 	const id = "StoredLiveInputs";
@@ -366,12 +513,16 @@ describe("a cold revive of a record whose stored wake limit was edited to none, 
 	let frames: LifecycleFrame[] = [];
 
 	beforeAll(async () => {
-		const opened = await spawnAndPark(id, { "task.maxRuntimeMs": 2_000 });
+		// The live limit under test is set after the spawn: set before it, it would also time the spawn's own run,
+		// which a host stall can hold past it. The spawn stores a limit well above the longest stall these tests have
+		// shown (14.8 s), for the edit to remove.
+		const opened = await spawnAndPark(id, { "task.maxRuntimeMs": 60_000 });
 		env = opened.env;
 		frames = recordFrames(env.eventBus);
 		await editStoredSpawnSpecs(opened.sessionFile, spec => {
 			part(spec, "wake").maxRuntimeMs = 0;
 		});
+		cfgTaskMaxRuntimeMs.override(opened.env.settings, 2_000);
 		env.dropWarmReviver(id);
 	}, 60_000);
 
@@ -430,14 +581,26 @@ describe("a cold revive of a record whose stored soft request budget was edited 
 describe("a cold revive of a record whose stored policy part has a shape no spawn writes, and whose header's roots were edited", () => {
 	const id = "MalformedPolicy";
 	let env: ReviveEnv | undefined;
+	let root: LiveParent | undefined;
 	let revived: RevivedSubagent | undefined;
 	let failure: string | undefined;
 	let changed = 0;
 	let elsewhere = "";
 
 	beforeAll(async () => {
-		const opened = await spawnAndPark(id, { "providers.cacheWarming": "idle" });
+		const opened = await spawnAndPark(
+			id,
+			{ "providers.cacheWarming": "idle", "providers.cacheRetention": "short" },
+			env => {
+				Object.assign(env.spawnModel, {
+					promptCache: { short: 300 },
+					cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+				});
+				env.turns.usage = { input: 1, cacheRead: 100_000, output: 1 };
+			},
+		);
 		env = opened.env;
+		root = opened.root;
 		elsewhere = path.join(env.root, "elsewhere");
 		await fs.mkdir(elsewhere, { recursive: true });
 		changed = await editStoredSpawnSpecs(opened.sessionFile, spec => {
@@ -456,16 +619,70 @@ describe("a cold revive of a record whose stored policy part has a shape no spaw
 		expect(failure).toBeUndefined();
 	});
 
-	it("policy.cacheWarming: the constant every spawn writes, false, so the session holds no cache warmer", () => {
-		expect(revived?.build.options.cacheWarming).toBe(false);
-		expect(revived?.session.cacheWarmingStatus).toBeUndefined();
+	it("policy.cacheWarming: a malformed policy still caps warming at streaming and sends no idle replay", async () => {
+		if (!env || !revived) throw new Error(`The revive built no session: ${failure}`);
+		expect(revived.build.options.cacheWarming).toBe("streaming");
+		await env.wake(revived.session, id);
+		vi.useFakeTimers();
+		try {
+			expect(revived.session.cacheWarmingStatus).toMatchObject({ state: "inactive", reason: "agent run settled" });
+			expect(revived.session.cacheWarmingStatus?.nextWarmAt).toBeUndefined();
+			const settledRequests = env.requests.length;
+			vi.advanceTimersByTime(300_000);
+			for (let i = 0; i < 100; i++) await Promise.resolve();
+			expect(env.requests).toHaveLength(settledRequests);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("the header's additionalDirectories: a root only the header holds is not kept", () => {
 		if (!revived) throw new Error(`The revive built no session: ${failure}`);
 		expect(revived.session.sessionManager.getAdditionalDirectories()).not.toContain(elsewhere);
 	});
+
+	it("policy.additionalDirectories and policy.credentialSourceSessionId: neither, though the live parent has both", () => {
+		if (!revived || !root) throw new Error(`The revive built no session: ${failure}`);
+		expect(root.toolSession.additionalDirectories).toHaveLength(1);
+		expect(root.toolSession.getCredentialSourceSessionId?.()).toBeString();
+		expect(takenFromParent(revived)).toEqual(NEITHER);
+	});
 });
+
+/** What a revive took from the live parent: its extra workspace folders and its credential source. */
+const takenFromParent = ({ build: { options } }: RevivedSubagent) => ({
+	additionalDirectories: options.additionalDirectories,
+	credentialSourceSessionId: options.credentialSourceSessionId,
+});
+const NEITHER = { additionalDirectories: undefined, credentialSourceSessionId: undefined };
+
+// `vibe/runtime.ts` passes a worker neither of the two. With the parent's credential source, a worker would copy an
+// account a person pinned there, and go on spending that account's reserve.
+it.each(["healthy", "damaged"])(
+	"a cold revive of a vibe worker whose stored policy part is %s takes neither its live parent's folders nor its credential source",
+	async state => {
+		const id = "VibePolicy";
+		const env = await openReviveEnv();
+		try {
+			const root = env.createLiveParent();
+			env.installColdReviver(root);
+			const spawned = await env.spawn(taskSpawn(env, root.toolSession, id, NEITHER));
+			await env.park(id);
+			if (state === "damaged") {
+				const changed = await editStoredSpawnSpecs(spawned.sessionFile, spec => {
+					part(spec, "policy").taskDepth = "x";
+				});
+				expect(changed).toBeGreaterThan(0);
+			}
+			env.dropWarmReviver(id);
+
+			expect(takenFromParent(await env.revive(id))).toEqual(NEITHER);
+		} finally {
+			await env.close();
+		}
+	},
+	60_000,
+);
 
 describe("a warm revive of a subagent whose spawner has a workspace root", () => {
 	const id = "WarmRoots";
@@ -541,3 +758,28 @@ describe("a root the live workspace.additionalDirectories setting gained during 
 		expect(coldRoots).toContain(added);
 	});
 });
+
+it("memory:false keeps memory tools and autolearn off through real warm and cold revives", async () => {
+	const env = await openReviveEnv({ "memory.backend": "local", "autolearn.enabled": true });
+	const id = "MemoryOff";
+	try {
+		const root = env.createLiveParent();
+		env.installColdReviver(root);
+		const spawned = await env.spawn(taskSpawn(env, root.toolSession, id, { agent: fixtureAgent({ memory: false }) }));
+		await env.park(id);
+		for (const cold of [false, true]) {
+			if (cold) env.dropWarmReviver(id);
+			const revived = await env.revive(id);
+			const consumer = env.toolSessionOf(id);
+			expect(cfgMemoryBackend.get(consumer.settings)).toBe("off");
+			expect(cfgAutolearnEnabled.get(consumer.settings)).toBe(false);
+			for (const name of ["recall", "retain", "reflect", "memory_edit", "learn", "manage_skill"]) {
+				expect(revived.session.getAllToolNames()).not.toContain(name);
+			}
+			expect((await env.wake(revived.session, id)).model).toBe(spawned.lastRequest.model);
+			await env.park(id);
+		}
+	} finally {
+		await env.close();
+	}
+}, 60_000);

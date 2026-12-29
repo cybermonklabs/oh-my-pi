@@ -633,6 +633,7 @@ export class ChildProcess<In extends InMask = InMask> {
 		this.#exited.catch(() => {});
 		if (reason && !this.#exitReasonPending) {
 			this.#exitReasonPending = reason;
+			this.#exited.catch(() => {});
 			// The normalized exit promise may already have resolved from a dead
 			// group leader; wait() still needs to report the later deadline.
 			if (this.proc.exitCode !== null) this.#exitReason = reason;
@@ -683,8 +684,13 @@ export class ChildProcess<In extends InMask = InMask> {
 		if (this.proc.exitCode !== null && this.#windowsRootProcess && this.#openPipeReaders > 0) {
 			// The retained handle keeps the dead root PID reserved, making the
 			// Windows Toolhelp descendant walk identity-safe after root exit.
-			this.#windowsRootProcess.killTree();
-			this.#terminating = Promise.resolve();
+			const root = this.#windowsRootProcess;
+			this.#terminating = Promise.resolve().then(() => {
+				root.killTree();
+			});
+			// Keep fire-and-forget kill() safe; consumers of wait()/text()/bytes()
+			// receive the original cleanup error.
+			void this.#terminating.catch(() => {});
 			return;
 		}
 		if (!this.proc.killed) {
@@ -713,19 +719,24 @@ export class ChildProcess<In extends InMask = InMask> {
 		return this.#signalChild(gracefulMs);
 	}
 
-	/** SIGTERM the child (its group when it leads one), then SIGKILL if it outlives `gracefulMs`. */
+	/**
+	 * SIGTERM the child or its owned group, then SIGKILL any survivors after the
+	 * grace: the group even if its leader exited.
+	 */
 	async #signalChild(gracefulMs: number): Promise<void> {
+		const group = this.#terminateGroup && process.platform !== "win32";
 		const signal = (name: NodeJS.Signals) => {
 			try {
-				if (this.#terminateGroup && process.platform !== "win32") process.kill(-this.proc.pid, name);
+				if (group) process.kill(-this.proc.pid, name);
 				else this.proc.kill(name);
 			} catch {}
 		};
 		if (gracefulMs >= 0) {
 			signal("SIGTERM");
-			await Promise.race([this.proc.exited, Bun.sleep(gracefulMs)]);
+			if (group) await Bun.sleep(gracefulMs);
+			else await Promise.race([this.proc.exited, Bun.sleep(gracefulMs)]);
 		}
-		if (this.proc.exitCode === null && this.proc.signalCode === null) signal("SIGKILL");
+		if (group || (this.proc.exitCode === null && this.proc.signalCode === null)) signal("SIGKILL");
 	}
 
 	/**
@@ -815,10 +826,9 @@ export class ChildProcess<In extends InMask = InMask> {
 	async #throwIfAborted(): Promise<void> {
 		// A kill() issued before Bun reports the root's exit only records the
 		// reason as pending; output readers that do not wait for exit must still see it.
-		const exitReason = this.#exitReason ?? this.#exitReasonPending;
-		if (!exitReason?.aborted) return;
 		if (this.#terminating) await this.#terminating;
-		throw exitReason;
+		const exitReason = this.#exitReason ?? this.#exitReasonPending;
+		if (exitReason?.aborted) throw exitReason;
 	}
 
 	async text(): Promise<string> {
@@ -921,6 +931,7 @@ export class ChildProcess<In extends InMask = InMask> {
 	// ── Wait ─────────────────────────────────────────────────────────────
 
 	async wait(opts?: WaitOptions): Promise<ExecResult> {
+		this.#exited.catch(() => {});
 		const { allowNonZero = false, allowAbort = false, stderr: stderrMode = "buffer" } = opts ?? {};
 		const stderrChunks = this.#stderrChunks;
 		if (stderrMode === "full" && !stderrChunks) {
@@ -948,10 +959,9 @@ export class ChildProcess<In extends InMask = InMask> {
 			exitError = new NonZeroExitError(this.exitCode, this.#stderrTail);
 		}
 
-		// On abort/timeout, hold the result until the tree is actually gone: the
-		// native terminate() is graceful-first, and reporting before it finishes
-		// would leave timed-out descendants alive past the caller's budget.
-		if (exitError?.aborted && this.#terminating) await this.#terminating;
+		// A requested stop must finish before returning, even when the root
+		// exited cleanly first. Propagate cleanup errors as well as aborts.
+		if (this.#terminating) await this.#terminating;
 
 		const exitCode = this.exitCode ?? (exitError && !exitError.aborted ? exitError.exitCode : null);
 		const ok = exitCode === 0;
@@ -1071,8 +1081,8 @@ type ChildSpawnOptions<In extends InMask = InMask> = Omit<
 };
 
 /**
- * How {@link spawnInternal} runs `cmd`: the argv and the options of its `Bun.spawn`, and the {@link ChildProcess} it
- * makes of the subprocess, with the deadline and the abort of `opts` attached.
+ * The argv and Bun spawn options, and the managed process with the caller's abort and deadline attached.
+ * Shared by direct spawns and tool launchers, which become the target process in place.
  */
 function spawnPlan<In extends InMask = InMask>(
 	cmd: string[],
@@ -1091,6 +1101,8 @@ function spawnPlan<In extends InMask = InMask>(
 	// A subreaper leads its own group, so the stop's freeze and kill reach the
 	// command it is forking (see `subreaper`).
 	const leadsGroup = detached === true || useSubreaper;
+	// Bun.spawn's own default is the startup environment, which misses values
+	// omp loads from its `.env` files into `Bun.env` afterwards.
 	const commandEnv = rest.env ?? Bun.env;
 	const options = {
 		stdin: "ignore",
@@ -1106,7 +1118,7 @@ function spawnPlan<In extends InMask = InMask>(
 					[LINUX_SUBREAPER_COMMAND_ENV]: JSON.stringify(cmd),
 					[LINUX_SUBREAPER_BUN_BE_BUN_ENV]: commandEnv.BUN_BE_BUN,
 				}
-			: rest.env,
+			: commandEnv,
 	} as Spawn.SpawnOptions<In, "pipe", "pipe">;
 	return {
 		argv: useSubreaper ? [process.execPath, "-e", LINUX_SUBREAPER_SCRIPT] : cmd,

@@ -6,13 +6,12 @@
  * record, and the same transcript with the field written inline, through one
  * reader.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AgentActivityIndex } from "../../src/activity";
 import { applyStrip, planStrip } from "@oh-my-pi/pi-coding-agent/cli/gc-strip";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildStage1RolloutItems } from "@oh-my-pi/pi-coding-agent/memories";
 import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -21,10 +20,11 @@ import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/sessi
 import { listSessions } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { AgentHubRemote } from "@oh-my-pi/pi-tui/overlays/agent-hub";
-import { type AgentTranscriptSource, AgentTranscriptViewer } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { AgentHubRemote } from "../../src/modes/view-model/overlays/agent-hub";
+import type { AgentTranscriptSource } from "../../src/modes/view-model/overlays/agent-transcript-viewer";
+import { AgentTranscriptViewerModel } from "../../src/ui/overlays/panels/agent-transcript-viewer-model";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { flush } from "../helpers/fake-clock";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 /** What an elide pass leaves in place of heavy content. */
@@ -674,16 +674,6 @@ describe("entry patch records and the readers that project a session file", () =
 });
 
 describe("entry patch records and the Agent Hub transcript viewer", () => {
-	beforeAll(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
-		await initTheme();
-	});
-
-	afterAll(() => {
-		resetSettingsForTest();
-	});
-
 	afterEach(() => {
 		vi.useRealTimers();
 	});
@@ -703,7 +693,7 @@ describe("entry patch records and the Agent Hub transcript viewer", () => {
 	]);
 	const reply = message("u2", "p1", user("next step"));
 
-	function viewerOver(source: AgentTranscriptSource, remote?: AgentHubRemote): AgentTranscriptViewer {
+	function viewerOver(source: AgentTranscriptSource, remote?: AgentHubRemote): AgentTranscriptViewerModel {
 		const agents = new AgentRegistry();
 		agents.register({
 			id: AGENT_ID,
@@ -714,25 +704,27 @@ describe("entry patch records and the Agent Hub transcript viewer", () => {
 			sessionFile: "/sessions/main/Worker.jsonl",
 			status: "parked",
 		});
-		return new AgentTranscriptViewer({
+		return new AgentTranscriptViewerModel({
 			transcript: source,
 			agentId: AGENT_ID,
 			registry: agents,
 			remote,
-			ui: { requestRender: () => {}, requestComponentRender: () => {} } as never,
-			cwd: "/tmp",
+			terminalRows: () => 24,
 			expandKeys: ["ctrl+o"],
 			hubKeys: ["ctrl+s"],
-			requestRender: () => {},
 			onClose: () => {},
 			onHubClose: () => {},
 		});
 	}
 
-	function bodyOf(viewer: AgentTranscriptViewer): { heavy: boolean; placeholder: boolean; nextStep: boolean } {
+	function bodyOf(viewer: AgentTranscriptViewerModel): { heavy: boolean; placeholder: boolean; nextStep: boolean } {
 		const body = viewer
-			.render(100)
-			.map(line => Bun.stripANSI(line))
+			.blocks()
+			.map(block => {
+				if (block.kind === "assistant")
+					return block.message.content.map(part => (part.type === "text" ? part.text : "")).join("");
+				return block.kind === "user" ? block.text : "";
+			})
 			.join("\n");
 		return {
 			heavy: body.includes("HEAVYMARK"),
@@ -748,8 +740,13 @@ describe("entry patch records and the Agent Hub transcript viewer", () => {
 		const source: AgentTranscriptSource = {
 			stat: () => ({ size: content.byteLength, mtimeMs: 1 }),
 			// The first read answers one window, as a read of a long transcript does; the next ones read to the end.
-			readFrom: (_file, offset) => {
-				const end = reads++ === 0 ? cut : content.byteLength;
+			readFrom: (_file, offset, maxBytes) => {
+				const end =
+					maxBytes === undefined
+						? reads++ === 0
+							? cut
+							: content.byteLength
+						: Math.min(content.byteLength, offset + maxBytes);
 				read = Promise.resolve(content.subarray(offset, end).toString("utf-8"));
 				return read;
 			},
@@ -759,9 +756,12 @@ describe("entry patch records and the Agent Hub transcript viewer", () => {
 		const viewer = viewerOver(source);
 		try {
 			await read;
+			// A source read settles before the viewer's sentinel checks and loading-finally chain.
+			await flush(1);
 			for (let poll = 0; poll < 4; poll++) {
 				vi.advanceTimersByTime(250);
 				await read;
+				await flush(1);
 			}
 			return bodyOf(viewer);
 		} finally {

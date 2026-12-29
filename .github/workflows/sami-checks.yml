@@ -8,34 +8,35 @@
 #     later, so sami itself is not tested again).
 #   - A dispatch tests any pushed commit, given as a full 40-character id:
 #       gh workflow run sami-checks.yml --repo cybermonklabs/oh-my-pi --ref <branch with this file> \
-#         -f commit=<sha> [-f rows=<row>,<row>...] [-f silent=<job name>] [-f plant=docs|changelog|rustfmt|membench|builtins-lint|bazel-lock] [-f previous=<run id>]
+#         -f commit=<sha> [-f rows=<row>,<row>...] [-f silent=<job name>] [-f plant=docs|changelog|rustfmt|membench|bazel-lock|ts-small|ts-native] [-f previous=<run id>]
 #     `rows` selects the rows the run runs: all (the default), or a comma list of the summary's row
-#     names (sc.py ROW_KEYS): set-runner, set-root, lib4, builtins, workspace, ts-small, ts-ca,
-#     checkts, macos, windows, clippy, skipforms, gv-set-uid1000, gv-set-root, gv-lib4-uid1000,
-#     gv-lib4-root, gv-builtins-uid1000, gv-builtins-root, gv-orphan-uid1000, gv-orphan-root, docs,
-#     changelog, rustfmt, membench, builtins-lint, bazel-lock, subagent-memory, rust_test,
+#     names (sc.py ROW_KEYS): set-runner, set-root, lib4, builtins, workspace, ts-small, ts-native,
+#     ts-ca, ts-sql, checkts, macos, clippy, skipforms, gv-set-uid1000, gv-set-root,
+#     gv-lib4-uid1000, gv-lib4-root, gv-builtins-uid1000, gv-builtins-root, gv-orphan-uid1000,
+#     gv-orphan-root, docs, changelog, rustfmt, membench, bazel-lock, subagent-memory, rust_test,
 #     rust_test_macos. A name that is no row fails the plan, which lists them.
 #     The plan runs the jobs whose results the selected rows read and the jobs those need by their
 #     `needs:` (the reference tools, the test archive, the host addon), and no other job: a proof of
 #     the docs row builds nothing else. A row reads the same alone as in a run of every row, so rows
-#     that read the same jobs run together (sc.py row_work): both users' pi-shell sets and lib4 (a
+#     that read the same jobs run together (sc.py row_work): both users' omp-shell sets and lib4 (a
 #     self-skip as one user is covered by the other user's pass); both users' gVisor set, lib4 and
-#     orphan rows; both users' gVisor pi-builtins; rust_test and rust_test_macos; and skipforms with
+#     orphan rows; both users' gVisor omp-builtins; rust_test and rust_test_macos; and skipforms with
 #     every row whose passing tests' output its run-time half reads. The summary reads every other
 #     row NOT RUN and says that the run covered a subset. A push to release-candidate (the cut) runs
 #     every row, and no control, whatever an input says.
 #     `silent` is the summary's control: the named job (for example set-root-2) uploads nothing,
 #     and the summary must then read its units and its row UNKNOWN. `silent=macos-bash` instead
 #     makes the macOS legs skip their bash 5 install, and the macOS row must read UNKNOWN.
-#     `plant` is the docs, changelog, rustfmt, membench, builtins-lint or bazel-lock row's control:
-#     that job first adds a fault to the tree (sc.py PLANTS: a doc comment with a broken intra-doc
-#     link, an empty CHANGELOG heading, a function rustfmt would space out at the end of each cargo
-#     workspace's first target root, a 1 MiB reserve in the kernel a pi-shell Shell owns, which the
-#     memory bench's shell line must read as a MISS, two consts at the end of pi-builtins' library
-#     root, one clippy reports and one rustfmt would space out, each unit's own, or a comment line at
-#     the end of the root Cargo.toml, which MODULE.bazel.lock records), and the summary says at its
-#     top whether the row then read FAIL naming it. A silent or plant whose job or row the run does
-#     not run fails the plan: that control would pass quietly.
+#     `plant` is the docs, changelog, rustfmt, membench, bazel-lock, ts-small or ts-native row's
+#     control: that job first adds a fault to the tree (sc.py PLANTS: a doc comment with a broken
+#     intra-doc link, an empty CHANGELOG heading, a function rustfmt would space out at the end of
+#     each cargo workspace's first target root, a 1 MiB reserve in the kernel a omp-shell Shell owns,
+#     which the memory bench's shell line must read as a MISS, a comment line at the end of the root
+#     Cargo.toml, which MODULE.bazel.lock records, or a failing test in each unit of a TypeScript row
+#     where its `bun test` finds it, and for ts-native a package in the tree's scripts/ci-test-ts.ts
+#     fastWorkspacePackages that no row runs, which its drift unit must name), and the summary says
+#     at its top whether the row then read FAIL naming it. A silent or plant whose job or row the run
+#     does not run fails the plan: that control would pass quietly.
 #     `previous` names the run whose sc-report the summary compares this run's failures with (first
 #     seen at this cut): a run id. Empty, the default, takes the newest completed run on a push of
 #     release-candidate before this one, of another commit. A run with no sc-report to read (none,
@@ -45,17 +46,32 @@
 #
 # What it runs. One cargo build of every test target of the root workspace, archived by
 # `cargo nextest archive`; the test jobs run that archive and compile nothing:
-#   - the pi-shell set: each pi-shell test binary (the lib's, obash's, every tests/*.rs one) in a
+#   - the omp-shell set: each omp-shell test binary (the lib's, obash's, every tests/*.rs one) in a
 #     libtest process of its own at --test-threads=4 with a hang bound, as the runner's user and
 #     as root, each over 4 shards balanced by measured time (.github/sami-checks/pi-shell-seconds.txt);
-#   - the pi-shell lib in one libtest process at 4 threads: the runner's run of the lib binary in
+#   - the omp-shell lib in one libtest process at 4 threads: the runner's run of the lib binary in
 #     the set, read as its own row;
-#   - pi-builtins under nextest's default profile, with the tree's own .config/nextest.toml, as
+#   - omp-builtins under nextest's default profile, with the tree's own .config/nextest.toml, as
 #     the runner's user and as root;
 #   - the rest of the root workspace under nextest, in 2 partitions, as both users;
-#   - TypeScript: natives, utils, scripts/ci-release-publish.test.ts and mnemopi --isolate in one
-#     job; coding-agent --isolate over 10 shards by file; check:ts. The host addon they load is
-#     built once, in the natives job.
+#   - TypeScript: natives, utils, scripts/fix-changelogs.test.ts, scripts/ci-release-publish.test.ts,
+#     mnemopi --isolate, catalog --isolate, ai --isolate and agent --isolate, and the rest of
+#     upstream's ci.yml test_workspace (omptype, snapcompact, stats and metaharness, each as its
+#     scripts/ci-test-ts.ts runs it, and scripts/test-preload.test.ts, with the fork's
+#     test-preload-cleanup.test.ts and test-preload-isolation.test.ts) in one job; upstream's
+#     test_ts_native (tui, collab-web, typescript-edit-benchmark and .omp/tests/tui.test.ts) in
+#     another, with a unit that fails on each suite that a mode of scripts/ci-test-ts.ts runs (its
+#     own --dry-run) and no row runs, and that reads UNKNOWN for each file of the CI surface, or
+#     site no one reviewed, that differs from .github/sami-checks/ts-drift-pin.json (sc.py
+#     ts-drift). A suite added through product code (code outside root scripts/ and packages'
+#     scripts/ and bench/ that a CI helper or a product entrypoint imports) reads PASS until someone
+#     pins again; upstream's runner dry run stays the precise check for suites. The site reader
+#     models shell and TypeScript and is not a parser: it does not see what a wrapper function's
+#     callers pass it, a process call inside a template's ${...}, one made through globalThis or a
+#     re-export, or a call's cwd: option. Coding-agent --isolate over 10 shards by file, but the two
+#     files ts.sh sql runs in a job of their own beside a MariaDB service, since every case of theirs
+#     needs a MySQL-family server; check:ts. The host addon they load is built once, in the natives
+#     job.
 #   - the Rust tests under Bazel (`bazel test //crates/...` with the known-failure gate, the other
 #     cargo workspaces, sdk/rust/omp-rpc among them, and the tests only macOS can run): the
 #     rust-test and rust-test-macos jobs call .github/workflows/sami-rust-test.yml, one for each of
@@ -64,16 +80,16 @@
 #     (.github/sami/rust-test-early-listings.sh), and rust-test-drift compares them with rust_test's
 #     own as soon as it ends. The summary has a row for each of the two jobs, read from that job's
 #     result; a drift fails rust_test's row.
-#   - macOS and Windows: platform-checks.yml (the fork's platform checks, a called workflow) builds
-#     pi-shell's tests once per platform on macos-15 and windows-2025 and runs them under nextest;
-#     the summary reads its own report (pc-report) as one unit per platform.
+#   - macOS: platform-checks.yml (the fork's platform checks, a called workflow) builds omp-shell's
+#     tests once on macos-15 and runs them under nextest; the summary reads its own report
+#     (pc-report) as one unit.
 #   - clippy: cargo clippy --tests --no-deps --keep-going --message-format=json -- --cap-lints warn of
-#     pi-shell, pi-vcs, pi-vfs, pi-walker, pi-builtins and pi-natives, one unit per crate, then each
+#     omp-shell, omp-vcs, omp-vfs, omp-xfs, omp-builtins and omp-natives, one unit per crate, then each
 #     crate again with an unused import planted as its control (.github/sami-checks/clippy.sh). A
 #     crate fails only on findings beyond .github/sami-checks/clippy-baseline.txt, the findings the
 #     release already has (the cut's rule, at no second build); its header says how to regenerate
-#     it. It lints Linux code only; code built only for macOS or Windows is compiled, not linted, in
-#     the platform rows. cargo builds no unit whose dependency did not compile, so each unit of a
+#     it. It lints Linux code only; code built only for macOS is compiled, not linted, in the macOS
+#     row. cargo builds no unit whose dependency did not compile, so each unit of a
 #     crate (its lib, bins and tests, from cargo metadata) that the log shows was not linted reads
 #     UNKNOWN, named; a finding the crate's run did read still fails it.
 #   - rustfmt: cargo fmt --all --check -v in each cargo workspace the gate builds, the root one and
@@ -84,22 +100,12 @@
 #     whose run fails the same check at the tree's upstream base (its merge base with upstream's
 #     main, fetched in the job), is upstream's own and reads KNOWN; a place a fork change brought
 #     reads FAIL; one in a file the base's check did not read stays UNKNOWN.
-#   - membench: pi-shell's memory bench (crates/pi-shell/benches/memory.rs), as `cargo bench -p
-#     pi-shell --bench memory` builds it (cargo's bench profile, which inherits the release profile)
+#   - membench: omp-shell's memory bench (crates/shell/benches/memory.rs), as `cargo bench -p
+#     omp-shell --bench memory` builds it (cargo's bench profile, which inherits the release profile)
 #     on the tree's toolchain, cold, then run once (.github/sami-checks/membench.sh). One unit: FAIL
 #     when a target line reads MISS or the bench exits other than 0; UNKNOWN when it did not build,
 #     the time bound or a signal ended it, or it printed no target line. The summary lists its exit
 #     and every line it printed. The bench's verdicts were printed only, so nothing read them before.
-#   - builtins-lint: pi-builtins, which the clippy row reads under the crate's own [lints] (every
-#     clippy group allowed) and the rustfmt row never reads (rustfmt.toml ignores it), under both
-#     tools with those opt-outs lifted in the job's checkout: the crate's [lints] becomes the
-#     workspace's, and the ignore drops the crate (.github/sami-checks/builtins-lint.sh). Two units:
-#     clippy (--all-targets, every lint capped at warn so the crate's tests are linted too) and
-#     rustfmt (cargo fmt --check), each finding named by path and line. A finding on lines the fork
-#     left as they are, which the same check at the tree's upstream base also reports there, is
-#     upstream's own and reads KNOWN; one a fork change brought reads FAIL; one in a file the base's
-#     check did not read stays UNKNOWN (the rustfmt row's base, .github/sami-checks/upstream-base.sh).
-#     The summary counts each unit's findings by lint and by file.
 #   - bazel-lock: whether MODULE.bazel.lock is current for the tree: the tree's own `bun
 #     scripts/gen-bazel-lock.ts --check` (bazelisk fetch --repo=@crates --lockfile_mode=error) in the
 #     fixed environment of .github/sami/bazel-lock.sh, the one sami-build.yml's bazel_lock
@@ -135,9 +141,9 @@
 #     45 MiB more in each kernel, or a process with the run's marker that is no kernel and holds
 #     4.5 GiB, each of which must read FAIL, or the growth read as a sum of resident sizes, which the
 #     reader rejects by its metric (UNKNOWN), its note giving that growth beside the Pss growth.
-#   - under gVisor (sami-checks-gvisor.yml): the pi-shell set (and so the one-process lib) and
-#     pi-builtins again, from the same archive, in a runsc container, as uid 1000 and as root.
-# The tests run against zsh 5.9, rsync 3.5.1 and jj 0.46.0 built or fetched from pinned sources
+#   - under gVisor (sami-checks-gvisor.yml): the omp-shell set (and so the one-process lib) and
+#     omp-builtins again, from the same archive, in a runsc container, as uid 1000 and as root.
+# The tests run against zsh 5.9, rsync 3.5.1 and jj 0.47.1 built or fetched from pinned sources
 # in the tools job (.github/sami-checks/tools.sh), on hosts .github/sami-checks/host.sh sets up.
 # sdk/rust/omp-rpc is its own cargo workspace and is not in the archive (sami-rust-test.yml runs it).
 #
@@ -148,7 +154,9 @@
 # control caught and every unit of its crate linted), in which a passing test printed a skip
 # marker (unless the same test passed as
 # the other user, or each skip line is a sub-case .github/sami-checks/partial-skips.txt lets that
-# test skip and its witness line is in its output: a partial pass, listed), whose platform the
+# test skip and its witness line is in its output: a partial pass, listed; a platform row has one
+# user, and reads each passing attempt's output from the platform checks' passes.json, a test with
+# none kept UNKNOWN), whose platform the
 # platform checks gave no verdict, or that no job or two jobs reported, is UNKNOWN, and so is its
 # row unless another of its units failed (a fault outranks a unit that could not be read). A row
 # the run did not select reads NOT RUN, never PASS. The summary step exits 0 when every row that
@@ -158,12 +166,15 @@
 # never the code of a fault. The summary job fails on 1 and on 2 alike, so the run is red unless
 # every row that ran passed; the summary's first line under its verdict says which exit it is and
 # names the rows. The step summary's first line, `sami-checks verdict: {...}`, is that result as one JSON
-# object (also the summary job's output `verdict`, a notice on the summary job and sc-report's
-# verdict.json): `verdict` over the rows that ran (FAIL when a row failed, a known-failure entry is
-# listed for removal or the run is planted; else UNKNOWN when a row is UNKNOWN; else PASS, KNOWN
-# rows passing), `subset` (true unless every row ran), `rows_run`, `rows_not_run`, `rows` (each
-# row's verdict, or NOT RUN), and `plant` and `plant_caught` (null unless a row was planted). Only
-# a run with subset false and verdict PASS is a pass of the cut checks.
+# object (also sc-report's verdict.json): `verdict` over the
+# rows that ran (FAIL when a row failed, a known-failure entry is listed for removal or the run is
+# planted; else UNKNOWN when a row is UNKNOWN; else PASS, KNOWN rows passing), `subset` (true unless
+# every row ran), `rows_run`, `rows_not_run`, `rows` (each row's verdict, or NOT RUN), and `plant` and
+# `plant_caught` (null unless a row was planted). Only a run with subset false and verdict PASS is a
+# pass of the cut checks. The summary job's notice `sami-checks verdict`, and its output `verdict`,
+# are that object's `commit`, `verdict`, `subset` and `rows` alone, which grow with the row count and
+# not with the failures: the runner keeps 4,096 characters of a notice, and a cut one does not parse.
+# A step summary past the 1 MiB the runner attaches keeps its top, its verdict line in that form.
 # First seen at this cut: the summary compares each failure with the previous cut's report (the
 # sc-report of the run `previous` names, by default the newest completed push of release-candidate
 # before this run, of another commit: the step "The previous cut's report", sc.py previous-report).
@@ -189,7 +200,7 @@
 # same threads and user (set.sh, nextest.sh, ts.sh), and reads KNOWN only when it passed in such a
 # retry; a nextest JUnit case that failed and then passed on nextest's own retry is flaky, not a
 # pass. A `skips: ` entry names a self-skip by row, user, test and the start of its skip line, and
-# that self-skip reads KNOWN. pi-builtins' check_folded_sources tests run in a directory where names
+# that self-skip reads KNOWN. omp-builtins' check_folded_sources tests run in a directory where names
 # fold (host.sh: ext4 casefold; nextest.sh SC_FOLDED). Each `bun test` gets the per-test timeout
 # the tree's own runner gives it (ts.sh: scripts/ci-test-ts.ts and ci.yml's OMP_TEST_TIMEOUT), not
 # bun's 5 s. The browser tests run against the Chrome for Testing build the tree's puppeteer-core
@@ -197,13 +208,14 @@
 # tree that says skip and that the summary's rule does not read; the summary job runs the same check
 # on every line a passing test printed (sc.py skip-lines), and both are units of the row "skip
 # prints the summary reads".
-# Docs and CHANGELOGs: the docs job runs `cargo doc --no-deps -p pi-shell` with
+# Docs and CHANGELOGs: the docs job runs `cargo doc --no-deps -p omp-shell` with
 # -D rustdoc::broken_intra_doc_links on the tree's toolchain, cold like the build job, twice: as
 # published (unit `public`) and with --document-private-items (unit `private`), and names each
 # broken link by path, line and link text (docs.sh). The changelog job runs
 # `bun scripts/fix-changelogs.ts --check` on a checkout with the full history and tags (the tool
-# reads its baseline from the latest v* tag) and names each CHANGELOG the tool would rewrite with
-# the first lines it changes (changelog.sh). Both start with the plan and add no time to the run.
+# uses the tree's changelog baseline, or the latest v* tag) and names each CHANGELOG it would rewrite with
+# the first lines it changes, and each CHANGELOG over the tool's own size ceiling, [Unreleased]
+# included (changelog.sh). Both start with the plan and add no time to the run.
 #
 # Caches. No job restores or saves a GitHub Actions cache (cache-mode: none for the whole run).
 # The build job compiles dev-dependencies, build scripts and proc macros that release_binary never
@@ -264,7 +276,7 @@ on:
         default: ""
         type: string
       plant:
-        description: "Control: docs, changelog, rustfmt, membench, builtins-lint or bazel-lock, a row whose job first plants a fault the row must name"
+        description: "Control: docs, changelog, rustfmt, membench, bazel-lock, ts-small or ts-native, a row whose job first plants a fault the row must name"
         required: false
         default: ""
         type: string
@@ -301,7 +313,7 @@ env:
   SC_TREE: ${{ github.workspace }}/tree
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
   SC_TEST_PATH: /opt/sc-ref/bin:/usr/local/bin:/usr/bin:/bin
-  # The hang bound of one pi-shell test binary, in seconds.
+  # The hang bound of one omp-shell test binary, in seconds.
   SC_BIN_BOUND: "1800"
   # The FIFO the sticky-directory FIFO tests open as the runner's user (host.sh makes it).
   SC_STICKY_FIFO: /mnt/sc/sticky/report.txt
@@ -337,7 +349,16 @@ jobs:
       seed: ${{ steps.plan.outputs.seed }}
       seed_control: ${{ steps.plan.outputs.seed_control }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:plan"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       # .github/workflows: the plan reads each job's needs: from sami-checks.yml.
+      # .github/platform-checks: the selftest builds a platform fixture with pc.py's own report.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -350,8 +371,15 @@ jobs:
             .github/sami-checks
             .github/sami
             .github/workflows
+            .github/platform-checks
       - name: Controls of the counters, the plan and the summary (hand-made inputs)
         run: python3 tool/.github/sami-checks/sc.py selftest
+      # Every job of the sami workflows states its identity as its first step, and each call passes
+      # its call path down (.github/sami-checks/job-identity.py): a job added without it fails here.
+      - name: Every job states its identity (and the check's own controls)
+        run: |
+          python3 tool/.github/sami-checks/job-identity.py selftest tool
+          python3 tool/.github/sami-checks/job-identity.py check tool
       # The release this candidate carries: the newest `sami release CutN` commit in its history
       # (the cut itself, or the release under the landings pushed since). The seed's cold control
       # runs on every fifth cut; a candidate with no such commit in its last 300 runs none, and the
@@ -374,20 +402,46 @@ jobs:
           SC_INPUT_SEED: ${{ inputs.seed }}
           SC_CUT: ${{ steps.cut.outputs.cut }}
         run: python3 tool/.github/sami-checks/sc.py plan | tee -a "$GITHUB_OUTPUT"
+      # The jobs this plan scheduled, for main's runner retry, which decides a lost job's `if:` from them (a lost job
+      # states no identity, so whether the plan scheduled it is read here): one notice, the plan's outputs jobs, seed and
+      # seed_control as one compact JSON object.
+      - name: The jobs the plan scheduled
+        env:
+          SC_JOBS: ${{ steps.plan.outputs.jobs }}
+          SC_SEED: ${{ steps.plan.outputs.seed }}
+          SC_SEED_CONTROL: ${{ steps.plan.outputs.seed_control }}
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          plan = {"jobs": json.loads(os.environ["SC_JOBS"]), "seed": os.environ["SC_SEED"],
+                  "seed_control": os.environ["SC_SEED_CONTROL"]}
+          print("::notice title=sami plan jobs::" + json.dumps(plan, separators=(",", ":")))
+          EOF
 
   tools:
-    # zsh 5.9, rsync 3.5.1 and jj 0.46.0 from pinned sources; no tree code runs here.
+    # zsh 5.9, rsync 3.5.1 and jj 0.47.1 from pinned sources; no tree code runs here.
     name: reference tools
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'tools')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:tools"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for fetch-verified.sh, which tools.sh downloads its pinned sources with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
       - name: Build
         run: bash tool/.github/sami-checks/tools.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -410,6 +464,14 @@ jobs:
       listings: ${{ steps.listings.outcome }}
       archive: ${{ steps.archive.outcome }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:build"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -505,11 +567,22 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-natives
       OMP_NATIVE_BUILD_BACKEND: cargo
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:natives"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for fetch-verified.sh, which bun.sh downloads bun with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -558,7 +631,7 @@ jobs:
           if-no-files-found: error
 
   set:
-    name: pi-shell set ${{ matrix.who }} ${{ matrix.shard }}
+    name: omp-shell set ${{ matrix.who }} ${{ matrix.shard }}
     needs: [plan, tools, build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'set') && needs.build.outputs.archive == 'success' }}
     strategy:
@@ -571,6 +644,14 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
       SC_SET_SHARDS: ${{ needs.plan.outputs.set_shards }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:set"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -606,7 +687,7 @@ jobs:
           retention-days: 14
 
   builtins:
-    name: pi-builtins ${{ matrix.who }}
+    name: omp-builtins ${{ matrix.who }}
     strategy:
       fail-fast: false
       matrix:
@@ -618,6 +699,14 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:builtins"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -645,7 +734,7 @@ jobs:
         env:
           # check_folded_sources' tests run their host half where names fold (host.sh's /mnt/sc-fold).
           SC_FOLDED: 'test(/::a_source_whose_name_folds_to_the_backup_is_not_/)'
-        run: bash tool/.github/sami-checks/nextest.sh builtins pi-builtins "${{ matrix.who }}" 'package(pi-builtins)'
+        run: bash tool/.github/sami-checks/nextest.sh builtins omp-builtins "${{ matrix.who }}" 'package(omp-builtins)'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}
         with:
@@ -666,6 +755,14 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:workspace"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -692,7 +789,7 @@ jobs:
       - name: Tests
         run: |
           bash tool/.github/sami-checks/nextest.sh workspace "part ${{ matrix.part }}/${{ needs.plan.outputs.workspace_parts }}" "${{ matrix.who }}" \
-            'not (package(pi-shell) | package(pi-builtins))' "count:${{ matrix.part }}/${{ needs.plan.outputs.workspace_parts }}"
+            'not (package(omp-shell) | package(omp-builtins))' "count:${{ matrix.part }}/${{ needs.plan.outputs.workspace_parts }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}
         with:
@@ -705,13 +802,26 @@ jobs:
     needs: [plan, natives]
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-small') && needs.natives.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # The sum of its units' bounds (sc.py TS_SMALL), each with timeout's 10 s grace, the WebMCP probe's
+    # two 600 s bounds, and its setup.
+    timeout-minutes: 175
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:ts-small"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for fetch-verified.sh, which bun.sh downloads bun with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -734,11 +844,72 @@ jobs:
         continue-on-error: true
         run: bash tool/.github/sami-checks/ts.sh webmcp-probe
       - name: Tests
+        env:
+          SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/ts.sh small
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'ts-small' }}
         with:
           name: sc-res-ts-small
+          path: ${{ github.workspace }}/sc/res/
+          retention-days: 14
+
+  ts-native:
+    name: TypeScript native and integration suites
+    needs: [plan, natives]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-native') && needs.natives.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # The sum of its units' bounds (sc.py TS_NATIVE, and ts.sh's 120 s for the drift unit), each with
+    # timeout's 10 s grace, and its setup.
+    timeout-minutes: 45
+    steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:ts-native"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+          # .github/sami for fetch-verified.sh, which bun.sh downloads bun with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: bun 1.4.5
+        run: bash tool/.github/sami-checks/bun.sh
+      - name: bun install
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: The only addon a workspace load reads
+        run: bash tool/.github/sami-checks/bun.sh addon
+      - name: The Chrome the tree's puppeteer-core pins
+        run: bash tool/.github/sami-checks/bun.sh chrome
+      # .omp/tests/tui.test.ts loads the project tool, whose dependencies are its own install, as in
+      # upstream's ci.yml test_ts_native.
+      - name: bun install (.omp/tools)
+        working-directory: tree
+        run: bun install --cwd .omp/tools --frozen-lockfile
+      - name: Tests
+        env:
+          SC_PLANT: ${{ needs.plan.outputs.plant }}
+        run: bash tool/.github/sami-checks/ts.sh native
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && needs.plan.outputs.silent != 'ts-native' }}
+        with:
+          name: sc-res-ts-native
           path: ${{ github.workspace }}/sc/res/
           retention-days: 14
 
@@ -755,11 +926,22 @@ jobs:
     env:
       SC_CA_SHARDS: ${{ needs.plan.outputs.ca_shards }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:ts-ca"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for fetch-verified.sh, which bun.sh downloads bun with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -787,6 +969,72 @@ jobs:
           path: ${{ github.workspace }}/sc/res/
           retention-days: 14
 
+  ts-sql:
+    # The coding-agent files ts.sh sql names, beside a MariaDB service in whose database each case makes
+    # and drops tables of its own. Only this job's test step has OMP_TEST_SQL_MYSQL_URL, and ts-ca
+    # leaves these files out: the tree's other MySQL-guarded suites still skip there.
+    name: coding-agent on MariaDB
+    needs: [plan, natives]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-sql') && needs.natives.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      mariadb:
+        # mariadb 11.8.10. Its root login takes mysql_native_password, which Bun's client logs in with over
+        # plain TCP; MySQL 8's caching_sha2_password needs TLS or a server key Bun does not fetch by default.
+        image: docker.io/library/mariadb@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8
+        env:
+          MARIADB_ROOT_PASSWORD: sc
+          MARIADB_DATABASE: sc
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:ts-sql"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+          # .github/sami for fetch-verified.sh, which bun.sh downloads bun with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: bun 1.4.5
+        run: bash tool/.github/sami-checks/bun.sh
+      - name: bun install
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: The only addon a workspace load reads
+        run: bash tool/.github/sami-checks/bun.sh addon
+      - name: Tests
+        env:
+          OMP_TEST_SQL_MYSQL_URL: mysql://root:sc@127.0.0.1:3306/sc
+        run: bash tool/.github/sami-checks/ts.sh sql
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && needs.plan.outputs.silent != 'ts-sql' }}
+        with:
+          name: sc-res-ts-sql
+          path: ${{ github.workspace }}/sc/res/
+          retention-days: 14
+
   checkts:
     name: check:ts
     needs: plan
@@ -794,11 +1042,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:checkts"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for fetch-verified.sh, which bun.sh downloads bun with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -835,6 +1094,14 @@ jobs:
     outputs:
       sha256: ${{ steps.seed.outputs.sha256 }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:seed-linux"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       # The seed is about 7.6 GiB unpacked and 2.3 GB packed, and the image leaves about 25 GB.
       - name: Disk space
         run: |
@@ -880,6 +1147,14 @@ jobs:
     outputs:
       sha256: ${{ steps.seed.outputs.sha256 }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:seed-macos"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - name: Disk space
         run: df -h "$HOME"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -928,6 +1203,7 @@ jobs:
     cache-mode: none
     uses: ./.github/workflows/sami-rust-test.yml
     with:
+      sc_call: "sami-checks.yml:rust-test"
       job: linux
       commit: ${{ needs.plan.outputs.commit }}
       seed: ${{ needs.plan.outputs.seed }}
@@ -953,6 +1229,7 @@ jobs:
     cache-mode: none
     uses: ./.github/workflows/sami-rust-test.yml
     with:
+      sc_call: "sami-checks.yml:rust-test-macos"
       job: macos
       commit: ${{ needs.plan.outputs.commit }}
       seed: ${{ needs.plan.outputs.seed }}
@@ -972,6 +1249,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:rust-test-drift"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -1023,6 +1308,7 @@ jobs:
     cache-mode: none
     uses: ./.github/workflows/sami-rust-test.yml
     with:
+      sc_call: "sami-checks.yml:rust-test-cold"
       job: linux
       commit: ${{ needs.plan.outputs.commit }}
       seed: "off"
@@ -1044,6 +1330,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:rust-test-compare"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -1106,7 +1400,7 @@ jobs:
           if-no-files-found: warn
 
   platforms:
-    # macOS and Windows: the fork's platform checks, called on the candidate. Its report job's
+    # macOS: the fork's platform checks, called on the candidate. Its report job's
     # pc-report is what the summary reads.
     name: platforms
     needs: plan
@@ -1114,8 +1408,9 @@ jobs:
     # The most the called workflow may ask. GitHub checks each called job's permissions against
     # these before the run starts, whether or not the job runs, and platform-checks.yml's
     # cache-prune job asks for actions: write. That job runs only on a dispatch of
-    # platform-checks.yml itself, so in this workflow no job holds actions: write; every other
-    # called job asks only for contents: read.
+    # platform-checks.yml itself, so in this workflow no job holds actions: write. The report job
+    # asks for actions: read, to list the run's jobs; every other called job asks only for
+    # contents: read.
     permissions:
       actions: write
       contents: read
@@ -1123,11 +1418,17 @@ jobs:
     # restore and save nothing (platform-checks declares read or write nowhere a call reaches).
     uses: ./.github/workflows/platform-checks.yml
     with:
+      sc_call: "sami-checks.yml:platforms"
       head: ${{ needs.plan.outputs.commit }}
       platforms: ${{ needs.plan.outputs.platforms }}
       crates: ${{ needs.plan.outputs.platform_crates }}
       partitions: ${{ needs.plan.outputs.platform_partitions }}
       retries: ${{ needs.plan.outputs.platform_retries }}
+      # Every passing test's output in each leg's JUnit report, which the platform checks' report
+      # writes to passes.json: the summary reads a skip marker in it as on the Linux rows (a test
+      # that passed having checked nothing makes its unit UNKNOWN), and a pass with no output kept
+      # reads UNKNOWN, so this cannot be dropped quietly.
+      keep_success_output: true
       # The control `silent=macos-bash`: the macOS legs skip the Homebrew bash install, and their
       # check stops them, so the macOS row must read UNKNOWN.
       skip_bash_install: ${{ needs.plan.outputs.silent == 'macos-bash' }}
@@ -1144,6 +1445,14 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-clippy
       SC_CLIPPY_CRATES: ${{ needs.plan.outputs.clippy_crates }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:clippy"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -1175,6 +1484,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'gvisor') && needs.build.outputs.archive == 'success' }}
     uses: ./.github/workflows/sami-checks-gvisor.yml
     with:
+      sc_call: "sami-checks.yml:gvisor"
       commit: ${{ needs.plan.outputs.commit }}
       silent: ${{ needs.plan.outputs.silent }}
       matrix: ${{ needs.plan.outputs.gvisor }}
@@ -1184,9 +1494,9 @@ jobs:
     name: summary
     # rust-test, rust-test-macos and rust-test-drift are here so that the summary runs last and
     # reads their results (SC_RUST_TESTS).
-    needs: [plan, tools, build, natives, set, builtins, workspace, ts-small, ts-ca, checkts, skip-forms,
-            platforms, clippy, gvisor, docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, subagent-memory,
-            seed-linux, seed-macos, rust-test, rust-test-macos, rust-test-drift, rust-test-cold, rust-test-compare]
+    needs: [plan, tools, build, natives, set, builtins, workspace, ts-small, ts-native, ts-ca, ts-sql, checkts, skip-forms,
+            platforms, clippy, gvisor, docs, changelog, rustfmt, membench, bazel-lock, subagent-memory, seed-linux,
+            seed-macos, rust-test, rust-test-macos, rust-test-drift, rust-test-cold, rust-test-compare]
     if: ${{ always() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1195,12 +1505,20 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # The step summary's verdict line as one JSON object (sc.py cmd_summary: verdict, subset, rows_run,
-    # rows_not_run, rows, plant, plant_caught, and first seen at this cut: first_seen, first_seen_against,
-    # first_seen_why, first_seen_not_compared, plant_first_seen); empty when the summary wrote none.
+    # The verdict's commit, verdict, subset and rows as one JSON object (the notice's fields, sc.py
+    # verdict_notice, bounded under a job output's 1 MB); the whole verdict is sc-report's verdict.json.
+    # Empty when the step published no verdict.
     outputs:
       verdict: ${{ steps.summary.outputs.verdict }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:summary"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -1224,7 +1542,8 @@ jobs:
         with:
           name: sc-build
           path: ${{ github.workspace }}/sc/build
-      # The platform checks' report, each leg's record and JUnit report (for its times), and each
+      # The platform checks' report (passes.json: every passing attempt's output, where a skip
+      # marker is read), each leg's record and JUnit report (its times and retries), and each
       # build's record and log (an UNKNOWN names a failed build's first compiler error).
       - name: Platform report
         if: contains(fromJSON(needs.plan.outputs.jobs), 'platforms')
@@ -1299,8 +1618,8 @@ jobs:
           SC_RUST_JOBS: "rust-test=${{ needs.rust-test.result }} rust-test-cold=${{ needs.rust-test-cold.result }} rust-test-drift=${{ needs.rust-test-drift.result }} rust-test-compare=${{ needs.rust-test-compare.result }} rust-test-macos=${{ needs.rust-test-macos.result }}"
         run: |
           mkdir -p "$SC/report" "$SC/results/sc-skip-lines" "$SC/build" "$SC/pc"
-          # The control `silent=platforms`: the platform results are not read, so both rows must be UNKNOWN.
-          # A run whose rows are neither platform's has no platform report to read.
+          # The control `silent=platforms`: the platform results are not read, so the macOS row must read UNKNOWN.
+          # A run that does not run the macOS row has no platform report to read.
           if [ -n "$SC_PLATFORMS" ] && [ "$SC_SILENT" != platforms ]; then
             python3 tool/.github/sami-checks/sc.py platforms "$SC/pc" "$SC/results/sc-res-platforms" ||
               echo "::error::the platform report reader failed, so the platform rows read UNKNOWN"
@@ -1316,39 +1635,99 @@ jobs:
           python3 tool/.github/sami-checks/sc.py skip-lines "$SC/results" tool/.github/sami-checks/skip-forms-not-markers.txt \
             > "$SC/results/sc-skip-lines/skip-lines.json" || echo "::error title=skip-lines::sc.py skip-lines failed; its unit reads UNKNOWN"
           python3 tool/.github/sami-checks/sc.py summary "$SC/results" "$SC/build" tool/.github/sami-checks/known-failures.txt > "$SC/report/summary.md" || rc=$?
-          # From here the step ends with the summary's own exit (0 PASS, 1 FAIL, 2 UNKNOWN). A command
-          # below that fails is named and keeps a fault at 1; a pass it leaves unwritten is no pass, so
-          # the verdict file and summary.md then read UNKNOWN (sc.py unreadable-pass) and the step ends
-          # 2. Under bash -e an unguarded command would end the step 1 instead. results.json is written
-          # first and the job's output last, so each report written after a failure reads UNKNOWN.
-          summarised=
-          unwritten() {
-            if [ "$rc" = 1 ]; then
-              echo "::error title=sami-checks summary::$1"
-              return 0
-            fi
-            echo "::error title=sami-checks summary::UNKNOWN: $1, so the summary exits 2"
-            [ "$rc" = 0 ] || return 0
-            rc=2
-            line="$(python3 tool/.github/sami-checks/sc.py unreadable-pass "$SC/report/summary.md" "$SC_VERDICT" "$1")" || return 0
-            [ -z "$summarised" ] || printf '\n%s\n' "$line" >> "$GITHUB_STEP_SUMMARY" || true
-          }
-          python3 -c 'import json,os,sys; sys.path.insert(0, "tool/.github/sami-checks"); import sc; json.dump(sc.load_results(sys.argv[1]), open(sys.argv[2], "w"))' "$SC/results" "$SC/report/results.json" ||
-            unwritten "the units' results could not be written to sc-report's results.json"
-          if cat "$SC/report/summary.md" >> "$GITHUB_STEP_SUMMARY"; then
-            summarised=1
+          # From here the step ends with the exit sc.py publish gives. It decides the verdict the step
+          # stands by (the summary's, when it kept its contract: 0 PASS, 1 FAIL, 2 UNKNOWN or no
+          # verdict; FAIL whenever the summary found a fault; else UNKNOWN), writes sc-report's
+          # verdict.json, summary.md and results.json, and stages under $SC/stage the notice, the job's
+          # output (the notice's fields) and the step summary (summary.md cut under the 1 MiB the runner
+          # attaches), reading back and checking the staged reports and the two verdict reports. A
+          # report it cannot stage or check makes it stage the reason alone, under the verdict line of
+          # FAIL (when the summary found a fault, whose verdict file is kept) or UNKNOWN, with no notice
+          # and no job output. It writes nothing GitHub reads. It writes 10 + the step's exit to
+          # $SC/stage/published and exits with that (an unhandled exception gives 1, a signal 128 and
+          # more). sc.py publish always stages $SC/stage/notice.sha256: the sha256 of the notice it
+          # checked, or "none" where it staged no notice (its fallback). Only when the marker and the
+          # exit agree, that digest is there, the notice this shell read hashes to it (or there is none
+          # where it says none), and a PASS has a notice, does this shell copy the staged step summary
+          # and job output into GitHub's files and then write the notice it hashed. Any failure there
+          # (a crash, a kill of sc.py publish, a marker, digest or notice it cannot read, a notice
+          # changed or removed after it was checked, at any verdict, a copy or a notice write that
+          # fails) sends it to the recovery: it empties both GitHub files first (which needs them
+          # writable) and then publishes the reason alone, as FAIL when the summary found a fault by
+          # sc.py publish's own rule (sc.py verdict-of), else as
+          # UNKNOWN. SIGPIPE is ignored, so a notice written to a reader that is gone fails into the
+          # recovery. A kill of this shell after a copy and before the notice, or before the recovery
+          # has emptied the files, can still leave a copied step summary or job output with no notice;
+          # one after the notice and before the exit leaves the whole publication with a failed or
+          # cancelled step. A verdict file or summary.md left reading PASS, or no verdict, is withheld
+          # from sc-report by the step after this one.
+          trap '' PIPE
+          rm -f "$SC/stage/published" "$SC/stage/notice.json" "$SC/stage/notice.sha256" "$SC/stage/step-summary.md" "$SC/stage/job-output.txt"
+          pexit=0
+          python3 tool/.github/sami-checks/sc.py publish "$rc" "$SC" || pexit=$?
+          published="$(cat "$SC/stage/published" 2> /dev/null)" || published=
+          why="sc.py publish did not finish (exit $pexit)"
+          case "$pexit" in
+            10|11|12)
+              if [ "$published" = "$pexit" ]; then
+                notice=
+                fault=
+                if ! staged_sum="$(cat "$SC/stage/notice.sha256")"; then
+                  fault="the staged notice's digest could not be read"
+                elif [ "$staged_sum" = none ]; then
+                  if [ -e "$SC/stage/notice.json" ]; then
+                    fault="a notice was staged where sc.py publish staged none"
+                  elif [ "$pexit" = 10 ]; then
+                    fault="a PASS was staged with no notice"
+                  fi
+                elif ! { notice="$(cat "$SC/stage/notice.json")" && [ -n "$notice" ] &&
+                         sum="$(printf '%s\n' "$notice" | sha256sum)" && [ "${sum%% *}" = "$staged_sum" ]; }; then
+                  fault="the staged notice could not be read, or is not the one sc.py publish checked"
+                fi
+                if [ -n "$fault" ]; then
+                  why="$fault"
+                elif ! { cat "$SC/stage/step-summary.md" > "$GITHUB_STEP_SUMMARY" && cat "$SC/stage/job-output.txt" > "$GITHUB_OUTPUT"; }; then
+                  why="the staged step summary or job output could not be published"
+                elif [ -n "$notice" ] && ! echo "::notice title=sami-checks verdict::$notice"; then
+                  why="the verdict notice could not be written"
+                else
+                  exit $((pexit - 10))
+                fi
+              fi
+              ;;
+          esac
+          # The recovery. GitHub's files are emptied before anything else, so a fault from here on
+          # leaves no part of a publication in a file it could empty (emptying needs the files
+          # writable: one that cannot be written keeps what was copied into it); its messages are best
+          # effort.
+          : > "$GITHUB_STEP_SUMMARY" || true
+          : > "$GITHUB_OUTPUT" || true
+          found="$(python3 tool/.github/sami-checks/sc.py verdict-of "$rc" "$SC" 2> /dev/null)" || found=
+          if [ "$found" = FAIL ]; then
+            echo "::error title=sami-checks summary::$why; the summary found a fault, so the fault it found stands and the summary exits 1" || true
+            said="**Exit 1 (FAIL)**: it found a fault, but $why, so no other report of this run is published; the fault it found stands."
+            code=1
           else
-            unwritten "the summary could not be added to the step summary"
+            echo "::error title=sami-checks summary::UNKNOWN: $why, so this run gives no verdict and the summary exits 2" || true
+            said="**Exit 2 (UNKNOWN)**: $why, so this run gives no verdict. 2 is not the failure code."
+            code=2
           fi
-          if [ -s "$SC_VERDICT" ]; then
-            echo "verdict=$(cat "$SC_VERDICT")" >> "$GITHUB_OUTPUT" || unwritten "the verdict could not be set as the job's output"
-            echo "::notice title=sami-checks verdict::$(cat "$SC_VERDICT")"
-          else
-            echo "::error title=sami-checks verdict::the summary wrote no verdict"
-          fi
-          exit "$rc"
+          printf '%s\n' "$said" > "$GITHUB_STEP_SUMMARY" || : > "$GITHUB_STEP_SUMMARY" || true
+          exit "$code"
+      - name: Withhold a stale report
+        id: withhold
+        # A Summary step that did not pass never stands by a PASS, yet sc-report can hold a verdict.json
+        # or summary.md that reads PASS: one sc.py publish could neither rewrite nor remove, or one
+        # written before the job was cancelled or timed out. sc.py withhold reads each (verdict.json's
+        # own field; summary.md's verdict line and exit line) and moves one that reads PASS, or no
+        # verdict, out of sc-report. One it cannot read or move fails this step, and sc-report is
+        # uploaded only after a Summary step that passed or this withholding step's success.
+        if: always() && steps.summary.outcome != 'success'
+        env:
+          SC: ${{ github.workspace }}/sc
+        run: python3 tool/.github/sami-checks/sc.py withhold "$SC/report" "$SC/withheld"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && (steps.summary.outcome == 'success' || steps.withhold.outcome == 'success')
         with:
           name: sc-report
           path: ${{ github.workspace }}/sc/report/
@@ -1363,6 +1742,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:skip-forms"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -1387,13 +1774,21 @@ jobs:
           retention-days: 14
 
   docs:
-    # rustdoc's broken intra-doc links in pi-shell (docs.sh), on the tree's toolchain, built cold.
+    # rustdoc's broken intra-doc links in omp-shell (docs.sh), on the tree's toolchain, built cold.
     name: rustdoc intra-doc links
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'docs')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:docs"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -1410,7 +1805,7 @@ jobs:
           [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
           rustup toolchain install "$ch" --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
-      - name: cargo doc -p pi-shell
+      - name: cargo doc -p omp-shell
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/docs.sh
@@ -1422,19 +1817,31 @@ jobs:
           retention-days: 14
 
   changelog:
-    # fix-changelogs.ts --check (changelog.sh). The tool reads its baseline from the latest v* tag
-    # and its archive links from the history, so this checkout has both.
+    # fix-changelogs.ts --check, then each CHANGELOG's size against the tool's ceiling
+    # (changelog.sh). The tool reads its changelog baseline or latest v* tag and its archive links
+    # from the history, so this checkout has the full history and tags.
     name: CHANGELOG format
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'changelog')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:changelog"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for fetch-verified.sh, which bun.sh downloads bun with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -1469,6 +1876,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:rustfmt"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -1501,15 +1916,23 @@ jobs:
           retention-days: 14
 
   membench:
-    # pi-shell's memory bench (membench.sh): built by `cargo bench --no-run` (cargo's bench profile,
+    # omp-shell's memory bench (membench.sh): built by `cargo bench --no-run` (cargo's bench profile,
     # which inherits the tree's release profile) on the tree's toolchain, cold like every job that
     # builds code of the tree (the workflow's cache-mode none), then run once, as cargo runs it.
-    name: pi-shell memory bench
+    name: omp-shell memory bench
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'membench')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:membench"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -1526,7 +1949,7 @@ jobs:
           [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
           rustup toolchain install "$ch" --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
-      - name: cargo bench -p pi-shell --bench memory, built and run once
+      - name: cargo bench -p omp-shell --bench memory, built and run once
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/membench.sh
@@ -1534,48 +1957,6 @@ jobs:
         if: ${{ always() && needs.plan.outputs.silent != 'membench' }}
         with:
           name: sc-res-membench
-          path: ${{ github.workspace }}/sc/res/
-          retention-days: 14
-
-  builtins-lint:
-    # pi-builtins under clippy and cargo fmt --check with the crate's opt-outs lifted in this checkout
-    # (builtins-lint.sh), on the tree's toolchain, cold like every job that builds code of the tree
-    # (the workflow's cache-mode none), and, for a crate with findings, again at the tree's upstream
-    # base (the merge base with upstream's main, which upstream-base.sh fetches), so that upstream's
-    # own findings read KNOWN. The checkout holds the fork's whole history without blobs, for that
-    # merge base.
-    name: pi-builtins lint
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'builtins-lint')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: tool
-          persist-credentials: false
-          sparse-checkout: .github/sami-checks
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: tree
-          ref: ${{ needs.plan.outputs.commit }}
-          persist-credentials: false
-          fetch-depth: 0
-          filter: blob:none
-      - name: Toolchain (the tree's rust-toolchain.toml channel, minimal profile, clippy and rustfmt)
-        run: |
-          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
-          [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
-          rustup toolchain install "$ch" --profile minimal -c clippy -c rustfmt --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
-      - name: clippy and cargo fmt --check of pi-builtins, its opt-outs lifted
-        env:
-          SC_PLANT: ${{ needs.plan.outputs.plant }}
-        run: bash tool/.github/sami-checks/builtins-lint.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() && needs.plan.outputs.silent != 'builtins-lint' }}
-        with:
-          name: sc-res-builtins-lint
           path: ${{ github.workspace }}/sc/res/
           retention-days: 14
 
@@ -1589,6 +1970,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:bazel-lock"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -1623,11 +2012,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-checks.yml:subagent-memory"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for fetch-verified.sh, which bun.sh downloads bun with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree

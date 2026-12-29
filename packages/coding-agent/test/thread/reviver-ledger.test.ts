@@ -48,6 +48,10 @@ async function reviveWithoutInputs(): Promise<AgentSessionHandle> {
 	throw new WarmReviveInputsMissingError("no revive inputs in this test");
 }
 
+function countDroppedRevive(state: { dropped: number }): void {
+	state.dropped++;
+}
+
 /** The sessions {@link reviveWarm} built, in order; each case's teardown disposes them. */
 const warmSessions: AgentSession[] = [];
 
@@ -219,6 +223,27 @@ describe("MainSessionBridge reviver ledger", () => {
 
 		await worker.adopt("Unknown-Sub"); // refused adoption
 		expect(await entriesOnceQuiet("Unknown-Sub")).toBe(0);
+	});
+
+	it("forgets the exact adoption's reviver once and keeps its lifecycle releasable", async () => {
+		const lifecycle = new AgentLifecycleManager(AgentRegistry.global());
+		const ref = register("Explicitly-Forgotten", "parked");
+		const state = { dropped: 0 };
+		const revive: AgentReviveState<typeof state> = {
+			reviver: reviveWithoutInputs,
+			dropped: countDroppedRevive,
+			state,
+		};
+		try {
+			lifecycle.adopt(ref.id, { idleTtlMs: 0, revive }, ref);
+			expect(lifecycle.forgetReviver(ref.id, revive)).toBe(true);
+			expect(state.dropped).toBe(1);
+			expect(lifecycle.forgetReviver(ref.id, revive)).toBe(false);
+			expect(await lifecycle.release(ref.id, ref)).toBe(true);
+			expect(state.dropped).toBe(1);
+		} finally {
+			await lifecycle.dispose();
+		}
 	});
 
 	it("keeps no worker table entry for a refused adoption, and the entry of the adoption main holds for its id", async () => {

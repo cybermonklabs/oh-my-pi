@@ -218,6 +218,14 @@ test.each([
 						),
 					);
 					expect(call).toBeDefined();
+					expect(
+						assistants.filter(entry =>
+							entry.message!.content.some(
+								block =>
+									typeof block === "object" && block !== null && "type" in block && block.type === "toolCall",
+							),
+						),
+					).toHaveLength(1);
 					const results = entries.filter(entry => entry.message?.role === "toolResult");
 					expect(results.map(entry => [entry.parentId, entry.message?.toolCallId])).toEqual([
 						[call!.id, "toolu_1"],

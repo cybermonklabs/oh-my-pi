@@ -168,7 +168,10 @@ describe("an extension-sources edit that brings back the built-in an extension r
 		// The held rebuild brings the built-in back five minutes after the edit, and the prompt no longer lists the
 		// extension's tools (the provider keeps declaring a tool taken off the roster).
 		expect(withoutCacheControl(fourth.tools)).not.toContain(GUARD_DESCRIPTION);
-		expect(withoutCacheControl(fourth.system)).toContain("- Read: `read`");
+		// The rebuilt prompt's tool inventory (names or declarations, by the model's layout) lists the built-in `read`.
+		const rebuilt = textOf(fourth.system);
+		const [, inventory = ""] = /# Tool Inventory\n([\s\S]*?)(?:\n# |\n⁂ |$)/.exec(rebuilt) ?? [];
+		expect(inventory).toMatch(/\bread\b/);
 		expect(withoutCacheControl(fourth.system)).not.toContain("Guard audit");
 	}, 60_000);
 

@@ -77,12 +77,13 @@ describe("a held settings change that comes due while its notice's request is pr
 		// deadline in the first step of the model call that follows.
 		setClock(4.9 * MINUTE_MS);
 		const render = SessionMaintenance.prototype.renderArchiveForModel;
-		vi.spyOn(SessionMaintenance.prototype, "renderArchiveForModel").mockImplementationOnce(
-			function (this: SessionMaintenance, messages) {
-				setClock(5.1 * MINUTE_MS);
-				return render.call(this, messages);
-			},
-		);
+		vi.spyOn(SessionMaintenance.prototype, "renderArchiveForModel").mockImplementationOnce(function (
+			this: SessionMaintenance,
+			messages,
+		) {
+			setClock(5.1 * MINUTE_MS);
+			return render.call(this, messages);
+		});
 		await session.prompt("at the deadline");
 		setClock(6 * MINUTE_MS);
 		await session.prompt("after the deadline");

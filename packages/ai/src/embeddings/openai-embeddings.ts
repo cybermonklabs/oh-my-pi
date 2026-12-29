@@ -5,6 +5,7 @@ import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url"
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import { requestBaseUrl } from "../utils/request-base-url";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
 
@@ -77,7 +78,7 @@ function decodeEmbeddings(data: object[], model: Model<Api>): EmbeddingResult["e
 }
 
 async function responseError(response: Response, model: Model<Api>): Promise<EmbeddingApiError> {
-	const { detail, code } = AIError.responseErrorDetail(await response.text());
+	const { detail, code } = await readOpenAIErrorEnvelope(response);
 	return new EmbeddingApiError(
 		`${model.provider}/${model.id} embeddings API error (${response.status}): ${detail || response.statusText}`,
 		response.status,

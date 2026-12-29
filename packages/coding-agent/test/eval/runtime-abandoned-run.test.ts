@@ -82,7 +82,7 @@ describe("JsRuntime abandoned runs", () => {
 			await untilStarted(started.promise, stuck);
 			first.dispose();
 			second = new JsRuntime({ initialCwd: process.cwd(), sessionId: "after-dispose" });
-			expect(await second.run("2 + 3;", undefined, recordingHooks().hooks)).toBe(5);
+			expect(await second.run("return 2 + 3;", undefined, recordingHooks().hooks)).toBe(5);
 		} finally {
 			delete globals.started;
 			second?.dispose();
@@ -167,7 +167,7 @@ describe("JsRuntime abandoned runs", () => {
 				),
 				wait: (ms: number) => waitForRun(ms, new AbortController().signal),
 			});
-			secondRun = second.run("await hold; 7;", "next-run.js", secondHooks.hooks);
+			secondRun = second.run("await hold; return 7;", "next-run.js", secondHooks.hooks);
 
 			// The disposed run's code wakes while the second runtime owns the realm.
 			wake.resolve();
@@ -220,15 +220,13 @@ describe("JsRuntime abandoned runs", () => {
 		}
 	});
 
-	// From the review that found the stdio route unguarded: a late write reaches no hooks, nor the real stream, and
-	// does not throw (host code that shares the run's async context treats a throwing write as fatal). A fresh
-	// process, so the real stream can be read.
+	// A late write reaches no hooks or real stream, and does not throw. Use a fresh process to read its real stdout.
 	it("drops a disposed run's late process.stdout.write", async () => {
 		const probe = [
 			'import { JsRuntime } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";',
 			"const recording = () => {",
-			"	const text = [];",
-			"	return { text, hooks: { onText: c => { text.push(c); }, onDisplay: () => {}, callTool: async () => undefined } };",
+			"\tconst text = [];",
+			"\treturn { text, hooks: { onText: c => { text.push(c); }, onDisplay: () => {}, callTool: async () => undefined } };",
 			"};",
 			'const first = new JsRuntime({ initialCwd: process.cwd(), sessionId: "stdio-first" });',
 			"const firstRecording = recording();",
@@ -237,9 +235,9 @@ describe("JsRuntime abandoned runs", () => {
 			"const wrote = Promise.withResolvers();",
 			"Object.assign(globalThis, { started: () => started.resolve(), wake: wake.promise, wrote: o => wrote.resolve(o) });",
 			"const abandoned = first.run(",
-			'	\'started(); await wake; try { process.stdout.write("LATE-STDIO-MARKER"); wrote("returned"); } catch (error) { wrote(error.message); }\',',
-			'	"stdio-late.js",',
-			"	firstRecording.hooks,",
+			'\t\'started(); await wake; try { process.stdout.write("LATE-STDIO-MARKER"); wrote("returned"); } catch (error) { wrote(error.message); }\',',
+			'\t"stdio-late.js",',
+			"\tfirstRecording.hooks,",
 			").then(() => undefined, () => undefined);",
 			"await started.promise;",
 			"first.dispose();",
@@ -247,7 +245,7 @@ describe("JsRuntime abandoned runs", () => {
 			"const secondRecording = recording();",
 			"const held = Promise.withResolvers();",
 			"second.setRunScope({ held: held.promise });",
-			'const secondRun = second.run("await held; 4;", "stdio-next.js", secondRecording.hooks);',
+			'const secondRun = second.run("await held; return 4;", "stdio-next.js", secondRecording.hooks);',
 			"wake.resolve();",
 			"const outcome = await wrote.promise;",
 			"held.resolve();",
@@ -287,11 +285,10 @@ describe("JsRuntime abandoned runs", () => {
 			// Warm the compiler first, so both compiles below are microtask chains of the same length.
 			await compiling.run("0;", undefined, recordingHooks().hooks);
 			const abandoned = settled(compiling.run(code, undefined, recordingHooks().hooks));
-			// `run` compiles the code asynchronously, so this dispose lands before it is evaluated.
+			// Compilation is asynchronous, so this dispose lands before evaluation.
 			compiling.dispose();
 			expect(String((await abandoned).error)).toContain("abandoned");
-			// The same code in another runtime: once it has compiled and evaluated it, the disposed run's compile is
-			// done too.
+			// Running the same code elsewhere also waits out the disposed run's compile.
 			other = new JsRuntime({ initialCwd: process.cwd(), sessionId: "after-compiling" });
 			await other.run(code, undefined, recordingHooks().hooks);
 			await drained();

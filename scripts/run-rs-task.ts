@@ -21,15 +21,17 @@ const TRUNKS = ["upstream/main", "origin/main"] as const satisfies readonly stri
 // (path-patch rendering is machine-local), but cargo dev tasks keep their
 // historical scope: the forks are not held to workspace format/lint/test gates.
 //
-// pi-builtins is NOT excluded. It is first-party, and although it opts out of
+// omp-builtins is NOT excluded. It is first-party, and although it opts out of
 // the workspace's pedantic/nursery lints in its own manifest (most of it is
 // ported third-party code), it is held to default clippy and to zero rustc
 // warnings like everything else.
 const VENDORED_FORK_EXCLUDES = [
 	"--exclude",
-	"cfg_aliases",
-	"--exclude",
 	"jaq-core",
+	"--exclude",
+	"jaq-json",
+	"--exclude",
+	"jaq-std",
 	"--exclude",
 	"napi",
 ] as const satisfies readonly string[];
@@ -75,8 +77,8 @@ const TASK_COMMANDS = {
 		// nextest cannot run doctests (no stable libtest-json interface for
 		// them), so they need their own libtest pass. It runs every runnable
 		// doctest in the workspace's lib crates; today that is tree-sitter-go's
-		// one example, since pi-natives is a `cdylib`, which rustdoc refuses to
-		// collect doctests from, and pi-builtins' 16 examples are `ignore`d
+		// one example, since omp-natives is a `cdylib`, which rustdoc refuses to
+		// collect doctests from, and omp-builtins' 16 examples are `ignore`d
 		// vendored uutils docs. `--doc` overrides a crate's own
 		// `doctest = false`, so a vendored crate whose examples do not compile
 		// (napi-rs's) has to be in VENDORED_FORK_EXCLUDES.
@@ -101,10 +103,7 @@ if (taskName !== "fmt:rs") {
 	if (!decision.run) process.exit(0);
 }
 
-// Cargo's tests get the environment the preload gives a `bun test` process, since cargo has no
-// preload: without it a Rust test ran the developer's git wrapper, read their `~/.gitconfig` and
-// `JJ_CONFIG`, and saw the rest of their machine's environment. Cargo's and rustup's own names
-// (`CARGO_*`, `RUSTUP_*`, `RUST*`) are none the product reads, so they pass unchanged.
+// Cargo has no Bun preload; its tests need the same isolated roots and tool configuration.
 const childEnv = taskName === "test:rs" ? createTestChildEnv(process.env) : process.env;
 for (const command of TASK_COMMANDS[taskName]) {
 	const exitCode = await runCommand(command, childEnv);
@@ -278,12 +277,13 @@ async function runCommand(command: readonly string[], baseEnv: Record<string, st
 		const pathSep = process.platform === "win32" ? ";" : ":";
 		const currentPath = env.PATH ?? env.Path ?? "";
 		env.PATH = currentPath === "" ? toolchainBin : `${toolchainBin}${pathSep}${currentPath}`;
-		// cargo reaches its `fmt` and `clippy` subcommands through the rustup
-		// proxies in `$CARGO_HOME/bin`, which take their toolchain from
-		// RUSTUP_TOOLCHAIN when it is set. A caller's RUSTUP_TOOLCHAIN (mise
-		// exports its global rust pin into every shell it starts) then runs
-		// another toolchain's rustfmt and clippy than the cargo resolved above.
-		// Name that cargo's own toolchain, so one toolchain runs the whole task.
+		// cargo looks for its `fmt` and `clippy` subcommands in `$CARGO_HOME/bin`
+		// before PATH when PATH does not name that directory, and the rustup
+		// proxies there take their toolchain from RUSTUP_TOOLCHAIN when it is
+		// set. A caller's RUSTUP_TOOLCHAIN (mise exports its global rust pin into
+		// every shell it starts) then runs another toolchain's rustfmt and clippy
+		// than the cargo resolved above. Name that cargo's own toolchain, so one
+		// toolchain runs the whole task.
 		const toolchain = toolchainOfCargo(cargoBinary);
 		if (toolchain !== undefined) env.RUSTUP_TOOLCHAIN = toolchain;
 	}

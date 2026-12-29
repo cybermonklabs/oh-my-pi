@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { SessionStoreMasker } from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import {
 	BLOB_PREFIX,
@@ -644,7 +644,7 @@ describe("cold entry store", () => {
 		const message = messageOf(a1);
 		if (message.role !== "assistant") throw new Error("expected an assistant message");
 
-		message.content = [{ type: "text", text: "replaced" }];
+		(message as AssistantMessage).content = [{ type: "text", text: "replaced" }];
 		const stats = manager.coldStoreStats();
 		expect(stats.coldEntries).toBe(1);
 		expect(stats.hydrations).toBeGreaterThanOrEqual(1);
@@ -667,7 +667,7 @@ describe("cold entry store", () => {
 		// A write makes a1 whole; it goes back to the store when the cut is applied again, or at a recool.
 		const message = messageOf(entry(manager, "a1"));
 		if (message.role !== "assistant") throw new Error("expected an assistant message");
-		message.content = [{ type: "text", text: `rewritten ${BODY}` }];
+		(message as AssistantMessage).content = [{ type: "text", text: `rewritten ${BODY}` }];
 		expect(manager.coldStoreStats().coldEntries).toBe(1);
 
 		const recorded = manager.appendModelUsage(
@@ -730,6 +730,7 @@ describe("cold entry store", () => {
 		expect(context.messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
 		expect(context.messages[0]).toMatchObject({ role: "user", content: request });
 		expect(isColdEntry(entry(manager, "request"))).toBe(false);
+		await manager.close();
 	});
 
 	it("applies updateEntryBody to a cold entry's nested values and keeps the entry cold", async () => {

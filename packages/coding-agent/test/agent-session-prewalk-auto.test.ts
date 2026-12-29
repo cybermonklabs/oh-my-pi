@@ -7,23 +7,34 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AUTO_PREWALK_TIMEOUT_MS, type PrewalkRoute } from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgPrewalkAuto } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgPrewalkAuto,
+	cfgPrewalkAutoTarget,
+	cfgPrewalkEscalateTimeoutMs,
+	cfgPrewalkFrom,
+	cfgRetryBaseDelayMs,
+	cfgRetryFallbackChains,
+	cfgRetryUsageAwareFallback,
+	cfgSessionMaxCost,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { gatewaySessionOptions } from "./helpers/anthropic-gateway";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 /**
  * `prewalk.auto`: the native judge decides per user task whether to arm the
@@ -59,28 +70,16 @@ describe("AgentSession auto-prewalk", () => {
 	}
 
 	const toolSchema = type({});
-	const todoTool: AgentTool<typeof toolSchema, undefined> = {
-		name: "todo",
-		label: "Todo",
-		description: "Track tasks",
+	const tools = ["todo", "write"].map((name): AgentTool => ({
+		name,
+		label: name,
+		description: name,
 		parameters: toolSchema,
 		async execute() {
-			return { content: [{ type: "text", text: "listed" }], details: undefined };
+			return { content: [{ type: "text", text: `${name} done` }], details: undefined };
 		},
-	};
-	const writeTool: AgentTool<typeof toolSchema, undefined> = {
-		name: "write",
-		label: "Write",
-		description: "Write a file",
-		parameters: toolSchema,
-		async execute() {
-			return { content: [{ type: "text", text: "wrote" }], details: undefined };
-		},
-	};
-	const toolRegistry = new Map<string, AgentTool>([
-		[todoTool.name, todoTool as AgentTool],
-		[writeTool.name, writeTool as AgentTool],
-	]);
+	}));
+	const toolRegistry = new Map(tools.map(tool => [tool.name, tool]));
 
 	function toolCall(id: string, name: string, args: Record<string, unknown> = {}): MockResponse {
 		return { content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse" };
@@ -108,9 +107,8 @@ describe("AgentSession auto-prewalk", () => {
 	interface JudgeCall {
 		questions: string[];
 		state: Record<string, string>;
-		/** Session state at the moment the judge was asked. */
+		/** Session model at the moment the judge was asked. */
 		model: string | undefined;
-		configured: ConfiguredThinkingLevel | undefined;
 	}
 
 	/**
@@ -136,12 +134,7 @@ describe("AgentSession auto-prewalk", () => {
 					questions: Record<string, unknown>;
 				};
 				const questions = Object.keys(body.questions);
-				calls.push({
-					questions,
-					state: body.state,
-					model: session?.model?.id,
-					configured: session?.configuredThinkingLevel(),
-				});
+				calls.push({ questions, state: body.state, model: session?.model?.id });
 				const reply = replies.shift() ?? DIRECT;
 				if (gate && (gate.request === undefined || body.state.request === gate.request)) {
 					gate.requested?.();
@@ -157,14 +150,61 @@ describe("AgentSession auto-prewalk", () => {
 
 	const asked = (calls: JudgeCall[]) => calls.filter(call => call.questions.includes("route"));
 
+	/** A judge whose route answer is parked until `release()`; `requested` settles once it is asked. */
+	function gatedJudge(replies: Reply[]) {
+		const hold = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		const calls = stubJudge(replies, { hold: hold.promise, requested: requested.resolve });
+		return { calls, requested: requested.promise, release: () => hold.resolve() };
+	}
+
+	/** Make `AbortSignal.timeout(ms)` fire immediately for the given budget. */
+	function expireTimeout(budget: number) {
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+			ms === budget ? AbortSignal.abort(new DOMException("timed out", "TimeoutError")) : realTimeout(ms),
+		);
+	}
+
+	/** Queue `text` as a follow-up the first time the agent is about to yield. */
+	function followUpOnce(target: AgentSession, text: string) {
+		let queued = false;
+		target.agent.setOnBeforeYield(async () => {
+			if (queued) return;
+			queued = true;
+			await target.followUp(text);
+		});
+	}
+
+	/** Park the handoff target's metadata refresh until `release()`; `loading` settles once it starts. */
+	function holdTargetMetadata(target: AgentSession, handoff: Model) {
+		const loading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(target.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+			if (model.id === handoff.id) {
+				loading.resolve();
+				await release.promise;
+			}
+			return model;
+		});
+		return { loading: loading.promise, release: () => release.resolve() };
+	}
+
+	/** Routed OpenRouter GLM models for each `@upstream`. */
+	function routed(...upstreams: string[]): Model<Api>[] {
+		const row = getBundledModel("openrouter", "z-ai/glm-4.7")!;
+		return upstreams.map(upstream => parseModelPattern(`openrouter/z-ai/glm-4.7@${upstream}`, [row]).model!);
+	}
+
 	interface FixtureOptions {
-		auto?: "off" | "suggest" | "on";
+		auto?: "off" | "suggest" | "on" | "escalate";
+		primary?: Model;
+		target?: Model;
 		/** Credential the native judge (default true). */
 		judge?: boolean;
 		agentKind?: "main" | "sub";
-		/** Arm prewalk at startup, as `--prewalk`/`prewalk.enabled` (true = the default `@smol` target) or task prewalk would. */
-		startupArm?: boolean | Model;
-		target?: Model;
+		/** Arm prewalk at startup, as `--prewalk`/`prewalk.enabled` or task prewalk would. */
+		startupArm?: Model;
 		suppressAutoPrewalk?: boolean;
 		/** `todo.eager`, which adds a first-turn reminder before the judge answers. */
 		todoEager?: "preferred" | "always";
@@ -172,15 +212,16 @@ describe("AgentSession auto-prewalk", () => {
 	}
 
 	function prepareFixture(options: FixtureOptions) {
-		const primary = modelOrThrow("claude-sonnet-4-5");
+		const primary = options.primary ?? modelOrThrow("claude-sonnet-4-5");
 		const target = options.target ?? modelOrThrow("claude-sonnet-4-6");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime(primary.provider, "test-key");
 		if (options.judge !== false) authStorage.keys.setRuntime("typesafe", "ts-key");
 		// Only the credentials set here exist. Ambient provider keys (TYPESAFE_API_KEY, OPENROUTER_API_KEY, …) must
 		// neither conjure a native judge nor give the chain a fallback candidate that reaches the network.
-		const credentialed = options.judge === false ? ["anthropic"] : ["anthropic", "typesafe"];
-		if (target.provider !== "anthropic") {
+		const credentialed = options.judge === false ? [primary.provider] : [primary.provider, "typesafe"];
+		if (!credentialed.includes(target.provider)) {
 			authStorage.keys.setRuntime(target.provider, "test-key");
 			credentialed.push(target.provider);
 		}
@@ -203,10 +244,10 @@ describe("AgentSession auto-prewalk", () => {
 	function createFixture(responses: MockResponse[], options: FixtureOptions = {}) {
 		const { primary, target, settings, modelRegistry } = prepareFixture(options);
 		const mock = createMockModel({ responses });
+		const requestedModels: Model[] = [];
 		const requested: string[] = [];
-		const efforts: Array<string | undefined> = [];
-		const nudges: string[][] = [];
-		const customs: string[][] = [];
+		const efforts: (string | undefined)[] = [];
+		const [nudges, customs]: string[][][] = [[], []];
 		const contexts: string[] = [];
 		let requestCustoms: string[] = [];
 		const agent = new Agent({
@@ -214,7 +255,7 @@ describe("AgentSession auto-prewalk", () => {
 			initialState: {
 				model: primary,
 				systemPrompt: ["Test"],
-				tools: [todoTool as AgentTool, writeTool as AgentTool],
+				tools,
 				messages: [],
 				thinkingLevel: Effort.High,
 			},
@@ -224,6 +265,7 @@ describe("AgentSession auto-prewalk", () => {
 			},
 			streamFn: async (model, context, streamOptions) => {
 				requested.push(model.id);
+				requestedModels.push(model);
 				efforts.push(streamOptions?.reasoning);
 				nudges.push(requestCustoms.filter(customType => customType.startsWith("prewalk-")));
 				customs.push(requestCustoms);
@@ -232,7 +274,6 @@ describe("AgentSession auto-prewalk", () => {
 				return mock.stream(model, context, streamOptions);
 			},
 		});
-		const startupTarget = options.startupArm === true ? target : options.startupArm || undefined;
 		const created = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(tempDir.path()),
@@ -240,7 +281,7 @@ describe("AgentSession auto-prewalk", () => {
 			modelRegistry,
 			toolRegistry,
 			thinkingLevel: Effort.High,
-			prewalk: startupTarget ? { target: startupTarget, thinkingLevel: Effort.Low } : undefined,
+			prewalk: options.startupArm && { target: options.startupArm, thinkingLevel: Effort.Low },
 			agentKind: options.agentKind,
 			suppressAutoPrewalk: options.suppressAutoPrewalk,
 		});
@@ -255,7 +296,7 @@ describe("AgentSession auto-prewalk", () => {
 			settings,
 			collabGuest: false,
 			showStatus: vi.fn(),
-			editor: { setText: vi.fn() },
+			composer: { setText: vi.fn(), clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;
 		return {
@@ -265,6 +306,7 @@ describe("AgentSession auto-prewalk", () => {
 			primary,
 			target,
 			requested,
+			requestedModels,
 			efforts,
 			nudges,
 			customs,
@@ -319,19 +361,62 @@ describe("AgentSession auto-prewalk", () => {
 		};
 	}
 
-	describe("modes", () => {
-		it("does nothing and asks the judge nothing while prewalk.auto is off, the default", async () => {
-			const calls = stubJudge([PREWALK]);
-			const f = createFixture(cycle());
+	it("hands off an automatic route-only prewalk without selecting a new planning model", async () => {
+		const [source, target] = routed("cerebras", "sambanova");
+		const calls = stubJudge([PREWALK]);
+		const f = createFixture(cycle(), { auto: "on", primary: source, target });
+		cfgPrewalkAutoTarget.set(f.settings, "openrouter/z-ai/glm-4.7@sambanova:high");
 
-			await f.session.prompt(TASK);
+		await f.session.prompt(TASK);
 
-			expect(calls).toEqual([]);
-			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.primary.id]);
-			expect(f.session.getPrewalkState()).toBeUndefined();
-			expect(f.notices).toEqual([]);
+		expect(asked(calls)).toHaveLength(1);
+		expect(f.requestedModels.map(model => model.compat)).toEqual([source.compat, source.compat, target.compat]);
+		expect(f.session.model?.compat).toMatchObject({ openRouterRouting: { only: ["sambanova"] } });
+		expect(f.session.sessionManager.getSessionLocalModelChange()).toMatchObject({
+			model: "openrouter/z-ai/glm-4.7@sambanova",
+			role: "prewalk",
 		});
+		expect(f.nudges.at(-1)).toContain("prewalk-checklist");
+	});
 
+	// After the target's fallback served the retry, the next task returns to the handoff's source: a fallback route
+	// serves a turn without becoming the requested model, so the session is still on its handoff target when the next
+	// task starts, and an auto handoff belongs to the task that armed it. No request of that task goes to the target or
+	// to its fallback.
+	it("returns the next task to the handoff's source even when the target's fallback served the retry", async () => {
+		const [source, target] = routed("cerebras", "sambanova");
+		const sourceSelector = "openrouter/z-ai/glm-4.7@cerebras";
+		const targetSelector = "openrouter/z-ai/glm-4.7@sambanova";
+		const fallbackSelector = "openrouter/z-ai/glm-4.7@chutes";
+		stubJudge([PREWALK, DIRECT]);
+		const f = createFixture([...cycle(), { throw: "500 upstream is unwell" }, done("fallback"), done("two")], {
+			auto: "on",
+			primary: source,
+			target,
+		});
+		cfgPrewalkAutoTarget.set(f.settings, `${targetSelector}:high`);
+		cfgRetryBaseDelayMs.override(f.settings, 5);
+		cfgRetryFallbackChains.override(f.settings, { [`${targetSelector}:high`]: [`${fallbackSelector}:high`] });
+		mockSchedulerWaitWithClock();
+
+		await f.session.prompt(TASK);
+		expect(f.requestedModels.at(-1)?.compat).toEqual(target.compat);
+		expect(f.session.configuredThinkingLevel()).toBe(Effort.High);
+
+		await f.session.prompt("continue this task through a retry", { synthetic: true });
+		await f.session.waitForIdle();
+		expect(f.requestedModels.slice(3).map(formatModelStringWithRouting)).toEqual([targetSelector, fallbackSelector]);
+		expect(f.session.model?.compat).toMatchObject({ openRouterRouting: { only: ["chutes"] } });
+		expect(f.session.configuredThinkingLevel()).toBe(Effort.High);
+
+		await f.session.prompt("task two");
+
+		expect(f.requestedModels.slice(5).map(formatModelStringWithRouting)).toEqual([sourceSelector]);
+		// The source's effort as `createFixture` configures it (`thinkingLevel: Effort.High`).
+		expect(f.efforts.at(-1)).toBe(Effort.High);
+	});
+
+	describe("modes", () => {
 		it("suggest reports each decision without arming, nudging, or switching models", async () => {
 			const calls = stubJudge([PREWALK, PRIMARY]);
 			const f = createFixture([...cycle(), done("two")], { auto: "suggest" });
@@ -400,52 +485,33 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.notices).toEqual([]);
 			expect(f.requested).toEqual([f.primary.id]);
 		});
-
-		it("on arms nothing, and reports nothing, for primary, direct, or a prewalk below the threshold", async () => {
-			stubJudge([PRIMARY, DIRECT, WEAK_PREWALK]);
-			const f = createFixture([done("one"), done("two"), done("three")], { auto: "on" });
-
-			await f.session.prompt("fix the race in the lock manager");
-			await f.session.prompt("what does this function return?");
-			await f.session.prompt("maybe tidy up the retry code");
-
-			expect(f.requested).toEqual(Array(3).fill(f.primary.id));
-			expect(f.session.getPrewalkState()).toBeUndefined();
-			expect(f.notices).toEqual([]);
-		});
 	});
 
 	describe("failing open", () => {
-		it("continues the turn without arming when the judge errors, answers garbage, or times out", async () => {
-			stubJudge(["http-400", MALFORMED, PREWALK]);
-			const f = createFixture([done("one"), done("two"), done("three")], { auto: "on" });
+		it("arms and reports nothing for primary, direct, a weak prewalk, an error, garbage, or a timeout", async () => {
+			stubJudge([PRIMARY, DIRECT, WEAK_PREWALK, "http-400", MALFORMED, PREWALK]);
+			const f = createFixture(["one", "two", "three", "four", "five", "six"].map(done), { auto: "on" });
 
-			await f.session.prompt("first task");
-			await f.session.prompt("second task");
+			for (const prompt of ["fix the lock race", "what does this return?", "maybe tidy up", "four", "five"]) {
+				await f.session.prompt(prompt);
+			}
 			// A stuck judge: the timeout fires before the request is ever sent.
-			const realTimeout = AbortSignal.timeout.bind(AbortSignal);
-			vi.spyOn(AbortSignal, "timeout").mockImplementation(ms =>
-				ms === AUTO_PREWALK_TIMEOUT_MS
-					? AbortSignal.abort(new DOMException("timed out", "TimeoutError"))
-					: realTimeout(ms),
-			);
-			await f.session.prompt("third task");
+			expireTimeout(AUTO_PREWALK_TIMEOUT_MS);
+			await f.session.prompt("sixth task");
 
-			expect(f.requested).toEqual(Array(3).fill(f.primary.id));
+			expect(f.requested).toEqual(Array(6).fill(f.primary.id));
 			expect(f.session.getPrewalkState()).toBeUndefined();
 			expect(f.notices).toEqual([]);
 		});
 
 		it("drops a judgment that lands after the prompt was aborted", async () => {
-			const hold = Promise.withResolvers<void>();
-			const requested = Promise.withResolvers<void>();
-			const calls = stubJudge([PREWALK], { hold: hold.promise, requested: requested.resolve });
+			const { calls, requested, release } = gatedJudge([PREWALK]);
 			const f = createFixture([done("never requested")], { auto: "on" });
 
 			const first = f.session.prompt(TASK);
-			await requested.promise;
+			await requested;
 			await f.session.abort();
-			hold.resolve();
+			release();
 			await first.catch(() => {});
 
 			expect(asked(calls)).toHaveLength(1);
@@ -453,52 +519,46 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.requested).toEqual([]);
 			expect(f.notices).toEqual([]);
 		});
-
-		it("makes no judgment and no change without a native judge", async () => {
-			const calls = stubJudge([PREWALK]);
-			const f = createFixture(cycle(), { auto: "on", judge: false });
-
-			await f.session.prompt(TASK);
-
-			expect(calls).toEqual([]);
-			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.primary.id]);
-			expect(f.session.getPrewalkState()).toBeUndefined();
-		});
 	});
 
 	describe("eligibility", () => {
-		it.each([
-			["a synthetic continuation", { synthetic: true }],
-			["an agent-attributed prompt", { attribution: "agent" }],
-		] as const)("never classifies %s", async (_label, promptOptions) => {
-			const calls = stubJudge([PREWALK]);
-			const f = createFixture([done("one")], { auto: "on" });
+		const auto: FixtureOptions = { auto: "on" };
+		it.each<{
+			label: string;
+			options: FixtureOptions;
+			prompt?: string;
+			promptOptions?: PromptOptions;
+			planMode?: boolean;
+		}>([
+			{ label: "while prewalk.auto is off, the default", options: {} },
+			{ label: "without a native judge", options: { auto: "on", judge: false } },
+			{ label: "for a subagent", options: { auto: "on", agentKind: "sub" } },
+			{ label: "for a synthetic continuation", options: auto, promptOptions: { synthetic: true } },
+			{ label: "for an agent-attributed prompt", options: auto, promptOptions: { attribution: "agent" } },
+			{ label: "about an acknowledgement", options: auto, prompt: "thanks" },
+			// A plan-mode turn's plan-file write would trip the handoff.
+			{ label: "for a plan-mode turn", options: auto, planMode: true },
+			// A configured arm keeps its own target: no judgment, no retargeting.
+			{
+				label: "to a configured arm",
+				options: { auto: "on", startupArm: getBundledModel("anthropic", "claude-opus-4-6")! },
+			},
+		])(
+			"asks the judge nothing and changes nothing $label",
+			async ({ options, prompt = TASK, promptOptions, planMode }) => {
+				const calls = stubJudge([PREWALK]);
+				const f = createFixture(cycle(), options);
+				if (planMode)
+					f.session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md", workflow: "parallel" });
 
-			await f.session.prompt(TASK, promptOptions);
+				await f.session.prompt(prompt, promptOptions);
 
-			expect(calls).toEqual([]);
-			expect(f.session.getPrewalkState()).toBeUndefined();
-		});
-
-		it("never asks the judge about an acknowledgement", async () => {
-			const calls = stubJudge([PREWALK]);
-			const f = createFixture([done("one")], { auto: "on" });
-
-			await f.session.prompt("thanks");
-
-			expect(calls).toEqual([]);
-		});
-
-		it("never classifies a plan-mode turn, whose plan-file write would trip the handoff", async () => {
-			const calls = stubJudge([PREWALK]);
-			const f = createFixture([done("one")], { auto: "on" });
-			f.session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md", workflow: "parallel" });
-
-			await f.session.prompt(TASK);
-
-			expect(calls).toEqual([]);
-			expect(f.session.getPrewalkState()).toBeUndefined();
-		});
+				expect(calls).toEqual([]);
+				expect(f.requested).toEqual([f.primary.id, f.primary.id, options.startupArm?.id ?? f.primary.id]);
+				expect(f.session.getPrewalkState()).toBeUndefined();
+				expect(f.notices.filter(notice => notice.startsWith("Auto-prewalk"))).toEqual([]);
+			},
+		);
 
 		it("hands a short follow-up the earlier request and the agent's reply", async () => {
 			const calls = stubJudge([DIRECT, PREWALK]);
@@ -544,12 +604,7 @@ describe("AgentSession auto-prewalk", () => {
 		it("judges a queued follow-up as its own task in suggest mode", async () => {
 			const calls = stubJudge([DIRECT, PREWALK]);
 			const f = createFixture([done("first"), done("follow-up")], { auto: "suggest" });
-			let queued = false;
-			f.session.agent.setOnBeforeYield(async () => {
-				if (queued) return;
-				queued = true;
-				await f.session.followUp("fix the cursor next");
-			});
+			followUpOnce(f.session, "fix the cursor next");
 
 			await f.session.prompt("explain the sync engine");
 			await f.session.waitForIdle();
@@ -566,12 +621,7 @@ describe("AgentSession auto-prewalk", () => {
 		it("arms a queued follow-up and delivers its plan nudge with it", async () => {
 			stubJudge([DIRECT, PREWALK]);
 			const f = createFixture([done("first"), ...cycle()], { auto: "on" });
-			let queued = false;
-			f.session.agent.setOnBeforeYield(async () => {
-				if (queued) return;
-				queued = true;
-				await f.session.followUp(TASK);
-			});
+			followUpOnce(f.session, TASK);
 
 			await f.session.prompt("explain the sync engine");
 			await f.session.waitForIdle();
@@ -657,25 +707,89 @@ describe("AgentSession auto-prewalk", () => {
 
 	describe("one task at a time", () => {
 		it.each([
-			["primary", PRIMARY],
-			["direct", DIRECT],
-			["a prewalk below the threshold", WEAK_PREWALK],
-			["a failed judgment", "http-400" as const],
-		] as const)("the next task starts back on the planning model and effort for %s", async (_label, reply) => {
-			const calls = stubJudge([PREWALK, reply]);
+			["keeps the pick without a handoff or checklist", false],
+			["keeps a manual re-arm, which switches on a later implementation action", true],
+		] as const)("a model pick while handoff metadata loads %s", async (_label, rearm) => {
+			stubJudge([PREWALK]);
+			const f = createFixture([...cycle(), done("still planning"), ...cycle()], { auto: "on" });
+			const { loading, release } = holdTargetMetadata(f.session, f.target);
+			const task = f.session.prompt(TASK);
+			await loading;
+			const manual = modelOrThrow("claude-opus-4-6");
+			try {
+				await f.session.setModel(manual);
+				if (rearm) expect(f.session.armPrewalk(f.target, Effort.Low)).toBe(true);
+			} finally {
+				release();
+			}
+			await task;
+
+			// The pick lands during the run (the handoff's metadata loads at the write's turn end): the router keeps the
+			// run's route, so the pick is the requested model at once and serves from the next run (checked below).
+			expect(f.session.requestedModel?.id).toBe(manual.id);
+			expect(f.session.getPrewalkState()).toEqual(
+				rearm ? { target: f.target, thinkingLevel: Effort.Low } : undefined,
+			);
+			expect(f.nudges.flat()).not.toContain("prewalk-checklist");
+			expect(f.notices.some(message => message.startsWith("Prewalk: switched"))).toBe(false);
+			if (!rearm)
+				expect(f.notices.filter(message => message.startsWith("Prewalk: cancelled the switch"))).toHaveLength(1);
+			expect(f.session.sessionManager.getSessionLocalModelChange()?.role).not.toBe("prewalk");
+
+			await f.session.prompt("implement task two");
+
+			const next = rearm ? f.target : manual;
+			expect(f.session.model?.id).toBe(next.id);
+			expect(f.requested.at(-1)).toBe(next.id);
+			if (rearm) {
+				expect(f.efforts.at(-1)).toBe(Effort.Low);
+				expect(f.session.getPrewalkState()).toBeUndefined();
+				expect(f.nudges.at(-1)).toContain("prewalk-checklist");
+				expect(f.notices.filter(message => message.startsWith("Prewalk: switched"))).toHaveLength(1);
+			}
+		});
+
+		it("an effort pick as the handoff model switches survives reconciliation and the next task", async () => {
+			stubJudge([PREWALK, DIRECT]);
 			const f = createFixture([...cycle(), done("two")], { auto: "on" });
-			await f.session.prompt("task one");
-			expect(f.session.model?.id).toBe(f.target.id);
-
-			expect(await sendSessionUserInput(f.session, "task two", { tag: "bridge-msg-1" })).toEqual({
-				handled: "prompt",
+			f.session.subscribe(event => {
+				if (event.type === "model_changed" && f.session.model?.id === f.target.id) {
+					f.session.setThinkingLevel(Effort.Medium);
+				}
 			});
-			expect(f.session.messages.some(message => "tag" in message && message.tag === "bridge-msg-1")).toBe(true);
 
-			expect(asked(calls).at(-1)?.model).toBe(f.primary.id);
-			expect(f.requested.at(-1)).toBe(f.primary.id);
-			expect(f.efforts.at(-1)).toBe(Effort.High);
+			await f.session.prompt(TASK);
+
+			expect(f.session.configuredThinkingLevel()).toBe(Effort.Medium);
+			// The target landed, so the agent gets the checklist, but the notice must not claim a cancellation.
+			expect(f.nudges.flat()).toContain("prewalk-checklist");
+			expect(f.notices.some(message => message.startsWith("Prewalk: cancelled"))).toBe(false);
+			expect(f.notices.filter(message => message.startsWith("Prewalk: switched"))).toHaveLength(1);
+			await f.session.prompt("task two");
+			expect(f.requested.at(-1)).toBe(f.target.id);
+			expect(f.efforts.at(-1)).toBe(Effort.Medium);
+		});
+
+		it("a model pick cancels a pending auto arm before its first write can switch models", async () => {
+			stubJudge([PREWALK]);
+			const manual = modelOrThrow("claude-opus-4-6");
+			const f = createFixture([{ content: ["plan only"] }, { content: ["still planning"] }, ...cycle()], {
+				auto: "on",
+			});
+			await f.session.prompt(TASK);
+			expect(f.session.getPrewalkState()?.target.id).toBe(f.target.id);
+			await f.session.setModel(manual);
 			expect(f.session.getPrewalkState()).toBeUndefined();
+			const boundary = f.requested.length;
+
+			// Continue the same task so beginAutoTask cannot discard or replace the pending arm.
+			await f.session.prompt("implement the plan", { synthetic: true });
+
+			expect(f.requested.slice(boundary)).toEqual([manual.id, manual.id, manual.id]);
+			expect(f.session.model?.id).toBe(manual.id);
+			expect(f.nudges.slice(boundary).flat()).not.toContain("prewalk-plan");
+			expect(f.nudges.flat()).not.toContain("prewalk-checklist");
+			expect(f.notices.some(message => message.startsWith("Prewalk: switched"))).toBe(false);
 		});
 
 		it.each([
@@ -813,6 +927,107 @@ describe("AgentSession auto-prewalk", () => {
 			} finally {
 				release.resolve();
 				credentials.resolve("test-key");
+				removeGate();
+				if (f.session.isStreaming) await f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		});
+
+		// An effort pick ends the prewalk's ownership of the selection. When it lands while the withdrawal reads the
+		// history for the restored route, the planning model stays requested, journaled and served next: the session
+		// never requests a restored model that the journal does not record.
+		it("keeps the planning model and its journal when an effort pick lands during a withdrawal's history read between runs", async () => {
+			stubJudge([PREWALK, PREWALK]);
+			const f = createFixture([...cycle(), done("independent request"), done("after withdrawal")], { auto: "on" });
+			await f.session.prompt(TASK);
+			const requestsBefore = f.requested.length;
+			const modelsBefore = f.session.sessionManager.getEntries().filter(entry => entry.type === "model_change");
+			const independent = "independent work before a follow-up";
+			const followUp = "start another planning task";
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const credentialsEntered = Promise.withResolvers<void>();
+			const credentials = Promise.withResolvers<string>();
+			const readEntered = Promise.withResolvers<void>();
+			const releaseRead = Promise.withResolvers<void>();
+			let holdCredentials = false;
+			const removeGate = f.session.agent.addBeforeModelCall(async context => {
+				const messages = JSON.stringify(context.messages);
+				if (messages.includes(followUp)) holdCredentials = true;
+				else if (messages.includes(independent)) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			f.session.agent.getApiKey = () => () => {
+				if (!holdCredentials) return "test-key";
+				credentialsEntered.resolve();
+				return credentials.promise;
+			};
+			const running = f.session.agent.prompt(independent);
+			const tag = "bridge-msg-1";
+			try {
+				await withTimeout(entered.promise, 2_000, "the independent request did not reach its model gate");
+				expect(await sendSessionUserInput(f.session, followUp, { tag, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				release.resolve();
+				await withTimeout(credentialsEntered.promise, 2_000, "the follow-up did not reach credentials");
+				// A user interrupt hands the unsent follow-up back to its queue and holds it there with its switch
+				// current, so the withdrawal runs between runs, where it reads the history for the restored route.
+				const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				credentials.resolve("test-key");
+				await aborting;
+				await running;
+				await f.session.waitForIdle();
+				expect({ requested: f.session.requestedModel?.id, streaming: f.session.agent.state.isStreaming }).toEqual({
+					requested: f.primary.id,
+					streaming: false,
+				});
+
+				// A session resumed from its newest compaction reads the entries before that compaction's cut through
+				// `withHistory`; the read is held so the effort pick lands inside it.
+				const manager = f.session.sessionManager;
+				const withHistory = manager.withHistory.bind(manager);
+				let held = false;
+				const historyLoaded = vi.spyOn(manager, "isHistoryLoaded").mockReturnValue(false);
+				vi.spyOn(manager, "withHistory").mockImplementation((async (read: () => unknown) => {
+					if (!held) {
+						held = true;
+						readEntered.resolve();
+						await releaseRead.promise;
+					}
+					return withHistory(read);
+				}) as never);
+				expect(f.session.withdrawQueued([tag], { forInterrupt: true })).toEqual({
+					withdrawn: [expect.objectContaining({ tag, queue: "followUp", state: "queued" })],
+					taken: [],
+				});
+				await withTimeout(readEntered.promise, 2_000, "the withdrawal did not read the history");
+				historyLoaded.mockRestore();
+				f.session.setThinkingLevel(Effort.High);
+				releaseRead.resolve();
+				removeGate();
+				await f.session.agent.prompt("an unrelated request after the withdrawal");
+
+				const models = f.session.sessionManager.getEntries().filter(entry => entry.type === "model_change");
+				expect({
+					requested: f.session.requestedModel?.id,
+					effort: f.session.configuredThinkingLevel(),
+					journaled: models.slice(modelsBefore.length).map(entry => [entry.model, entry.role]),
+					requests: f.requested.slice(requestsBefore),
+					nextEffort: f.efforts.at(-1),
+				}).toEqual({
+					requested: f.primary.id,
+					effort: Effort.High,
+					journaled: [[`${f.primary.provider}/${f.primary.id}`, PREWALK_MODEL_CHANGE_ROLE]],
+					requests: [f.target.id, f.primary.id],
+					nextEffort: Effort.High,
+				});
+			} finally {
+				release.resolve();
+				credentials.resolve("test-key");
+				releaseRead.resolve();
 				removeGate();
 				if (f.session.isStreaming) await f.session.abort({ reason: USER_INTERRUPT_LABEL });
 				await running;
@@ -967,16 +1182,86 @@ describe("AgentSession auto-prewalk", () => {
 			},
 		);
 
-		it("a later positive task plans on the planning model and hands off again", async () => {
-			stubJudge([PREWALK, PREWALK]);
-			const f = createFixture([...cycle(), ...cycle()], { auto: "on" });
-			await f.session.prompt("task one");
-			const boundary = f.requested.length;
+		// A task that arms nothing is delivered as tagged input: it must still start back where the handoff began.
+		it.each([
+			["primary", PRIMARY, undefined, true],
+			["direct", DIRECT, undefined, true],
+			["a prewalk below the threshold", WEAK_PREWALK, undefined, true],
+			["a failed judgment", "http-400", undefined, true],
+			["a positive judgment, which plans there and hands off again", PREWALK, undefined, false],
+			["auto mode turned off", PREWALK, "off", false],
+			// Suggest restores the earlier handoff before reporting its decision.
+			["suggest mode", PRIMARY, "suggest", false],
+		] as const)(
+			"after a handoff the next task starts back on the planning model and effort: %s",
+			async (_label, reply, mode, tagged) => {
+				const calls = stubJudge([PREWALK, reply]);
+				const f = createFixture([...cycle(), ...cycle()], { auto: "on" });
+				await f.session.prompt("task one");
+				expect(f.session.model?.id).toBe(f.target.id);
+				if (mode) cfgPrewalkAuto.override(f.settings, mode);
+				const boundary = f.requested.length;
+
+				if (tagged) {
+					expect(await sendSessionUserInput(f.session, "task two", { tag: "bridge-msg-1" })).toEqual({
+						handled: "prompt",
+					});
+					expect(f.session.messages.some(message => "tag" in message && message.tag === "bridge-msg-1")).toBe(
+						true,
+					);
+				} else {
+					await f.session.prompt("task two");
+				}
+
+				const armed = reply === PREWALK && !mode;
+				expect(f.requested[boundary]).toBe(f.primary.id);
+				expect(f.efforts[boundary]).toBe(Effort.High);
+				expect(f.requested.at(-1)).toBe(armed ? f.target.id : f.primary.id);
+				expect(asked(calls)).toHaveLength(mode === "off" ? 1 : 2);
+				if (mode !== "off") expect(asked(calls).at(-1)?.model).toBe(f.primary.id);
+				if (armed) expect(f.nudges[boundary]).toContain("prewalk-plan");
+				else expect(f.session.getPrewalkState()).toBeUndefined();
+				if (mode === "suggest") expect(f.notices.at(-1)).toBe("Auto-prewalk: primary (prewalk 0.10)");
+			},
+		);
+
+		it("after a handoff a queued follow-up that starts a new task starts back on the planning model and effort", async () => {
+			// The follow-up is queued as the handed-off run yields, so it is prepared and delivered inside that run,
+			// whose route is the handoff target's. Its preparation returns the handoff to its source: the requested model
+			// at once, the serving route from the next run (decision (b)). So the run ends before the task's first request
+			// and the task goes on in a new run on the source, as the auto handoff belongs to the task that armed it.
+			const calls = stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], { auto: "on" });
+			followUpOnce(f.session, "now fix the lock race");
+
+			await f.session.prompt(TASK);
+			await f.session.waitForIdle();
+
+			expect(asked(calls)).toHaveLength(2);
+			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.target.id, f.primary.id]);
+			expect(f.efforts.at(-1)).toBe(Effort.High);
+			expect(f.session.model?.id).toBe(f.primary.id);
+			expect(f.session.getPrewalkState()).toBeUndefined();
+		});
+
+		it("checks a capped session's usage on the model the next task returns to, not on the previous task's handoff", async () => {
+			stubJudge([PREWALK]);
+			const f = createFixture(cycle(), { auto: "on" });
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+			const healthChecks: string[] = [];
+			vi.spyOn(f.modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+				healthChecks.push(opts?.modelId ?? "");
+				return { state: "healthy", accounts: [] };
+			});
+			cfgRetryUsageAwareFallback.override(f.settings, true);
+			cfgSessionMaxCost.override(f.settings, 1);
+			f.session.costGate.record(1.5);
 
 			await f.session.prompt("task two");
 
-			expect(f.requested.slice(boundary)).toEqual([f.primary.id, f.primary.id, f.target.id]);
-			expect(f.nudges[boundary]).toContain("prewalk-plan");
+			expect(f.session.costCapRefusal?.message).toContain("Cost cap reached");
+			expect(healthChecks).toEqual([f.primary.id]);
 		});
 
 		it("a tagged replacement plans on the planning model and hands off again after claiming its run", async () => {
@@ -1014,28 +1299,19 @@ describe("AgentSession auto-prewalk", () => {
 		it.each([
 			["another model", "other"],
 			["the handoff model again", "target"],
+			["an effort", "effort"],
 		] as const)("an explicit selection of %s after the handoff keeps the session there", async (_label, pick) => {
 			stubJudge([PREWALK, DIRECT]);
 			const f = createFixture([...cycle(), done("two")], { auto: "on" });
 			await f.session.prompt("task one");
 			const manual = pick === "other" ? modelOrThrow("claude-opus-4-6") : f.target;
-			await f.session.setModel(manual);
+			if (pick === "effort") f.session.setThinkingLevel(Effort.Medium);
+			else await f.session.setModel(manual);
 
 			await f.session.prompt("task two");
 
 			expect(f.requested.at(-1)).toBe(manual.id);
-		});
-
-		it("an explicit effort selection after the handoff keeps the model and effort the user chose", async () => {
-			stubJudge([PREWALK, DIRECT]);
-			const f = createFixture([...cycle(), done("two")], { auto: "on" });
-			await f.session.prompt("task one");
-			f.session.setThinkingLevel(Effort.Medium);
-
-			await f.session.prompt("task two");
-
-			expect(f.requested.at(-1)).toBe(f.target.id);
-			expect(f.efforts.at(-1)).toBe(Effort.Medium);
+			if (pick === "effort") expect(f.efforts.at(-1)).toBe(Effort.Medium);
 		});
 
 		it("never restores a handoff that /prewalk made", async () => {
@@ -1055,39 +1331,16 @@ describe("AgentSession auto-prewalk", () => {
 			const f = createFixture(cycle(), { auto: "on" });
 			await f.session.prompt(TASK);
 			expect(f.session.model?.id).toBe(f.target.id);
+			cfgPrewalkAuto.override(f.settings, "off");
 
 			expect(await f.session.newSession()).toBe(true);
 
 			expect(f.session.model?.id).toBe(f.primary.id);
 			expect(f.session.configuredThinkingLevel()).toBe(Effort.High);
 		});
-
-		it("suggest never moves models, even over an earlier auto handoff", async () => {
-			stubJudge([PREWALK, PRIMARY]);
-			const f = createFixture([...cycle(), done("two")], { auto: "on" });
-			await f.session.prompt(TASK);
-			expect(f.session.model?.id).toBe(f.target.id);
-
-			cfgPrewalkAuto.override(f.settings, "suggest");
-			await f.session.prompt("what races in the cache layer?");
-
-			expect(f.requested.at(-1)).toBe(f.target.id);
-			expect(f.notices.at(-1)).toBe("Auto-prewalk: primary (prewalk 0.10)");
-		});
 	});
 
 	describe("manual control", () => {
-		it("leaves a configured arm untouched: no judgment, no retargeting", async () => {
-			const calls = stubJudge([PREWALK]);
-			const configured = modelOrThrow("claude-opus-4-6");
-			const f = createFixture(cycle(), { auto: "on", startupArm: configured });
-
-			await f.session.prompt(TASK);
-
-			expect(asked(calls)).toHaveLength(0);
-			expect(f.requested).toEqual([f.primary.id, f.primary.id, configured.id]);
-		});
-
 		it("an explicit /prewalk takes over a pending auto arm, so the next task keeps it", async () => {
 			const calls = stubJudge([PREWALK]);
 			const f = createFixture(
@@ -1105,10 +1358,13 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.requested.at(-1)).toBe(f.target.id);
 		});
 
-		it("/prewalk off keeps auto-prewalk out of the session until /new", async () => {
+		it.each([
+			["/prewalk off keeps auto-prewalk out of the session until /new", false],
+			["--no-prewalk keeps auto-prewalk out of the startup session only", true],
+		] as const)("%s", async (_label, suppressAutoPrewalk) => {
 			const calls = stubJudge([PREWALK]);
-			const f = createFixture([done("one"), ...cycle()], { auto: "on" });
-			expect(await executeBuiltinSlashCommand("/prewalk off", { ctx: f.ctx })).toBe(true);
+			const f = createFixture([done("one"), ...cycle()], { auto: "on", suppressAutoPrewalk });
+			if (!suppressAutoPrewalk) expect(await executeBuiltinSlashCommand("/prewalk off", { ctx: f.ctx })).toBe(true);
 
 			await f.session.prompt(TASK);
 			expect(asked(calls)).toHaveLength(0);
@@ -1120,30 +1376,257 @@ describe("AgentSession auto-prewalk", () => {
 			expect(asked(calls)).toHaveLength(1);
 			expect(f.requested.slice(boundary)).toEqual([f.primary.id, f.primary.id, f.target.id]);
 		});
-
-		it("--no-prewalk keeps auto-prewalk out of the startup session only", async () => {
-			const calls = stubJudge([PREWALK]);
-			const f = createFixture([done("one"), ...cycle()], { auto: "on", suppressAutoPrewalk: true });
-
-			await f.session.prompt(TASK);
-			expect(asked(calls)).toHaveLength(0);
-
-			expect(await f.session.newSession()).toBe(true);
-			const boundary = f.requested.length;
-			await f.session.prompt(TASK);
-
-			expect(f.requested.slice(boundary)).toEqual([f.primary.id, f.primary.id, f.target.id]);
-		});
 	});
 
-	it("never judges a subagent's tasks", async () => {
-		const calls = stubJudge([PREWALK]);
-		const f = createFixture([done("one"), done("two")], { auto: "on", agentKind: "sub" });
+	describe("escalate", () => {
+		const planner = modelOrThrow("claude-opus-4-5");
+		const plannerSelector = `${planner.provider}/${planner.id}`;
+		const SECOND_TASK = "trace the cache layer, then fix the eviction bug";
 
-		await f.session.prompt("task one");
-		await f.session.prompt("task two");
+		function escalating(responses: MockResponse[], options: FixtureOptions = {}) {
+			const f = createFixture(responses, { auto: "escalate", ...options });
+			cfgPrewalkFrom.set(f.settings, plannerSelector);
+			return f;
+		}
 
-		expect(asked(calls)).toHaveLength(0);
-		expect(f.requested).toEqual([f.primary.id, f.primary.id]);
+		it("judges on the starting model, plans on prewalk.from, hands off, and starts the next task where this one started", async () => {
+			const calls = stubJudge([PREWALK, DIRECT]);
+			const f = escalating([...cycle(), done("two")]);
+			cfgPrewalkFrom.set(f.settings, `${plannerSelector}:low`);
+			const published: string[] = [];
+			f.session.subscribe(event => {
+				if (event.type === "model_changed" || event.type === "thinking_level_changed") published.push(event.type);
+			});
+
+			await f.session.prompt(TASK);
+			expect(asked(calls)[0]?.model).toBe(f.primary.id);
+			expect(f.requested).toEqual([planner.id, planner.id, f.target.id]);
+			expect(f.efforts[0]).toBe(Effort.Low);
+			// The planner switch publishes like any model change: the model first, then its effort.
+			expect(published.slice(0, 2)).toEqual(["model_changed", "thinking_level_changed"]);
+			expect(f.nudges[0]).toContain("prewalk-plan");
+
+			await f.session.prompt("task two");
+			expect(f.requested.at(-1)).toBe(f.primary.id);
+			expect(f.session.configuredThinkingLevel()).toBe(Effort.High);
+		});
+
+		it.each([
+			["the starting effort", Effort.High],
+			["an unset starting effort", undefined],
+		] as const)(
+			"hands an effort-only planner back to %s with @initial, without a model change",
+			async (_label, start) => {
+				stubJudge([PREWALK, DIRECT]);
+				const f = escalating([...cycle(), done("two")]);
+				cfgPrewalkFrom.set(f.settings, `${f.primary.provider}/${f.primary.id}:low`);
+				cfgPrewalkAutoTarget.set(f.settings, "@initial");
+				if (start === undefined) f.session.setThinkingLevel(undefined);
+
+				await f.session.prompt(TASK);
+				await f.session.prompt("task two");
+
+				expect(f.requested).toEqual(Array(4).fill(f.primary.id));
+				expect(f.efforts).toEqual([Effort.Low, Effort.Low, start, start]);
+				expect(f.session.configuredThinkingLevel()).toBe(start);
+				// Only the effort moved, so no temporary model change (and its provider-session reset) was recorded.
+				expect(f.session.sessionManager.getSessionLocalModelChange()).toBeUndefined();
+			},
+		);
+
+		it("does not arm @initial for a task escalate left where it started", async () => {
+			stubJudge([PREWALK]);
+			const f = escalating([done("one")]);
+			cfgPrewalkFrom.set(f.settings, `${f.primary.provider}/${f.primary.id}`);
+			cfgPrewalkAutoTarget.set(f.settings, "@initial");
+
+			await f.session.prompt(TASK);
+
+			expect(f.requested).toEqual([f.primary.id]);
+			expect(f.session.getPrewalkState()).toBeUndefined();
+			expect(f.notices).toEqual([]);
+		});
+
+		it.each([
+			["is the active model", "anthropic/claude-sonnet-4-5", true, 0, AUTO_PREWALK_TIMEOUT_MS],
+			["cannot be resolved", "anthropic/claude-missing-9", true, 1, AUTO_PREWALK_TIMEOUT_MS],
+			["has no credential", plannerSelector, false, 1, cfgPrewalkEscalateTimeoutMs.default],
+		] as const)(
+			"plans on the active model, as under on, when prewalk.from %s",
+			async (_case, from, credential, warnings, budget) => {
+				stubJudge([PREWALK, PREWALK]);
+				const f = escalating([...cycle(), ...cycle()]);
+				cfgPrewalkFrom.set(f.settings, from);
+				if (!credential) {
+					const getApiKey = f.session.modelRegistry.getApiKey.bind(f.session.modelRegistry);
+					vi.spyOn(f.session.modelRegistry, "getApiKey").mockImplementation((model, ...rest) =>
+						model.id === planner.id ? Promise.resolve(undefined) : getApiKey(model, ...rest),
+					);
+				}
+				// Only a planner `escalate` can move to holds setup on the short budget; otherwise the judge keeps `on`'s.
+				// The other budget times out, so each task arms only if its judge ran on `budget`.
+				expireTimeout(
+					budget === AUTO_PREWALK_TIMEOUT_MS ? cfgPrewalkEscalateTimeoutMs.default : AUTO_PREWALK_TIMEOUT_MS,
+				);
+
+				await f.session.prompt(TASK);
+				await f.session.prompt(SECOND_TASK);
+
+				expect(f.requested).toEqual([
+					f.primary.id,
+					f.primary.id,
+					f.target.id,
+					f.primary.id,
+					f.primary.id,
+					f.target.id,
+				]);
+				expect(f.notices.filter(notice => notice.startsWith("Auto-prewalk:"))).toHaveLength(warnings);
+			},
+		);
+
+		it("leaves the task where it is when the judge runs past the escalate budget", async () => {
+			stubJudge([PREWALK]);
+			const f = escalating([done("one")]);
+			expireTimeout(cfgPrewalkEscalateTimeoutMs.default);
+
+			await f.session.prompt(TASK);
+
+			expect(f.requested).toEqual([f.primary.id]);
+			expect(f.session.getPrewalkState()).toBeUndefined();
+		});
+
+		it.each([
+			["plans on prewalk.from when only the default budget expires", cfgPrewalkEscalateTimeoutMs.default, true],
+			["stays on the starting model when the raised budget expires", 2_500, false],
+		] as const)("with prewalk.escalateTimeoutMs raised, %s", async (_case, expired, moves) => {
+			stubJudge([PREWALK]);
+			const f = escalating(moves ? cycle() : [done("one")]);
+			cfgPrewalkEscalateTimeoutMs.set(f.settings, 2_500);
+			expireTimeout(expired);
+
+			await f.session.prompt(TASK);
+
+			expect(f.requested).toEqual(moves ? [planner.id, planner.id, f.target.id] : [f.primary.id]);
+		});
+
+		it("stays on the planner after an Esc, and starts the next task where the aborted one started", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			let escaped = false;
+			const f = escalating([done("interrupted"), done("two")], {
+				beforeStream: async () => {
+					if (escaped) return;
+					escaped = true;
+					void f.session.abort();
+				},
+			});
+
+			await f.session.prompt(TASK).catch(() => {});
+			await f.session.waitForIdle();
+			expect(f.session.model?.id).toBe(planner.id);
+
+			await f.session.prompt("task two");
+			expect(f.requested.at(-1)).toBe(f.primary.id);
+		});
+
+		it("keeps an explicit pick made on the planner for the next task", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const manual = modelOrThrow("claude-opus-4-6");
+			const f = escalating([{ content: ["planning"] }, { content: ["still planning"] }, done("two")]);
+
+			await f.session.prompt(TASK);
+			await f.session.setModel(manual);
+			await f.session.prompt("task two");
+
+			expect(f.requested).toEqual([planner.id, planner.id, manual.id]);
+		});
+
+		it("keeps a thinking-level pick made while the judge runs, instead of moving the task to the planner", async () => {
+			const { requested, release } = gatedJudge([PREWALK]);
+			const f = escalating(cycle());
+
+			const task = f.session.prompt(TASK);
+			await requested;
+			f.session.setThinkingLevel(Effort.Low);
+			release();
+			await task;
+
+			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.target.id]);
+			expect(f.efforts[0]).toBe(Effort.Low);
+		});
+
+		it("warns once and hands off to the default target when @initial is set without escalate", async () => {
+			stubJudge([PREWALK, PREWALK]);
+			const f = createFixture([...cycle(), ...cycle()], { auto: "on" });
+			cfgPrewalkAutoTarget.set(f.settings, "@initial");
+
+			await f.session.prompt(TASK);
+			await f.session.prompt(SECOND_TASK);
+
+			expect(f.requested).toEqual([
+				f.primary.id,
+				f.primary.id,
+				f.target.id,
+				f.primary.id,
+				f.primary.id,
+				f.target.id,
+			]);
+			expect(f.notices.filter(notice => notice.includes("@initial"))).toHaveLength(1);
+		});
+
+		it("suggest names the planner escalate would move a front-loaded task to", async () => {
+			stubJudge([PREWALK]);
+			const f = createFixture([done("one")], { auto: "suggest" });
+			cfgPrewalkFrom.set(f.settings, plannerSelector);
+
+			await f.session.prompt(TASK);
+
+			expect(f.notices).toEqual([`Auto-prewalk: prewalk 0.90; escalate would plan on ${plannerSelector}`]);
+			expect(f.requested).toEqual([f.primary.id]);
+		});
+
+		it("keeps the planner and its decision when a queued follow-up's preparation is retried", async () => {
+			const calls = stubJudge([DIRECT, PREWALK]);
+			const f = escalating([done("first"), ...cycle()]);
+			followUpOnce(f.session, TASK);
+			let plannerSwitches = 0;
+			// The follow-up is prepared inside the first run, whose route stays fixed: escalate's move makes the planner
+			// the requested model at once and the serving model only in the next run. So the switch counted is the
+			// requested model becoming the planner, which happens once; the serving route's install of it and the
+			// hand-off chosen while the planner serves publish `model_changed` too, without being a switch to the planner.
+			let requested = f.session.requestedModel?.id;
+			f.session.subscribe(event => {
+				if (event.type !== "model_changed") return;
+				const previous = requested;
+				requested = f.session.requestedModel?.id;
+				if (requested !== planner.id || previous === planner.id) return;
+				// A queue edit right after the switch drops the claimed preparation, so the follow-up is prepared again.
+				if (plannerSwitches++ === 0) f.session.agent.replaceQueue("followUp", f.session.agent.peekFollowUpQueue());
+			});
+
+			await f.session.prompt("explain the sync engine");
+			await f.session.waitForIdle();
+
+			expect(asked(calls)).toHaveLength(2);
+			expect(plannerSwitches).toBe(1);
+			expect(f.requested).toEqual([f.primary.id, planner.id, planner.id, f.target.id]);
+			expect(f.nudges[1]).toContain("prewalk-plan");
+		});
+
+		it("plans a queued follow-up on the planner when escalate moves it inside the run that delivers it", async () => {
+			// No queue edit: the follow-up's one preparation runs inside the first run, which keeps its route, and moves
+			// the session to the planner: the requested model at once, the serving route from the next run (decision
+			// (b)). The run ends before the task's first request and the task goes on in a new run, whose route hook
+			// serves the planner, so the task plans there (`escalate` settles first, so the preparation runs on the planner).
+			const calls = stubJudge([DIRECT, PREWALK]);
+			const f = escalating([done("first"), ...cycle()]);
+			followUpOnce(f.session, TASK);
+
+			await f.session.prompt("explain the sync engine");
+			await f.session.waitForIdle();
+
+			expect(asked(calls)).toHaveLength(2);
+			expect(f.requested).toEqual([f.primary.id, planner.id, planner.id, f.target.id]);
+			expect(f.nudges[1]).toContain("prewalk-plan");
+		});
 	});
 });

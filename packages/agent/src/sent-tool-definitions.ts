@@ -1,6 +1,7 @@
 import type { Context, Tool } from "@oh-my-pi/pi-ai";
 import type { AnthropicToolControls } from "@oh-my-pi/pi-ai/providers/anthropic-tool-declaration";
 import { getLeftOutTurns, messageAfterLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { registerMessageCacheInvalidator } from "./compaction/message-cache";
 import { isProviderRefusalMessage } from "./replay-policy";
 import type { AgentMessage } from "./types";
 
@@ -16,18 +17,77 @@ export type RecordedToolDeclaration = AnthropicToolControls;
  */
 export function latestToolDeclaration(messages: readonly AgentMessage[]): RecordedToolDeclaration | undefined {
 	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index];
-		const leftOut = getLeftOutTurns(message);
-		if (leftOut?.length && messageAfterLeftOutTurns(messages, index)?.role !== "assistant") {
-			for (let turn = leftOut.length - 1; turn >= 0; turn--) {
-				const declaration = toolDeclarationOf(leftOut[turn]);
-				if (declaration) return declaration;
-			}
-		}
-		const declaration = toolDeclarationOf(message);
+		const declaration = declarationAt(messages, index);
 		if (declaration) return declaration;
 	}
 	return undefined;
+}
+
+/** The declaration {@link latestToolDeclaration} takes from `messages[index]`: its left-out turns', else its own. */
+function declarationAt(messages: readonly AgentMessage[], index: number): RecordedToolDeclaration | undefined {
+	const message = messages[index];
+	const leftOut = getLeftOutTurns(message);
+	if (leftOut?.length && messageAfterLeftOutTurns(messages, index)?.role !== "assistant") {
+		for (let turn = leftOut.length - 1; turn >= 0; turn--) {
+			const declaration = toolDeclarationOf(leftOut[turn]);
+			if (declaration) return declaration;
+		}
+	}
+	return toolDeclarationOf(message);
+}
+
+/** Counts every in-place rewrite of a message in any session. */
+let messageRewrites = 0;
+registerMessageCacheInvalidator(() => {
+	messageRewrites++;
+});
+
+/**
+ * {@link latestToolDeclaration} of one transcript array as it grows: the agent appends to its array in place and
+ * replaces it otherwise. What a message gives can change only until a message its left-out turns stop at
+ * ({@link messageAfterLeftOutTurns}) follows it, so the messages before that point are folded into one answer and
+ * only the rest are read again. That rest includes any run of per-call or excluded messages at the end, which is
+ * read on each call until such a message arrives. A scan of another array, of one cut below its last read message,
+ * or made before an in-place rewrite (`invalidateMessageCache`) starts again. It holds the array and its messages
+ * only weakly.
+ */
+export class ToolDeclarationScan {
+	#messages: WeakRef<readonly AgentMessage[]> | undefined;
+	#rewrites = 0;
+	#scanned = 0;
+	#last: WeakRef<AgentMessage> | undefined;
+	/** Messages before this index have a message their left-out turns stop at after them. */
+	#settled = 0;
+	/** What {@link latestToolDeclaration} gives from the settled messages alone. */
+	#settledDeclaration: RecordedToolDeclaration | undefined;
+
+	latest(messages: readonly AgentMessage[]): RecordedToolDeclaration | undefined {
+		if (
+			this.#messages?.deref() !== messages ||
+			this.#rewrites !== messageRewrites ||
+			messages.length < this.#scanned ||
+			(this.#scanned > 0 && messages[this.#scanned - 1] !== this.#last?.deref())
+		) {
+			this.#messages = new WeakRef(messages);
+			this.#rewrites = messageRewrites;
+			this.#scanned = 0;
+			this.#settled = 0;
+			this.#settledDeclaration = undefined;
+		}
+		if (this.#scanned !== messages.length) {
+			this.#scanned = messages.length;
+			this.#last = messages.length > 0 ? new WeakRef(messages[messages.length - 1]) : undefined;
+		}
+		for (; this.#settled < messages.length; this.#settled++) {
+			if (messageAfterLeftOutTurns(messages, this.#settled) === undefined) break;
+			this.#settledDeclaration = declarationAt(messages, this.#settled) ?? this.#settledDeclaration;
+		}
+		for (let index = messages.length - 1; index >= this.#settled; index--) {
+			const declaration = declarationAt(messages, index);
+			if (declaration) return declaration;
+		}
+		return this.#settledDeclaration;
+	}
 }
 
 /** The tool declaration `message` recorded, when it is a response that is no provider refusal. */
@@ -75,30 +135,42 @@ export class SentToolDefinitions {
 	/**
 	 * `context` with {@link Context.inactiveTools} set to the definitions for names the latest
 	 * `requestControls.tools.declared` in its messages holds that are not in its `tools`; cleared when
-	 * there are none or the request declares no tools ({@link inactiveFor}).
+	 * there are none or the request declares no tools. A declared name this Agent never sent takes its
+	 * `standby` definition (a resumed transcript declares standby tools a fresh process has not sent);
+	 * names with neither are skipped, and the provider drops them from the declaration. Before any
+	 * request declared tools, `standby` (minus active names) stands in, so the first declaration
+	 * already holds tools that may activate later.
 	 */
-	withInactiveTools(context: Context): Context {
+	withInactiveTools(context: Context, standby?: readonly Tool[]): Context {
 		const inactiveTools = context.tools?.length
-			? this.inactiveFor(latestToolDeclaration(context.messages), context.tools)
+			? this.inactiveFor(latestToolDeclaration(context.messages), context.tools, standby)
 			: undefined;
 		if (!inactiveTools && !context.inactiveTools) return context;
 		return { ...context, inactiveTools };
 	}
 
 	/**
-	 * The definitions this Agent sent for the names `declaration` declares that are not in `active`, which a request
-	 * with the `active` tools re-declares; undefined when there are none, and when `active` is empty: a request that
-	 * declares no active tool declares no withdrawn one either. Names never sent by this Agent are skipped: the
-	 * provider drops them from the declaration.
+	 * Definitions withdrawn from `active` but retained by the last non-refused request. A standby definition
+	 * supplies a declaration this process has not sent, including the first request's initial standby roster.
 	 */
-	inactiveFor(declaration: RecordedToolDeclaration | undefined, active: readonly Tool[]): Tool[] | undefined {
-		if (!declaration || active.length === 0) return undefined;
+	inactiveFor(
+		declaration: RecordedToolDeclaration | undefined,
+		active: readonly Tool[],
+		standby?: readonly Tool[],
+	): Tool[] | undefined {
+		if (active.length === 0) return undefined;
 		const activeNames = new Set(active.map(tool => tool.name));
 		const inactive: Tool[] = [];
-		for (const name of declaration.declared) {
-			if (activeNames.has(name)) continue;
-			const tool = this.#byName.get(name);
-			if (tool) inactive.push(tool);
+		if (declaration) {
+			for (const name of declaration.declared) {
+				if (activeNames.has(name)) continue;
+				const tool = this.#byName.get(name) ?? standby?.find(candidate => candidate.name === name);
+				if (tool) inactive.push(tool);
+			}
+		} else if (standby) {
+			for (const tool of standby) {
+				if (!activeNames.has(tool.name)) inactive.push(tool);
+			}
 		}
 		return inactive.length > 0 ? inactive : undefined;
 	}

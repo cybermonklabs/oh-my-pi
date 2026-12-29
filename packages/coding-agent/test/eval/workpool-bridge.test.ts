@@ -2,15 +2,14 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { SingleResult } from "../../src/task/task-details";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { restoringSessionManager } from "../helpers/restoring-session-manager";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
 import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
-import { plainTurnAbortReason } from "../../src/session/exit-diagnostics";
+import { plainTurnAbortReason, recordSessionActivation } from "../../src/session/exit-diagnostics";
 import type { SessionEntry } from "../../src/session/session-entries";
 import { SessionManager, type SessionPersistenceNotice } from "../../src/session/session-manager";
 import * as discovery from "../../src/task/discovery";
@@ -61,23 +60,14 @@ afterEach(async () => {
 });
 
 describe("runEvalWorkpool", () => {
-	it("validates operation arguments", async () => {
-		const session = makeSession();
-		await expect(runEvalWorkpool(null, { session })).rejects.toThrow("arguments must be an object");
-		await expect(runEvalWorkpool({}, { session })).rejects.toThrow("requires an op");
-		await expect(runEvalWorkpool({ op: "create", agent: 4 }, { session })).rejects.toThrow(
-			"agent must be a non-empty string",
-		);
-		await expect(runEvalWorkpool({ op: "status", name: "" }, { session })).rejects.toThrow(
-			"requires a non-empty name",
-		);
-	});
-
-	it("rejects unknown pool names", async () => {
-		const session = makeSession();
-		await expect(runEvalWorkpool({ op: "status", name: "missing" }, { session })).rejects.toThrow(
-			'unknown workpool "missing"',
-		);
+	it.each([
+		[null, "arguments must be an object"],
+		[{}, "requires an op"],
+		[{ op: "create", agent: 4 }, "agent must be a non-empty string"],
+		[{ op: "status", name: "" }, "requires a non-empty name"],
+		[{ op: "status", name: "missing" }, 'unknown workpool "missing"'],
+	])("rejects %j", async (args, error) => {
+		await expect(runEvalWorkpool(args, { session: makeSession() })).rejects.toThrow(error);
 	});
 
 	it("creates unique default names and validates push and peek arguments", async () => {
@@ -125,50 +115,41 @@ describe("workpool model validation", () => {
 		).resolves.toEqual({ name: "approved", agent: "scout", limit: 2 });
 	});
 
-	for (const { mode, model, reason } of [
+	it.each([
 		// The gate wins over the selector check, so an invalid selector still reports the disabled gate.
-		{ mode: "off", model: "@smol", reason: /task\.perCallModel: off/ },
-		{ mode: "on", model: "@smol", reason: /invalid `model` value/ },
-	]) {
-		it(`rejects ${JSON.stringify(model)} under ${mode} before registering a pool`, async () => {
-			vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
-			const session = makeSession({ "task.perCallModel": mode });
-			await expect(
-				runEvalWorkpool({ op: "create", name: "invalid", agent: "scout", model }, { session }),
-			).rejects.toThrow(reason);
-			expect(WorkPoolRegistry.global().get("Main", "invalid")).toBeUndefined();
-		});
-	}
-
-	it.each(["", "   "])("treats a blank model (%p) as omitted", async model => {
+		{ mode: "off", reason: /task\.perCallModel: off/ },
+		{ mode: "on", reason: /invalid `model` value/ },
+	])("rejects @smol under $mode before registering a pool", async ({ mode, reason }) => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
-		const requested = Promise.withResolvers<unknown>();
-		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
-			requested.resolve(request.perCallModel);
-			throw new Error("stop after dispatch");
-		});
-		// The gate stays off: no per-call route may reach the pool or its workers.
-		const session = makeSession({ "task.perCallModel": "off" });
-
-		await runEvalWorkpool({ op: "create", name: "blank", agent: "scout", model }, { session });
-		await runEvalWorkpool({ op: "push", name: "blank", items: ["one"] }, { session });
-
-		expect(await requested.promise).toBeUndefined();
+		const session = makeSession({ "task.perCallModel": mode });
+		await expect(
+			runEvalWorkpool({ op: "create", name: "invalid", agent: "scout", model: "@smol" }, { session }),
+		).rejects.toThrow(reason);
+		expect(WorkPoolRegistry.global().get("Main", "invalid")).toBeUndefined();
 	});
 
 	// Losing the selector between bridge and pool would silently run workers on the agent's own model.
-	it("hands the pool selector to workers", async () => {
+	it.each([
+		// The gate stays off: no per-call route may reach the pool or its workers.
+		{ name: "drops a blank model", settings: { "task.perCallModel": "off" }, model: "", expected: undefined },
+		{ name: "drops a whitespace model", settings: { "task.perCallModel": "off" }, model: "   ", expected: undefined },
+		{
+			name: "hands the pool selector to workers",
+			settings: { "task.perCallModel": "eval", modelRoles: { smol: "p/small" } },
+			model: "p/small",
+			expected: "p/small",
+		},
+	])("$name", async ({ settings, model, expected }) => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
 		const requested = Promise.withResolvers<unknown>();
 		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
 			requested.resolve(request.perCallModel);
 			throw new Error("stop after dispatch");
 		});
-		const session = makeSession({ "task.perCallModel": "eval", modelRoles: { smol: "p/small" } });
-		const model = "p/small";
+		const session = makeSession(settings);
 		await runEvalWorkpool({ op: "create", name: "picked", agent: "scout", model }, { session });
 		await runEvalWorkpool({ op: "push", name: "picked", items: ["one"] }, { session });
-		expect(await requested.promise).toEqual(model);
+		expect(await requested.promise).toEqual(expected);
 	});
 
 	it("records each worker it spawns as owed, on disk, before the worker starts", async () => {
@@ -673,9 +654,10 @@ describe("workpool model validation", () => {
 	async function relaunchedByRestoreOf(file: string): Promise<string[]> {
 		AgentRegistry.resetGlobalForTests();
 		const resumed = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+		// The next CLI process records its activation before restore reads the transcript.
+		recordSessionActivation(resumed);
 		const entries = resumed.getEntries();
 		const leafId = resumed.getLeafId();
-		await resumed.close();
 		const jobs = new AsyncJobManager({ retentionMs: 0 });
 		managers.add(jobs);
 		jobs.registerDeliverySink(MAIN_AGENT_ID, () => {});
@@ -694,12 +676,19 @@ describe("workpool model validation", () => {
 			requests: 1,
 		}));
 		const outcome = await restoreSession({
-			sessionManager: restoringSessionManager(file, entries, leafId),
+			sessionManager: {
+				getSessionFile: () => file,
+				getEntries: () => entries,
+				getLeafId: () => leafId,
+				appendCustomEntry: resumed.appendCustomEntry.bind(resumed),
+				flush: resumed.flush.bind(resumed),
+			},
 			asyncJobManager: jobs,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: async () => false,
 		} as unknown as AgentSession);
 		for (const id of outcome.subagents) await jobs.getJob(id)?.promise.catch(() => {});
+		await resumed.close();
 		return outcome.subagents;
 	}
 
@@ -724,6 +713,7 @@ describe("workpool model validation", () => {
 			const otherFile = other.getSessionFile()!;
 			await other.close();
 			const live = SessionManager.create(dir.path(), sessions);
+			recordSessionActivation(live);
 			await live.ensureOnDisk();
 			live.appendMessage({ role: "user", content: "run the pool", timestamp: Date.now() });
 			await live.flush();

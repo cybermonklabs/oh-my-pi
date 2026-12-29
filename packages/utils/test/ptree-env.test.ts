@@ -6,6 +6,20 @@ import { type ExecOptions, exec, spawnToolProcess } from "@oh-my-pi/pi-utils/ptr
 import type { Subprocess } from "bun";
 import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore, spawnFailure } from "./helpers/tool-process";
 
+const NAME = "OMP_PTREE_ENV_PROBE";
+
+// omp loads `~/.env` and the agent `.env` into `Bun.env` after startup; Bun.spawn's own default environment predates
+// those writes, so `!command` config values reading such a variable resolved to an empty credential.
+it("ptree children inherit values written into Bun.env after startup", async () => {
+	Bun.env[NAME] = "loaded-from-dotenv";
+	try {
+		const result = await exec([process.execPath, "-e", `process.stdout.write(process.env.${NAME} ?? "")`]);
+		expect(result.stdout).toBe("loaded-from-dotenv");
+	} finally {
+		delete Bun.env[NAME];
+	}
+});
+
 /** The timeout of a case that waits for the processes it starts: their runs, and the cleanup that ends them. */
 const RUN_TIMEOUT_MS = 30_000;
 /** How long a case's cleanup waits for the processes it ended to be reaped. */

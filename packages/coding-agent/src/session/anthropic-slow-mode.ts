@@ -191,6 +191,8 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 	#blocked: { reason: "weekly" | "budget"; untilSec: number } | undefined;
 	#budgetUtilization: number | undefined;
 	#retryAfterMs = DEFAULT_RETRY_AFTER_MS;
+	/** The pacing as the server stated it last; undefined while `#retryAfterMs` is the default. */
+	#statedMs: number | undefined;
 	#maxWaitMs = DEFAULT_MAX_WAIT_MS;
 	#wrapUp: WrapUpWindow | undefined;
 	#wrapUpEpoch = 0;
@@ -328,6 +330,7 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 		this.#blocked = undefined;
 		this.#budgetUtilization = undefined;
 		this.#retryAfterMs = DEFAULT_RETRY_AFTER_MS;
+		this.#statedMs = undefined;
 		this.#maxWaitMs = DEFAULT_MAX_WAIT_MS;
 		this.#wrapUp = undefined;
 		this.#wrapUpEpoch = 0;
@@ -348,6 +351,7 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 	#applyTiming(signal: AnthropicSlowModeSignal | undefined): void {
 		if (!signal) return;
 		if (signal.retryAfterMs !== undefined) {
+			this.#statedMs = signal.retryAfterMs;
 			this.#retryAfterMs = Math.min(
 				MAX_RETRY_AFTER_MS,
 				Math.max(MIN_RETRY_AFTER_MS, Math.round(signal.retryAfterMs)),
@@ -526,7 +530,7 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 				`Working at low priority — waiting for spare capacity (next try in ${Math.max(1, Math.round(delayMs / 1000))}s).`,
 			);
 		}
-		return { delayMs, capacityWait: true };
+		return { delayMs, capacityWait: true, ...(this.#statedMs !== undefined && { statedMs: this.#statedMs }) };
 	}
 }
 

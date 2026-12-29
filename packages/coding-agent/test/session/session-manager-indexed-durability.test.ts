@@ -1,16 +1,12 @@
 /**
- * Durability boundary for indexed backends (`IndexedSessionStorage`), exercised
- * through `SessionManager`. These backends update a local index immediately and
- * queue the remote publish, so the manager's durable-size record must never
- * run ahead of what the backend has confirmed: an inflated record feeds the
- * next recovery rewrite an impossible `expectedSize` and the CAS rejects it,
- * losing the in-memory entries.
- *
- * The backend below drives the REAL `IndexedSessionStorage`/`SessionManager`
- * path; it is not a general-purpose mock.
+ * Durability boundary for indexed backends (`IndexedSessionStorage`), exercised through `SessionManager`.
+ * These backends update a local index immediately and queue the remote publish, so the manager's
+ * durable-size record must never run ahead of what the backend confirmed: an inflated record feeds the
+ * next recovery rewrite an impossible `expectedSize` and the CAS rejects it, losing in-memory entries.
  */
 
 import { describe, expect, it, spyOn } from "bun:test";
+import type { UserMessage } from "@oh-my-pi/pi-ai";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
@@ -21,11 +17,19 @@ import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/se
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SESSION_TAIL_APPEND_CHUNK_BYTES, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { createAssistantMessage as assistantMessage } from "../helpers/agent-session-setup";
 import * as piUtils from "@oh-my-pi/pi-utils";
 
+/** Ids of records in `content` whose parent the content does not hold: a reload cannot attach them. */
+function orphanedRecords(content: string): string[] {
+	const records = parseSessionContent(content).entries.slice(1) as SessionEntry[];
+	const ids = new Set(records.map(record => record.id));
+	return records.filter(record => record.parentId !== null && !ids.has(record.parentId)).map(record => record.id);
+}
+
+/** In-memory backend driving the REAL `IndexedSessionStorage` path, with injectable transient failures. */
 class FakeBackend implements SessionStorageBackend {
 	readonly files = new Map<string, string>();
-	readonly mtimes = new Map<string, number>();
 	/** Number of append publishes the remote backend observed. */
 	appendCalls = 0;
 	/** Number of whole-journal publishes the remote backend observed. */
@@ -41,16 +45,10 @@ class FakeBackend implements SessionStorageBackend {
 	/** When set, the next whole-journal publish waits for it before landing; `writeHeld` resolves once one waits. */
 	holdNextWrite: PromiseWithResolvers<void> | undefined;
 	readonly writeHeld = Promise.withResolvers<void>();
-	#mtime = 1;
 
 	async init(): Promise<void> {}
-
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
-		return [...this.files].map(([path, content]) => ({
-			path,
-			size: Buffer.byteLength(content, "utf8"),
-			mtimeMs: this.mtimes.get(path) ?? 0,
-		}));
+		return [...this.files].map(([path, content]) => ({ path, size: Buffer.byteLength(content, "utf8"), mtimeMs: 0 }));
 	}
 
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
@@ -77,13 +75,11 @@ class FakeBackend implements SessionStorageBackend {
 		}
 		this.appendBytes.push(Buffer.byteLength(line, "utf8"));
 		this.files.set(path, (this.files.get(path) ?? "") + line);
-		this.mtimes.set(path, this.#mtime++);
 	}
-
 	async writeFull(
 		path: string,
 		content: string,
-		mtimeMs: number,
+		_mtimeMs: number,
 		_title?: unknown,
 		expectedSize?: number | null,
 	): Promise<void> {
@@ -98,37 +94,26 @@ class FakeBackend implements SessionStorageBackend {
 			this.writeHeld.resolve();
 			await hold.promise;
 		}
-		const current = this.files.get(path) ?? null;
-		const actualSize = current === null ? null : Buffer.byteLength(current, "utf8");
+		const current = this.files.get(path);
+		const actualSize = current === undefined ? null : Buffer.byteLength(current, "utf8");
 		if (expectedSize !== undefined && actualSize !== expectedSize) {
 			throw new SessionWriteConflictError(path, expectedSize, actualSize);
 		}
 		this.files.set(path, content);
-		this.mtimes.set(path, mtimeMs);
 	}
-
-	async updateSessionTitle(path: string, _title: unknown, mtimeMs: number): Promise<void> {
-		this.mtimes.set(path, mtimeMs);
-	}
-
-	async truncate(path: string, mtimeMs: number): Promise<void> {
+	// Title changes are represented by journal entries; no separate title metadata is needed in this fixture.
+	async updateSessionTitle(): Promise<void> {}
+	async truncate(path: string): Promise<void> {
 		this.files.set(path, "");
-		this.mtimes.set(path, mtimeMs);
 	}
-
 	async remove(paths: string[]): Promise<void> {
-		for (const path of paths) {
-			this.files.delete(path);
-			this.mtimes.delete(path);
-		}
+		for (const path of paths) this.files.delete(path);
 	}
-
-	async move(src: string, dst: string, mtimeMs: number): Promise<void> {
+	async move(src: string, dst: string): Promise<void> {
 		const content = this.files.get(src);
 		if (content === undefined) throw new Error(`ENOENT: ${src}`);
 		this.files.delete(src);
 		this.files.set(dst, content);
-		this.mtimes.set(dst, mtimeMs);
 	}
 }
 
@@ -154,51 +139,40 @@ class DrainRejectingIndexedStorage extends IndexedSessionStorage {
 	}
 }
 
-/** A well-formed assistant message: the lazy gate materializes the file for it. */
-function assistantMessage(text: string) {
-	return {
-		role: "assistant" as const,
-		provider: "anthropic",
-		model: "claude-3-7-sonnet",
-		content: [{ type: "text" as const, text }],
-		usage: {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		},
-		api: "anthropic-messages" as const,
-		stopReason: "stop" as const,
-		timestamp: Date.now(),
-	};
-}
-
-async function makeManager(): Promise<{
-	backend: FakeBackend;
-	storage: IndexedSessionStorage;
-	manager: SessionManager;
-}> {
+/** `materialize` puts the file on disk first; otherwise the first assistant message materializes it. */
+async function setup(materialize: boolean) {
 	const backend = new FakeBackend();
 	const storage = new IndexedSessionStorage(backend);
 	await storage.initialize();
 	const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
-	await manager.ensureOnDisk();
-	await storage.drain();
-	return { backend, storage, manager };
-}
-
-/** Ids of records in `content` whose `parentId` names a record the journal does not hold. */
-function orphanedRecords(content: string): string[] {
-	const records = parseSessionContent(content).entries.slice(1) as SessionEntry[];
-	const ids = new Set(records.map(record => record.id));
-	return records.filter(record => record.parentId !== null && !ids.has(record.parentId)).map(record => record.id);
+	if (materialize) {
+		await manager.ensureOnDisk();
+		await storage.drain();
+	}
+	const sessionFile = manager.getSessionFile()!;
+	const user = (...texts: string[]) => {
+		for (const content of texts) manager.appendMessage({ role: "user", content, timestamp: Date.now() });
+	};
+	const assistant = (text: string) => manager.appendMessage(assistantMessage(text));
+	/** Flush and drain, tolerating the injected failures. */
+	const settle = async () => {
+		await manager.flush().catch(() => {});
+		await storage.drain().catch(() => {});
+	};
+	const durableSize = () => manager.captureState().expectedDiskSize;
+	/** The backend holds every `texts` and the durable record describes exactly its bytes. */
+	const expectDurable = async (...texts: string[]) => {
+		const body = backend.files.get(sessionFile) ?? "";
+		for (const text of texts) expect(body).toContain(text);
+		expect(durableSize()).toBe(Buffer.byteLength(body, "utf8"));
+		await manager.close();
+	};
+	return { backend, storage, manager, sessionFile, user, assistant, settle, durableSize, expectDurable };
 }
 
 describe("SessionManager + indexed backend durability", () => {
 	it("does not advance the durable size before the backend confirms the append", async () => {
-		const { backend, storage, manager } = await makeManager();
+		const { backend, storage, manager } = await setup(true);
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("expected a session file");
 		const before = manager.captureState().expectedDiskSize;
@@ -212,6 +186,30 @@ describe("SessionManager + indexed backend durability", () => {
 		expect(manager.captureState().expectedDiskSize).toBe(
 			Buffer.byteLength(backend.files.get(sessionFile) ?? "", "utf8"),
 		);
+		await manager.close();
+	});
+
+	it("keeps a rejected append out of the durable size until a later turn recovers it", async () => {
+		const { backend, storage, manager, sessionFile, user, durableSize } = await setup(true);
+		const before = durableSize();
+		const storedBefore = backend.files.get(sessionFile);
+		backend.failAppends = 1;
+		user("lost turn");
+
+		// Settle the backend rejection without flush()'s missing-entry recovery.
+		await expect(storage.drain()).rejects.toThrow("transient backend append failure");
+		expect(backend.appendCalls).toBe(1);
+		expect(durableSize()).toBe(before);
+		expect(backend.files.get(sessionFile)).toBe(storedBefore);
+
+		user("recovered turn");
+		await manager.flush();
+		await storage.drain();
+		expect(durableSize()).toBe(Buffer.byteLength(backend.files.get(sessionFile) ?? "", "utf8"));
+		const reopened = await reopenIndexed(backend, sessionFile);
+		expect(userTurnsOf(reopened.getBranch())).toEqual(["lost turn", "recovered turn"]);
+		expect(userTurnsOf(reopened.getEntries())).toEqual(["lost turn", "recovered turn"]);
+		await reopened.close();
 		await manager.close();
 	});
 
@@ -233,7 +231,7 @@ describe("SessionManager + indexed backend durability", () => {
 	});
 
 	it("continues appending after a rejected maintenance rewrite when earlier turns are durable", async () => {
-		const { backend, storage, manager } = await makeManager();
+		const { backend, storage, manager } = await setup(true);
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("expected a session file");
 
@@ -247,7 +245,7 @@ describe("SessionManager + indexed backend durability", () => {
 			throw new Error("expected durable user entry");
 		}
 		// Maintenance mutates a turn in place before it requests a full rewrite.
-		durableEntry.message.content = "rewritten durable turn";
+		(durableEntry.message as UserMessage).content = "rewritten durable turn";
 
 		backend.failWrites = 1;
 		await expect(manager.rewriteEntries()).rejects.toThrow("transient backend write failure");
@@ -267,201 +265,79 @@ describe("SessionManager + indexed backend durability", () => {
 		expect(body).toContain("durable turn");
 		expect(body).toContain("recovered turn");
 		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		manager.seal();
 		await manager.close();
+		expect(backend.fullWriteCalls).toBe(fullWritesBeforeRecovery);
 	});
 
 	it("keeps a hot append durable through a following atomic batch", async () => {
-		const { backend, storage, manager } = await makeManager();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("expected a session file");
-
-		manager.appendMessage({ role: "user", content: "hot turn", timestamp: Date.now() });
+		const { manager, user, settle, expectDurable } = await setup(true);
+		user("hot turn");
 		await manager.appendEntriesAtomically(() => manager.appendCustomEntry("probe", { ok: true }));
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
-
-		const body = backend.files.get(sessionFile) ?? "";
-		expect(body).toContain("hot turn");
-		expect(body).toContain("probe");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
-		await manager.close();
+		await settle();
+		await expectDurable("hot turn", "probe");
 	});
 
 	it("recovers a rejected indexed full rewrite instead of staying on an unpublished size", async () => {
-		const backend = new FakeBackend();
-		const storage = new IndexedSessionStorage(backend);
-		await storage.initialize();
-		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("expected a session file");
-
-		// The first cold rewrite (a fresh manager materializes on the first
-		// assistant message) is rejected by the backend, so its first turn has
-		// not reached durable storage.
+		const { backend, user, assistant, settle, expectDurable } = await setup(false);
 		backend.failWrites = 1;
-		manager.appendMessage(assistantMessage("first turn"));
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
-
-		// The next entry must publish the whole in-memory journal because the
-		// first turn never landed.
-		manager.appendMessage({ role: "user", content: "second turn", timestamp: Date.now() });
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
-
-		const body = backend.files.get(sessionFile) ?? "";
-		expect(body).toContain("first turn");
-		expect(body).toContain("second turn");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
-		await manager.close();
+		assistant("first turn");
+		await settle();
+		user("second turn");
+		await settle();
+		await expectDurable("first turn", "second turn");
 	});
 
-	it("keeps a rewrite racing an unconfirmed publish on the confirmed size", async () => {
-		const backend = new FakeBackend();
-		const storage = new IndexedSessionStorage(backend);
-		await storage.initialize();
-		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("expected a session file");
-
-		// The first cold rewrite is rejected by the backend while a second turn
-		// races it synchronously (hV-oB): the queued publish is only a promise,
-		// so the manager must record nothing and expose nothing as current
-		// until the backend confirms.
+	it("keeps a rewrite racing an unconfirmed publish on the confirmed size (hV-oB)", async () => {
+		const { backend, manager, sessionFile, user, assistant, settle, durableSize, expectDurable } = await setup(false);
+		// The rejected cold rewrite is only a promise: nothing is recorded or exposed as current.
 		backend.failWrites = 1;
-		manager.appendMessage(assistantMessage("first turn"));
-		expect(manager.captureState().expectedDiskSize).toBeNull();
+		assistant("first turn");
+		expect(durableSize()).toBeNull();
 		expect(manager.captureState().onDisk).toBe(false);
-
-		// The racing turn must not land as a bare append on the unconfirmed
-		// body: its cold-path rewrite still carries the last confirmed token,
-		// which the store's queue-time size check fail-fasts before a second
-		// provisional publish can queue behind the unconfirmed one.
-		manager.appendMessage({ role: "user", content: "second turn", timestamp: Date.now() });
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
-
-		// The rejected publish realigns to confirmed state, and the backend
-		// holds no bare append from the race.
-		expect(manager.captureState().expectedDiskSize).toBeNull();
+		// The racing turn's cold rewrite carries the last confirmed token and fail-fasts rather than
+		// landing as a bare append on the unconfirmed body.
+		user("second turn");
+		await settle();
+		expect(durableSize()).toBeNull();
 		expect(backend.files.get(sessionFile)).toBeUndefined();
-
-		// Recovery converges: the full transcript publishes once the backend
-		// accepts, with the durable record describing exactly those bytes.
-		manager.appendMessage({ role: "user", content: "third turn", timestamp: Date.now() });
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
-
-		const body = backend.files.get(sessionFile) ?? "";
-		expect(body).toContain("first turn");
-		expect(body).toContain("second turn");
-		expect(body).toContain("third turn");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
-		await manager.close();
+		user("third turn");
+		await settle();
+		await expectDurable("first turn", "second turn", "third turn");
 	});
-	it("rolls back a chained indexed append failure instead of stranding later rewrites", async () => {
-		const backend = new FakeBackend();
-		const storage = new IndexedSessionStorage(backend);
-		await storage.initialize();
-		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("expected a session file");
 
-		manager.appendMessage(assistantMessage("base turn"));
-		await manager.flush();
-		await storage.drain();
-
-		// Two hot appends queue before the first backend publish fails: the
-		// second must not land on the backend without the first, and the
-		// optimistic index must fall back to the last durable entry so the
-		// next recovery rewrite carries a reachable CAS token (rJDg).
+	it("rolls back a chained indexed append failure instead of stranding later rewrites (rJDg)", async () => {
+		const { backend, user, assistant, settle, expectDurable } = await setup(false);
+		assistant("base turn");
+		await settle();
+		// Two hot appends queue before the first publish fails: the second must not land without the first.
 		backend.failAppends = 1;
-		manager.appendMessage({ role: "user", content: "first queued turn", timestamp: Date.now() });
-		manager.appendMessage({ role: "user", content: "second queued turn", timestamp: Date.now() });
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
-
-		manager.appendMessage({ role: "user", content: "healer turn", timestamp: Date.now() });
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
-
-		const body = backend.files.get(sessionFile) ?? "";
-		expect(body).toContain("base turn");
-		expect(body).toContain("first queued turn");
-		expect(body).toContain("second queued turn");
-		expect(body).toContain("healer turn");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
-		await manager.close();
+		user("first queued turn", "second queued turn");
+		await settle();
+		user("healer turn");
+		await settle();
+		await expectDurable("base turn", "first queued turn", "second queued turn", "healer turn");
 	});
 
-	it("does not mark a superseded deferred rewrite current on confirm", async () => {
-		const backend = new FakeBackend();
-		const storage = new IndexedSessionStorage(backend);
-		await storage.initialize();
-		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("expected a session file");
-
-		// The first cold rewrite queues its publish; a second turn races it
-		// synchronously and fail-fasts against the unconfirmed optimistic
-		// index. When the first publish confirms, the manager must not
-		// declare current a body that predates the racing turn: close must
-		// still persist the whole transcript (rvEW).
-		manager.appendMessage(assistantMessage("first turn"));
-		manager.appendMessage({ role: "user", content: "second turn", timestamp: Date.now() });
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
+	it("does not mark a superseded deferred rewrite current on confirm (rvEW)", async () => {
+		const { backend, manager, sessionFile, user, assistant, settle } = await setup(false);
+		assistant("first turn");
+		user("second turn");
+		await settle();
 		await manager.close();
-
 		const body = backend.files.get(sessionFile) ?? "";
 		expect(body).toContain("first turn");
 		expect(body).toContain("second turn");
-	});
-
-	// The size-check conflict after pruning is covered against the real backend in
-	// sql-session-storage-manager.test.ts.
-	it("recovers IndexedSessionStorage after a rejected deferred publish", async () => {
-		const { backend, storage, manager } = await makeManager();
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("expected a session file");
-
-		manager.appendMessage(assistantMessage("seed reply"));
-		manager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
-		await manager.flush();
-		await storage.drain();
-
-		const hold = Promise.withResolvers<void>();
-		backend.holdNextWrite = hold;
-		const rewritePublished = manager.rewriteEntries();
-		await backend.writeHeld.promise;
-		backend.failWrites = 1;
-		manager.appendMessage({ role: "user", content: "fenced append", timestamp: Date.now() });
-		manager.appendMessage({ role: "user", content: "after fenced append", timestamp: Date.now() });
-		hold.resolve();
-		await rewritePublished.catch(() => {});
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
-
-		manager.appendMessage({ role: "user", content: "later turn 1", timestamp: Date.now() });
-		manager.appendMessage({ role: "user", content: "later turn 2", timestamp: Date.now() });
-		await manager.flush().catch(() => {});
-		await storage.drain().catch(() => {});
-
-		const body = backend.files.get(sessionFile) ?? "";
-		for (const turn of ["fenced append", "after fenced append", "later turn 1", "later turn 2"]) {
-			expect(body).toContain(turn);
-		}
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
-		await manager.close();
 	});
 
 	// A maintenance rewrite holds the fence while its publish is on the wire.
 	// On a store that publishes later its body is already in the store's index,
 	// so an entry recorded then waits and follows the rewrite as one append once
-	// it lands. When that append fails, the entry's successor (parented to it)
-	// must not reach the backend as a bare append: a reload would find a record
-	// whose parent is gone. When nothing fails, nothing is reported: the store
-	// held the rewrite's own body, not another writer's.
+	// it lands (real SQL backends: sql-session-storage-manager.test.ts). When that
+	// append fails, the entry's successor (parented to it) must not reach the
+	// backend as a bare append: a reload would find a record whose parent is
+	// gone. When nothing fails, nothing is reported: the store held the
+	// rewrite's own body, not another writer's.
 	it.each([
 		{ when: "the append that follows the rewrite is refused", rewritesContent: false, failAppends: 1, reports: true },
 		{
@@ -475,52 +351,168 @@ describe("SessionManager + indexed backend durability", () => {
 	])(
 		"never lands a successor of an entry recorded during a held rewrite without that entry when $when",
 		async ({ rewritesContent, failAppends, reports }) => {
-			const { backend, storage, manager } = await makeManager();
-			const sessionFile = manager.getSessionFile();
-			if (!sessionFile) throw new Error("expected a session file");
+			const { backend, manager, sessionFile, user, assistant, settle, expectDurable } = await setup(true);
 			const errors: Error[] = [];
 			manager.onPersistenceError(error => errors.push(error));
-			manager.appendMessage(assistantMessage("seed turn"));
-			manager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
-			await manager.flush();
-			await storage.drain();
+			assistant("seed reply");
+			user("before rewrite");
+			await settle();
 			if (rewritesContent) {
 				const durable = manager
 					.getEntries()
 					.find(entry => entry.type === "message" && entry.message.role === "user");
-				if (!durable || durable.type !== "message" || durable.message.role !== "user") {
+				if (durable?.type !== "message" || durable.message.role !== "user") {
 					throw new Error("expected durable user entry");
 				}
-				durable.message.content = "pruned before rewrite";
+				(durable.message as UserMessage).content = "pruned before rewrite";
 			}
-
 			const hold = Promise.withResolvers<void>();
 			backend.holdNextWrite = hold;
 			const rewritePublished = manager.rewriteEntries();
 			await backend.writeHeld.promise;
 			backend.failAppends = failAppends;
-			manager.appendMessage({ role: "user", content: "fenced append", timestamp: Date.now() });
-			manager.appendMessage({ role: "user", content: "after fenced append", timestamp: Date.now() });
+			user("fenced append", "after fenced append");
 			hold.resolve();
 			await rewritePublished.catch(() => {});
-			await manager.flush().catch(() => {});
-			await storage.drain().catch(() => {});
-			manager.appendMessage({ role: "user", content: "next turn", timestamp: Date.now() });
-			await manager.flush().catch(() => {});
-			await storage.drain().catch(() => {});
-			await manager.close().catch(() => {});
-
+			await settle();
+			user("later turn 1", "later turn 2");
+			await settle();
+			// The rejected append the first row is named for ran.
+			expect(backend.failAppends).toBeLessThanOrEqual(0);
 			const body = backend.files.get(sessionFile) ?? "";
 			expect({
 				orphaned: orphanedRecords(body),
-				stored: ["fenced append", "after fenced append", "next turn"].map(text => body.includes(text)),
+				stored: ["fenced append", "after fenced append", "later turn 1"].map(text => body.includes(text)),
 				reported: errors.length > 0,
 			}).toEqual({ orphaned: [], stored: [true, true, true], reported: reports });
+			await expectDurable("fenced append", "after fenced append", "later turn 1", "later turn 2");
+		},
+	);
+
+	// Indexed appends wait for a fenced publish on U instead of racing its
+	// optimistic index with a synchronous rewrite. Both rejection and a
+	// size-changing successful publish must preserve their successors.
+	it.each([
+		{ outcome: "the backend rejects the held publish", rejectPublish: true },
+		{ outcome: "the edited publish succeeds without a self-conflict", rejectPublish: false },
+	])("keeps fenced entries and their successors when $outcome", async ({ rejectPublish }) => {
+		const { backend, storage, manager } = await setup(true);
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("expected a session file");
+		const errors: Error[] = [];
+		manager.onPersistenceError(error => errors.push(error));
+		manager.appendMessage(assistantMessage("seed turn"));
+		manager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
+		await manager.flush();
+		await storage.drain();
+		// An unchanged body is already durable on readback even when its publish
+		// rejects. Publish an edit so the rejection row reaches a real failure.
+		const durable = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "user");
+		if (!durable || durable.type !== "message" || durable.message.role !== "user") {
+			throw new Error("expected durable user entry");
+		}
+		(durable.message as UserMessage).content = "pruned before rewrite";
+
+		const fullWritesBefore = backend.fullWriteCalls;
+		const hold = Promise.withResolvers<void>();
+		backend.holdNextWrite = hold;
+		const rewritePublished = manager.rewriteEntries();
+		await backend.writeHeld.promise;
+		manager.appendMessage({ role: "user", content: "fenced append", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "after fenced append", timestamp: Date.now() });
+		if (rejectPublish) hold.reject(new Error("transient backend write failure"));
+		else hold.resolve();
+		if (rejectPublish) await expect(rewritePublished).rejects.toThrow("transient backend write failure");
+		else await rewritePublished;
+		await manager.flush().catch(() => {});
+		await storage.drain().catch(() => {});
+		manager.appendMessage({ role: "user", content: "next turn", timestamp: Date.now() });
+		await manager.flush().catch(() => {});
+		await storage.drain().catch(() => {});
+		await manager.close().catch(() => {});
+
+		expect(orphanedRecords(backend.files.get(sessionFile) ?? "")).toEqual([]);
+		const turns = userTurnsOf((await reopenIndexed(backend, sessionFile)).getBranch());
+		expect(turns.slice(-3)).toEqual(["fenced append", "after fenced append", "next turn"]);
+		if (rejectPublish) expect(errors.length).toBeGreaterThan(0);
+		else {
+			expect(errors).toEqual([]);
+			expect(backend.fullWriteCalls).toBe(fullWritesBefore + 1);
+			expect(turns).toEqual(["pruned before rewrite", "fenced append", "after fenced append", "next turn"]);
+		}
+	});
+
+	it.each(["confirmed", "rejected once"] as const)(
+		"reopens the stored title when seal supersedes the rename's second rewrite and close is %s",
+		async outcome => {
+			const { backend, storage, manager, sessionFile, user } = await setup(true);
+			user("before rewrite");
+			await manager.flush();
+			const hold = Promise.withResolvers<void>();
+			const secondWriteStarted = Promise.withResolvers<void>();
+			const sealed = Promise.withResolvers<void>();
+			const writeTextAtomic = storage.writeTextAtomic.bind(storage);
+			let fullWrites = 0;
+			const publish = spyOn(storage, "writeTextAtomic").mockImplementation(async (requested, content, options) => {
+				if (requested === sessionFile && ++fullWrites === 2) {
+					secondWriteStarted.resolve();
+					await sealed.promise;
+				}
+				return writeTextAtomic(requested, content, options);
+			});
+			backend.holdNextWrite = hold;
+			const rewrite = manager.rewriteEntries();
+			try {
+				await backend.writeHeld.promise;
+				user("waiting turn");
+				const renamed = manager.setSessionName("renamed during the rewrite", "user").catch(() => false);
+				hold.resolve();
+				const sealedAtSecondWrite = await Promise.race([
+					secondWriteStarted.promise.then(() => true),
+					rewrite.then(() => false),
+				]);
+				manager.seal();
+				sealed.resolve();
+				await rewrite;
+				expect(await renamed).toBe(true);
+				expect(sealedAtSecondWrite).toBe(true);
+				if (outcome === "rejected once") {
+					backend.failWrites = 1;
+					await expect(manager.close()).rejects.toThrow("indeterminate");
+				}
+				await manager.close();
+
+				const body = backend.files.get(sessionFile) ?? "";
+				const stored = parseSessionContent(body);
+				expect(stored.titleSlot).toMatchObject({ title: "renamed during the rewrite", source: "user" });
+				// The parser overlays the slot on the header, so inspect the physical header separately.
+				expect(JSON.parse(body.split("\n")[1]!)).toMatchObject({
+					type: "session",
+					title: "renamed during the rewrite",
+					titleSource: "user",
+				});
+				const reopened = await reopenIndexed(backend, sessionFile);
+				expect(reopened.getSessionName()).toBe("renamed during the rewrite");
+				expect(reopened.getHeader()).toMatchObject({
+					title: "renamed during the rewrite",
+					titleSource: "user",
+				});
+				expect(userTurnsOf(reopened.getBranch())).toEqual(["before rewrite", "waiting turn"]);
+				expect(reopened.getEntries().filter(entry => entry.type === "title_change")).toHaveLength(1);
+				expect(orphanedRecords(body)).toEqual([]);
+				await reopened.close();
+			} finally {
+				hold.resolve();
+				sealed.resolve();
+				await rewrite.catch(() => undefined);
+				publish.mockRestore();
+				await manager.close().catch(() => undefined);
+			}
 		},
 	);
 
 	it("refuses a fail-closed open whose row another process deleted during the cwd probe", async () => {
-		const { backend, storage, manager } = await makeManager();
+		const { backend, storage, manager } = await setup(true);
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("expected a session file");
 		manager.appendMessage(assistantMessage("parked turn"));
@@ -569,7 +561,7 @@ const userTurnsOf = (entries: readonly SessionEntry[]) =>
 
 /** An indexed session whose backend holds an assistant turn and the user turn "before". */
 async function seededIndexedSession() {
-	const made = await makeManager();
+	const made = await setup(true);
 	made.manager.appendMessage(assistantMessage("seed"));
 	made.manager.appendMessage({ role: "user", content: "before", timestamp: Date.now() });
 	await made.manager.flush();
@@ -591,7 +583,7 @@ describe("indexed session turns while every whole-journal publish fails", () => 
 			apply: async (manager: SessionManager) => {
 				const entry = manager.getEntries().find(e => e.type === "message" && e.message.role === "user");
 				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("expected a user entry");
-				entry.message.content = "edited in place";
+				(entry.message as UserMessage).content = "edited in place";
 				await manager.rewriteEntries().catch(() => {});
 			},
 		},
@@ -869,6 +861,19 @@ describe("an indexed durably discarded entry", () => {
 		await expect(manager.discardEntryDurably(discardedId)).resolves.toBeUndefined();
 		await settle(manager, storage);
 		expect(backend.fullWriteCalls).toBe(fullWritesBefore);
+		manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "after2", timestamp: Date.now() });
+		await settle(manager, storage);
+
+		await expectDiscardSurvivesRestart(backend, sessionFile, discardedId, usageBeforeDiscard);
+	});
+
+	it("stays discarded after its publish failed once and the backend healed", async () => {
+		const { backend, storage, manager, sessionFile, discardedId } = await sessionWithDiscardableTurn();
+		const usageBeforeDiscard = manager.getUsageStatistics();
+		backend.failWrites = 1;
+		await manager.discardEntryDurably(discardedId).catch(() => {});
+		await settle(manager, storage);
 		manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
 		manager.appendMessage({ role: "user", content: "after2", timestamp: Date.now() });
 		await settle(manager, storage);

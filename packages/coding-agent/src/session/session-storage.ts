@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
-import { getSessionOwnersDir } from "@oh-my-pi/pi-utils/dirs";
+import { isEexist, isEnotempty, isFsError, spillIdOfFileName } from "@oh-my-pi/pi-utils";
+import { getSessionOwnersDir, getSessionsDir, getTestTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import {
+	acquireFileLockSync,
 	type FileLockHandle,
 	isFileLockHeld,
 	tryAcquireFileLock,
@@ -13,11 +14,11 @@ import {
 } from "@oh-my-pi/pi-utils/file-lock";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
 import type {
 	SessionStorageChunk,
@@ -27,6 +28,7 @@ import type {
 } from "./indexed-session-storage";
 import type { SessionTitleSlotEntry } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
+import { readSessionHeaderIdSync } from "./session-header-id";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
 	overlayTitleSlotContent,
@@ -35,6 +37,8 @@ import {
 	type SessionTitleUpdate,
 	serializeTitleSlot,
 } from "./session-title-slot";
+import { purgeDeletedSessionRows } from "./session-db-purge";
+import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
@@ -57,6 +61,173 @@ export const SESSION_STAGING_RE = /^\.(.+)\.[0-9a-f]{16}\.tmp$/;
 /** Fresh staging path beside `target`, matching {@link SESSION_STAGING_RE}. */
 export function sessionStagingPath(target: string): string {
 	return path.join(path.dirname(target), `.${path.basename(target)}.${Snowflake.next()}.tmp`);
+}
+
+/** The spill id a file `prefix + name` of a session directory carries (`local/<id>.log`), if any. */
+function artifactIdOf(name: string, prefix: string): string | undefined {
+	if (prefix !== "local/") return undefined;
+	const id = spillIdOfFileName(name);
+	return id === undefined ? undefined : String(id);
+}
+
+/**
+ * Move one directory entry without replacing anything that has appeared at
+ * `to` since the caller listed the destination. `link(2)` refuses an existing
+ * target where `rename(2)` would silently overwrite it; where hard links are
+ * unavailable an exclusive copy keeps the same guarantee. A directory rename
+ * only ever replaces an empty directory, which is harmless.
+ */
+async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: boolean): Promise<void> {
+	if (isDirectory) {
+		await fs.promises.rename(from, to);
+		return;
+	}
+	try {
+		await fs.promises.link(from, to);
+	} catch (err) {
+		if (isEexist(err)) throw err;
+		await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
+	}
+	try {
+		await fs.promises.unlink(from);
+	} catch (err) {
+		// The entry has landed; a second copy left behind is not a failed move.
+		if (!isEnoent(err)) logger.debug("Artifact placed but its source copy could not be removed", { from, to });
+	}
+}
+
+/** What `destination` currently holds: entries by name, and the spill ids (`local/<id>.log`) already in use. */
+async function destinationOccupancy(
+	destination: string,
+	prefix: string,
+): Promise<{ occupants: Map<string, fs.Dirent>; takenIds: Set<string> }> {
+	const present = await fs.promises.readdir(destination, { withFileTypes: true });
+	const occupants = new Map(present.map(entry => [entry.name, entry]));
+	const takenIds = new Set<string>();
+	for (const entry of present) {
+		const id = artifactIdOf(entry.name, prefix);
+		if (id !== undefined) takenIds.add(id);
+	}
+	return { occupants, takenIds };
+}
+
+/**
+ * Move `source`'s entries into `destination`, recursing into directories that
+ * exist on both sides, then remove `source` once it is empty. Nothing at the
+ * destination is ever replaced: an entry whose name — or, for `local/<id>.log`
+ * spill files, whose id — is already taken stays at the source, as does one
+ * whose move fails. Once moving has begun this never throws, so the caller is
+ * never left with a session file rolled back away from artifacts that already
+ * moved. Returns the entries left at the source, each with its reason.
+ */
+async function mergeDirectoryInto(
+	source: string,
+	destination: string,
+	stranded: string[] = [],
+	prefix = "",
+): Promise<string[]> {
+	let { occupants, takenIds } = await destinationOccupancy(destination, prefix);
+	const strandedBefore = stranded.length;
+	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
+		const from = path.join(source, entry.name);
+		const to = path.join(destination, entry.name);
+		const label = prefix + entry.name;
+		const id = artifactIdOf(entry.name, prefix);
+		try {
+			// A writer can publish another `<id>.*` file while earlier entries move,
+			// and a different file name slips past link(2)'s EEXIST; list again right
+			// before an id-bearing move so the check is one syscall old, not the
+			// whole merge. Inside the boundary: a failed listing strands this entry
+			// like a failed move would, instead of aborting a merge already under way.
+			if (id !== undefined) ({ occupants, takenIds } = await destinationOccupancy(destination, prefix));
+			const occupant = occupants.get(entry.name);
+			if (occupant === undefined && (id === undefined || !takenIds.has(id))) {
+				if (entry.isDirectory()) {
+					try {
+						await moveEntryWithoutReplacing(from, to, true);
+					} catch (err) {
+						if (!isFsError(err) || err.code !== "EXDEV") throw err;
+						await fs.promises.mkdir(to);
+						await mergeDirectoryInto(from, to, stranded, `${label}/`);
+					}
+				} else {
+					await moveEntryWithoutReplacing(from, to, false);
+				}
+			} else if (occupant?.isDirectory() && entry.isDirectory()) {
+				await mergeDirectoryInto(from, to, stranded, `${label}/`);
+			} else {
+				stranded.push(`${label} (${occupant === undefined ? "id" : "name"} taken)`);
+			}
+		} catch (err) {
+			// ENOENT: the entry vanished under us (a writer's temp file); nothing to move.
+			if (!isEnoent(err)) stranded.push(`${label} (${isFsError(err) ? err.code : String(err)})`);
+		}
+	}
+	try {
+		await fs.promises.rmdir(source);
+	} catch (err) {
+		// Still occupied by a collision recorded above, by an entry a writer landed
+		// mid-merge, or held open (EBUSY): the directory stays behind.
+		if (!isEnoent(err) && (stranded.length === strandedBefore || !isEnotempty(err))) {
+			stranded.push(`${prefix || "."} (${isFsError(err) ? err.code : String(err)})`);
+		}
+	}
+	return stranded;
+}
+
+/**
+ * Relocate a session's artifacts directory during a move or interrupted archive recovery.
+ *
+ * The destination may already exist: a session moving back into a bucket it
+ * lived in before finds its own `<id>/` there whenever a writer that captured
+ * the old path — subagents adopt the parent's `ArtifactManager`, eval
+ * subprocesses inherit `PI_ARTIFACTS_DIR` — kept writing after the move away.
+ * Renaming onto an existing directory fails with a platform-specific code
+ * (ENOTEMPTY, EEXIST, EPERM on Windows), so the fallback is decided by what is
+ * there, not by the code: an existing directory is merged into.
+ *
+ * A name or spill id taken on both sides is left at the source rather than
+ * resolved: `local://<id>.log` names one file of one directory, so
+ * overwriting the destination copy or parking a renamed duplicate beside it
+ * would each destroy or misdirect a referenced artifact. The copy already at
+ * the destination keeps the id; the session's own copy stays at the source,
+ * retained on disk under the path the header's `previousSessionFiles` records
+ * but not reachable as a spill — two writers that shared one id
+ * space cannot both be.
+ */
+export async function relocateArtifactsDirectory(source: string, destination: string): Promise<"renamed" | "merged"> {
+	try {
+		await fs.promises.rename(source, destination);
+		return "renamed";
+	} catch (err) {
+		// lstat on both sides: a symlink is never merged through, whichever end it
+		// is on — the destination's target is not this session's directory, and a
+		// symlinked source would have its target's contents moved out from under
+		// it. Only a real directory on each side is a merge.
+		const [occupant, origin] = await Promise.all([
+			fs.promises.lstat(destination).catch((statErr: unknown) => {
+				if (isEnoent(statErr)) return null;
+				throw err;
+			}),
+			fs.promises.lstat(source),
+		]);
+		if (occupant === null && origin.isDirectory() && isFsError(err) && err.code === "EXDEV") {
+			await fs.promises.mkdir(destination);
+		} else if (occupant === null || !occupant.isDirectory() || !origin.isDirectory()) {
+			throw err;
+		}
+	}
+	const stranded = await mergeDirectoryInto(source, destination);
+	if (stranded.length > 0) {
+		logger.warn("Merged session artifacts into an existing directory; some entries left at source", {
+			source,
+			destination,
+			stranded,
+		});
+	} else {
+		logger.info("Merged session artifacts into an existing directory", { source, destination });
+	}
+	return "merged";
 }
 
 /**
@@ -226,6 +397,130 @@ export class SessionLeaseLostError extends Error {
 	}
 }
 
+/** The {@link SessionLeaseFenceTimeoutError} code, which {@link isSessionStoreOutage} counts as an outage. */
+const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
+
+/**
+ * A content write to `path` was refused because its lease check on session
+ * `sessionId` waited past its bound for another transaction's lock of the
+ * lease row (PostgreSQL's `lock_timeout`, SQLSTATE 55P03, the `cause`). The
+ * check did not complete, so ownership is unconfirmed rather than lost: the
+ * write changed nothing and the claim stands. It is a temporary store refusal
+ * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
+ * its pending changes, and its next write checks the lease again.
+ */
+export class SessionLeaseFenceTimeoutError extends Error {
+	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
+	readonly path: string;
+	readonly sessionId: string;
+
+	constructor(path: string, sessionId: string, cause: unknown) {
+		super(
+			`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
+			{ cause },
+		);
+		this.name = "SessionLeaseFenceTimeoutError";
+		this.path = path;
+		this.sessionId = sessionId;
+	}
+}
+
+/** The process that holds a session's claim, as a waiting claimant is told. */
+export interface SessionClaimHolder {
+	host: string;
+	pid: number;
+	/**
+	 * Set when the store read the lease row's heartbeat as expired on the database clock: older than the lease's
+	 * expiry, or more than one expiry ahead of the clock. Only a lookup of the row as it stands
+	 * ({@link SessionStorage.sessionClaimHolder}) sets it; a waiting claimant hears only a holder whose lease is live.
+	 */
+	expired?: true;
+}
+
+/** A session file's stem, `<time stamp>_<id>`, its stamp as `fileSafeTimestamp` writes it, with any extension. */
+const SESSION_STEM_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([^./\\]+)(\.[^/\\]*)?$/;
+
+/**
+ * The session whose lease `file` is written under: the outermost path part
+ * that is a session file's stem (`<time stamp>_<id>`, with or without an
+ * extension). So a session's own file, every file under its artifacts
+ * directory (its subagents' transcripts, its draft and its markers among
+ * them) and any `<stem>.<ext>` beside it belong to that session's lease, as
+ * PR 3's derived lease takes them. `undefined` for any other path. Session
+ * ids hold no dot, so the id ends at the first one.
+ */
+export function sessionLeaseId(file: string): string | undefined {
+	return sessionLeaseRoot(file)?.id;
+}
+
+/**
+ * {@link sessionLeaseId}'s session, with its stem: the path of its
+ * `<stem>.jsonl` less the extension. `file` is that session's own file, or
+ * lies under the session's artifacts directory `<stem>/`.
+ */
+export function sessionLeaseRoot(file: string): { id: string; stem: string } | undefined {
+	const parts = path.resolve(file).split(path.sep);
+	for (const [index, part] of parts.entries()) {
+		const match = SESSION_STEM_RE.exec(part);
+		if (!match?.[1]) continue;
+		const name = part.slice(0, part.length - (match[2]?.length ?? 0));
+		return { id: match[1], stem: [...parts.slice(0, index), name].join(path.sep) };
+	}
+	return undefined;
+}
+
+/** How a caller holds a session's ownership claim; see {@link SessionStorage.claimSession}. */
+export interface SessionClaimOptions {
+	/**
+	 * The caller appends to the journal for as long as it holds the claim, so
+	 * it is the journal's one writer: a second writer in this process is
+	 * refused rather than admitted beside the first.
+	 */
+	writer?: boolean;
+	/**
+	 * Take a writer slot beside the writer that already holds this journal,
+	 * for a manager taking the journal over from it rather than opening the
+	 * session a second time ({@link SessionManager.cloneCurrentSession}).
+	 * Honoured only when the current writer appends to the same file: a second
+	 * writer on another path under one session id is the copy this refuses.
+	 * Each holder releases its own slot, so the journal reads live until the
+	 * last of them lets go.
+	 */
+	handover?: boolean;
+	/** Working directory of an unpublished file session, recorded for draft moves. */
+	draftCwd?: string;
+	/** Additional directories of that unpublished file session. */
+	draftDirectories?: readonly string[];
+	/** Called when the claim is found not held, or, once held, lost to another holder. */
+	onLost?: () => void;
+}
+
+/** Options of {@link SessionStorage.acquireSessionClaim}. */
+export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer" | "handover"> {
+	/**
+	 * While another process holds the claim, wait up to this long for its
+	 * lease to go or expire, then claim. Without it a held claim refuses at
+	 * once. A SQLite claim, an OS lock that names no lease, does neither:
+	 * either way it keeps trying the lock for a moment, and never tries it
+	 * again past this (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
+	 * sql-session-storage.ts).
+	 */
+	waitMs?: number;
+	/** Called once, when the claim must wait, with the process that holds it. */
+	onWait?: (holder: SessionClaimHolder) => void;
+	/**
+	 * Called when the claim is refused and its final attempt gave up on a lock
+	 * another database transaction held on the lease, whatever the lease row
+	 * says of its holder: its wait for the row's lock reached the attempt's
+	 * bound, or the session's lock was busy at each try until that bound ran
+	 * out. A final attempt refused for another reason (a live holder) does not
+	 * call it, whatever an earlier attempt met.
+	 */
+	onLockedOut?: () => void;
+	/** Called when the claim, once held, is lost to another holder. */
+	onLost?: () => void;
+}
+
 /**
  * The two kinds of refused write. An outage (a full disk, a store that is down, busy or read-only for
  * now) ends when the store comes back, so a session waits for a write to land on the same store. A
@@ -235,13 +530,18 @@ export class SessionLeaseLostError extends Error {
  */
 type StoreRefusal = "outage" | "permission";
 
+/**
+ * The code of {@link storeUnavailable}'s errors: a store omp knows no error codes of (a
+ * `SessionStorageModuleHost` provider's) that cannot reach its backing service for now.
+ */
 const SESSION_STORE_UNAVAILABLE_CODE = "ERR_SESSION_STORE_UNAVAILABLE";
 
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
  * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; a SQLite database that is full, or read-only; and a store's
- * explicit temporary refusal ({@link storeUnavailable}).
+ * closed or not answered; a SQLite database that is full, or read-only; a provider's store that cannot
+ * reach its service ({@link storeUnavailable}); and a lease check that timed out with ownership
+ * unconfirmed ({@link SessionLeaseFenceTimeoutError}).
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ENOSPC: "outage",
@@ -255,27 +555,18 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	SQLITE_FULL: "outage",
 	SQLITE_READONLY: "permission",
 	[SESSION_STORE_UNAVAILABLE_CODE]: "outage",
+	[SESSION_LEASE_FENCE_TIMEOUT_CODE]: "outage",
 };
 
 /**
- * A store can report a temporary refusal when a write must wait, such as
- * when a lease check times out with ownership unconfirmed. The session
- * keeps pending changes for persistence recovery. `cause` is the original error.
+ * The error a store throws for a write its backing service could not take for now (a server that is
+ * down or unreachable). omp counts it as an outage, as a refused PostgreSQL connection: a session keeps
+ * its entries and writes them once the store accepts writes again. `cause` is the transport's own error.
  */
 export function storeUnavailable(message: string, cause?: unknown): Error {
 	const error = new Error(message, cause === undefined ? undefined : { cause });
 	return Object.assign(error, { code: SESSION_STORE_UNAVAILABLE_CODE });
 }
-
-/** Recognize the SQL store's temporary refusal when its PostgreSQL lease fence times out. */
-export function isPostgresLeaseFenceTimeout(error: unknown): boolean {
-	if (!(error instanceof Error) || !("code" in error) || error.code !== SESSION_STORE_UNAVAILABLE_CODE) {
-		return false;
-	}
-	const cause: unknown = error.cause;
-	return cause instanceof Error && "errno" in cause && cause.errno === "55P03";
-}
-
 /**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
  * read-only transaction (25006, a pooled backend left read-only), a transaction ended for idleness
@@ -352,7 +643,7 @@ export function isWriterFault(error: unknown): boolean {
  * path, and every other error are not refusals. An error that wraps others counts by what it wraps: a failed
  * repair (an `AggregateError`, such as `SessionPersistenceIndeterminateError`) is a refusal when the
  * store refused one of the writes it met and none of them was a writer's fault, and an uncoded error is
- * a refusal when its `cause` is (the SQL store's refused fence read).
+ * a refusal when its `cause` is.
  */
 export function isSessionStoreWriteRefusal(error: unknown): boolean {
 	return refusalOf(error, 0) !== undefined;
@@ -364,8 +655,8 @@ const SQL_STORE_CODE_RE = /^(?:ERR_POSTGRES_|ERR_MYSQL_|ERR_SQLITE_|SQLITE_)/;
 /**
  * Whether `error`, or an error it wraps (an `AggregateError`'s errors, a `cause`; four levels at most), is an error of
  * a SQL session store's database or of its client: a server's answer, a connection refused, ended or closed. A file
- * system's error (`ENOTDIR`, `ENOENT`, `EACCES`, ...) is not one, nor a fault in who writes ({@link isWriterFault}),
- * nor an `AggregateError` that holds one.
+ * system's error (`ENOTDIR`, `ENOENT`, `EACCES`, ...) is not one, nor a fault in who writes ({@link isWriterFault}:
+ * a write conflict, a held publish lock, a lost lease), nor an `AggregateError` that holds one.
  */
 export function isSqlStoreError(error: unknown): boolean {
 	return sqlStoreErrorIn(error, 0);
@@ -415,81 +706,6 @@ function pgSqlStateRefusal(error: Error): boolean {
 	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
 }
 
-/** The process that holds a session's claim, as a waiting claimant is told. */
-export interface SessionClaimHolder {
-	host: string;
-	pid: number;
-}
-
-/** A session file's stem, `<time stamp>_<id>`, its stamp as `fileSafeTimestamp` writes it, with any extension. */
-const SESSION_STEM_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([^./\\]+)(\.[^/\\]*)?$/;
-
-/**
- * The session whose lease `file` is written under: the outermost path part
- * that is a session file's stem (`<time stamp>_<id>`, with or without an
- * extension). So a session's own file, every file under its artifacts
- * directory (its subagents' transcripts, its draft and its markers among
- * them) and any `<stem>.<ext>` beside it belong to that session's lease, as
- * PR 3's derived lease takes them. `undefined` for any other path. Session
- * ids hold no dot, so the id ends at the first one.
- */
-export function sessionLeaseId(file: string): string | undefined {
-	return sessionLeaseRoot(file)?.id;
-}
-
-/**
- * {@link sessionLeaseId}'s session, with its stem: the path of its
- * `<stem>.jsonl` less the extension. `file` is that session's own file, or
- * lies under the session's artifacts directory `<stem>/`.
- */
-export function sessionLeaseRoot(file: string): { id: string; stem: string } | undefined {
-	const parts = path.resolve(file).split(path.sep);
-	for (const [index, part] of parts.entries()) {
-		const match = SESSION_STEM_RE.exec(part);
-		if (!match?.[1]) continue;
-		const name = part.slice(0, part.length - (match[2]?.length ?? 0));
-		return { id: match[1], stem: [...parts.slice(0, index), name].join(path.sep) };
-	}
-	return undefined;
-}
-
-/** How a caller holds a session's ownership claim; see {@link SessionStorage.claimSession}. */
-export interface SessionClaimOptions {
-	/**
-	 * The caller appends to the journal for as long as it holds the claim, so
-	 * it is the journal's one writer: a second writer in this process is
-	 * refused rather than admitted beside the first.
-	 */
-	writer?: boolean;
-	/**
-	 * Take a writer slot beside the writer that already holds this journal,
-	 * for a manager taking the journal over from it rather than opening the
-	 * session a second time ({@link SessionManager.cloneCurrentSession}).
-	 * Honoured only when the current writer appends to the same file: a second
-	 * writer on another path under one session id is the copy this refuses.
-	 * Each holder releases its own slot, so the journal reads live until the
-	 * last of them lets go.
-	 */
-	handover?: boolean;
-	/** Called when the claim is found not held, or, once held, lost to another holder. */
-	onLost?: () => void;
-}
-
-/** Options of {@link SessionStorage.acquireSessionClaim}: a claim's, and how long to wait for another holder. */
-export interface SessionAcquireOptions extends SessionClaimOptions {
-	/**
-	 * While another process holds the claim, wait up to this long for its
-	 * lease to go or expire, then claim. Without it a held claim refuses at
-	 * once. A SQLite claim, an OS lock that names no lease, does neither:
-	 * either way it keeps trying the lock for a moment, and never tries it
-	 * again past this (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
-	 * sql-session-storage.ts).
-	 */
-	waitMs?: number;
-	/** Called once, when the claim must wait, with the process that holds it. */
-	onWait?: (holder: SessionClaimHolder) => void;
-}
-
 /**
  * Optional guards applied by {@link SessionStorage.writeTextAtomic}. The
  * backend MUST check `expectedSize` and call `commitGuard()` synchronously
@@ -531,6 +747,16 @@ function directoryStamp(dir: string): fs.BigIntStats | null | undefined {
 	}
 }
 
+/** Stored directory observations for a transcript walk; unsupported stores omit this capability. */
+export interface TranscriptDirectorySnapshot {
+	observe(dir: string): void;
+	invalidate(): void;
+	isCurrent(): boolean;
+}
+
+/** Compare the refreshed transcript index, ignoring size and time for still-registered paths. */
+export type TranscriptIndexSnapshot = (registeredPaths: ReadonlySet<string>) => boolean;
+
 /** Stamps taken before listing each directory, including an absent artifact root. */
 class FileTranscriptDirectorySnapshot implements TranscriptDirectorySnapshot {
 	readonly #stamps = new Map<string, fs.BigIntStats | null>();
@@ -566,11 +792,10 @@ class FileTranscriptDirectorySnapshot implements TranscriptDirectorySnapshot {
 		return true;
 	}
 }
-/** Stored directory observations for a transcript walk; unsupported stores omit this capability. */
-export interface TranscriptDirectorySnapshot {
-	observe(dir: string): void;
-	invalidate(): void;
-	isCurrent(): boolean;
+
+/** Compare with a resolved tree path. Plain file stores read the same filesystem. */
+export function transcriptStorageKey(storage: SessionStorage): object {
+	return Object.getPrototypeOf(storage) === FileSessionStorage.prototype ? FileSessionStorage : storage;
 }
 
 export interface SessionStorage {
@@ -649,21 +874,21 @@ export interface SessionStorage {
 	 * empty; any other fault throws, as in {@link listFilesSync}.
 	 */
 	listDirsSync(dir: string, snapshot?: TranscriptDirectorySnapshot): string[];
-	/**
-	 * True when the store knows, without listing `dir`, that {@link listFilesSync}
-	 * and {@link listDirsSync} of it would name nothing and throw nothing: `dir`
-	 * is loaded and its index holds no key either listing would name. False
-	 * when they would name something, or the store cannot tell. A walk handed
-	 * many directories (every registered agent's artifacts directory, most of
-	 * which never got a child) skips those it says so of. File storage has no
-	 * such index: a probe of the file system would answer at another moment
-	 * than the listings, and without their faults, so it lists every directory.
-	 */
-	listsNothingSync?(dir: string): boolean;
 	/** File-directory evidence, when this storage can detect changes made by another process. */
 	trackTranscriptDirectories?(): TranscriptDirectorySnapshot | undefined;
-	/** Capture loaded transcript rows; after refresh, compare size and time only for unregistered paths. */
-	trackTranscriptIndex?(dir: string): ((registeredPaths: ReadonlySet<string>) => boolean) | undefined;
+	/** Capture loaded transcript rows; compare size and time only for unregistered paths. */
+	trackTranscriptIndex?(dir: string): TranscriptIndexSnapshot | undefined;
+	/**
+	 * True when the store knows, without listing `dir`, that {@link listFilesSync}
+	 * and {@link listDirsSync} of it would name nothing and throw nothing: its
+	 * index holds no key below `dir`. False when they would name something, or
+	 * the store cannot tell. A walk handed many directories (every registered
+	 * agent's artifacts directory, most of which never got a child) skips those
+	 * it says so of. File storage has no such index: a probe of the file system
+	 * would answer at another moment than the listings, and without their
+	 * faults, so it lists every directory.
+	 */
+	listsNothingSync?(dir: string): boolean;
 	/**
 	 * Bring the synchronous view ({@link existsSync}, {@link statSync}, the
 	 * listings) up to date with writes other processes made to a shared
@@ -746,6 +971,11 @@ export interface SessionStorage {
 	 * omit the method.
 	 */
 	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * The stored files whose names end in `_<id>.jsonl`, by one search of every stored path. {@link findPathsById} does
+	 * not name a file an older build wrote. Only SQL storage implements it: Redis storage's id table names every file.
+	 */
+	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
 	/**
 	 * {@link findPathsById} for the files whose header id starts with `prefix`,
 	 * read by a range of the id table's `session_id` index. That range holds
@@ -920,7 +1150,15 @@ export interface SessionStorage {
 	 */
 	renameNoReplace?(path: string, nextPath: string): Promise<void>;
 	unlink(path: string): Promise<void>;
-	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
+	/**
+	 * Delete a session transcript and its artifacts, then purge the session's
+	 * rows from history.db and stats.db (`purgeDeletedSessionRows`), and from
+	 * `recapJournalPath` when the session journals its recaps there.
+	 */
+	deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+	): Promise<void>;
 	/**
 	 * Run a synchronous session mutation under the backend's cross-process
 	 * lock. Optional because only backends with a process-shared lock can
@@ -975,10 +1213,19 @@ export interface SessionStorage {
 	sessionClaimLost?(sessionId: string): boolean;
 	/**
 	 * The process that holds `sessionId`'s claim now, as its lease row names
-	 * it, or `undefined` when none does or it cannot be read. Only SQL storage
-	 * implements it: a launcher-named session that must stop says who holds it.
+	 * it (`expired` when the row's heartbeat has expired), or `undefined` when
+	 * none does or it cannot be read. Only SQL storage implements it: a
+	 * launcher-named session that must stop says who holds it.
 	 */
 	sessionClaimHolder?(sessionId: string): Promise<SessionClaimHolder | undefined>;
+	/**
+	 * Whether another live process holds the claim (see `claimSession`) on the
+	 * session journaled at `sessionPath`, observed without taking it, so the
+	 * probe never makes the owner's own claim fail. `SessionManager.continueRecent`
+	 * starts a new session instead of resuming one a running process writes.
+	 * Optional for the same reason as `claimSession`.
+	 */
+	isSessionOwnedElsewhere?(sessionPath: string): boolean;
 	/**
 	 * Point this process's writer claim for `sessionId` at the file it appends
 	 * to now, after a move carried the journal to a new path. The claim is kept
@@ -1016,12 +1263,9 @@ export interface SessionStorage {
 	 */
 	drain(path?: string): Promise<void>;
 	/**
-	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
-	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start
-	 * to wait (not a bound on what it queues), or once `signal` has fired; otherwise a promise that resolves once
-	 * enough of them settle or `signal` fires. An agent session waits before each model request and before each
-	 * tool result it appends, so a backend that falls behind slows the turns instead of holding their lines in
-	 * memory. Storage that never makes turns wait omits it.
+	 * Resolve once this store may queue more transcript appends, or when `signal` fires; return undefined
+	 * when already admitted. Each store accounts for its own unsettled appends, not another store's.
+	 * Agent sessions wait before model requests and tool results, not from the writer that frees capacity.
 	 */
 	waitForAppendAdmission?(signal?: AbortSignal): Promise<void> | undefined;
 }
@@ -1088,6 +1332,11 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
 	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
 	#heldIdentity: { ino: bigint; dev: bigint } | undefined;
+	/**
+	 * By-name identity the session path reported when a descriptor-verified check
+	 * last found it naming `#fd`; reset whenever `#fd` changes.
+	 */
+	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
 	#fpath: string;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
 	#closed = false;
@@ -1129,20 +1378,43 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	}
 
 	/**
+	 * Whether the session path still names `#fd`: `undefined` when the path is
+	 * missing. By-name and handle identity disagree on Windows FSLogix disks, so
+	 * the first check per descriptor compares through a descriptor and records
+	 * the path's by-name identity; later checks compare by name to that record,
+	 * since re-opening a just-written file costs milliseconds on Windows
+	 * (on-access scanning). The by-name read precedes the descriptor check, so a
+	 * replacement between the two is never recorded as ours.
+	 */
+	#pathNamesHeld(): boolean | undefined {
+		let named: fs.BigIntStats;
+		try {
+			named = fs.statSync(this.#fpath, { bigint: true });
+		} catch (err) {
+			if (isEnoent(err)) return undefined;
+			throw err;
+		}
+		const recorded = this.#pathIdentity;
+		if (recorded) return named.ino === recorded.ino && named.dev === recorded.dev;
+		const live = statPathByHandle(this.#fpath);
+		if (!live) return undefined;
+		const held = this.#heldFile();
+		if (live.ino !== held.ino || live.dev !== held.dev) return false;
+		this.#pathIdentity = { ino: named.ino, dev: named.dev };
+		return true;
+	}
+
+	/**
 	 * A publish that renamed a fresh file over the session path leaves this
 	 * writer's descriptor on the orphaned previous inode, where the append would
 	 * be silently lost. Under the publish lock no cooperating replacement can
 	 * interleave, so re-open the live path when its identity changed.
 	 *
-	 * Returns the size of the descriptor the next write appends to: while the
-	 * path still names the held file, the one path identity read serves both the
-	 * identity check and the append rollback point.
+	 * Returns the size of the descriptor the next write appends to (the append
+	 * rollback point).
 	 */
 	#reopenIfReplaced(): number {
-		const held = this.#heldFile();
-		const live = statPathByHandle(this.#fpath);
-		if (!live) return fs.fstatSync(this.#fd).size;
-		if (live.ino === held.ino && live.dev === held.dev) return Number(live.size);
+		if (this.#pathNamesHeld() !== false) return fs.fstatSync(this.#fd).size;
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
@@ -1152,6 +1424,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		}
 		this.#fd = nextFd;
 		this.#heldIdentity = undefined;
+		this.#pathIdentity = undefined;
 		writerRegistry.register(this, nextFd, this);
 		const next = fs.fstatSync(nextFd, { bigint: true });
 		this.#heldIdentity = { ino: next.ino, dev: next.dev };
@@ -1164,10 +1437,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * and `#reopenIfReplaced` would append to the same descriptor again.
 	 */
 	#holdsLivePath(): boolean {
-		const held = this.#heldFile();
-		const live = statPathByHandle(this.#fpath);
-		if (!live) return true;
-		return live.ino === held.ino && live.dev === held.dev;
+		return this.#pathNamesHeld() !== false;
 	}
 
 	#recordError(err: unknown): Error {
@@ -1339,12 +1609,17 @@ interface SessionLease {
 	holders: number;
 	writers: number;
 	writerPath?: string;
+	draftMarker?: string;
 }
 
 const sessionLeases = new Map<string, SessionLease>();
 const unverifiedSessionRelease = () => {};
 
-/** Bounded writer history. An unknown path or a change that aged out cannot prove a tree unchanged. */
+/**
+ * Bounded writer history: each change a holder makes to a journal writer, by
+ * the paths it left and took. An unknown path, or a change that aged out of
+ * the history, cannot prove a tree unchanged.
+ */
 export class SessionWriterChanges {
 	readonly #recent: ({ before?: string; after?: string } | undefined)[] = Array.from({ length: 64 });
 	#generation = 0;
@@ -1369,6 +1644,7 @@ export class SessionWriterChanges {
 	}
 }
 
+/** Each time a holder here starts or stops writing a journal, or moves its writer to another file. */
 export const localSessionWriterChanges = new SessionWriterChanges();
 
 /**
@@ -1386,10 +1662,11 @@ const writerClaimListeners = new Set<(before?: string, after?: string) => void>(
 /**
  * Call `listener` after a holder here stops writing a journal or moves its
  * writer to another file, once the lease is settled: the changes that can
- * make a journal free for a roster to offer. A subagent worker forwards them
- * to the main thread, whose roster cannot see this thread's leases; a journal
- * a worker starts writing is held for main either way, so a claim is not
- * reported. A listener that throws is logged and changes nothing here.
+ * make a journal free for a roster to offer. It hears the resolved path the
+ * writer left and, for a move, the one it took. A subagent worker forwards
+ * them to the main thread, whose roster cannot see this thread's leases; a
+ * journal a worker starts writing is held for main either way, so a claim is
+ * not reported. A listener that throws is logged and changes nothing here.
  * Returns the unsubscribe.
  */
 export function onSessionWriterRelease(listener: (before?: string, after?: string) => void): () => void {
@@ -1413,6 +1690,9 @@ function notifyWriterClaimChange(before: string | undefined, after?: string): vo
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
+/** Suffix of the draft marker written beside a claimed session's lease. */
+const DRAFT_MARKER_SUFFIX = ".draft.json";
+
 /**
  * A test run never touches the real state dir for session ownership leases:
  * bun test processes use one per-user directory in the OS temp dir. It is
@@ -1424,8 +1704,7 @@ const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 function testSessionOwnersDir(): string | undefined {
 	const exported = process.env[TEST_SESSION_OWNERS_DIR_ENV];
 	if (exported || !isBunTestRuntime()) return exported;
-	const uid = typeof process.getuid === "function" ? process.getuid() : os.userInfo().username;
-	const dir = path.join(os.tmpdir(), `omp-test-session-owners-${uid}`);
+	const dir = getTestTempDir("omp-test-session-owners");
 	process.env[TEST_SESSION_OWNERS_DIR_ENV] = dir;
 	return dir;
 }
@@ -1476,12 +1755,12 @@ export const MAX_STORED_SESSION_ID_CHARS = 255;
  * in lower case, every other character as it is, so Redis's scripts, whose
  * `string.lower` folds ASCII alone, fold an id as SQL storage does.
  */
-export function sessionIdKey(id: string): string {
+export function sessionIdTableKey(id: string): string {
 	return id.replace(/[A-Z]+/g, letters => letters.toLowerCase());
 }
 
 /**
- * The key of `id`'s rows ({@link sessionIdKey}), or `undefined` for an id
+ * The key of `id`'s rows ({@link sessionIdTableKey}), or `undefined` for an id
  * that gets no row: an empty one, one longer than
  * {@link MAX_STORED_SESSION_ID_CHARS}, and one that some store cannot hold
  * as it is, with a U+0000 (PostgreSQL's `text` refuses it) or a lone
@@ -1492,7 +1771,7 @@ export function sessionIdRowKey(id: string): string | undefined {
 	if (id === "" || id.length > MAX_STORED_SESSION_ID_CHARS || id.includes("\0") || !id.isWellFormed()) {
 		return undefined;
 	}
-	return sessionIdKey(id);
+	return sessionIdTableKey(id);
 }
 
 /**
@@ -1634,41 +1913,6 @@ export function canonicalSessionIdPrefixEnd(prefix: string): string | undefined 
 }
 
 /**
- * Bytes read first. The title slot is a fixed 256 and an ordinary header line
- * is a few hundred more, so this answers every realistic file in one small
- * read; a header line longer than this falls back to the bound above. The
- * roster scan asks this of every transcript it meets, so the difference is a
- * whole scan's worth of decoding.
- */
-const SESSION_HEADER_FIRST_READ_BYTES = 8 * 1024;
-
-/** Reused across calls: reading a header never yields, so one buffer serves every read. */
-const sessionHeaderBuffer = Buffer.allocUnsafe(SESSION_HEADER_PREFIX_BYTES);
-
-/**
- * The session id in the header of the file at `sessionPath`, read
- * synchronously from a bounded prefix (past the title slot), or `undefined`
- * when there is no readable file or no header in that prefix.
- */
-function readSessionHeaderIdSync(sessionPath: string): string | undefined {
-	try {
-		const fd = fs.openSync(sessionPath, "r");
-		try {
-			const read = fs.readSync(fd, sessionHeaderBuffer, 0, SESSION_HEADER_FIRST_READ_BYTES, 0);
-			const id = sessionHeaderIdInPrefix(sessionHeaderBuffer.toString("utf8", 0, read));
-			// Only a file whose header line did not fit is read again.
-			if (id !== undefined || read < SESSION_HEADER_FIRST_READ_BYTES) return id;
-			const full = fs.readSync(fd, sessionHeaderBuffer, 0, SESSION_HEADER_PREFIX_BYTES, 0);
-			return sessionHeaderIdInPrefix(sessionHeaderBuffer.toString("utf8", 0, full));
-		} finally {
-			fs.closeSync(fd);
-		}
-	} catch {
-		return undefined;
-	}
-}
-
-/**
  * Whether both paths name one file: the same journal reached through a
  * symlinked session directory, a `--session-dir` that points into the same
  * tree, or a hard link. Path equality answers the usual case, the inode pair
@@ -1724,11 +1968,10 @@ export function sessionJournalLiveness(sessionPath: string): SessionJournalLiven
 		return held.writerPath !== undefined && isSameJournalFile(held.writerPath, sessionPath) ? "here" : "copy";
 	}
 	// Asked without taking the lease: a probe that took it would make a
-	// concurrent claim in another process fail, and it created and locked a
-	// sidecar in the owners directory for every journal it met — 62,891 of them
-	// on one box, and most of a roster scan's time (about 90 s for 2,400
-	// transcripts). Where the lock cannot be queried (Android), take it. On
-	// Windows the lease is a named mutex with no sidecar, and the query lists
+	// concurrent claim in another process fail, and it would create and lock a
+	// sidecar in the owners directory for every journal it met, which is most of
+	// a roster scan's time. Where the lock cannot be queried (Android), take it.
+	// On Windows the lease is a named mutex with no sidecar, and the query lists
 	// every named object on each call, so take it there too.
 	const leaseHeld = process.platform === "win32" ? null : isSessionLeaseHeld(id);
 	if (leaseHeld !== null) return leaseHeld ? "elsewhere" : "free";
@@ -1747,6 +1990,13 @@ export function sessionJournalLiveness(sessionPath: string): SessionJournalLiven
 	return "free";
 }
 
+/** Shared safe session-id segment for ownership leases and local archive recovery. */
+export function sessionIdKey(sessionId: string): string {
+	return /^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
+		? sessionId
+		: `h-${Bun.hash.wyhash(sessionId).toString(16).padStart(16, "0")}`;
+}
+
 /**
  * The lock path of a session's ownership lease, shared by every acquirer and
  * prober so they cannot disagree on the name. Keyed by the session id from the
@@ -1756,9 +2006,7 @@ export function sessionJournalLiveness(sessionPath: string): SessionJournalLiven
  * hashed so it cannot name a path outside the directory.
  */
 function sessionLeasePath(sessionId: string, createDir: boolean): string {
-	const name = /^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
-		? sessionId
-		: `h-${Bun.hash.wyhash(sessionId).toString(16).padStart(16, "0")}`;
+	const name = sessionIdKey(sessionId);
 	const dir = sessionOwnersDir();
 	// Windows (named mutex) locks never touch the filesystem; elsewhere the lock
 	// is a sidecar in that directory. The sidecars are empty and never removed:
@@ -1828,6 +2076,70 @@ export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseR
 	return report;
 }
 
+/** Serialize draft registration against project moves in this profile. */
+export function tryAcquireProjectMoveLock(): FileLockHandle | null {
+	return tryAcquireFileLock(projectMoveLockPath());
+}
+
+/**
+ * The project-move lock for registering a draft. Another session start holds it
+ * for milliseconds, so concurrent starts take turns; a project move holds it
+ * for its whole run, so a start during one fails.
+ */
+function acquireDraftMoveLock(): FileLockHandle {
+	const lockPath = projectMoveLockPath();
+	try {
+		return acquireFileLockSync(lockPath, { retries: 40, retryDelayMs: 25 });
+	} catch {
+		throw new Error("Cannot start an OMP session during a project move; retry shortly");
+	}
+}
+
+function projectMoveLockPath(): string {
+	const sessions = getSessionsDir();
+	fs.mkdirSync(sessions, { recursive: true });
+	return path.join(sessions, ".project-move");
+}
+
+/** Check draft ownership while the caller holds the project-move lock. */
+export function findActiveSessionDraft(affected: (cwd: string) => boolean): string | undefined {
+	const dir = sessionOwnersDir();
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	for (const name of names) {
+		if (!name.endsWith(DRAFT_MARKER_SUFFIX)) continue;
+		const file = path.join(dir, name);
+		try {
+			// The marker's basename is the lease path's basename, including hashed IDs.
+			// A dead owner can leave a stale or partially written marker; don't open it.
+			if (!isFileLockHeld(file.slice(0, -DRAFT_MARKER_SUFFIX.length))) continue;
+		} catch {
+			// An indeterminate probe must not let a move proceed past a live draft.
+		}
+		try {
+			const draft: { id?: unknown; cwd?: unknown; directories?: unknown } = JSON.parse(
+				fs.readFileSync(file, "utf-8"),
+			);
+			if (
+				typeof draft.id === "string" &&
+				((typeof draft.cwd === "string" && affected(draft.cwd)) ||
+					(Array.isArray(draft.directories) &&
+						draft.directories.some(dir => typeof dir === "string" && affected(dir)))) &&
+				isSessionLeaseHeld(draft.id) !== false
+			)
+				return draft.id;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+	}
+	return undefined;
+}
+
 /** Approximate size (UTF-16 units synchronously, bytes through a sink or a spool read) buffered per write or read when streaming a body. */
 export const LINE_STREAM_CHUNK = 1 << 20;
 
@@ -1870,7 +2182,12 @@ export async function writeLinesToDescriptor(fd: number, lines: Iterable<string>
 		const encoded = Buffer.from(chunk, "utf8");
 		chunk = "";
 		for (let offset = 0; offset < encoded.byteLength;) {
-			const written = await writeAt(fd, encoded.subarray(offset), bytes + offset);
+			const { promise, resolve, reject } = Promise.withResolvers<number>();
+			fs.write(fd, encoded, offset, encoded.byteLength - offset, bytes + offset, (err, written) => {
+				if (err) reject(err);
+				else resolve(written);
+			});
+			const written = await promise;
 			if (written === 0) throw new Error(`A write to descriptor ${fd} stored no bytes at byte ${bytes + offset}`);
 			offset += written;
 		}
@@ -1890,37 +2207,46 @@ export async function writeLinesToDescriptor(fd: number, lines: Iterable<string>
 	return bytes;
 }
 
-function writeAt(fd: number, buffer: Uint8Array, position: number): Promise<number> {
-	const { promise, resolve, reject } = Promise.withResolvers<number>();
-	fs.write(fd, buffer, 0, buffer.byteLength, position, (err, written) => {
-		if (err) reject(err);
-		else resolve(written);
-	});
-	return promise;
-}
-
-/** Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation. */
+/**
+ * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
+ * Runs as the `session.rewrite` loop phase.
+ */
 function writeLinesToFileSync(target: string, lines: Iterable<string>): void {
-	const fd = fs.openSync(target, "w");
-	try {
-		writeLinesToDescriptorSync(fd, lines);
-	} finally {
-		fs.closeSync(fd);
-	}
+	withLoopPhase("session.rewrite", () => {
+		const fd = fs.openSync(target, "w");
+		try {
+			writeLinesToDescriptorSync(fd, lines);
+		} finally {
+			fs.closeSync(fd);
+		}
+	});
 }
 
 /**
  * Async {@link writeLinesToFileSync} through a buffered Bun file sink.
  * `target` must be a fresh path: a sink does not truncate an existing file.
+ * A file sink flushes synchronously once its buffer fills, so each run of
+ * writes between backpressure waits is a `session.rewrite` loop phase.
  */
 async function writeLinesToFile(target: string, lines: Iterable<string>): Promise<void> {
 	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
 	try {
-		for (const line of lines) {
-			// Backpressured writes can reject after end() has otherwise completed.
-			// Do not publish a partial transcript before every write is confirmed.
-			const written = sink.write(line);
-			if (typeof written !== "number") await written;
+		pushLoopPhase("session.rewrite");
+		try {
+			for (const line of lines) {
+				const written = sink.write(line);
+				if (typeof written !== "number") {
+					// No rewrite phase spans a backpressure wait; confirm every write before publishing.
+					popLoopPhase();
+					try {
+						await written;
+					} finally {
+						pushLoopPhase("session.rewrite");
+					}
+				}
+			}
+		} finally {
+			popLoopPhase();
 		}
 	} catch (err) {
 		try {
@@ -1965,14 +2291,6 @@ async function* readFileWindow(path: string, fromByte: number, limit: number): A
 	} finally {
 		await handle.close();
 	}
-}
-
-/**
- * Compare this key with a resolved tree path. Plain file stores read the same
- * filesystem; an indexed store or a custom subclass keeps its own identity.
- */
-export function transcriptStorageKey(storage: SessionStorage): object {
-	return Object.getPrototypeOf(storage) === FileSessionStorage.prototype ? FileSessionStorage : storage;
 }
 
 export class FileSessionStorage implements SessionStorage {
@@ -2293,6 +2611,11 @@ export class FileSessionStorage implements SessionStorage {
 		const target = sessionPublishTarget(fpath);
 		const dir = path.dirname(target);
 		this.ensureDirSync(dir);
+		// Check freshness before staging: when the file already diverged, the
+		// locked re-check below can only fail, so a staged temp would be written
+		// only to be discarded. Session sizes reach hundreds of MB, so a
+		// contested publish must not pay a full-body write on every attempt.
+		this.#assertExpectedSize(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
 		try {
 			stage(tempPath);
@@ -2541,8 +2864,13 @@ export class FileSessionStorage implements SessionStorage {
 		// its referent, so the rename does not replace the link.
 		const target = sessionPublishTarget(fpath);
 		const dir = path.resolve(target, "..");
-		const tempPath = sessionStagingPath(target);
 		await fs.promises.mkdir(dir, { recursive: true });
+		// As {@link #publishSync}: check freshness before staging so a publish
+		// that is already doomed does not write a full-body temp only to
+		// discard it. A superseded rewrite skips staging for the same reason.
+		if (options?.commitGuard && !options.commitGuard()) return;
+		this.#assertExpectedSize(target, options?.expectedSize);
+		const tempPath = sessionStagingPath(target);
 		try {
 			await stage(tempPath);
 		} catch (err) {
@@ -2732,6 +3060,7 @@ export class FileSessionStorage implements SessionStorage {
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
 		const writer = options?.writer === true;
 		let held = sessionLeases.get(sessionId);
+		let draftMarker: string | undefined;
 		if (held) {
 			// A handover takes a slot beside the writer of the SAME journal, and
 			// only that: the manager being cloned keeps appending until it moves
@@ -2745,14 +3074,34 @@ export class FileSessionStorage implements SessionStorage {
 			if (writer && held.writers > 0 && !handover) return null;
 		} else {
 			let lease: FileLockHandle | null;
+			const draftCwd = onDisk === undefined ? options?.draftCwd : undefined;
+			const moveLock = draftCwd === undefined ? undefined : acquireDraftMoveLock();
 			try {
 				lease = tryAcquireSessionLease(sessionId);
+				if (lease && draftCwd !== undefined) {
+					const marker = `${sessionLeasePath(sessionId, true)}${DRAFT_MARKER_SUFFIX}`;
+					fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
+					try {
+						fs.writeFileSync(
+							marker,
+							JSON.stringify({ id: sessionId, cwd: draftCwd, directories: options?.draftDirectories }),
+							{ mode: 0o600 },
+						);
+					} catch (error) {
+						lease.release();
+						throw error;
+					}
+					draftMarker = marker;
+				}
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
+				if (draftCwd !== undefined) throw err;
 				return unverifiedSessionRelease;
+			} finally {
+				moveLock?.release();
 			}
 			if (!lease) return null;
-			held = { lease, holders: 0, writers: 0 };
+			held = { lease, holders: 0, writers: 0, draftMarker };
 			sessionLeases.set(sessionId, held);
 		}
 		const claim = held;
@@ -2776,12 +3125,25 @@ export class FileSessionStorage implements SessionStorage {
 			}
 			if (--claim.holders === 0) {
 				sessionLeases.delete(sessionId);
-				claim.lease.release();
+				try {
+					if (claim.draftMarker) fs.rmSync(claim.draftMarker, { force: true });
+				} catch (error) {
+					logger.debug("Could not remove session draft marker", { sessionId, error: toError(error).message });
+				} finally {
+					claim.lease.release();
+				}
 			}
 			// Told once the lease is settled, so a listener cannot hold it.
 			if (writer) notifyWriterClaimChange(writerPath);
 		};
 		return release;
+	}
+
+	/** A session this process holds, or whose lease cannot be probed, is not owned elsewhere. */
+	isSessionOwnedElsewhere(sessionPath: string): boolean {
+		const sessionId = readSessionHeaderIdSync(sessionPath);
+		if (sessionId === undefined || sessionLeases.has(sessionId)) return false;
+		return isSessionLeaseHeld(sessionId) === true;
 	}
 
 	/** A fail-open journal claim is not an ownership fence for remote capture writes. */
@@ -2834,9 +3196,27 @@ export class FileSessionStorage implements SessionStorage {
 	 * Delete a session file and its artifacts directory.
 	 * Artifacts are stored in a sibling directory with the same name minus .jsonl extension.
 	 */
-	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
-		// Delete the session file itself
-		await this.unlink(sessionPath);
+	async deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+	): Promise<void> {
+		// Read the id while the transcript is still here. Rows are purged only
+		// once that transcript is gone, so a failed unlink does not drop
+		// history/stats for a session that is still on disk. A transcript that
+		// is already absent still purges (callers treat ENOENT as success) and
+		// then rethrows, so artifact cleanup does not run for a file this call
+		// did not remove.
+		const sessionId = readSessionHeaderIdSync(sessionPath);
+		let alreadyGone: unknown;
+		try {
+			await this.unlink(sessionPath);
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+			alreadyGone = err;
+		}
+		// Best-effort: a busy dashboard store never fails the delete itself.
+		purgeDeletedSessionRows(sessionPath, { ...options, sessionId });
+		if (alreadyGone) throw alreadyGone;
 
 		// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
 		const artifactsDir = sessionPath.slice(0, -6);
@@ -2924,11 +3304,11 @@ export function sessionTreeStorage(session: {
  * covers none, and any other count covers its whole part (`Math.trunc`,
  * toward zero), so `1.5` covers one byte. An offset follows the same rule
  * through {@link byteOffset}. Every `readTextFrom` and `readSessionTextFrom`
- * (through {@link byteWindow}, and the SQL and Redis backends' `readFrom`,
- * which get the whole numbers these give) cuts its window from these whole
- * numbers, never from a count or an offset as given; a window holds at most
- * the text's size besides. Every caller passes whole numbers, which these
- * leave as they are.
+ * (through {@link byteWindow}, and the SQL backend's `readFrom`, which gets
+ * the whole numbers these give) cuts its window from these whole numbers,
+ * never from a count or an offset as given; a window holds at most the
+ * text's size besides. Every caller passes whole numbers, which these leave
+ * as they are.
  */
 export function byteLimit(maxBytes: number): number {
 	return maxBytes > 0 ? Math.trunc(maxBytes) : 0;
@@ -2943,7 +3323,7 @@ export function byteOffset(offset: number): number {
 export type NegativeByteOffset =
 	/** From the end of the text, as `Uint8Array.subarray` counts it: a read of the whole text (memory storage, a full read). */
 	| "from-end"
-	/** At byte 0, a window that ends at or before byte 0 holding nothing: a titled session's read from a stored position, on SQL storage and on Redis storage. */
+	/** At byte 0, a window that ends at or before byte 0 holding nothing: a read of a titled session from a stored position (SQL storage). */
 	| "from-start"
 	/** As a window that holds nothing: file storage, whose file slice reads nothing from a negative start. */
 	| "empty";
@@ -3164,7 +3544,9 @@ export function childKeyName(resolvedDir: string, key: string, segments: number)
  * `path.resolve`d directory): the first segment of every key that sits at
  * least two levels inside it. Key-indexed storages hold no directory entries,
  * so a directory exists exactly while a key lives below it — which is what
- * makes a subagent tree walkable on those backends.
+ * makes a subagent tree walkable on those backends. A `.` or `..` in a key's
+ * spelling is no child: a walk that followed it would list the same directory
+ * again, or leave the tree it lists.
  */
 export function childDirNames(resolvedDir: string, keys: Iterable<string>): string[] {
 	const names = new Set<string>();
@@ -3175,7 +3557,7 @@ export function childDirNames(resolvedDir: string, keys: Iterable<string>): stri
 			if (parent === child) break;
 			const name = path.basename(child);
 			if (!name || name.includes("/") || name.includes("\\")) break;
-			if (path.resolve(parent) === resolvedDir) {
+			if (name !== "." && name !== ".." && path.resolve(parent) === resolvedDir) {
 				names.add(name);
 				break;
 			}
@@ -3555,7 +3937,10 @@ export class MemorySessionStorage implements SessionStorage {
 		this.#files.delete(path);
 		return Promise.resolve();
 	}
-	deleteSessionWithArtifacts(_sessionPath: string): Promise<void> {
+	deleteSessionWithArtifacts(
+		_sessionPath: string,
+		_options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+	): Promise<void> {
 		return Promise.resolve();
 	}
 

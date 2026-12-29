@@ -4,7 +4,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { createSessionDefaults } from "./helpers/session-defaults";
 
 /** A recipient session whose `deliverIrcMessage` runs `deliver`. */
@@ -92,7 +92,9 @@ describe("IRC bus: no state kept for a parked or removed agent", () => {
 		expect(receipt.outcome).toBe("injected");
 		expect(registry.get("0-Sub")?.status).toBe("idle");
 		expect(bus.sentSince("0-Main", "0-Sub", 0)).toBe(true);
-		expect(bus.unansweredSends("0-Main", 0)).toEqual([{ to: "0-Sub", sentAt: expect.any(Number), promised: false }]);
+		expect(bus.unansweredSends("0-Main", 0)).toEqual([
+			{ to: "0-Sub", sentAt: expect.any(Number), promised: false, ask: "which codeword?" },
+		]);
 	});
 
 	// Regression: a message to a subagent whose session is shutting down is

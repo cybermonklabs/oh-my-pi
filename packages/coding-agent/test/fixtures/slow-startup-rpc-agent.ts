@@ -35,6 +35,8 @@ const liveStartMs = Number(process.env.OMP_LIVE_START_MS ?? "0");
  * place instead of racing it.
  */
 const shutdownDuringStartup = process.env.OMP_SHUTDOWN_DURING_STARTUP === "1";
+/** Hold startup on a host-answered form instead of timing the shutdown regressions against a delay. */
+const startupDialog = process.env.OMP_STARTUP_DIALOG === "1";
 /**
  * How long the `session_before_switch` handler blocks, which is how a row drives a serial command
  * whose duration it controls: `new_session` awaits that handler before it answers. The default of
@@ -56,6 +58,10 @@ const extension = await loadExtensionFromFactory(
 				process.stderr.write(`startup-shutdown-requested ${Date.now()}\n`);
 			}
 			await Bun.sleep(handlerMs);
+			if (startupDialog) {
+				// RPC mode's UI context always provides formDialog.
+				ctx.ui.notify(JSON.stringify((await ctx.ui.formDialog!("<form><input name='trust'></form>"))?.data));
+			}
 			process.stderr.write(`startup-handler-returned ${Date.now()}\n`);
 			sessionStartReturned = true;
 			return undefined;

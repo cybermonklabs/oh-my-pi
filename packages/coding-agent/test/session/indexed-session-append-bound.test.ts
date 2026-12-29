@@ -140,7 +140,8 @@ function queuedBytes(stores: readonly HeldStore[]): number {
 }
 
 /** Whether `promise` has settled after the work it set off ran. */
-async function hasSettled(promise: Promise<unknown>): Promise<boolean> {
+async function hasSettled(promise: Promise<unknown> | undefined): Promise<boolean> {
+	if (!promise) return true;
 	let settled = false;
 	void promise.then(
 		() => {
@@ -293,6 +294,7 @@ describe("indexed session storage bounds the appends it queues", () => {
 				atThreshold: undefined,
 				pastIsPromise: true,
 			});
+			expect(await hasSettled(idle)).toBe(true);
 			await releases.releaseOne();
 			await past;
 			expect(session.storage.waitForAppendAdmission()).toBeUndefined();

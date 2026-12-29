@@ -4,8 +4,8 @@
  *
  * The reads below walked the local filesystem instead of the storage that
  * holds the session, so the resumed session could not see its own subagents,
- * `/seance` could not find a session the table held by its id or its path,
- * and the resume picker could not rename it.
+ * `--resume` could not find a session by prefix, and the resume picker could
+ * not rename it.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -21,10 +21,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { resolveSeanceSource } from "@oh-my-pi/pi-coding-agent/task/seance";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 /** A current-version transcript: header, one user turn, one assistant reply. */
 function transcript(headerId: string, cwd: string, user: string, assistant: string): string {
@@ -94,13 +93,13 @@ describe("a session resumed from SQL session storage", () => {
 
 		// The session as a migrated one looks: both transcripts are rows, and
 		// nothing of this session is on the filesystem.
-		const written = await SqlSessionStorage.create({ client: new SQL(database) });
+		const written = await SqlSessionStorage.create({ client: openTestSqlClient(database) });
 		await written.writeText(rootFile, transcript("01a1854c", cwd, "root turn", "root reply"));
 		await written.writeText(childFile, transcript("child-session", cwd, "child brief", "child reply"));
 		await written.drain();
 
 		// A later process opens the same table and resumes the root session.
-		setDefaultSessionStorage(await SqlSessionStorage.create({ client: new SQL(database) }));
+		setDefaultSessionStorage(await SqlSessionStorage.create({ client: openTestSqlClient(database) }));
 		AgentRegistry.global().register({
 			id: "Main",
 			displayName: "main",
@@ -125,7 +124,7 @@ describe("a session resumed from SQL session storage", () => {
 		using tempDir = TempDir.createSync("@omp-sql-resume-");
 		const cwd = tempDir.join("project");
 		const database = `sqlite://${tempDir.join("sessions.db")}`;
-		const storage = await SqlSessionStorage.create({ client: new SQL(database) });
+		const storage = await SqlSessionStorage.create({ client: openTestSqlClient(database) });
 		setDefaultSessionStorage(storage);
 
 		const id = "01a1880d-aaaa-7000-9000-000000000001";
@@ -139,30 +138,11 @@ describe("a session resumed from SQL session storage", () => {
 		expect([target?.session.id, target?.session.path]).toEqual([id, sessionFile]);
 	});
 
-	it("is found by /seance by its id prefix and by its path", async () => {
-		using tempDir = TempDir.createSync("@omp-sql-seance-");
-		const cwd = tempDir.join("project");
-		const database = `sqlite://${tempDir.join("sessions.db")}`;
-		const storage = await SqlSessionStorage.create({ client: new SQL(database) });
-		setDefaultSessionStorage(storage);
-
-		const id = "01a1880d-bbbb-7000-9000-000000000002";
-		const sessionDir = computeDefaultSessionDir(cwd, storage);
-		const sessionFile = path.join(sessionDir, `2026-10-29T00-00-00-000Z_${id}.jsonl`);
-		await storage.writeText(sessionFile, transcript(id, cwd, "only in the table", "stored reply"));
-		await storage.drain();
-
-		const byId = await resolveSeanceSource(id.slice(0, 8), { cwd, sessionDirHint: sessionDir });
-		const byPath = await resolveSeanceSource(sessionFile, { cwd });
-
-		expect([byId.id, byId.file, byPath.id, byPath.file]).toEqual([id, sessionFile, id, sessionFile]);
-	});
-
 	it("is renamed from the resume picker and keeps the title in the table", async () => {
 		using tempDir = TempDir.createSync("@omp-sql-rename-");
 		const cwd = tempDir.join("project");
 		const database = `sqlite://${tempDir.join("sessions.db")}`;
-		const storage = await SqlSessionStorage.create({ client: new SQL(database) });
+		const storage = await SqlSessionStorage.create({ client: openTestSqlClient(database) });
 		setDefaultSessionStorage(storage);
 
 		const id = "01a1880d-cccc-7000-9000-000000000003";
@@ -177,7 +157,7 @@ describe("a session resumed from SQL session storage", () => {
 		const reopened = await SessionManager.open(
 			sessionFile,
 			undefined,
-			await SqlSessionStorage.create({ client: new SQL(database) }),
+			await SqlSessionStorage.create({ client: openTestSqlClient(database) }),
 			{ suppressBreadcrumb: true },
 		);
 		const persisted = reopened.getSessionName();

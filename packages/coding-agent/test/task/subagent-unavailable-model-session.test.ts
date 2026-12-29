@@ -18,9 +18,10 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { restoreEnvValue } from "../helpers/settings-test-state";
 
 const MOCK_API_SOURCE = "test/subagent-unavailable-model-session";
 const DECLARED = "mistral/mistral-large-latest";
@@ -28,16 +29,6 @@ const DECLARED = "mistral/mistral-large-latest";
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 let savedEnv: Record<string, string | undefined> = {};
 let root: string;
-
-function restoreEnvValue(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-		delete Bun.env[key];
-		return;
-	}
-	process.env[key] = value;
-	Bun.env[key] = value;
-}
 
 beforeEach(async () => {
 	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
@@ -70,9 +61,8 @@ afterEach(async () => {
  * on the keyed mock model. `listed` puts the declared model among the
  * registry's available models (a key is configured but does not resolve), so
  * dispatch finds it and sees the failed key itself; unlisted, dispatch finds no
- * model and leaves the request to session creation. `parent` is the parent's
- * model: keyed, on a provider keyless by design (a local server, which reports
- * `kNoAuth`), or absent, as for a prepared seance, which passes no parent.
+ * model and leaves the request to session creation. `parent` is keyed, keyless
+ * by design (a local server reporting `kNoAuth`), or absent.
  *
  * `declaredKey` says why the declared model cannot serve the child: its key
  * resolves to nothing (`"none"`), or a working process-wide key exists but the
@@ -97,10 +87,7 @@ async function spawnWithoutCredentials(
 	if (declaredKey === "pooled-out-of-reach") authStorage.keys.setRuntime("mistral", "mistral-key");
 	const modelRegistry = new ModelRegistry(authStorage);
 	const parentModel = createMockModel({
-		handler: context =>
-			(context.tools ?? []).some(tool => tool.name === "yield")
-				? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
-				: { content: ["label"] },
+		handler: { content: ["done"] },
 	});
 	const declared = getBundledModel("mistral", "mistral-large-latest");
 	if (!declared) throw new Error("Expected the bundled mistral model");
@@ -186,7 +173,7 @@ it("serves from the declared model's own chain when the parent's provider is key
 	expect(result.resolvedModelIsFallback).toBe(true);
 }, 30_000);
 
-it("fails the spawn on the declared model's key under an empty own chain when no parent model is passed, as for a seance", async () => {
+it("fails the spawn on the declared model's key under an empty own chain when no parent model is passed", async () => {
 	const { result, parentCalls } = await spawnWithoutCredentials({ [DECLARED]: [] }, true, "absent");
 
 	expect(result.exitCode).not.toBe(0);
@@ -194,7 +181,7 @@ it("fails the spawn on the declared model's key under an empty own chain when no
 	expect(parentCalls).toBe(0);
 }, 30_000);
 
-it("serves from the declared model's own chain when no parent model is passed, as for a seance", async () => {
+it("serves from the declared model's own chain when no parent model is passed", async () => {
 	const { result } = await spawnWithoutCredentials({ [DECLARED]: ["mock/mock-model"] }, true, "absent");
 
 	expect(result.exitCode).toBe(0);

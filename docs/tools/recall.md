@@ -21,7 +21,7 @@
 - Tool metadata: `approval = "read"`, `strict = true`, `loadMode = "discoverable"`.
 - The tool is registered only for `memory.backend = "hindsight"` or `"mnemopi"`; it is absent for `"off"` and `"local"`. Hindsight additionally requires a non-empty configured API URL (`isHindsightConfigured(loadHindsightConfig(...))`).
 - In unrestricted sessions with an explicit tool list, registration auto-includes the shared `recall`/`retain`/`reflect` set for either supported backend. Restricted lists are not widened.
-- In an ordinary `tools.xdev` session, discoverable built-ins may be presented as `xd://recall`; an explicitly requested tool remains top-level.
+- In an ordinary `tools.commands` session with `bash` active, discoverable built-ins are presented as tool commands (`recall --help`, `recall <args>` in `bash`); an explicitly requested tool remains top-level.
 - Execution is single-shot. The tool does not emit streaming argument/result updates.
 
 ## Inputs
@@ -49,7 +49,7 @@ Hindsight bullet format comes from `formatMemories(...)`:
 Mnemopi bullet format comes from `formatScopedRecallWithIds(...)`:
 
 - each bullet is `- <content> (id: <id>) [<source>] (<YYYY-MM-DD>) c:<score>`; an unavailable id renders as `(id unavailable)`, and source, date, and score are omitted when absent.
-- Mnemopi recall content is a preview capped at 500 characters by default (`RECALL_CONTENT_PREVIEW_CHARS` / `RecallOptions.contentPreviewChars` in `packages/mnemopi/src/core/beam/recall.ts`; `0` or a negative limit disables clipping — the explicit tool path uses the default). A clipped preview ends in `…`; fetch the full row with `read memory://<id>` before a wholesale `memory_edit update`.
+- Mnemopi recall content is a preview capped at 500 characters by default (`RECALL_CONTENT_PREVIEW_CHARS` / `RecallOptions.contentPreviewChars` in `packages/mnemopi/src/core/beam/recall.ts`; `0` or a negative limit disables clipping — the explicit tool path uses the default). The preview is the head of the row, or the window around the stretch that matches more of the query; each cut end is marked with `…`. Fetch the full row with `read memory://<id>` before a wholesale `memory_edit update`.
 - Although the internal recall row carries `truncated` and `full_length`, this tool returns formatted text with `details = {}` and does not expose those fields.
 
 When no matches exist:
@@ -110,7 +110,7 @@ When no matches exist:
    - `hindsight.recallMaxTokens = 1024`
    - `hindsight.recallTypes = ["world", "experience"]`
    - `hindsight.recallTimeoutMs = 30_000`
-   - `hindsight.recallCooldownMs = 60_000` — after an automatic recall (first turn or compaction) fails or the server does not respond, automatic recall pauses this long. Each further failure in a row doubles the pause, up to 30 minutes, or up to this value when it is set above 30 minutes. `0` turns the pause off. An automatic recall that answers ends the pause, and the next pause starts again at `hindsight.recallCooldownMs`. The `recall` tool neither waits for the pause nor ends it. A subagent shares the pause of the session state it started from. The pause lasts only for the running session state, so a new process starts without one.
+   - `hindsight.recallCooldownMs = 60_000` — after an automatic recall (first turn, later-turn recovery or compaction) fails or the server does not respond, automatic recall pauses this long. Each further failure in a row doubles the pause, up to 30 minutes, or up to this value when it is set above 30 minutes. `0` turns the pause off. An automatic recall that answers ends the pause, and the next pause starts again at `hindsight.recallCooldownMs`. The `recall` tool neither waits for the pause nor ends it. A subagent shares the pause of the session state it started from. The pause lasts only for the running session state, so a new process starts without one. A pending recovery after the pause delivers its recall as a hidden message without changing any model's cached system prompt; delivering a first turn merely skipped during a pause does not schedule that recovery.
    - `hindsight.recallReferenceKeys = []`
 - Mnemopi recall settings:
    - `mnemopi.recallLimit = 8` (runtime-clamped to at least 1)

@@ -6,8 +6,11 @@
  * cross-agent {@link AgentSessionHandle} surface and the TUI's
  * {@link AgentViewSession} surface, without ever blocking on the worker:
  *
- * - handle state reads come from the mirrored {@link SessionMirrorState} and
- *   message list the publisher keeps current;
+ * - handle state reads come from the mirrored {@link PublishedSessionState} and
+ *   message list the publisher keeps current, plus what main derives from its
+ *   own data: the subagent tree's AI credits in `getSessionStats()` (summed
+ *   live over main's registry, as the worker session itself would) and the
+ *   extension roots of a main-owned provider (evaluated live on main);
  * - view reads come from the {@link SessionViewState} and entry list the
  *   publisher pushes while main watches the session (any `subscribe`
  *   listener, e.g. the focused TUI view; the entry list is kept between
@@ -27,14 +30,9 @@
  *   to the home worker, whose next patch reconciles; asynchronous commands
  *   are RPC to the publisher.
  *
- * The message list and the entry list share one object for a message both
- * hold: an incoming message or message entry takes the object the other list
- * already has when the two have the same persistence key and are deep-equal,
- * so main keeps one copy of it, as a local session does. An entry whose
- * secrets the worker restored for display differs from its message and stays
- * apart. Each list keeps the messages the other has no object for yet by key,
- * so finding a counterpart is one lookup, never a scan of either list. Nothing
- * on main changes a mirrored message in place.
+ * Message and entry deltas share deeply equal messages one to one by persistence key. Each list indexes only
+ * unpaired messages, so an append never scans its earlier history. An entry whose content differs from the
+ * message under its key (a persisted display variant) keeps its own copy.
  *
  * `subscribe` turns the worker's event stream (and view state) on while any
  * listener is attached; run-state listeners are fed by every transition the
@@ -43,11 +41,12 @@
  */
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
-import { callsSettledUnseen, isSettledJobFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import { AUTO_THINKING } from "../thinking/levels";
+import { type ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { IrcMessage } from "../irc/irc-types";
+import { callsSettledUnseen, isSettledJobFrame } from "../session/transcript/tool-execution";
+import type { JobWidgetEntry } from "../tools/details/job-widget";
+import type { TodoPhase } from "../tools/details/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -58,11 +57,15 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
+import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
 import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { settingsStoreMask } from "../secrets/session-store-mask";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import {
+	type AgentModelChange,
+	type AgentModelSelectionState,
 	type AgentSessionAdvisorOverview,
 	type AgentViewLoop,
 	type AgentViewRuleSource,
@@ -77,13 +80,14 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	DequeuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
 	QueuedMessageTarget,
+	QueueSnapshot,
 	ResolvedRoleModel,
-	RestoredQueuedMessage,
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SessionStats,
@@ -100,25 +104,26 @@ import {
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
-import { resolveRoleModelCycle, roleThinkingLevelForModel, serviceTierForModel } from "../session/model-controls";
+import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
 	buildSessionContext,
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
-import type { CustomEntry, SessionEntry } from "../session/session-entries";
+import type { CustomEntry, ModelFallbackOf, SessionEntry } from "../session/session-entries";
+import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
-import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import type { SubagentParentInputs } from "../task/persisted-revive";
+import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
-import { type ApprovalGrantStore, getApprovalGrants } from "../tools/approval-cache";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../session/session-entries";
-import { TokenRateMeter } from "../utils/token-rate";
+import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
 import {
+	type PublishedSessionState,
 	type SessionAbortOptions,
 	type SessionEntriesDelta,
 	type SessionHostProtocol,
@@ -128,9 +133,13 @@ import {
 	type SessionRestorableQueue,
 	type SessionRunState,
 	type SessionViewState,
+	applyWirePatch,
+	meteredDelta,
 	settingsFromSource,
 	settingsSourceBase,
+	type TokenRateUpdate,
 	toWireData,
+	type WireStreamUpdate,
 } from "./session-mirror";
 
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
@@ -144,6 +153,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		isStreaming: false,
 		runStartedAt: undefined,
 		ircWakesPending: false,
+		hasPendingWake: false,
 		ircQueuedFrom: [],
 		isPaused: false,
 		streamMessage: null,
@@ -168,7 +178,10 @@ export function emptyMirrorState(): SessionMirrorState {
 			premiumRequests: 0,
 			cost: 0,
 			subagentCost: 0,
+			aiuNano: 0,
+			aiuUnknownCalls: 0,
 		},
+		forkBaseline: undefined,
 		sessionStats: {
 			sessionFile: undefined,
 			sessionId: "",
@@ -188,12 +201,17 @@ export function emptyMirrorState(): SessionMirrorState {
 	};
 }
 
+/** Published state of a mirror that never received (or no longer has) data from its home. */
+function emptyPublishedState(): PublishedSessionState {
+	const { sessionStats, effectiveExtensionRoots, ...rest } = emptyMirrorState();
+	return { ...rest, ownSessionStats: sessionStats, extensionRoots: effectiveExtensionRoots };
+}
+
 /** View state of a mirror main has not watched yet. */
 function emptyViewState(): SessionViewState {
 	return {
 		providerSessionId: "",
 		sessionName: undefined,
-		seanceSourceArtifactsDir: null,
 		leafId: null,
 		agentEffort: undefined,
 		tools: [],
@@ -211,7 +229,6 @@ function emptyViewState(): SessionViewState {
 		compactionSpeculation: "idle",
 		contextUsageRevision: 0,
 		contextUsage: undefined,
-		isGeneratingHandoff: false,
 		isRetrying: false,
 		retryAttempt: 0,
 		isTtsrAbortPending: false,
@@ -229,7 +246,6 @@ function emptyViewState(): SessionViewState {
 		todoPhases: [],
 		queuedMessages: { steering: [], followUp: [], liveSteered: 0 },
 		restorableQueue: { steering: [], followUp: [] },
-		approvals: { scopes: [], grants: [] },
 		ephemeralMaxTokensPreservesRequest: false,
 		settings: { base: null, layers: [] },
 		activeToolExecutionUpdates: [],
@@ -242,7 +258,7 @@ export interface RemoteAgentSessionInit {
 	readonly home: ThreadId;
 	readonly agentId: string | undefined;
 	readonly host: SessionHostClient | undefined;
-	readonly state: SessionMirrorState;
+	readonly state: PublishedSessionState;
 	readonly messages: AgentMessage[];
 	/** Main registry the worker session's registry mirrors. */
 	readonly modelRegistry?: ModelRegistry | null;
@@ -264,10 +280,9 @@ function withoutIndex<T>(list: readonly T[], index: number): T[] {
 	return index < 0 || index >= list.length ? [...list] : [...list.slice(0, index), ...list.slice(index + 1)];
 }
 
-/** Messages one mirrored list holds that the other list has no object for, by persistence key. */
+/** Messages one mirrored list holds that the other list has no equal object for yet. */
 type UnpairedMessages = Map<string, AgentMessage[]>;
 
-/** Record `message` as one the other list has no object for yet; a message without a persistence key never pairs. */
 function addUnpaired(
 	unpaired: UnpairedMessages,
 	message: AgentMessage,
@@ -291,36 +306,24 @@ function ownEnumerableSymbols(value: object): symbol[] {
 	return symbols.filter(sym => Object.prototype.propertyIsEnumerable.call(value, sym));
 }
 
-/**
- * Iterative strict deep equality: `Bun.deepEquals(a, b, true)` without growing the JS call stack on deeply nested
- * plain objects and arrays, except that objects with different prototypes and arrays with different non-index keys
- * are unequal, and cycles are equal when they unfold to equal trees. Other objects (Map, Set, Date, Error, typed
- * arrays, …) are compared with `Bun.deepEquals(…, true)`.
- */
+/** Strict equality without recursive stack growth for deeply nested tool results; cycles may unfold to equal trees. */
 function strictDeepEquals(a: unknown, b: unknown): boolean {
 	if (Object.is(a, b)) return true;
 	if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
-
 	const stack: Array<[unknown, unknown]> = [[a, b]];
 	let seen: WeakMap<object, WeakSet<object>> | undefined;
 	let steps = 0;
-
 	while (stack.length > 0) {
-		const pair = stack.pop()!;
-		const x = pair[0];
-		const y = pair[1];
+		const [x, y] = stack.pop()!;
 		if (Object.is(x, y)) continue;
 		if (typeof x !== "object" || x === null || typeof y !== "object" || y === null) return false;
-
 		if (Object.getPrototypeOf(x) !== Object.getPrototypeOf(y)) return false;
 		const xArray = Array.isArray(x);
 		if (xArray !== Array.isArray(y)) return false;
-
 		if (!isWalkedContainer(x)) {
 			if (!Bun.deepEquals(x, y, true)) return false;
 			continue;
 		}
-
 		steps++;
 		if (steps > 16) {
 			if (!seen) seen = new WeakMap();
@@ -332,41 +335,28 @@ function strictDeepEquals(a: unknown, b: unknown): boolean {
 			}
 			mates.add(y);
 		}
-
 		if (xArray && (x as unknown[]).length !== (y as unknown[]).length) return false;
-
 		const xKeys = Object.keys(x);
 		const yKeys = Object.keys(y);
 		if (xKeys.length !== yKeys.length) return false;
-
 		const xSyms = ownEnumerableSymbols(x);
 		const ySyms = ownEnumerableSymbols(y);
 		if (xSyms.length !== ySyms.length) return false;
-
 		const xRec = x as Record<PropertyKey, unknown>;
 		const yRec = y as Record<PropertyKey, unknown>;
-		for (let i = 0; i < xKeys.length; i++) {
-			const key = xKeys[i];
+		for (const key of xKeys) {
 			if (!Object.hasOwn(y, key) || !Object.prototype.propertyIsEnumerable.call(y, key)) return false;
 			stack.push([xRec[key], yRec[key]]);
 		}
-		for (let i = 0; i < xSyms.length; i++) {
-			const sym = xSyms[i];
+		for (const sym of xSyms) {
 			if (!Object.hasOwn(y, sym) || !Object.prototype.propertyIsEnumerable.call(y, sym)) return false;
 			stack.push([xRec[sym], yRec[sym]]);
 		}
 	}
-
 	return true;
 }
 
-/**
- * One object for a message both mirrored lists hold: the object of `others` (the other list's unpaired messages)
- * equal to `message`, which then leaves `others`, else `message` itself, which joins `own` until the other list
- * brings its counterpart. Equal is the same {@link sessionMessagePersistenceKey} and {@link strictDeepEquals}
- * (strict, iterative so deeply nested messages do not overflow the stack), so an entry shown with its secrets
- * restored stays apart from its message; each object pairs with at most one other.
- */
+/** Pair equal messages one to one by persistence key, never replacing a message with an entry's restored secrets. */
 function share(message: AgentMessage, others: UnpairedMessages, own: UnpairedMessages): AgentMessage {
 	const key = sessionMessagePersistenceKey(message);
 	if (key === undefined) return message;
@@ -392,14 +382,17 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly agent: AgentViewLoop;
 	readonly state: AgentViewState;
 	readonly sessionManager: AgentViewSessionManager;
-	readonly tokenRate: TokenRateMeter;
+	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
+	readonly tokenRate: TokenRateMirror;
 	readonly #host: SessionHostClient | undefined;
 	readonly #retainHome: (() => () => void) | undefined;
 	readonly #holds = new Set<() => void>();
 	#abandonOn: AbortSignal | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
-	#state: SessionMirrorState;
+	#state: PublishedSessionState;
+	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSessionStats}. */
+	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
 	#pendingToolCalls: Set<string>;
 	readonly #messages: AgentMessage[];
 	#view: SessionViewState = emptyViewState();
@@ -417,13 +410,11 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
 	/** The calls of {@link #activeUpdates} whose newest update is no background job's last frame. */
 	readonly #unsettledUpdates = new Set<string>();
+	/** Streaming assistant message the last forwarded event carried; a {@link WireStreamUpdate} patches it. */
+	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
-	/**
-	 * Messages of {@link #messages} and of {@link #entries}' message entries that the other list has no object for
-	 * (see {@link share}): what an incoming message of the other list may take. A shared object is in neither, so
-	 * while main watches the session both stay near empty.
-	 */
+	/** Only unmatched messages are indexed; appends never scan the mirrored history. */
 	readonly #unpairedMessages: UnpairedMessages = new Map();
 	readonly #unpairedEntries: UnpairedMessages = new Map();
 	/** Custom entries appended here and not yet echoed back by the home worker. */
@@ -449,7 +440,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#messages = init.messages;
 		if (!init.host) this.#closed = "never opened on its worker";
 		else for (const message of init.messages) addUnpaired(this.#unpairedMessages, message);
-		this.tokenRate = new TokenRateMeter(text => this.#countTokens(text));
+		this.tokenRate = new TokenRateMirror(text => this.#countTokens(text));
 		this.#reseedTokenRate();
 		const mirror = this;
 		const loopState = {
@@ -491,20 +482,27 @@ export class RemoteAgentSession implements AgentViewSession {
 			getSessionFile: () => this.#state.sessionFile,
 			getArtifactsDir: () => this.#state.artifactsDir,
 			getUsageStatistics: () => this.#state.usageStatistics,
+			getForkBaseline: () => this.#state.forkBaseline,
 			getSessionName: () => this.#view.sessionName,
 			getEntries: () => [...this.#entries],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
 			getLeafId: () => this.#entryIndex.leafId(),
+			getCompactionCount: () => this.#entryIndex.compactionCount(),
 			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
-			getSeanceSourceArtifactsDir: () => this.#view.seanceSourceArtifactsDir,
 			appendCustomEntry: (customType, data) => this.#appendCustomEntry(customType, data),
 			flush: () => this.#command("flushSession"),
 			ensureOnDisk: () => this.#command("ensureOnDisk"),
 			appendModelUsage: (usage, owner) => this.#notify("appendModelUsage", toWireData(usage), owner),
+			recordPredictionOffers: (leafId, choices) => {
+				const { sessionFile, sessionId } = this.#state;
+				if (!sessionFile) return undefined;
+				const turnId = this.#entryIndex.predictionTurnId(leafId);
+				return turnId === undefined ? undefined : recordPredictionOffers(sessionFile, sessionId, turnId, choices);
+			},
+			recordPredictionAcceptance,
 			putBlob: (data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> => blobs().put(data, options),
 			putBlobSync: (data: Buffer, options?: BlobPutOptions): BlobPutResult => blobs().putSync(data, options),
 			getArtifactPath: id => this.#command("getArtifactPath", id),
-			getArtifactContent: id => this.#command("getArtifactContent", id),
 			// Built here from the main-side settings: a mask is compiled regexes and never crosses threads.
 			storeMask: () => settingsStoreMask(this.settings, this.#state.cwd),
 		};
@@ -517,7 +515,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			home,
 			agentId: undefined,
 			host: undefined,
-			state: emptyMirrorState(),
+			state: emptyPublishedState(),
 			messages: [],
 		});
 		session.#closed = reason;
@@ -539,6 +537,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get ircWakesPending(): boolean {
 		return this.#state.ircWakesPending;
+	}
+
+	get hasPendingWake(): boolean {
+		return this.#state.hasPendingWake;
 	}
 
 	get messages(): AgentMessage[] {
@@ -567,7 +569,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	get effectiveExtensionRoots(): EffectiveExtensionRoots {
-		return this.#state.effectiveExtensionRoots;
+		const roots = this.#state.extensionRoots;
+		return typeof roots === "function" ? roots() : roots;
 	}
 
 	get hindsightActive(): boolean {
@@ -646,10 +649,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.contextUsageRevision;
 	}
 
-	get isGeneratingHandoff(): boolean {
-		return this.#view.isGeneratingHandoff;
-	}
-
 	get isRetrying(): boolean {
 		return this.#view.isRetrying;
 	}
@@ -666,8 +665,19 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.hasInterruptibleInput;
 	}
 
+	/**
+	 * The worker session's statistics, with its AI credits summed here as `AgentSession.getSessionAiu`
+	 * does there: its own recorded calls plus its subagent tree's, read from main's registry.
+	 */
 	getSessionStats(): SessionStats {
-		return this.#state.sessionStats;
+		const stats = this.#state.ownSessionStats;
+		const tree = sumSubagentTreeCost({
+			refs: AgentRegistry.global().list(),
+			rootSessionFile: this.#state.sessionFile,
+			sessionCosts: this.#subagentSpend,
+		});
+		const aiu = sessionTreeAiu(this.#state.usageStatistics, tree);
+		return aiu ? { ...stats, aiu } : stats;
 	}
 
 	getAdvisorStatusOverview(): AgentSessionAdvisorOverview {
@@ -684,13 +694,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	/**
 	 * Only ever called on the caller's own session, which is homed on the
-	 * caller's thread; draining another thread's queue from a mirror would
-	 * consume records its owner is about to inject.
+	 * caller's thread; a mirror does not track its owner's IRC queue.
 	 */
-	drainPendingIrcInboxMessages(_agentId: string, _opts?: { ifAny?: (msg: IrcMessage) => boolean }): IrcMessage[] {
-		throw new Error(
-			`drainPendingIrcInboxMessages must run on the session's home thread (${this.home}), not on a mirror`,
-		);
+	hasIrcInterrupts(): boolean {
+		throw new Error(`hasIrcInterrupts must run on the session's home thread (${this.home}), not on a mirror`);
 	}
 
 	emitIrcRelayObservation(record: CustomMessage): void {
@@ -727,9 +734,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
-			includeTranscriptEntryIds: options?.includeTranscriptEntryIds,
-			keptCompactionDividers: options?.keptCompactionDividers,
-			liveFromEntryId: options?.liveFromEntryId,
 			transcriptFromEntryId: options?.transcriptFromEntryId,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
@@ -776,14 +780,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return next;
 	}
 
-	resolveTemporaryModelThinkingLevel(model: Model): ConfiguredThinkingLevel | undefined {
-		return roleThinkingLevelForModel(this.settings, this.modelRegistry.getAvailable(), model);
-	}
-
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}
@@ -894,7 +894,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#builtInTools.has(name);
 	}
 
-	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[]; liveSteered: number } {
+	getQueuedMessages(): QueueSnapshot {
 		return this.#view.queuedMessages;
 	}
 
@@ -905,34 +905,45 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * delivering any restorable entry, so a message restored here is never
 	 * delivered too.
 	 */
-	popLastQueuedMessage(): RestoredQueuedMessage | undefined {
+	popLastQueuedMessage(): DequeuedMessage | undefined {
 		const queue = this.#view.restorableQueue;
 		const chips = this.#view.queuedMessages;
 		const steering = this.#lastRestorable(queue.steering);
 		const followUp = steering < 0 ? this.#lastRestorable(queue.followUp) : -1;
 		let popped: SessionQueuedEntry;
+		let from: DequeuedMessage["queue"];
 		if (steering >= 0) {
 			popped = queue.steering[steering];
+			from = "steering";
 			// Chips list live-steered messages ahead of the queue: restorable entries align with their tail.
 			const chip = chips.steering.length - (queue.steering.length - steering);
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: withoutIndex(queue.steering, steering), followUp: queue.followUp },
-				queuedMessages: { ...chips, steering: withoutIndex(chips.steering, chip) },
+				queuedMessages: {
+					...chips,
+					steering: withoutIndex(chips.steering, chip),
+					richText: chips.richText && { ...chips.richText, steering: withoutIndex(chips.richText.steering, chip) },
+				},
 			};
 		} else if (followUp >= 0) {
 			popped = queue.followUp[followUp];
+			from = "followUp";
 			const chip = chips.followUp.length - (queue.followUp.length - followUp);
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: queue.steering, followUp: withoutIndex(queue.followUp, followUp) },
-				queuedMessages: { ...chips, followUp: withoutIndex(chips.followUp, chip) },
+				queuedMessages: {
+					...chips,
+					followUp: withoutIndex(chips.followUp, chip),
+					richText: chips.richText && { ...chips.richText, followUp: withoutIndex(chips.richText.followUp, chip) },
+				},
 			};
 		} else {
 			return undefined;
 		}
 		this.#withdraw(popped.id);
-		return popped.message;
+		return { ...popped.message, queue: from };
 	}
 
 	/**
@@ -949,17 +960,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		return restored;
 	}
 
-	hasSessionApproval(key: string): boolean {
-		return this.#view.approvals.scopes.includes(key);
-	}
-
-	/** The child's conversation tier, as mirrored, over the database of its agent directory. */
-	getApprovalGrants(): ApprovalGrantStore {
-		const grants = getApprovalGrants(this.settings.getAgentDir());
-		for (const key of this.#view.approvals.grants) grants.session.record(key);
-		return grants;
-	}
-
 	resume(): Promise<void> {
 		return this.#command("resume");
 	}
@@ -974,10 +974,6 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	abortCompaction(reason?: unknown): void {
 		this.#notify("abortCompaction", toWireData(reason));
-	}
-
-	abortHandoff(): void {
-		this.#notify("abortHandoff");
 	}
 
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
@@ -1060,6 +1056,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("abort", options);
 	}
 
+	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState> {
+		return this.#command("applyAgentModelChange", change);
+	}
+
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
@@ -1097,7 +1097,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	};
 
 	/** Bridge only: merge a state patch from the publisher. */
-	applyPatch(patch: Partial<SessionMirrorState>): void {
+	applyPatch(patch: Partial<PublishedSessionState>): void {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
@@ -1124,7 +1124,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * Bridge only: a watch started; replace the view state with the publisher's
 	 * snapshot and catch the entry list (kept across watches) up with `entries`.
 	 */
-	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined): void {
+	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot): void {
 		if (this.#closed !== undefined) return;
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
@@ -1134,7 +1134,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (entries) this.applyEntries(entries);
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
-		this.#reseedTokenRate();
+		this.tokenRate.apply(tokenRate);
 	}
 
 	/** Bridge only: merge a view-state patch from the publisher. */
@@ -1195,11 +1195,12 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Bridge only: dispatch one forwarded event to subscribers. */
-	applyEvent(event: AgentSessionEvent): void {
+	applyEvent(forwarded: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined): void {
 		if (this.#closed !== undefined) return;
-		this.#trackEvent(event);
-		// Snapshot the subscribers so callbacks can add or remove listeners during dispatch.
-		for (const listener of Array.from(this.#listeners)) {
+		const event = this.#rebuildEvent(forwarded);
+		this.#trackEvent(event, tokenRate);
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
+		for (const listener of [...this.#listeners]) {
 			try {
 				listener(event);
 			} catch (error) {
@@ -1214,8 +1215,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
-		// Match event delivery: mutations during a callback affect the next dispatch.
-		for (const listener of Array.from(this.#runStateListeners)) {
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
+		for (const listener of [...this.#runStateListeners]) {
 			try {
 				listener(state);
 			} catch (error) {
@@ -1235,7 +1236,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	close(reason: string): void {
 		if (this.#closed !== undefined) return;
 		const wasRunning = this.#state.runStartedAt !== undefined;
-		this.#state = { ...this.#state, isStreaming: false, runStartedAt: undefined, streamMessage: null };
+		this.#state = {
+			...this.#state,
+			isStreaming: false,
+			runStartedAt: undefined,
+			hasPendingWake: false,
+			streamMessage: null,
+		};
 		if (wasRunning) this.applyRunState("idle");
 		this.#closed = reason;
 		this.#settledQueued.clear();
@@ -1246,32 +1253,47 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#runStateListeners.clear();
 	}
 
+	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
+	#rebuildEvent(forwarded: AgentSessionEvent | WireStreamUpdate): AgentSessionEvent {
+		if ("patch" in forwarded) {
+			const message = applyWirePatch(this.#streamBase, forwarded.patch) as AgentMessage;
+			this.#streamBase = message;
+			return {
+				type: "message_update",
+				message,
+				assistantMessageEvent: { ...forwarded.assistantMessageEvent, partial: message },
+			} as AgentSessionEvent;
+		}
+		switch (forwarded.type) {
+			case "message_start":
+				this.#streamBase = forwarded.message.role === "assistant" ? forwarded.message : undefined;
+				break;
+			case "message_update":
+				this.#streamBase = forwarded.message;
+				break;
+			case "message_end":
+				this.#streamBase = undefined;
+				break;
+		}
+		return forwarded;
+	}
+
 	/** Keep the event-derived mirror (stream message, running tool updates, tok/s meter) current. */
-	#trackEvent(event: AgentSessionEvent): void {
+	#trackEvent(event: AgentSessionEvent, tokenRate: TokenRateUpdate | undefined): void {
+		if (tokenRate === true) this.tokenRate.append(meteredDelta(event) ?? "");
+		else if (typeof tokenRate === "string") this.tokenRate.append(tokenRate);
+		else if (tokenRate) this.tokenRate.apply(tokenRate);
 		switch (event.type) {
 			case "message_start":
 				if (event.message.role !== "assistant") return;
 				this.#state = { ...this.#state, streamMessage: event.message };
-				this.tokenRate.begin(event.message.timestamp);
 				return;
-			case "message_update": {
+			case "message_update":
 				if (event.message.role !== "assistant") return;
 				this.#state = { ...this.#state, streamMessage: event.message };
-				const delta = event.assistantMessageEvent;
-				if (delta.type === "text_delta" || delta.type === "thinking_delta" || delta.type === "toolcall_delta") {
-					this.tokenRate.push(delta.delta);
-				}
 				return;
-			}
 			case "message_end":
 				this.#state = { ...this.#state, streamMessage: null };
-				if (event.message.role === "assistant") {
-					const message = event.message;
-					this.tokenRate.end(
-						message.usage.output,
-						message.duration !== undefined ? message.timestamp + message.duration : undefined,
-					);
-				}
 				return;
 			case "tool_execution_update":
 				this.#keepUpdate(event);

@@ -30,7 +30,7 @@ import { SQL } from "bun";
 //   sqlite::memory:                                // ephemeral
 const client = new SQL(process.env.SESSIONS_DB_URL ?? "sqlite::memory:");
 
-// `create()` creates the session, parts and blob tables (with the right DDL for the dialect),
+// `create()` creates the session, parts, blob and reference tables (with dialect-specific DDL),
 // migrates a table an older Oh My Pi created, and warms the in-memory mirror
 // with every existing row.
 const storage = await SqlSessionStorage.create({

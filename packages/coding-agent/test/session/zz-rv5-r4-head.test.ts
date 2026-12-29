@@ -222,8 +222,8 @@ describe("resumed reads match full reads: folds, newest rules, exits, turn total
 		const old = s.appendMessage(user("old substantive request"));
 		compact(s, "one");
 		await s.patchEntries([{ entryId: old, message: { content: "!!!" } }]);
-		const raw = extractMessages(s).filter(m => m.role === "user").length;
-		const count = countUserTurns(s);
+		const raw = extractMessages(s.getEntries()).filter(m => m.role === "user").length;
+		const count = countUserTurns(s.getEntries());
 		const manager = s.readReducer(memoryTranscriptReducer, {}, NOW).userTurns;
 		const resumed = resumedRead(s, memoryTranscriptReducer, {}, NOW);
 		console.log(

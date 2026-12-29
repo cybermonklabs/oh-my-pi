@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the sixth review of the member (9aa51ddd, comment 95153588)
+ * Model-route regression tests (round 6)
  * that hold the run boundary: findings 1, 2, 3 and 16, each named after its finding
  * (`round 6, finding N (...)`). A run's route and its effort are the router's choice at the run's start and stay
  * fixed for the run; an available model chosen meanwhile serves the next turn in a new run; a refit of a model's
@@ -67,7 +67,7 @@ async function until(holds: () => boolean, what: string, timeoutMs = 5_000): Pro
 	}
 }
 
-describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary", () => {
+describe("model-route rows: review round 6, the run boundary", () => {
 	it("round 6, finding 1: a person's model choice during a tool call starts the next turn on the chosen route in a new run", async () => {
 		rows.registry.suppressSelector(SOL_ROUTE, Date.now() + HOUR_MS);
 		const toolStarted = Promise.withResolvers<void>();

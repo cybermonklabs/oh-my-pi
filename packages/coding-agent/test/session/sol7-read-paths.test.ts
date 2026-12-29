@@ -14,11 +14,7 @@ import {
 	SessionReadConflictError,
 	type SessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import {
-	serializeTitleSlot,
-	overlayTitleSlotContent,
-	type SessionTitleUpdate,
-} from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { overlayTitleSlotContent } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { collectThreads } from "@oh-my-pi/pi-coding-agent/memories/index";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -59,7 +55,7 @@ const configs = [
 	["redis", process.env.OMP_TEST_REDIS_URL],
 ] as const;
 async function open(scope: AsyncDisposableStack, kind: string, url: string) {
-	const tmp = scope.adopt(TempDir.createSync("sol7-paths-"), t => t.remove());
+	const tmp = scope.adopt(TempDir.createSync("@sol7-paths-"), t => t.remove());
 	useAgentDir(scope, tmp.join("agent"));
 	const dir = tmp.join("sessions");
 	fs.mkdirSync(dir, { recursive: true });

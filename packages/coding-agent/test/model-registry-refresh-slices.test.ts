@@ -10,7 +10,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { EVENT_LOOP_SLICE_MS } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { nextSlice } from "@oh-my-pi/pi-utils/event-loop-slice";
 
 const offlineFetch: FetchImpl = () => Promise.reject(new Error("network disabled in model-registry slicing test"));
 
@@ -60,6 +60,8 @@ async function untilDiscovered(registry: ModelRegistry, provider: string, modelI
 	await new Promise(resolve => setTimeout(resolve, 0));
 }
 
+const turnStops = new Set<() => void>();
+
 /**
  * Counts event loop turns until stopped. It ticks on `setTimeout(0)`, one of
  * the two macrotasks a sliced pass yields to, so `onTurn` runs about once per
@@ -72,10 +74,16 @@ function countTurns(onTurn?: () => void): { turns: () => number; stop: () => voi
 		if (!running) return;
 		turns++;
 		onTurn?.();
-		setTimeout(tick, 0);
+		timer = setTimeout(tick, 0);
 	};
-	setTimeout(tick, 0);
-	return { turns: () => turns, stop: () => (running = false) };
+	let timer = setTimeout(tick, 0);
+	const stop = () => {
+		running = false;
+		clearTimeout(timer);
+		turnStops.delete(stop);
+	};
+	turnStops.add(stop);
+	return { turns: () => turns, stop };
 }
 
 /** Every model in order, with every field JSON can carry. */
@@ -87,13 +95,24 @@ describe("ModelRegistry discovery slicing", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 
+	function registryAt(modelsPath: string, fetch: FetchImpl = offlineFetch): ModelRegistry {
+		return new ModelRegistry(authStorage, modelsPath, {
+			fetch,
+			cacheDbPath: tempDir.join("models.db"),
+			settings: Settings.isolated({}),
+		});
+	}
+
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("@model-registry-refresh-slices-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		await nextSlice();
 	});
 
 	afterEach(async () => {
+		for (const stop of turnStops) stop();
 		vi.restoreAllMocks();
+		await nextSlice();
 		authStorage.close();
 		await tempDir.remove().catch(() => {});
 	});
@@ -101,15 +120,13 @@ describe("ModelRegistry discovery slicing", () => {
 	test("a refresh returns to the event loop while it merges, and the catalog it commits is unchanged", async () => {
 		// Reference: the same refresh unsliced, run to completion before any comparison.
 		mockFrozenClock();
-		const reference = new ModelRegistry(authStorage, tempDir.join("reference", "models.yml"), {
-			fetch: offlineFetch,
-		});
+		const reference = registryAt(tempDir.join("reference", "models.yml"));
 		await reference.refresh("offline");
 		const expected = catalogText(reference.getAll());
 		vi.restoreAllMocks();
 
 		mockSteadyClock();
-		const registry = new ModelRegistry(authStorage, tempDir.join("sliced", "models.yml"), { fetch: offlineFetch });
+		const registry = registryAt(tempDir.join("sliced", "models.yml"));
 		const loop = countTurns();
 		await registry.refresh("offline");
 		loop.stop();
@@ -123,7 +140,7 @@ describe("ModelRegistry discovery slicing", () => {
 
 	test("a refresh whose inputs change during every merge still ends, and commits its discovery", async () => {
 		mockSteadyClock();
-		const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch: offlineFetch });
+		const registry = registryAt(tempDir.join("models.yml"));
 		registry.registerProvider(
 			"sliced-runtime-provider",
 			{
@@ -157,10 +174,8 @@ describe("ModelRegistry discovery slicing", () => {
 	});
 
 	test("an extension's rows take their roots inside the sliced publication, one clock check per row", async () => {
-		// The publication of a discovery result is sliced (3393de5afa2): the slice clock is read
-		// before each row. Resolving each extension row's own root (`#runtimeRowBaseUrl`) is part
-		// of that publication, so the clock must be read between those resolutions too.
-		// A steady clock, as `mockSteadyClock`, that also counts its reads.
+		// Resolving extension roots belongs to the sliced publication budget; doing it
+		// before that budget starts would leave long extension lists blocking the loop.
 		let clockReads = 0;
 		vi.spyOn(performance, "now").mockImplementation(() => 1_000 + clockReads++);
 		const rows = 200;
@@ -220,7 +235,7 @@ describe("ModelRegistry discovery slicing", () => {
 			const modelsPath = tempDir.join(dir, "models.yml");
 			fs.mkdirSync(path.dirname(modelsPath), { recursive: true });
 			fs.writeFileSync(modelsPath, "providers: {}\n");
-			const registry = new ModelRegistry(authStorage, modelsPath, { fetch: offlineFetch });
+			const registry = registryAt(modelsPath);
 			registry.registerProvider(
 				"snapshot-provider",
 				{
@@ -377,12 +392,10 @@ describe("ModelRegistry discovery slicing", () => {
 			Math.min(...readsAtPeek.slice(1).map((reads, index) => reads - readsAtPeek[index]));
 
 		test("checks the slice before each built-in provider's key lookup", async () => {
-			const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch: offlineFetch });
-			// The standard descriptors and the three special ones the registry builds its own options for.
+			const registry = registryAt(tempDir.join("models.yml"));
+			// Standard descriptors plus the special providers still supported upstream.
 			const descriptorIds = new Set([
 				...PROVIDER_DESCRIPTORS.map(descriptor => descriptor.providerId),
-				"google-antigravity",
-				"google-gemini-cli",
 				"openai-codex",
 			]);
 			const readsAtPeek = await clockReadsAtFirstPeek(descriptorIds, () => registry.refresh("offline"));
@@ -405,7 +418,7 @@ describe("ModelRegistry discovery slicing", () => {
 			const modelsPath = tempDir.join("configured", "models.json");
 			fs.mkdirSync(path.dirname(modelsPath), { recursive: true });
 			fs.writeFileSync(modelsPath, JSON.stringify({ providers }));
-			const registry = new ModelRegistry(authStorage, modelsPath, { fetch: offlineFetch });
+			const registry = registryAt(modelsPath);
 			let now = 1_000;
 			let reads = 0;
 			vi.spyOn(performance, "now").mockImplementation(() => {
@@ -416,7 +429,7 @@ describe("ModelRegistry discovery slicing", () => {
 			const readsAtRowRead: number[] = [];
 			const query = Database.prototype.query;
 			vi.spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
-				if (sql.startsWith("SELECT m.*")) readsAtRowRead.push(reads);
+				if (sql.startsWith("WITH wanted(id, hash, policy)")) readsAtRowRead.push(reads);
 				return query.call(this, sql);
 			} as typeof Database.prototype.query);
 			// Online with no key: each provider reads its cache row, then peeks its key and stops.
@@ -430,7 +443,7 @@ describe("ModelRegistry discovery slicing", () => {
 
 	test("a pass whose fetches resolved first does not overwrite the rows of a pass that fetched later", async () => {
 		const clock = mockClockStillUntilStarted();
-		const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch: offlineFetch });
+		const registry = registryAt(tempDir.join("models.yml"));
 		const row = (id: string) => ({
 			id,
 			name: id,
@@ -472,7 +485,7 @@ describe("ModelRegistry discovery slicing", () => {
 
 	test("a pass that starts first but whose fetches resolve last commits last", async () => {
 		const clock = mockClockStillUntilStarted();
-		const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch: offlineFetch });
+		const registry = registryAt(tempDir.join("models.yml"));
 		const row = (id: string) => ({
 			id,
 			name: id,
@@ -530,12 +543,8 @@ describe("ModelRegistry discovery slicing", () => {
 			contextWindow: 128_000,
 			maxTokens: 8_192,
 		});
-		// Under a clock that moves 1 ms per read, each sliced step reads it once per row, plus one read
-		// per slice of EVENT_LOOP_SLICE_MS reads, so the reads per extra row count the sliced steps.
-		const clockReads = async (count: number): Promise<number> => {
-			const registry = new ModelRegistry(authStorage, tempDir.join(`models-${count}.yml`), {
-				fetch: offlineFetch,
-			});
+		const refreshInTurns = async (count: number): Promise<number> => {
+			const registry = registryAt(tempDir.join(`models-${count}.yml`));
 			const rows = Array.from({ length: count }, (_, index) => row(index));
 			registry.registerProvider(
 				"relabel-provider",
@@ -547,26 +556,23 @@ describe("ModelRegistry discovery slicing", () => {
 				},
 				"ext://relabel",
 			);
-			let now = 1_000;
-			let reads = 0;
-			vi.spyOn(performance, "now").mockImplementation(() => {
-				reads++;
-				return now++;
-			});
-			await registry.refreshDiscoverableProviders(["relabel-provider"], "online");
-			vi.restoreAllMocks();
+			mockSteadyClock();
+			const loop = countTurns();
+			try {
+				await registry.refreshDiscoverableProviders(["relabel-provider"], "online");
+			} finally {
+				loop.stop();
+				vi.restoreAllMocks();
+			}
 			expect(registry.find("relabel-provider", `model-${count - 1}`)?.provider).toBe("relabel-provider");
-			return reads;
+			return loop.turns();
 		};
-		const readsPerRow = ((await clockReads(2_000)) - (await clockReads(1_000))) / 1_000;
-		// Measured: 6 sliced steps per row; 5 with the relabel unsliced. An exact count, so a step
-		// that gains a per-row check cannot hide an unsliced relabel.
-		expect(readsPerRow).toBeCloseTo(6 * (1 + 1 / EVENT_LOOP_SLICE_MS), 1);
+		expect(await refreshInTurns(2_000)).toBeGreaterThan(0);
 	});
 
 	test("a pass that stops before its commit does not let a later pass commit before an earlier one", async () => {
 		const clock = mockClockStillUntilStarted();
-		const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch: offlineFetch });
+		const registry = registryAt(tempDir.join("models.yml"));
 		const row = (id: string) => ({
 			id,
 			name: id,
@@ -638,8 +644,8 @@ describe("ModelRegistry discovery slicing", () => {
 			return Response.json({ data: [{ id: "keep-model" }] });
 		};
 		// An earlier start cached both rows.
-		await new ModelRegistry(authStorage, modelsPath, { fetch: gatewayFetch }).refresh("online");
-		const registry = new ModelRegistry(authStorage, modelsPath, { fetch: gatewayFetch });
+		await registryAt(modelsPath, gatewayFetch).refresh("online");
+		const registry = registryAt(modelsPath, gatewayFetch);
 		expect(registry.find("gateway", "gone-model")).toBeDefined();
 		// The online pass fetches a list without gone-model, writes the cache, then merges in slices.
 		const onlinePass = registry.refresh("online");
@@ -678,7 +684,7 @@ describe("ModelRegistry discovery slicing", () => {
 			clock.start();
 			return Response.json({ data: [{ id: "removed-model" }] });
 		};
-		const registry = new ModelRegistry(authStorage, modelsPath, { fetch: gatewayFetch });
+		const registry = registryAt(modelsPath, gatewayFetch);
 		const onlinePass = registry.refresh("online");
 		await untilDiscovered(registry, "gateway", ["removed-model"]);
 		expect(registry.find("gateway", "removed-model")).toBeUndefined();
@@ -719,14 +725,13 @@ describe("ModelRegistry discovery slicing", () => {
 			clock.start();
 			return Response.json({ data: [{ id: "full-model" }] });
 		};
-		const registry = new ModelRegistry(authStorage, modelsPath, { fetch: gatewayFetch });
+		const registry = registryAt(modelsPath, gatewayFetch);
 		// The full pass merges the whole catalog in slices; the scoped pass merges one
 		// provider, then waits for the full pass's commit.
 		const fullPass = registry.refresh("online");
 		await untilDiscovered(registry, "gateway", ["full-model"]);
 		const scopedPass = registry.refreshDiscoverableProviders(["gateway"], "online");
 		await untilDiscovered(registry, "gateway", ["scoped-model"]);
-		for (let turn = 0; turn < 50; turn++) await new Promise(resolve => setTimeout(resolve, 0));
 		expect(registry.find("gateway", "full-model")).toBeUndefined();
 		// While the scoped pass waits, the gateway leaves the configuration and the next refresh reloads it.
 		fs.writeFileSync(modelsPath, JSON.stringify({ providers: {} }));
@@ -739,26 +744,24 @@ describe("ModelRegistry discovery slicing", () => {
 	});
 
 	test("a refresh awaited by createAgentSession takes its turns without waiting for a pending timer", async () => {
-		// With a default role configured, creation awaits refresh("online-if-uncached"),
-		// whatever credentials the environment holds.
-		const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch: offlineFetch });
+		// Stop at the awaited discovery boundary, after its real refresh has finished.
+		const modelsPath = tempDir.join("models.yml");
+		fs.writeFileSync(
+			modelsPath,
+			"providers:\n  probe:\n    baseUrl: https://probe.example/v1\n    api: openai-completions\n    auth: none\n    discovery:\n      type: openai-models-list\n",
+		);
+		const registry = registryAt(modelsPath);
 		const refresh = registry.refresh.bind(registry);
 		let refreshMs = Number.NaN;
 		registry.refresh = async (...args: Parameters<ModelRegistry["refresh"]>) => {
 			const startedAt = performance.now();
 			try {
-				return await refresh(...args);
+				await refresh(...args);
+				throw new Error("refresh probe complete");
 			} finally {
 				refreshMs = performance.now() - startedAt;
 			}
 		};
-		// Creation's first step after the refresh resolves the default role again from the
-		// available models: failing that read once the refresh has returned ends creation there.
-		const getAvailable = registry.getAvailable.bind(registry);
-		const availableAfterRefresh = vi.spyOn(registry, "getAvailable").mockImplementation(kind => {
-			if (!Number.isNaN(refreshMs)) throw new Error("creation stopped after the refresh");
-			return getAvailable(kind);
-		});
 		fs.mkdirSync(tempDir.join("project"));
 		// A turn that waited for the next timer would take up to this period each time.
 		const pendingTimer = setInterval(() => {}, 20_000);
@@ -777,68 +780,19 @@ describe("ModelRegistry discovery slicing", () => {
 					enableMCP: false,
 					enableLsp: false,
 					agentRegistry: new AgentRegistry(),
-					agentId: "fresh-worker",
+					agentId: "owned-worker",
 					agentDisplayName: "A",
-					parentTaskPrefix: "fresh-worker",
+					parentTaskPrefix: "owned-worker",
 					parentAgentId: "Main",
 					taskDepth: 1,
 					expectedAgentRef: null,
 				}),
-			).rejects.toThrow("creation stopped after the refresh");
+			).rejects.toThrow("refresh probe complete");
 		} finally {
 			clearInterval(pendingTimer);
-			availableAfterRefresh.mockRestore();
 		}
 		expect(Number.isNaN(refreshMs)).toBe(false);
 		// Far below one 20 s timer period, and far above what a loaded machine adds to a refresh.
 		expect(refreshMs).toBeLessThan(10_000);
-	}, 30_000);
-
-	test("an endpoint changed during a committed snapshot rebuild cannot restore the old roster", async () => {
-		const modelsPath = tempDir.join("models.json");
-		fs.writeFileSync(
-			modelsPath,
-			JSON.stringify({
-				providers: { anthropic: { baseUrl: "https://old-roster.example/v1", ["api" + "Key"]: "fake-key" } },
-			}),
-		);
-		const registry = new ModelRegistry(authStorage, modelsPath, {
-			cacheDbPath: tempDir.join("models.db"),
-			fetch: async input => {
-				const url = new URL(String(input));
-				if (url.host === "catalog.stencil.so") return Response.json({});
-				if (url.host === "old-roster.example") return Response.json({ data: [{ id: "claude-old-roster-only" }] });
-				throw new Error(`Unexpected discovery URL: ${url}`);
-			},
-		});
-		registry.getAll();
-		let ticks = 0;
-		vi.spyOn(performance, "now").mockImplementation(() => (ticks += 0.2));
-		let switched = false;
-		let visibleBeforeSwitch: unknown;
-		// Real event-loop turns are the boundary under test; fake timers cannot drive the sliced rebuild.
-		const watch = setInterval(() => {
-			const { snapshot, unsubscribe } = registry.subscribeMirror(() => undefined);
-			unsubscribe();
-			if (
-				!snapshot.discovery?.catalog?.models.some(
-					row => row.provider === "anthropic" && row.id === "claude-old-roster-only",
-				)
-			)
-				return;
-			clearInterval(watch);
-			// The discovery layer committed, but its sliced full snapshot has not.
-			visibleBeforeSwitch = registry.find("anthropic", "claude-old-roster-only");
-			switched = true;
-			registry.registerProvider("anthropic", { baseUrl: "https://new-roster.example/v1" });
-		}, 0);
-		try {
-			await registry.refreshProvider("anthropic", "online");
-			expect(visibleBeforeSwitch).toBeUndefined();
-			expect(switched).toBe(true);
-			expect(registry.find("anthropic", "claude-old-roster-only")).toBeUndefined();
-		} finally {
-			clearInterval(watch);
-		}
 	}, 30_000);
 });

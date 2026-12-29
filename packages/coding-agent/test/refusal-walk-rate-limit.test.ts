@@ -1,5 +1,6 @@
 /**
- * Two behaviours of one side caller's candidate walk, together (INFRA-9170 and the side-caller 429 fast-fail):
+ * Two behaviours of one side caller's candidate walk, together (the per-request refusal walk and the side-caller
+ * 429 fast-fail):
  * - OpenAI's `cyber_policy` refusal ends the request it answers, and that request's own walk skips its other
  *   OpenAI and unknown-family candidates (`refusal-walk.ts`);
  * - a candidate with a usable later candidate hands a 429 on after one request; the last usable candidate keeps
@@ -29,6 +30,8 @@ const GPT_B = "gpt-5.4";
 const SONNET = "claude-sonnet-4-5";
 const HAIKU = "claude-haiku-4-5";
 const SENTENCE = "This content was flagged for possible cybersecurity risk.";
+// The fixture upstream reads no key; each provider needs one to send.
+const placeholderKey = "fixture-key";
 
 /** The retry settings a Legion session runs with. */
 const RETRY_SETTINGS = { "retry.maxRetries": 3, "retry.maxDelayMs": 310_000 } as const;
@@ -197,13 +200,13 @@ function createRegistry(upstream: Upstream): Registry {
 	});
 	modelRegistry.registerProvider(OPENAI, {
 		api: "openai-responses",
-		apiKey: "fixture-key",
+		apiKey: placeholderKey,
 		baseUrl: `${upstream.origin}/v1`,
 		models: [spec(GPT_A), spec(GPT_B, 400_000)],
 	});
 	modelRegistry.registerProvider(ANTHROPIC, {
 		api: "anthropic-messages",
-		apiKey: "fixture-key",
+		apiKey: placeholderKey,
 		baseUrl: upstream.origin,
 		models: [spec(SONNET), spec(HAIKU)],
 	});
@@ -284,7 +287,7 @@ describe("auto-compaction's summary walk after a cyber_policy refusal", () => {
 			enableLsp: false,
 			skipPythonPreflight: true,
 			toolNames: [],
-			cacheWarming: false,
+			cacheWarming: "off",
 		});
 		cleanups.push(() => session.dispose());
 		return session;

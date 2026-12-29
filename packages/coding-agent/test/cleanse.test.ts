@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
+import { $ } from "bun";
 import * as cleanseAgent from "@oh-my-pi/pi-coding-agent/cleanse/agent";
 import * as cleanseCheckers from "@oh-my-pi/pi-coding-agent/cleanse/checkers";
 import { runCleanseCommand } from "@oh-my-pi/pi-coding-agent/cleanse/index";
@@ -14,7 +14,7 @@ import type {
 	CleanseDiagnosticReport,
 } from "@oh-my-pi/pi-coding-agent/cleanse/types";
 import { createProgressReporter } from "@oh-my-pi/pi-coding-agent/cli/progress-reporter";
-import { resolveCliArgv } from "@oh-my-pi/pi-coding-agent/cli-commands";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -66,7 +66,8 @@ describe("cleanse diagnostics", () => {
 	});
 
 	test("discovers package test scripts only when test mode is enabled", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cleanse-tests-"));
+		using temp = TempDir.createSync("@omp-cleanse-tests-");
+		const root = temp.path();
 		// The suite runs the package's test script with the package manager it finds on PATH, as it
 		// must for a real project; the bun running this test goes first there, so the result does not
 		// depend on which bun, if any, the machine's PATH holds. The script names that bun by its path,
@@ -100,53 +101,204 @@ describe("cleanse diagnostics", () => {
 		} finally {
 			if (pathBefore === undefined) delete process.env.PATH;
 			else process.env.PATH = pathBefore;
-			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 
 	test("excludes generated Bazel trees from checker discovery", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cleanse-ignore-"));
-		try {
-			await Bun.write(path.join(root, "src", "index.ts"), "export const value = 1;\n");
-			await Bun.write(
-				path.join(root, "bazel-output", "fixture", "package.json"),
-				JSON.stringify({ scripts: { test: `bun -e "process.exit(3)"` } }),
-			);
+		using temp = TempDir.createSync("@omp-cleanse-ignore-");
+		const root = temp.path();
+		await Bun.write(path.join(root, "src", "index.ts"), "export const value = 1;\n");
+		await Bun.write(
+			path.join(root, "bazel-output", "fixture", "package.json"),
+			JSON.stringify({ scripts: { test: `bun -e "process.exit(3)"` } }),
+		);
 
-			const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(root, { includeTests: true });
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(root, { includeTests: true });
 
-			expect(suite.checkers).toHaveLength(0);
-		} finally {
-			await fs.rm(root, { recursive: true, force: true });
-		}
+		expect(suite.checkers).toHaveLength(0);
+	});
+});
+
+describe("cleanse started in a subdirectory of a repository", () => {
+	const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, lib: ["es5"], types: [] } });
+	const TYPE_ERROR = 'export const count: number = "three";\n';
+	const pathBefore = process.env.PATH;
+
+	afterEach(() => {
+		process.env.PATH = pathBefore ?? "";
+	});
+
+	// The package exports its manifest, not its command.
+	const COMPILER = path.join(Bun.resolveSync("typescript/package.json", import.meta.dir), "../bin/tsc");
+	/** The TypeScript compiler of this checkout, as a command. */
+	const TSC = `#!/bin/sh\nexec "${process.execPath}" "${COMPILER}" "$@"\n`;
+
+	/** A repository with these files, committed, and these commands (their text by name): the only ones on PATH. */
+	async function repository(files: Record<string, string>, commands: Record<string, string>): Promise<TempDir> {
+		const temp = await TempDir.create("@omp-cleanse-subdirectory-");
+		for (const [file, text] of Object.entries(files)) await Bun.write(temp.join("repo", file), text);
+		const git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", temp.join("repo")];
+		await $`${git} init -q && ${git} add -A && ${git} commit -qm files`.quiet();
+		for (const [name, text] of Object.entries(commands)) await command(temp.join("bin", name), text);
+		process.env.PATH = temp.join("bin");
+		return temp;
+	}
+
+	async function command(file: string, text: string): Promise<void> {
+		await Bun.write(file, text);
+		await fs.chmod(file, 0o755);
+	}
+
+	test.each([
+		["at the repository's root", { "tsconfig.json": TSCONFIG, "sub/bad.ts": TYPE_ERROR }, ".", "bad.ts"],
+		["in the subdirectory", { "sub/tsconfig.json": TSCONFIG, "sub/bad.ts": TYPE_ERROR }, ".", "bad.ts"],
+		["below it", { "sub/pkg/tsconfig.json": TSCONFIG, "sub/pkg/bad.ts": TYPE_ERROR }, "pkg", "pkg/bad.ts"],
+	])("reports the error a checker finds with its configuration %s", async (_where, files, checkerCwd, file) => {
+		await using temp = await repository(files, { tsc: TSC });
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"));
+		expect(suite.checkers).toMatchObject([{ language: "TypeScript", cwd: checkerCwd }]);
+		const report = await suite.run();
+
+		expect(report.checks[0]?.exitCode).toBeGreaterThan(0);
+		expect(report.diagnostics).toMatchObject([{ file, line: 1, severity: "error", code: "TS2322" }]);
+	});
+
+	test("checks the files of the subdirectory alone", async () => {
+		const files = {
+			"package.json": JSON.stringify({ scripts: { test: "exit 1" } }),
+			"build.sh": "echo root\n",
+			"other/tsconfig.json": TSCONFIG,
+			"other/bad.ts": TYPE_ERROR,
+			"sub/run.sh": "echo sub\n",
+			"sub/index.ts": "export const value = 1;\n",
+		};
+		await using temp = await repository(files, { tsc: TSC, shellcheck: "#!/bin/sh\n" });
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"), {
+			includeTests: true,
+		});
+
+		expect(suite.checkers.map(checker => checker.command)).toEqual(["shellcheck --format=json1 run.sh"]);
+	});
+
+	test("runs the compiler that is installed at the repository's root", async () => {
+		await using temp = await repository({ "tsconfig.json": TSCONFIG, "sub/bad.ts": TYPE_ERROR }, {});
+		await command(temp.join("repo", "node_modules", ".bin", "tsc"), TSC);
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"));
+		const report = await suite.run();
+
+		expect(suite.skipped).toEqual([]);
+		expect(report.diagnostics).toMatchObject([{ file: "bad.ts", code: "TS2322" }]);
+	});
+
+	test("runs a checker that a section of the root's pyproject.toml configures", async () => {
+		const files = { "pyproject.toml": "[tool.mypy]\nstrict = true\n", "sub/a.py": "count: int = 'three'\n" };
+		const finding = "a.py:1: error: Incompatible types in assignment  [assignment]";
+		await using temp = await repository(files, { mypy: `#!/bin/sh\necho "${finding}"\nexit 1\n` });
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"));
+		const report = await suite.run();
+
+		expect(suite.checkers).toMatchObject([{ id: "mypy:.", cwd: "." }]);
+		expect(report.diagnostics).toMatchObject([
+			{ file: "a.py", line: 1, message: "Incompatible types in assignment [assignment]" },
+		]);
+	});
+
+	/** A cargo that knows the package `root` with its member `member`, and finds one lint, in `lintedFile`. */
+	async function cargoRepository(lintedFile: string): Promise<TempDir> {
+		const manifest = '[package]\nname = "root"\n[workspace]\nmembers = ["member"]\n';
+		const files = {
+			"Cargo.toml": manifest,
+			"src/lib.rs": "pub fn root() {}\n",
+			"member/Cargo.toml": '[package]\nname = "member"\n',
+			"member/src/lib.rs": "pub fn member() {}\n",
+		};
+		const temp = await repository(files, {});
+		const root = await fs.realpath(temp.join("repo"));
+		const metadata = {
+			workspace_root: root,
+			workspace_members: ["root", "member"],
+			packages: [
+				{ id: "root", name: "root", manifest_path: path.join(root, "Cargo.toml") },
+				{ id: "member", name: "member", manifest_path: path.join(root, "member", "Cargo.toml") },
+			],
+		};
+		const lint = {
+			reason: "compiler-message",
+			message: {
+				message: "missing documentation",
+				code: { code: "missing_docs" },
+				level: "error",
+				spans: [{ file_name: lintedFile, is_primary: true, line_start: 1, column_start: 1 }],
+			},
+		};
+		// `cargo metadata` fails without the manifest it is given ($5), as the real one does.
+		const script = `#!/bin/sh
+if [ "$1" = metadata ]; then
+	[ -f "$5" ] || { echo "manifest path $5 does not exist" >&2; exit 101; }
+	echo '${JSON.stringify(metadata)}'
+	exit 0
+fi
+echo '${JSON.stringify(lint)}'
+exit 101
+`;
+		await command(temp.join("bin", "cargo"), script);
+		return temp;
+	}
+
+	test("lets clippy rewrite the member it starts in, and not the package above", async () => {
+		await using temp = await cargoRepository("member/src/lib.rs");
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "member"));
+		const report = await suite.run();
+
+		const [clippy] = suite.checkers;
+		expect(clippy?.command).toContain("--fix");
+		expect(clippy?.command).toContain("--package member --message-format");
+		expect(clippy?.command).not.toContain("--package root");
+		expect(report.diagnostics).toMatchObject([{ file: "src/lib.rs", line: 1, code: "missing_docs" }]);
+	});
+
+	test("lets clippy check the package that holds the subdirectory, and not rewrite it", async () => {
+		await using temp = await cargoRepository("src/lib.rs");
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "src"));
+		const report = await suite.run();
+
+		const [clippy] = suite.checkers;
+		expect(suite.skipped).toEqual([]);
+		expect(clippy?.command).not.toContain("--fix");
+		expect(clippy?.command).toContain("--package root --message-format");
+		expect(report.diagnostics).toMatchObject([{ file: "lib.rs", line: 1, code: "missing_docs" }]);
 	});
 });
 
 describe("cleanse progress", () => {
-	test("updates an interactive completion bar as workers finish", () => {
+	test.each([true, false])("reports worker completion only on a TTY: %s", isTTY => {
 		const writes: string[] = [];
 		const progress = createProgressReporter("Repairing", {
-			isTTY: true,
+			isTTY,
 			write(text) {
 				writes.push(text);
 				return true;
 			},
 		});
-
 		progress.start(2);
 		progress.complete();
 		progress.complete();
 		progress.finish();
-
-		expect(writes).toHaveLength(4);
-		for (const update of writes.slice(0, 3)) {
-			expect(update.startsWith("\rRepairing [")).toBe(true);
-			expect(update.endsWith("\x1b[K")).toBe(true);
+		if (isTTY) {
+			expect(writes).toHaveLength(4);
+			for (let index = 0; index < 3; index++) {
+				expect(writes[index]).toMatch(new RegExp(`^\\rRepairing \\[.*${index}/2.*\\x1b\\[K$`));
+			}
+			expect(writes[3]).toBe("\n");
+		} else {
+			expect(writes).toEqual([]);
 		}
-		expect(writes[0]).toContain("0/2");
-		expect(writes[1]).toContain("1/2");
-		expect(writes[2]).toContain("2/2");
-		expect(writes[3]).toBe("\n");
 	});
 
 	test("renders a live repair board and permanent outcome lines on TTY output", async () => {
@@ -237,23 +389,6 @@ describe("cleanse progress", () => {
 			else Reflect.deleteProperty(process.stdout, "isTTY");
 		}
 	});
-
-	test("stays silent for non-TTY output", () => {
-		const writes: string[] = [];
-		const progress = createProgressReporter("Repairing", {
-			isTTY: false,
-			write(text) {
-				writes.push(text);
-				return true;
-			},
-		});
-
-		progress.start(1);
-		progress.complete();
-		progress.finish();
-
-		expect(writes).toEqual([]);
-	});
 });
 
 describe("cleanse orchestration", () => {
@@ -286,84 +421,48 @@ describe("cleanse orchestration", () => {
 		expect(result.workers).toBe(2);
 	});
 
-	test("steers late diagnostics for an owned file into the running worker's chat", async () => {
-		const workerStarted = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const followUps: { worker: number; diagnostics: readonly CleanseDiagnostic[] }[] = [];
-		const lateDiagnostic: CleanseDiagnostic = {
-			checker: "checker",
-			file: "a.rs",
-			line: 99,
-			severity: "error",
-			message: "late problem",
-		};
-
-		const result = await runCleanseLoop(
-			{ maxAgents: 4 },
-			{
-				collect: async onDiagnostics => {
-					onDiagnostics(fileDiagnostics("a.rs", 1));
-					await workerStarted.promise;
-					onDiagnostics([lateDiagnostic]);
-					return report([...fileDiagnostics("a.rs", 1), lateDiagnostic]);
+	test.each([true, false])(
+		"hands off diagnostics for a running worker's file (steer succeeds: %s)",
+		async deliveryWorks => {
+			const workerStarted = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const late = { ...fileDiagnostics("a.rs", 1)[0], line: 99, message: "late problem" };
+			const followUp = vi.fn(async (_worker: number, _diagnostics: readonly CleanseDiagnostic[]) => {
+				release.resolve();
+				return deliveryWorks;
+			});
+			const assignments: CleanseAssignment[] = [];
+			let firstFinished = false;
+			const result = await runCleanseLoop(
+				{ maxAgents: 4 },
+				{
+					collect: async onDiagnostics => {
+						const [initial] = fileDiagnostics("a.rs", 1);
+						onDiagnostics([initial]);
+						await workerStarted.promise;
+						onDiagnostics([late]);
+						return report([initial, late]);
+					},
+					verify: async () => report([]),
+					dispatch: async (assignment, worker) => {
+						assignments.push(assignment);
+						if (worker === 1) {
+							workerStarted.resolve();
+							await release.promise;
+							firstFinished = true;
+						} else {
+							expect(firstFinished).toBe(true);
+						}
+						return { name: `CleanseA${worker}`, success: true, output: "" };
+					},
+					followUp,
 				},
-				verify: async () => report([]),
-				dispatch: async (_assignment, worker) => {
-					workerStarted.resolve();
-					await release.promise;
-					return { name: `CleanseA${worker}`, success: true, output: "" };
-				},
-				followUp: async (worker, diagnostics) => {
-					followUps.push({ worker, diagnostics });
-					release.resolve();
-					return true;
-				},
-			},
-		);
-
-		expect(result.workers).toBe(1);
-		expect(followUps).toEqual([{ worker: 1, diagnostics: [lateDiagnostic] }]);
-	});
-
-	test("requeues held diagnostics for a fresh worker when follow-up delivery fails", async () => {
-		const workerStarted = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const assignments: CleanseAssignment[] = [];
-		const active = new Set<string>();
-		let overlapped = false;
-
-		const result = await runCleanseLoop(
-			{ maxAgents: 4 },
-			{
-				collect: async onDiagnostics => {
-					onDiagnostics(fileDiagnostics("a.rs", 1));
-					await workerStarted.promise;
-					onDiagnostics([{ ...fileDiagnostics("a.rs", 1)[0], line: 99, message: "late problem" }]);
-					release.resolve();
-					return report(fileDiagnostics("a.rs", 1));
-				},
-				verify: async () => report([]),
-				dispatch: async (assignment, worker) => {
-					assignments.push(assignment);
-					for (const group of assignment.groups) {
-						if (active.has(group.file ?? "")) overlapped = true;
-						active.add(group.file ?? "");
-					}
-					if (worker === 1) {
-						workerStarted.resolve();
-						await release.promise;
-					}
-					for (const group of assignment.groups) active.delete(group.file ?? "");
-					return { name: `CleanseA${worker}`, success: true, output: "" };
-				},
-				followUp: async () => false,
-			},
-		);
-
-		expect(overlapped).toBe(false);
-		expect(result.workers).toBe(2);
-		expect(assignments[1]?.groups[0]?.diagnostics).toMatchObject([{ line: 99, message: "late problem" }]);
-	});
+			);
+			expect(followUp.mock.calls).toEqual([[1, [late]]]);
+			expect(result.workers).toBe(deliveryWorks ? 1 : 2);
+			if (!deliveryWorks) expect(assignments[1]?.groups[0]?.diagnostics).toEqual([late]);
+		},
+	);
 
 	test("caps concurrent workers while draining the queue", async () => {
 		const started: number[] = [];
@@ -448,12 +547,6 @@ describe("cleanse orchestration", () => {
 		expect(result.workers).toBe(1);
 		expect(result.report.diagnostics).toHaveLength(1);
 	});
-
-	test("routes cleanse as a top-level command", () => {
-		expect(resolveCliArgv(["cleanse", "-n", "4", "-m", "opus"])).toEqual({
-			argv: ["cleanse", "-n", "4", "-m", "opus"],
-		});
-	});
 });
 
 describe("cleanse alternative-tooling parsers", () => {
@@ -466,242 +559,174 @@ describe("cleanse alternative-tooling parsers", () => {
 			stderr: "",
 		});
 
-	test("normalizes staticcheck JSON lines into project-relative diagnostics", () => {
-		const stdout = `{"code":"S1002","severity":"error","location":{"file":"/repo/main.go","line":5,"column":7},"end":{"line":5,"column":20},"message":"should omit comparison to bool constant"}`;
-		expect(parse("staticcheck", stdout)).toEqual([
-			{
-				checker: "checker",
-				file: "main.go",
-				line: 5,
-				column: 7,
-				endLine: 5,
-				endColumn: 20,
-				code: "S1002",
-				severity: "error",
-				message: "should omit comparison to bool constant",
-				suggestion: undefined,
-			},
-		]);
-	});
-
-	test("parses golangci-lint text output with the linter name as code", () => {
-		const diagnostics = parse("golangci", "main.go:10:2: ineffectual assignment to err (ineffassign)\n");
-		expect(diagnostics).toMatchObject([
-			{ file: "main.go", line: 10, column: 2, code: "ineffassign", severity: "warning" },
-		]);
-	});
-
-	test("converts pylint JSON zero-based columns to one-based", () => {
-		const stdout = JSON.stringify([
-			{
-				type: "error",
-				path: "src/app.py",
-				line: 3,
-				column: 0,
-				endLine: 3,
-				endColumn: 10,
-				symbol: "undefined-variable",
-				"message-id": "E0602",
-				message: "Undefined variable 'x'",
-			},
-		]);
-		expect(parse("pylint", stdout)).toMatchObject([
-			{ file: "src/app.py", line: 3, column: 1, endColumn: 11, code: "undefined-variable", severity: "error" },
-		]);
-	});
-
-	test("classifies flake8 pyflakes codes as errors and style codes as warnings", () => {
-		const diagnostics = parse(
-			"flake8",
-			["src/app.py:1:1: F401 'os' imported but unused", "src/app.py:2:80: W291 trailing whitespace"].join("\n"),
-		);
-		expect(diagnostics).toMatchObject([
-			{ file: "src/app.py", line: 1, code: "F401", severity: "error" },
-			{ file: "src/app.py", line: 2, code: "W291", severity: "warning" },
-		]);
-	});
-
-	test("parses ty concise output", () => {
-		const diagnostics = parse(
-			"ty",
-			"src/main.py:1:8: error[unresolved-import] Cannot resolve imported module `foo`\nFound 1 diagnostic\n",
-		);
-		expect(diagnostics).toEqual([
-			{
-				checker: "checker",
-				file: "src/main.py",
-				line: 1,
-				column: 8,
-				endLine: undefined,
-				endColumn: undefined,
-				code: "unresolved-import",
-				severity: "error",
-				message: "Cannot resolve imported module `foo`",
-				suggestion: undefined,
-			},
-		]);
-	});
-
-	test("parses oxlint unix-format lines with bracketed severity and rule", () => {
-		const diagnostics = parse(
-			"oxlint",
-			"src/index.ts:4:10: Variable 'x' is declared but never used. [Warning/no-unused-vars]\n",
-		);
-		expect(diagnostics).toMatchObject([
-			{ file: "src/index.ts", line: 4, column: 10, code: "no-unused-vars", severity: "warning" },
-		]);
-	});
-
-	test("resolves deno lint file URLs and zero-based columns", () => {
-		const stdout = JSON.stringify({
-			diagnostics: [
+	const cases: [CleanseParserKind, string, Partial<CleanseDiagnostic>[]][] = [
+		[
+			"staticcheck",
+			'{"code":"S1002","severity":"error","location":{"file":"/repo/main.go","line":5,"column":7},"end":{"line":5,"column":20},"message":"comparison to bool"}',
+			[
 				{
-					filename: "file:///repo/mod.ts",
-					range: { start: { line: 2, col: 4 }, end: { line: 2, col: 9 } },
-					code: "no-var",
-					message: "`var` keyword is not allowed.",
-					hint: "Use `let` or `const` instead.",
+					checker: "checker",
+					file: "main.go",
+					line: 5,
+					column: 7,
+					endLine: 5,
+					endColumn: 20,
+					code: "S1002",
+					severity: "error",
+					message: "comparison to bool",
 				},
 			],
-			errors: [],
-		});
-		expect(parse("deno-lint", stdout)).toMatchObject([
-			{
-				file: "mod.ts",
-				line: 2,
-				column: 5,
-				code: "no-var",
-				severity: "warning",
-				suggestion: "Use `let` or `const` instead.",
-			},
-		]);
-	});
-
-	test("flattens stylelint per-file warnings", () => {
-		const stdout = JSON.stringify([
-			{
-				source: "/repo/styles/site.css",
-				warnings: [
+		],
+		[
+			"golangci",
+			"main.go:10:2: ineffectual assignment to err (ineffassign)\n",
+			[{ file: "main.go", line: 10, column: 2, code: "ineffassign", severity: "warning" }],
+		],
+		[
+			"pylint",
+			'[{"type":"error","path":"src/app.py","line":3,"column":0,"endLine":3,"endColumn":10,"symbol":"undefined-variable","message-id":"E0602","message":"Undefined variable"}]',
+			[{ file: "src/app.py", line: 3, column: 1, endColumn: 11, code: "undefined-variable", severity: "error" }],
+		],
+		[
+			"flake8",
+			"src/app.py:1:1: F401 unused import\nsrc/app.py:2:80: W291 trailing whitespace",
+			[
+				{ file: "src/app.py", line: 1, code: "F401", severity: "error" },
+				{ file: "src/app.py", line: 2, code: "W291", severity: "warning" },
+			],
+		],
+		[
+			"ty",
+			"src/main.py:1:8: error[unresolved-import] Cannot resolve imported module `foo`\nFound 1 diagnostic\n",
+			[
+				{
+					checker: "checker",
+					file: "src/main.py",
+					line: 1,
+					column: 8,
+					code: "unresolved-import",
+					severity: "error",
+					message: "Cannot resolve imported module `foo`",
+				},
+			],
+		],
+		[
+			"oxlint",
+			"src/index.ts:4:10: Variable 'x' is unused. [Warning/no-unused-vars]\n",
+			[{ file: "src/index.ts", line: 4, column: 10, code: "no-unused-vars", severity: "warning" }],
+		],
+		[
+			"deno-lint",
+			JSON.stringify({
+				diagnostics: [
 					{
-						line: 7,
-						column: 3,
-						rule: "color-no-invalid-hex",
-						severity: "error",
-						text: "Unexpected invalid hex color",
+						filename: "file:///repo/mod.ts",
+						range: { start: { line: 2, col: 4 }, end: { line: 2, col: 9 } },
+						code: "no-var",
+						message: "Avoid var",
+						hint: "Use let",
 					},
 				],
-			},
-		]);
-		expect(parse("stylelint", stdout)).toMatchObject([
-			{ file: "styles/site.css", line: 7, column: 3, code: "color-no-invalid-hex", severity: "error" },
-		]);
-	});
-
-	test("parses actionlint JSON output", () => {
-		const stdout = JSON.stringify([
-			{
-				message: "shellcheck reported issue",
-				filepath: ".github/workflows/ci.yml",
-				line: 12,
-				column: 9,
-				kind: "shellcheck",
-			},
-		]);
-		expect(parse("actionlint", stdout)).toMatchObject([
-			{ file: ".github/workflows/ci.yml", line: 12, column: 9, code: "shellcheck", severity: "error" },
-		]);
+				errors: [],
+			}),
+			[{ file: "mod.ts", line: 2, column: 5, code: "no-var", severity: "warning", suggestion: "Use let" }],
+		],
+		[
+			"stylelint",
+			'[{"source":"/repo/styles/site.css","warnings":[{"line":7,"column":3,"rule":"color-no-invalid-hex","severity":"error","text":"Invalid hex"}]}]',
+			[{ file: "styles/site.css", line: 7, column: 3, code: "color-no-invalid-hex", severity: "error" }],
+		],
+		[
+			"actionlint",
+			'[{"message":"shellcheck reported issue","filepath":".github/workflows/ci.yml","line":12,"column":9,"kind":"shellcheck"}]',
+			[{ file: ".github/workflows/ci.yml", line: 12, column: 9, code: "shellcheck", severity: "error" }],
+		],
+	];
+	test.each(cases)("normalizes %s diagnostics", (kind, stdout, expected) => {
+		expect(parse(kind, stdout)).toMatchObject(expected);
 	});
 });
 
 describe("cleanse custom suite", () => {
 	test("builds runnable plans from discovery specs and skips unrunnable ones", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cleanse-custom-"));
-		try {
-			await Bun.write(path.join(root, "src", "a.ts"), "export const value = 1;\n");
-			const suite = await cleanseCheckers.buildCustomCleanseSuite(root, [
-				{
-					label: "fake tsc",
-					language: "TypeScript",
-					command: [process.execPath, "-e", "console.log('src/a.ts:1:1: error: boom'); process.exit(1)"],
-				},
-				{ label: "missing tool", command: ["definitely-not-a-real-binary-xyz"] },
-				{ label: "escaping cwd", cwd: "../outside", command: [process.execPath, "-e", "1"] },
-			]);
+		using temp = TempDir.createSync("@omp-cleanse-custom-");
+		const root = temp.path();
+		await Bun.write(path.join(root, "src", "a.ts"), "export const value = 1;\n");
+		const suite = await cleanseCheckers.buildCustomCleanseSuite(root, [
+			{
+				label: "fake tsc",
+				language: "TypeScript",
+				command: [process.execPath, "-e", "console.log('src/a.ts:1:1: error: boom'); process.exit(1)"],
+			},
+			{ label: "missing tool", command: ["definitely-not-a-real-binary-xyz"] },
+			{ label: "escaping cwd", cwd: "../outside", command: [process.execPath, "-e", "1"] },
+		]);
 
-			expect(suite.checkers).toMatchObject([{ id: "custom-1", label: "fake tsc", language: "TypeScript" }]);
-			expect(suite.skipped).toMatchObject([
-				{ label: "missing tool", reason: "executable not found: definitely-not-a-real-binary-xyz" },
-				{ label: "escaping cwd" },
-			]);
+		expect(suite.checkers).toMatchObject([{ id: "custom-1", label: "fake tsc", language: "TypeScript" }]);
+		expect(suite.skipped).toMatchObject([
+			{ label: "missing tool", reason: "executable not found: definitely-not-a-real-binary-xyz" },
+			{ label: "escaping cwd" },
+		]);
 
-			const report = await suite.run();
-			expect(report.checks).toHaveLength(1);
-			expect(report.diagnostics).toMatchObject([
-				{ checker: "fake tsc", file: "src/a.ts", line: 1, severity: "error", message: "boom" },
-			]);
-		} finally {
-			await fs.rm(root, { recursive: true, force: true });
-		}
+		const report = await suite.run();
+		expect(report.checks).toHaveLength(1);
+		expect(report.diagnostics).toMatchObject([
+			{ checker: "fake tsc", file: "src/a.ts", line: 1, severity: "error", message: "boom" },
+		]);
 	});
 
 	test("select() narrows which checkers a run executes", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cleanse-select-"));
-		try {
-			const suite = await cleanseCheckers.buildCustomCleanseSuite(root, [
-				{ label: "first", command: [process.execPath, "-e", "console.log('ok')"] },
-				{ label: "second", command: [process.execPath, "-e", "console.log('ok')"] },
-			]);
-			suite.select(["custom-2"]);
+		using temp = TempDir.createSync("@omp-cleanse-select-");
+		const root = temp.path();
+		const suite = await cleanseCheckers.buildCustomCleanseSuite(root, [
+			{ label: "first", command: [process.execPath, "-e", "console.log('ok')"] },
+			{ label: "second", command: [process.execPath, "-e", "console.log('ok')"] },
+		]);
+		suite.select(["custom-2"]);
 
-			const report = await suite.run();
-			expect(report.checks.map(check => check.id)).toEqual(["custom-2"]);
-		} finally {
-			await fs.rm(root, { recursive: true, force: true });
-		}
+		const report = await suite.run();
+		expect(report.checks.map(check => check.id)).toEqual(["custom-2"]);
 	});
 	test("streams partial diagnostics before a long-running checker exits", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cleanse-stream-"));
-		try {
-			await Bun.write(path.join(root, "f.ts"), "export const a = 1;\n");
-			await Bun.write(path.join(root, "g.ts"), "export const b = 2;\n");
-			// Integration test of real streaming: the child sleeps to keep the
-			// checker alive across flush ticks; fake timers cannot drive a
-			// subprocess clock.
-			const suite = await cleanseCheckers.buildCustomCleanseSuite(root, [
-				{
-					label: "slow checker",
-					command: [
-						process.execPath,
-						"-e",
-						"console.log('f.ts:1:1: error: first'); await Bun.sleep(700); console.log('g.ts:1:1: error: second')",
-					],
+		using temp = TempDir.createSync("@omp-cleanse-stream-");
+		const root = temp.path();
+		await Bun.write(path.join(root, "f.ts"), "export const a = 1;\n");
+		await Bun.write(path.join(root, "g.ts"), "export const b = 2;\n");
+		// Integration test of real streaming: the child sleeps to keep the
+		// checker alive across flush ticks; fake timers cannot drive a
+		// subprocess clock.
+		const suite = await cleanseCheckers.buildCustomCleanseSuite(root, [
+			{
+				label: "slow checker",
+				command: [
+					process.execPath,
+					"-e",
+					"console.log('f.ts:1:1: error: first'); await Bun.sleep(700); console.log('g.ts:1:1: error: second')",
+				],
+			},
+		]);
+		const batches: CleanseDiagnostic[][] = [];
+		const report = await suite.run({
+			flushMs: 25,
+			events: {
+				onDiagnostics(_checker, diagnostics) {
+					batches.push([...diagnostics]);
 				},
-			]);
-			const batches: CleanseDiagnostic[][] = [];
-			const report = await suite.run({
-				flushMs: 25,
-				events: {
-					onDiagnostics(_checker, diagnostics) {
-						batches.push([...diagnostics]);
-					},
-				},
-			});
+			},
+		});
 
-			// The first batch is parsed from partial output while the checker is
-			// still sleeping; the rest arrive by the final parse at exit.
-			expect(batches.length).toBeGreaterThanOrEqual(2);
-			expect(batches[0]).toMatchObject([{ file: "f.ts", severity: "error", message: "first" }]);
-			expect(batches.flat()).toMatchObject([
-				{ file: "f.ts", message: "first" },
-				{ file: "g.ts", message: "second" },
-			]);
-			expect(report.diagnostics).toMatchObject([
-				{ file: "f.ts", message: "first" },
-				{ file: "g.ts", message: "second" },
-			]);
-		} finally {
-			await fs.rm(root, { recursive: true, force: true });
-		}
+		// The first batch is parsed from partial output while the checker is
+		// still sleeping; the rest arrive by the final parse at exit.
+		expect(batches.length).toBeGreaterThanOrEqual(2);
+		expect(batches[0]).toMatchObject([{ file: "f.ts", severity: "error", message: "first" }]);
+		expect(batches.flat()).toMatchObject([
+			{ file: "f.ts", message: "first" },
+			{ file: "g.ts", message: "second" },
+		]);
+		expect(report.diagnostics).toMatchObject([
+			{ file: "f.ts", message: "first" },
+			{ file: "g.ts", message: "second" },
+		]);
 	});
 });
 

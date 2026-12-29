@@ -1,16 +1,19 @@
 /**
  * The bodies of an indexed store's full writes ({@link FullBodies}): from a
  * string, or, for a backend that takes a streamed write, from lines read once
- * into a private spool file or, where the platform has no account id, into
- * compressed blocks in memory, or streamed from the lines when the spool
- * cannot be used. An atomic rewrite handed an array of lines reads them from
- * a copy of that array taken when it is called.
+ * into a private spool file or compressed blocks in memory where account ids
+ * are unavailable. A failed spool streams repeatable lines directly. An
+ * atomic rewrite snapshots an array of lines before its first await.
  */
 import * as fs from "node:fs";
 import { countNewlines, logger, toError } from "@oh-my-pi/pi-utils";
-import { getPrivateTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { digestChunksSync, digestStream } from "../utils/file-hash";
-import { openPrivateTempFile, openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
+import {
+	openPrivateTempFile,
+	openPrivateTempFileAsync,
+	type PrivateTempFile,
+	privateTempDir,
+} from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { SessionStorageBackend } from "./indexed-session-storage";
 import {
@@ -24,23 +27,17 @@ import {
 import { parseTitleSlotFromContent, type SessionTitleUpdate, titleUpdateFromSlot } from "./session-title-slot";
 
 /**
- * The prefix of the private temporary directory the spool files live in,
- * `omp-spool-<uid>` ({@link getPrivateTempDir}): the one a spool opens its
- * file in and the one its warning names.
+ * The kind of private temporary directory the spool files live in
+ * ({@link privateTempDir}): the one a spool opens its file in and the one its
+ * warning names.
  */
-const SPOOL_DIR_PREFIX = "omp-spool";
-
-/** What a refusal of the spool's directory names it. */
-const SPOOL_DIR_LABEL = "Session spool directory";
+const SPOOL_DIR_KIND = "spool";
 
 /** One full write: its size and title slot, its backend publish, and the read-back after a failed publish. */
 export interface FullBody {
 	byteLength: number;
 	title: SessionTitleUpdate | undefined;
-	/**
-	 * Store the body, unless `mayPublish` (the commit guard) answers false
-	 * before the write starts or, for a streamed write, at the stream's end.
-	 */
+	/** Check the commit guard before publishing, and again at the normal end of a streamed write. */
 	publish(mtimeMs: number, expectedSize: number | null | undefined, mayPublish?: () => boolean): Promise<void>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
@@ -137,10 +134,7 @@ class BodySnapshot implements KeptBody {
 		this.#blocks = blocks;
 	}
 
-	/**
-	 * Each block decompressed off the event loop, so a backend that takes the
-	 * chunks without waiting on I/O between them still lets it run.
-	 */
+	/** Decompress off the event loop even when the backend consumes chunks without waiting on I/O. */
 	async *chunks(): AsyncGenerator<Uint8Array> {
 		for (const block of this.#heldBlocks()) yield await Bun.zstdDecompress(block);
 	}
@@ -159,8 +153,7 @@ class BodySnapshot implements KeptBody {
 /**
  * Snapshot `lines` into a {@link BodySnapshot}, iterating them once, counting
  * their bytes and reading the title slot from their {@link LinesHead}, as the
- * spool does ({@link spoolLinesSync}), and compressing each block
- * synchronously.
+ * spool does ({@link spoolLinesSync}), compressing each block synchronously.
  */
 function snapshotLinesSync(lines: Iterable<string>): BodySnapshot {
 	const head = new LinesHead();
@@ -173,11 +166,7 @@ function snapshotLinesSync(lines: Iterable<string>): BodySnapshot {
 	return new BodySnapshot(blocks, bytes, head.title());
 }
 
-/**
- * {@link snapshotLinesSync} with each block compressed off the event loop.
- * Each chunk is a view of one buffer that the next overwrites, so it is
- * compressed before the next is encoded.
- */
+/** {@link snapshotLinesSync} with each block compressed off the event loop before the encoder reuses its buffer. */
 async function snapshotLines(lines: Iterable<string>): Promise<BodySnapshot> {
 	const head = new LinesHead();
 	const blocks: Uint8Array[] = [];
@@ -224,18 +213,11 @@ class LinesHead {
 	}
 }
 
-/**
- * How much a read of a full write's lines passed: its lines, and their
- * UTF-16 length. The spool's read notes every line it took before it failed;
- * the read that streams the body in its place must pass at least as much, or
- * the source gave its lines once and the second read holds only what the
- * spool left.
- */
+/** Lines and UTF-16 units read before a spool failure; a fallback must read at least that prefix again. */
 class LinesRead {
 	lines = 0;
 	length = 0;
 
-	/** `lines` as they are, counting each as it passes. */
 	*note(lines: Iterable<string>): Generator<string> {
 		for (const line of lines) {
 			this.lines++;
@@ -245,32 +227,18 @@ class LinesRead {
 	}
 }
 
-/**
- * A full write's lines as its spool reads them, kept for the read that
- * streams the body in the spool's place ({@link FullBodies}): a source that
- * yields its lines only once (an iterator, or an iterable that hands out the
- * same iterator on every call) is read into an array first, since read again
- * it would yield none. {@link pulled} counts what the spool read, and
- * {@link failed} is set when the lines themselves threw.
- */
+/** Holds one-shot sources before spooling and distinguishes a source failure from an I/O failure. */
 class SpoolSource {
 	readonly lines: Iterable<string>;
 	readonly pulled = new LinesRead();
 	failed = false;
 
 	constructor(lines: Iterable<string>) {
-		// An iterator is its own iterable, and an iterable can hand out one iterator on every call: either
-		// yields its lines only once.
 		const iterator: unknown = lines[Symbol.iterator]();
 		const once = iterator === lines || lines[Symbol.iterator]() === iterator;
 		this.lines = once ? Array.from(lines) : lines;
 	}
 
-	/**
-	 * {@link lines} for the spool. Only a throw from them lands in the catch:
-	 * a throw from the spool's own writes ends the iteration through
-	 * `return`, which runs no catch.
-	 */
 	*read(): Generator<string> {
 		try {
 			yield* this.pulled.note(this.lines);
@@ -283,13 +251,13 @@ class SpoolSource {
 
 /**
  * Spool `lines` to a new file of account `uid` under `os.tmpdir()/omp-spool-<uid>/`
- * ({@link openPrivateTempFileSync}) through synchronous writes, iterating them
- * once, counting their bytes and reading the title slot from their
- * {@link LinesHead}. Throws when the file cannot be made, opened or written,
- * or its directory is refused; a file it opened is closed.
+ * ({@link openPrivateTempFile}), iterating them once, counting their bytes and
+ * reading the title slot from their {@link LinesHead}. Throws when the file
+ * cannot be made, opened or written, or its directory is refused; a file it
+ * opened is closed.
  */
 function spoolLinesSync(lines: Iterable<string>, uid: number): BodySpool {
-	const file = openPrivateTempFileSync(SPOOL_DIR_PREFIX, uid, SPOOL_DIR_LABEL);
+	const file = openPrivateTempFile(SPOOL_DIR_KIND, uid, "Session spool directory");
 	try {
 		const head = new LinesHead();
 		const bytes = writeLinesToDescriptorSync(file.fd, head.note(lines));
@@ -300,9 +268,9 @@ function spoolLinesSync(lines: Iterable<string>, uid: number): BodySpool {
 	}
 }
 
-/** {@link spoolLinesSync} through asynchronous opens and writes ({@link openPrivateTempFile}). */
+/** {@link spoolLinesSync} with asynchronous opens and writes so a large rewrite leaves the event loop free. */
 async function spoolLines(lines: Iterable<string>, uid: number): Promise<BodySpool> {
-	const file = await openPrivateTempFile(SPOOL_DIR_PREFIX, uid, SPOOL_DIR_LABEL);
+	const file = await openPrivateTempFileAsync(SPOOL_DIR_KIND, uid, "Session spool directory");
 	try {
 		const head = new LinesHead();
 		const bytes = await writeLinesToDescriptor(file.fd, head.note(lines));
@@ -313,7 +281,7 @@ async function spoolLines(lines: Iterable<string>, uid: number): Promise<BodySpo
 	}
 }
 
-/** `lines` joined into one string, read once. */
+/** A backend without streamed writes takes one string, with no extra spool or snapshot copy. */
 function joinLines(lines: Iterable<string>): string {
 	if (Array.isArray(lines)) return lines.join("");
 	let text = "";
@@ -368,12 +336,7 @@ function measureLines(lines: Iterable<string>): MeasuredLines {
 	return { bytes, hash, title: head.title(), sessionId: head.sessionId() };
 }
 
-/**
- * {@link measureLines} that lets the event loop run between chunks, for a
- * body prepared off it: the whole transcript is never read in one turn.
- * Each chunk is a view of one buffer that the next overwrites; the
- * generator, and so the buffer, waits while the event loop runs.
- */
+/** Measure off the event loop, yielding between chunks before the encoder reuses its buffer. */
 async function measureLinesAsync(lines: Iterable<string>): Promise<MeasuredLines> {
 	const head = new LinesHead();
 	const hasher = new Bun.CryptoHasher("sha256");
@@ -388,13 +351,9 @@ async function measureLinesAsync(lines: Iterable<string>): Promise<MeasuredLines
 
 /**
  * The UTF-8 bytes of `lines` ({@link encodeLines}) for a backend's streamed
- * write, read from the lines again, letting the event loop run before each
- * chunk after the first, so a backend that takes them without waiting on I/O
- * between them still lets it run. Each chunk is a buffer of its own, so a
- * backend may keep it. The stream fails at its end, so the backend replaces
- * nothing, when they are not the bytes `measured` holds: the lines changed
- * after they were measured, as the caller's lines of a synchronous rewrite,
- * which are streamed from, can.
+ * write, read from the lines again. The stream fails at its end, so the
+ * backend replaces nothing, when they are not the bytes `measured` holds:
+ * the lines changed after {@link measureLines} read them.
  */
 async function* streamLines(lines: Iterable<string>, measured: MeasuredLines): AsyncGenerator<Uint8Array> {
 	const hasher = new Bun.CryptoHasher("sha256");
@@ -410,21 +369,9 @@ async function* streamLines(lines: Iterable<string>, measured: MeasuredLines): A
 	}
 }
 
-/** A backend's streamed full write. */
 type WriteFullStream = NonNullable<SessionStorageBackend["writeFullStream"]>;
 
-/** What the stream of a guarded publish throws at its end when the commit guard failed while the backend read it. */
-const SUPERSEDED_STREAM_MESSAGE = "A session rewrite's commit guard failed while the store read its body";
-
-/**
- * Publish through `write`, a backend's streamed write of `chunks`, once
- * `mayPublish` passes, and check `mayPublish` again at the stream's normal
- * end: the backend commits only once it has read the stream through
- * ({@link SessionStorageBackend.writeFullStream}), so a guard that fails
- * while it reads (a seal, a superseding rewrite) fails the stream, and the
- * backend replaces nothing. The publish then settles as one the guard
- * refused before it began.
- */
+/** The backend must consume the stream through its end before committing, including the final guard check. */
 async function publishStream(
 	write: (chunks: AsyncIterable<Uint8Array>) => Promise<void>,
 	chunks: AsyncIterable<Uint8Array>,
@@ -437,7 +384,7 @@ async function publishStream(
 		yield* chunks;
 		if (guard()) return;
 		refused = true;
-		throw new Error(SUPERSEDED_STREAM_MESSAGE);
+		throw new Error("A session rewrite's commit guard failed while the store read its body");
 	}
 	try {
 		await write(guarded(mayPublish));
@@ -466,48 +413,26 @@ export class FullBodies {
 
 	text(path: string, content: string): FullBody {
 		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
+		let held: string | undefined = content;
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
 			title,
 			publish: async (mtimeMs, expectedSize, mayPublish) => {
+				if (held === undefined) throw new Error(RELEASED_BODY_MESSAGE);
 				if (mayPublish?.() === false) return;
-				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize);
+				await this.#backend.writeFull(path, held, mtimeMs, title, expectedSize);
 			},
-			// The stored text as it is: the title metadata the read returns beside it is not the body's.
-			isStored: async () => (await this.#backend.readFull(path))?.text === content,
+			isStored: async () => held !== undefined && (await this.#backend.readFull(path))?.text === held,
+			release: () => {
+				held = undefined;
+			},
 		};
 	}
 
 	/**
-	 * The body of a full rewrite of `lines`, read from them now. A backend
-	 * without a streamed write takes them joined into one string
-	 * ({@link text}), returned at once: keeping them anywhere else first would
-	 * only add a copy. For one with a streamed write they are spooled to a
-	 * private temporary file, or, where the platform has no account id
-	 * (Windows), kept compressed in memory ({@link snapshotLines}), since
-	 * there is no owner to check a spool directory against and a file takes
-	 * its directory's access list. An array of lines is read from a copy taken
-	 * before the first await, so a caller that changes its array while the
-	 * body is prepared changes no line of it and not its title; any other
-	 * iterable (the session manager's lazily serialized body) is read as the
-	 * body is prepared, never held whole. When the spool cannot be made,
-	 * opened or written (`os.tmpdir()` read-only or full, or its spool
-	 * directory not private to this account), it is streamed from the lines
-	 * themselves ({@link #streamedBody}), with one warning per store; the
-	 * lines are measured for it between turns of the event loop. That reads
-	 * the lines again, so a source that yields its lines only once is read
-	 * into an array first ({@link SpoolSource}): read again, it would yield
-	 * none, and the streamed write would replace the stored body with an
-	 * empty one. A source that hides being read once (an iterable that hands
-	 * out a new iterator over one shared generator, as `gen.map(f)` gives) is
-	 * found by its second read: one that passes fewer lines, or fewer UTF-16
-	 * units, than the spool read ({@link LinesRead}) fails the rewrite, which
-	 * replaces nothing. A throw from `lines` itself (an entry that cannot be
-	 * read or serialized) is no spool failure: it propagates as it is, with no
-	 * second read and no warning. The spool's opens and writes, the
-	 * compression, and that measure run off the event loop or between its
-	 * turns, so it keeps running while a large body is prepared;
-	 * {@link linesSync} does the same synchronously.
+	 * Prepare a rewrite now. Non-streaming backends take the joined lines without a spool. Streamed
+	 * backends spool asynchronously, or keep compressed blocks where account ids are unavailable.
+	 * An array is copied before the first await, so its caller cannot change the pending body.
 	 */
 	lines(path: string, lines: Iterable<string>): FullBody | Promise<FullBody> {
 		const writeFullStream = this.#backend.writeFullStream;
@@ -515,9 +440,7 @@ export class FullBodies {
 		return this.#keptLines(path, lines, writeFullStream);
 	}
 
-	/** The body {@link lines} keeps for a backend with a streamed write, prepared off the event loop. */
 	async #keptLines(path: string, lines: Iterable<string>, writeFullStream: WriteFullStream): Promise<FullBody> {
-		// Taken before the first await: everything below reads an array of lines as it was handed over.
 		const handed: Iterable<string> = Array.isArray(lines) ? lines.slice() : lines;
 		const uid = process.getuid?.();
 		if (uid === undefined) return this.#keptBody(path, await snapshotLines(handed), writeFullStream);
@@ -532,7 +455,7 @@ export class FullBodies {
 		}
 	}
 
-	/** {@link lines} through synchronous writes and compression, for a caller that cannot wait. */
+	/** Synchronous preparation for a writer that cannot yield. */
 	linesSync(path: string, lines: Iterable<string>): FullBody {
 		const writeFullStream = this.#backend.writeFullStream;
 		if (!writeFullStream) return this.text(path, joinLines(lines));
@@ -549,20 +472,28 @@ export class FullBodies {
 		}
 	}
 
-	/** The body `kept` holds, streamed from it, and compared with it after a failed publish. */
+	/** The body `kept` holds, streamed and compared as exact stored bytes after a failed acknowledgement. */
 	#keptBody(path: string, kept: KeptBody, writeFullStream: WriteFullStream): FullBody {
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
+			// `kept` is read again from its start for a backend that reads the body once before the stream.
 			publish: (mtimeMs, expectedSize, mayPublish) =>
 				publishStream(
 					chunks =>
-						writeFullStream.call(this.#backend, path, chunks, kept.byteLength, mtimeMs, kept.title, expectedSize),
+						writeFullStream.call(
+							this.#backend,
+							path,
+							chunks,
+							kept.byteLength,
+							mtimeMs,
+							kept.title,
+							expectedSize,
+							() => kept.chunks(),
+						),
 					kept.chunks(),
 					mayPublish,
 				),
-			// Compared by size and SHA-256, chunk by chunk: only a backend without
-			// `readChunks` reads the stored side whole.
 			isStored: async () => {
 				const stored = await digestStream(this.#storedChunks(path, kept.byteLength));
 				if (stored.bytes !== kept.byteLength) return false;
@@ -572,18 +503,14 @@ export class FullBodies {
 		};
 	}
 
-	/**
-	 * The failure of the spool of `source`'s lines for account `uid`: `err` as
-	 * it is, thrown, when the lines themselves threw; else warned once per
-	 * store, and returned as its message.
-	 */
+	/** Only an I/O failure is a spool failure: errors from the source propagate unchanged, without retrying it. */
 	#spoolFailed(source: SpoolSource, uid: number, err: unknown): string {
 		if (source.failed) throw err;
 		const spoolError = toError(err).message;
 		if (!this.#spoolFailureLogged) {
 			this.#spoolFailureLogged = true;
 			logger.warn("Session rewrites stream straight to the store: their spool file cannot be used", {
-				dir: getPrivateTempDir(SPOOL_DIR_PREFIX, uid),
+				dir: privateTempDir(SPOOL_DIR_KIND, uid),
 				error: spoolError,
 			});
 		}
@@ -591,19 +518,9 @@ export class FullBodies {
 	}
 
 	/**
-	 * The body of a full rewrite of `source`'s lines whose spool cannot be
-	 * used: `measured` from them by a read that `read` counted
-	 * ({@link measureLines}, {@link measureLinesAsync}), and read from the
-	 * lines again when it publishes, through the backend's streamed write
-	 * ({@link streamLines}), so it is never one value. A measuring read that
-	 * passed fewer lines, or fewer UTF-16 units, than the failed spool read
-	 * (`source.pulled`) throws before anything is published, with an error
-	 * logged: the source gave its lines once, and the read holds only what
-	 * the spool left. A publish that fails replaces nothing, and is logged as
-	 * an error naming the session, the path and the cause (and `spoolError`,
-	 * why the spool failed), besides failing the write as any publish does;
-	 * the next full rewrite tries the spool, and this, again. A refusal the
-	 * caller resolves (a size conflict, a lost claim) is not logged.
+	 * A fallback must include every line the failed spool consumed. A disguised one-shot source
+	 * otherwise supplies just the unread suffix, which must never replace the full stored body.
+	 * Repeatable lines are measured and their stream is held to those exact bytes.
 	 */
 	#streamedBody(
 		path: string,
@@ -641,6 +558,8 @@ export class FullBodies {
 								mtimeMs,
 								measured.title,
 								expectedSize,
+								// The lines read again, as the stream reads them, held to what they measured.
+								() => streamLines(lines, measured),
 							),
 						streamLines(lines, measured),
 						mayPublish,
@@ -657,7 +576,6 @@ export class FullBodies {
 					throw err;
 				}
 			},
-			// Compared by size and SHA-256, chunk by chunk, with what the lines measured.
 			isStored: async () => {
 				const stored = await digestStream(this.#storedChunks(path, measured.bytes));
 				return stored.bytes === measured.bytes && stored.hash === measured.hash;

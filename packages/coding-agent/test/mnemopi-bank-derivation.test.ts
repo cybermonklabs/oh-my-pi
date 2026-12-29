@@ -57,8 +57,7 @@ async function writeJjWorkspacePointer(workspaceRoot: string, primaryJjRepoDir: 
 	await fs.writeFile(path.join(jjDir, "repo"), path.relative(jjDir, primaryJjRepoDir));
 }
 
-// Set up a fixture filesystem we can reuse across the two regression
-// suites — same shape as `~/.omp/memories/mnemopi/` on a real install.
+// Same shape as `~/.omp/memories/mnemopi/` on a real install.
 let rootDir: TempDir;
 let dbDir: string;
 let banksDir: string;
@@ -72,27 +71,14 @@ beforeAll(async () => {
 	mainDbPath = path.join(dbDir, "mnemopi.db");
 });
 
-afterAll(async () => {
-	await Bun.sleep(0);
-	await rootDir.remove();
-});
+afterAll(() => rootDir.remove());
 
-// Schema mirrors the subset of `packages/mnemopi/src/core/beam/schema.ts`
-// that this code path needs to probe. We deliberately do not run the
-// full schema setup — the cwd-probing query only touches working_memory.
+/** A bank holding only the `working_memory` columns the cwd probe reads. */
 function createBankFixture(bank: string, metadataRows: readonly Record<string, unknown>[]): void {
-	const bankDir = path.join(banksDir, bank);
-	const dbPath = path.join(bankDir, "mnemopi.db");
-	fsSync.mkdirSync(bankDir, { recursive: true });
-	const db = new Database(dbPath, { create: true });
+	fsSync.mkdirSync(path.join(banksDir, bank), { recursive: true });
+	const db = new Database(path.join(banksDir, bank, "mnemopi.db"), { create: true });
 	try {
-		db.exec(`
-			CREATE TABLE IF NOT EXISTS working_memory (
-				id TEXT PRIMARY KEY,
-				content TEXT,
-				metadata_json TEXT
-			)
-		`);
+		db.exec("CREATE TABLE working_memory (id TEXT PRIMARY KEY, content TEXT, metadata_json TEXT)");
 		using insert = db.prepare("INSERT INTO working_memory (id, content, metadata_json) VALUES (?, ?, ?)");
 		for (const [index, meta] of metadataRows.entries()) {
 			insert.run(`row-${bank}-${index}`, "content", JSON.stringify(meta));
@@ -103,36 +89,19 @@ function createBankFixture(bank: string, metadataRows: readonly Record<string, u
 }
 
 describe("computeMnemopiBankScope (#2412)", () => {
-	// #2412: a `.git` above the cwd that is not a repository must not move the
-	// bank; native discovery only accepts a `.git` that resolves to a
-	// repository. A real repository created above the cwd does move it: the
-	// bank follows the enclosing repository's primary root.
+	// Invalid ancestor markers must not change project identity.
 	it("ignores an ancestor .git that is not a repository", async () => {
-		const baseDir = await TempDir.create("@mnemopi-stable-bank-");
-		try {
-			const project = baseDir.join("projects", "omp-workstation");
-			await fs.mkdir(project, { recursive: true });
-			const withoutGit = computeMnemopiBankScope(undefined, project, "per-project").bank;
-
-			// Plant an ancestor `.git` gitfile whose target is not a repository.
-			await fs.mkdir(baseDir.join("projects"), { recursive: true });
-			await fs.writeFile(baseDir.join("projects", ".git"), "gitdir: /dev/null\n");
-			const withAncestorGit = computeMnemopiBankScope(undefined, project, "per-project").bank;
-			expect(withAncestorGit).toBe(withoutGit);
-
-			await removeWithRetries(baseDir.join("projects", ".git"));
-			const afterGitRemoved = computeMnemopiBankScope(undefined, project, "per-project").bank;
-			expect(afterGitRemoved).toBe(withoutGit);
-		} finally {
-			await Bun.sleep(0);
-			await baseDir.remove();
-		}
-	});
-
-	it("derives different banks for different cwds (sanity)", () => {
-		const a = computeMnemopiBankScope(undefined, "/projects/repo-a", "per-project").bank;
-		const b = computeMnemopiBankScope(undefined, "/projects/repo-b", "per-project").bank;
-		expect(a).not.toBe(b);
+		await using baseDir = await TempDir.create("@mnemopi-stable-bank-");
+		const project = baseDir.join("projects", "omp-workstation");
+		await fs.mkdir(project, { recursive: true });
+		const bank = () => computeMnemopiBankScope(undefined, project, "per-project").bank;
+		const banks = [bank()];
+		await Bun.write(baseDir.join("projects", ".git"), "gitdir: /dev/null\n");
+		banks.push(bank());
+		await removeWithRetries(baseDir.join("projects", ".git"));
+		banks.push(bank());
+		expect(new Set(banks).size).toBe(1);
+		expect(computeMnemopiBankScope(undefined, "/projects/repo-b", "per-project").bank).not.toBe(banks[0]);
 	});
 
 	// Regression: `resolveProjectRoot` can get a root back as the caller
@@ -167,14 +136,12 @@ describe("computeMnemopiBankScope (#2412)", () => {
 	it("per-project-tagged opens both the project bank and the shared default", () => {
 		const scope = computeMnemopiBankScope(undefined, "/projects/repo", "per-project-tagged");
 		expect(scope.retainBank).toBe(scope.bank);
-		expect(scope.recallBanks).toContain(scope.bank);
-		expect(scope.recallBanks).toContain("default");
+		expect(scope.recallBanks).toEqual(expect.arrayContaining([scope.bank, "default"]));
 	});
 
 	it("global ignores the cwd entirely", () => {
 		const here = computeMnemopiBankScope(undefined, "/projects/here", "global");
-		const there = computeMnemopiBankScope(undefined, "/elsewhere", "global");
-		expect(here).toEqual(there);
+		expect(computeMnemopiBankScope(undefined, "/elsewhere", "global")).toEqual(here);
 		expect(here.bank).toBe("default");
 	});
 
@@ -200,10 +167,7 @@ describe("extendRecallWithLegacyBanks (#2412)", () => {
 		const activeCwd = path.join(rootDir.path(), "projects", "myrepo");
 		createBankFixture("legacy-A", [{ session_id: "old", cwd: activeCwd }]);
 		createBankFixture("unrelated-B", [{ session_id: "other", cwd: path.join(rootDir.path(), "other", "place") }]);
-		const extended = extendRecallWithLegacyBanks(["active-bank"], mainDbPath, activeCwd);
-		expect(extended).toContain("active-bank");
-		expect(extended).toContain("legacy-A");
-		expect(extended).not.toContain("unrelated-B");
+		expect(extendRecallWithLegacyBanks(["active-bank"], mainDbPath, activeCwd)).toEqual(["active-bank", "legacy-A"]);
 	});
 
 	it("skips mixed-cwd legacy banks because recall cannot filter rows by cwd", () => {
@@ -217,24 +181,66 @@ describe("extendRecallWithLegacyBanks (#2412)", () => {
 	});
 });
 
-describe("extendRecallWithLegacyBanks edge cases", () => {
-	it("ignores banks already in the recall set", () => {
-		const cwd = path.join(rootDir.path(), "projects", "already-in-set");
-		createBankFixture("already-in-set", [{ cwd }]);
-		const extended = extendRecallWithLegacyBanks(["already-in-set"], mainDbPath, cwd);
-		expect(extended).toEqual(["already-in-set"]);
+describe("legacy WAL bank recall (#16694)", () => {
+	it("does not create databases in empty bank directories", async () => {
+		await using dir = await TempDir.create("@mnemopi-missing-bank-");
+		const bankDir = dir.join("banks", "empty");
+		await fs.mkdir(bankDir, { recursive: true });
+		expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), dir.join("project"))).toEqual(["active"]);
+		expect(await fs.readdir(bankDir)).toEqual([]);
 	});
 
-	it("returns the input unchanged when banks/ does not exist", () => {
+	it("recalls a checkpointed WAL bank without sidecar files", async () => {
+		await using dir = await TempDir.create("@mnemopi-wal-recall-");
+		const bankDir = dir.join("banks", "legacy");
+		await fs.mkdir(bankDir, { recursive: true });
+		const bankPath = path.join(bankDir, "mnemopi.db");
+		const cwd = dir.join("project");
+		const db = new Database(bankPath, { create: true });
+		try {
+			db.exec("PRAGMA journal_mode=WAL");
+			db.exec("CREATE TABLE working_memory (metadata_json TEXT)");
+			db.run("INSERT INTO working_memory VALUES (?)", [JSON.stringify({ cwd })]);
+			db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
+		} finally {
+			db.close();
+		}
+		await fs.rm(`${bankPath}-wal`, { force: true });
+		await fs.rm(`${bankPath}-shm`, { force: true });
+		expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), cwd)).toContain("legacy");
+	});
+
+	it("does not recall a bank with another cwd in a live WAL", async () => {
+		await using dir = await TempDir.create("@mnemopi-live-wal-");
+		const bankDir = dir.join("banks", "legacy");
+		await fs.mkdir(bankDir, { recursive: true });
+		const bankPath = path.join(bankDir, "mnemopi.db");
+		const cwd = dir.join("project");
+		const db = new Database(bankPath, { create: true });
+		try {
+			db.exec("PRAGMA journal_mode=WAL");
+			db.exec("CREATE TABLE working_memory (metadata_json TEXT)");
+			db.run("INSERT INTO working_memory VALUES (?)", [JSON.stringify({ cwd })]);
+			db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
+			db.run("INSERT INTO working_memory VALUES (?)", [JSON.stringify({ cwd: dir.join("other") })]);
+			expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), cwd)).not.toContain("legacy");
+		} finally {
+			db.close();
+		}
+	});
+});
+
+describe("extendRecallWithLegacyBanks edge cases", () => {
+	it("ignores banks already in the recall set and a missing banks/ dir", () => {
+		const cwd = path.join(rootDir.path(), "projects", "already-in-set");
+		createBankFixture("already-in-set", [{ cwd }]);
+		expect(extendRecallWithLegacyBanks(["already-in-set"], mainDbPath, cwd)).toEqual(["already-in-set"]);
 		const missingRoot = rootDir.join("no-such-mnemopi", "mnemopi.db");
-		const out = extendRecallWithLegacyBanks(["one"], missingRoot, "/home/user/anywhere");
-		expect(out).toEqual(["one"]);
+		expect(extendRecallWithLegacyBanks(["one"], missingRoot, "/home/user/anywhere")).toEqual(["one"]);
 	});
 
 	it("tolerates a corrupt bank database without throwing", async () => {
-		const corruptDir = path.join(banksDir, "corrupt-C");
-		await fs.mkdir(corruptDir, { recursive: true });
-		await fs.writeFile(path.join(corruptDir, "mnemopi.db"), "not a sqlite file");
+		await Bun.write(path.join(banksDir, "corrupt-C", "mnemopi.db"), "not a sqlite file");
 		const out = extendRecallWithLegacyBanks(["active"], mainDbPath, path.join(rootDir.path(), "some", "cwd"));
 		expect(out).toContain("active");
 		expect(out).not.toContain("corrupt-C");
@@ -389,7 +395,7 @@ describe("extendRecallWithLegacyBanks known-legacy candidate past the scan cap",
 // isolated per-project bank. Ports the Hindsight backend's `projectLabel`
 // fix for #2232 into `projectBank`/`resolveProjectRoot`, which resolve the
 // primary root through the shared native `vcs.repo(directory)?.primaryRoot()`
-// (`@oh-my-pi/pi-natives/vcs`, backed by `crates/pi-vcs`).
+// (`@oh-my-pi/pi-natives/vcs`, backed by `crates/vcs`).
 describe("computeMnemopiBankScope worktree/workspace collapsing", () => {
 	let baseDir: TempDir;
 	let primaryRoot: string;
@@ -452,7 +458,7 @@ describe("computeMnemopiBankScope worktree/workspace collapsing", () => {
 });
 
 // Regression: a pure jj workspace nested under an *unrelated* outer Git
-// checkout (the topology `is_pure_jj` in `crates/pi-vcs` reports as a pure
+// checkout (the topology `is_pure_jj` in `crates/vcs` reports as a pure
 // Jujutsu workspace) used to derive its bank from the outer checkout,
 // because `resolveProjectRoot` always tried Git resolution before Jujutsu.
 // The nearer VCS root (the jj workspace, since it sits deeper than the
@@ -502,7 +508,7 @@ describe("computeMnemopiBankScope pure jj nested under an unrelated outer git ch
 // all. That false rejection made the nearer jj workspace lose to the
 // unrelated outer git checkout, the topology above with a dotdot-prefixed
 // workspace directory name. The check now lives in native discovery
-// (`is_strict_descendant` in `crates/pi-vcs`), which compares path
+// (`is_strict_descendant` in `crates/vcs`), which compares path
 // components.
 describe("computeMnemopiBankScope nested jj workspace name starting with '..'", () => {
 	let baseDir: TempDir;

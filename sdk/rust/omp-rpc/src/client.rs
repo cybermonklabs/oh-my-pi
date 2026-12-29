@@ -125,7 +125,7 @@ pub enum Event {
 	Notification(RpcNotification),
 	/// A response whose id matched no pending call (one that timed out, among
 	/// others). Its `data` is `None` when it nested deeper than `serde_json`
-	/// reads (128 levels), as a long session's `get_tree` answer does: such a
+	/// reads (127 levels), as a long session's `get_tree` answer does: such a
 	/// value is dropped with [`drop_deep`](crate::drop_deep), since dropping it
 	/// by recursion would overflow the stack.
 	UnmatchedResponse(RpcResponse),
@@ -481,7 +481,8 @@ impl Shared {
 				drop_deep_tree_data(&mut response);
 				Event::UnmatchedResponse(response)
 			},
-			// Host tool and URI frames were consumed above; only malformed ones get here.
+			// Host tool and URI frames were consumed above; only malformed ones
+			// get here.
 			RpcServerFrame::RpcHostRequest(_) => return,
 			RpcServerFrame::RpcNotification(notification) => {
 				self.notification(&notification);
@@ -526,7 +527,8 @@ impl Shared {
 			}
 		}
 		if !response.success {
-			// An uncorrelated failure belongs to the only pending call of that command.
+			// An uncorrelated failure belongs to the only pending call of that
+			// command.
 			let mut matching = state
 				.pending
 				.iter()
@@ -564,8 +566,8 @@ impl Shared {
 		}
 	}
 
-	/// With `tools.xdev`, host tools run through `write` to an `xd://` device,
-	/// so update/end events name the transport tool; report the host tool
+	/// With `tools.commands`, host tools run as tool commands inside `bash`
+	/// calls, so update/end events name the transport tool; report the host tool
 	/// instead. `tool_execution_start` precedes `host_tool_call` and keeps the
 	/// transport name.
 	fn rename_tool_event(&self, frame: &mut Value, end: bool) {
@@ -955,7 +957,8 @@ impl Client {
 			entry_record_parents: Mutex::default(),
 			subagent_record_parents: Mutex::default(),
 		};
-		// From here on an early return drops `client`, which tears everything down.
+		// From here on an early return drops `client`, which tears everything
+		// down.
 		client.ready = match ready_rx.recv_timeout(options.ready_timeout) {
 			Ok(ready) => ready,
 			Err(RecvTimeoutError::Timeout) => {
@@ -1128,7 +1131,8 @@ impl Client {
 		let id = self.next_id();
 		let frame = encode_command(&id, prompt)?;
 		let (tx, rx) = mpsc::channel();
-		// Registered before writing: the result may arrive before the acknowledgement.
+		// Registered before writing: the result may arrive before the
+		// acknowledgement.
 		self.shared.state().prompts.insert(id.clone(), tx);
 		let _collector = Collector { shared: &self.shared, id: &id };
 		let response = self.request(&id, PromptCommand::NAME, &frame, timeout)?;

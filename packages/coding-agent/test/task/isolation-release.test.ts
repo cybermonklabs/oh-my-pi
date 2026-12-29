@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { __resetDirsFromEnvForTests, logger, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, logger, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { type MockHandler, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -24,10 +24,9 @@ import {
 	runIsolatedSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { Cleanups, runEach } from "../helpers/cleanup";
 import {
@@ -48,6 +47,8 @@ import {
 	treeEntries,
 } from "../helpers/launch-fixtures";
 import { holdsReservation, recordReservations } from "../helpers/launch-reservation";
+import { executorOptions } from "../helpers/Ucodingagen10";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { letRefusedReleaseRun } from "../helpers/release-race";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
@@ -118,14 +119,7 @@ function runIsolated(
 	onCleanupDeferred?: (completion: Promise<void>) => void,
 ): Promise<SingleResult> {
 	return runIsolatedSubprocess({
-		baseOptions: {
-			cwd: "/repo",
-			agent: { name: "task", description: "Task agent", systemPrompt: "test", source: "bundled" },
-			task: "Do work",
-			index: 0,
-			id,
-			onCleanupDeferred,
-		},
+		baseOptions: executorOptions(id, { cwd: "/repo", onCleanupDeferred }),
 		context: { repoRoot: "/repo" },
 		openWorkspace: nativeWorkspace(undefined),
 		agentId: id,
@@ -882,7 +876,6 @@ describe("isolated agent released after its run returned", () => {
 		AgentRegistry.global().unregister(id);
 	});
 });
-
 /** A Git repository at `dir`, on `main`, with one commit of `lesson.txt`; returns that commit. */
 async function initRepository(dir: string): Promise<string> {
 	const gitDir = path.join(dir, ".git");
@@ -930,6 +923,7 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		"PI_TEST_SESSION_OWNERS_DIR",
 	] as const;
 	let savedEnv: Record<string, string | undefined> = {};
+	let restoreDirs: () => void;
 	let temp: TempDir;
 	/** Where this test's file-storage ownership leases keep their lock files. */
 	let ownersDir: string;
@@ -947,6 +941,7 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 	}
 
 	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
 		savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 		temp = await TempDir.create("@omp-refused-isolated-launch-");
 		// The scratch dir is the home: project discovery walks up from the checkout and stops at os.homedir().
@@ -972,7 +967,7 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 				() => vi.restoreAllMocks(),
 				() => {
 					for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-					__resetDirsFromEnvForTests();
+					restoreDirs();
 				},
 				// The launch opened agent.db and models.db under the scratch home.
 				() => AgentStorage.close(),
@@ -1000,8 +995,6 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		subagentEventBus?: EventBus;
 		keepAlive?: boolean;
 		signal?: AbortSignal;
-		/** `false`: the run's result is its last reply, with no `yield` asked of it. */
-		structured?: boolean;
 		overrides?: Partial<executorModule.ExecutorOptions>;
 		openWorkspace?: OpenWorkspace;
 	}): Promise<SingleResult> {
@@ -1033,7 +1026,6 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 				enableIrc: false,
 				keepAlive: args.keepAlive,
 				signal: args.signal,
-				structured: args.structured,
 				eventBus: args.eventBus,
 				subagentEventBus: args.subagentEventBus,
 				...args.overrides,
@@ -1132,7 +1124,15 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 						args: [LAZY_LOADER_FIXTURE],
 					};
 					// No startup deadline: a server still starting would leave its loader out.
-					await mcpManager.connectServers({ alpha: lazyLoader, beta: lazyLoader }, {}, undefined, 0);
+					await mcpManager.connectServers(
+						{
+							alpha: { ...lazyLoader, env: { OMP_TEST_MCP_SERVER: "alpha" } },
+							beta: { ...lazyLoader, env: { OMP_TEST_MCP_SERVER: "beta" } },
+						},
+						{},
+						undefined,
+						0,
+					);
 					const ownerView = executorModule.followMCPTools(mcpManager, { scope: OWNER_SESSION_ID });
 					cleanups.add(() => ownerView.dispose());
 					await callLoader(mcpManager, "alpha", OWNER_SESSION_ID);
@@ -1577,8 +1577,6 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 					modelRegistry,
 					keepAlive: false,
 					signal,
-					// The stub model answers in a line of text, with no `yield`: that line is the run's result.
-					structured: false,
 				});
 
 			const first = await launch(row.firstSignal?.());
@@ -1617,7 +1615,6 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 			authStorage,
 			modelRegistry,
 			keepAlive: false,
-			structured: false,
 			overrides: { ...launch, task: "ping" },
 		});
 
@@ -1686,7 +1683,6 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 			authStorage,
 			modelRegistry,
 			keepAlive: false,
-			structured: false,
 			overrides: { ...launch, task: server.holdTask },
 			openWorkspace,
 		});
@@ -1774,7 +1770,6 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 				authStorage,
 				modelRegistry,
 				keepAlive: false,
-				structured: false,
 				overrides: {
 					cleanupGraceMs: 200,
 					onCleanupDeferred: completion => {

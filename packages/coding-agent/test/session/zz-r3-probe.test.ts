@@ -327,9 +327,7 @@ describe("P-B hindsight append mode / user turn counts", () => {
 		const kept = s.appendMessage(user("kept"));
 		const c = s.appendCompaction("summary", undefined, kept, 100);
 		const v = view(s, c);
-		expect(readFromRecord(s, c, memoryTranscriptReducer, {}).userTurns).toBe(
-			countUserTurns({ getEntries: () => [...v.all] }),
-		);
+		expect(readFromRecord(s, c, memoryTranscriptReducer, {}).userTurns).toBe(countUserTurns(v.all));
 	});
 });
 

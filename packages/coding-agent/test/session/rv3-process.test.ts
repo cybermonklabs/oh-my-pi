@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import { RedisClient } from "bun";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type { MySqlTestIsolation } from "../helpers/sql-session-storage";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 const A = "01a1f600-0000-7000-8000-00000000000a";
 const B = "01a1f600-0000-7000-8000-00000000000b";
@@ -18,13 +19,23 @@ const configs = [
 	{ name: "sqlite", adapter: "sqlite", url: "sqlite" },
 	{ name: "postgres indexed", adapter: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
 	{ name: "postgres keyed", adapter: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL, noIndex: true },
-	{ name: "maria RC", adapter: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL, isolation: "READ COMMITTED" },
-	{ name: "maria RR", adapter: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL, isolation: "REPEATABLE READ" },
+	{
+		name: "maria RC",
+		adapter: "mysql",
+		url: process.env.OMP_TEST_SQL_MYSQL_URL,
+		isolation: "READ COMMITTED" as const,
+	},
+	{
+		name: "maria RR",
+		adapter: "mysql",
+		url: process.env.OMP_TEST_SQL_MYSQL_URL,
+		isolation: "REPEATABLE READ" as const,
+	},
 	{ name: "redis", adapter: "redis", url: process.env.OMP_TEST_REDIS_URL },
 ];
 interface Worker {
 	pid: number;
-	run(command: unknown): Promise<{ error?: string }>;
+	run(command: unknown): Promise<{ error?: string; reads?: string[] }>;
 	close(): Promise<void>;
 }
 async function worker(cfg: unknown): Promise<Worker> {
@@ -68,27 +79,43 @@ async function worker(cfg: unknown): Promise<Worker> {
 		},
 	};
 }
+for (const isolation of ["READ COMMITTED", "REPEATABLE READ"] satisfies MySqlTestIsolation[]) {
+	it.skipIf(!process.env.OMP_TEST_SQL_MYSQL_URL)(
+		`a real store process uses ${isolation} on each reservation`,
+		async () => {
+			await using db = await openLeaseDb("mysql", process.env.OMP_TEST_SQL_MYSQL_URL!, { isolation });
+			await db.open({ claims: false });
+			const child = await worker({ url: db.dsn, table: db.table, redis: false, isolation });
+			try {
+				for (let attempt = 0; attempt < 2; attempt++) {
+					const result = await child.run({ op: "isolation" });
+					expect(result.error).toBeUndefined();
+					expect(result.reads).toEqual(["before", isolation === "READ COMMITTED" ? "after" : "before"]);
+				}
+			} finally {
+				await child.close();
+			}
+		},
+	);
+}
 for (const c of configs)
 	it.skipIf(!c.url)(
 		`two and three real store processes stay in step: ${c.name}`,
 		async () => {
 			const redis = c.adapter === "redis";
-			const db = redis ? undefined : await openLeaseDb(c.adapter as SqlSessionStorageAdapter, c.url!);
+			const db = redis
+				? undefined
+				: await openLeaseDb(c.adapter as SqlSessionStorageAdapter, c.url!, { isolation: c.isolation });
 			const admin = redis ? new RedisClient(c.url!) : undefined;
 			const table = redis ? `rv3-process:${crypto.randomUUID()}:` : db!.table;
-			let previous: string | undefined;
 			const workers: Worker[] = [];
 			try {
-				if (c.isolation) {
-					previous = String((await db!.sql("SELECT @@global.transaction_isolation AS level"))[0].level);
-					await db!.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${c.isolation}`);
-				}
 				if (redis) await RedisSessionStorage.enablePathIndex({ client: admin!, prefix: table });
 				else await (await db!.open({ claims: false })).drain();
 				if (c.noIndex) await db!.sql(`DROP INDEX IF EXISTS ${table}_ids_cpath`);
 				if (c.adapter === "postgres" && !c.noIndex)
 					await db!.sql(`CREATE INDEX IF NOT EXISTS ${table}_ids_cpath ON ${table}_ids (path COLLATE "C")`);
-				const config = { url: redis ? c.url : db!.dsn, table, redis };
+				const config = { url: redis ? c.url : db!.dsn, table, redis, isolation: c.isolation };
 				workers.push(await worker(config), await worker(config));
 				let state = 4231;
 				const random = (n: number) => {
@@ -148,7 +175,6 @@ for (const c of configs)
 				);
 			} finally {
 				await Promise.all(workers.map(w => w.close()));
-				if (previous) await db!.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${previous.replaceAll("-", " ")}`);
 				if (admin) {
 					const keys = (await admin.send("KEYS", [`${table}*`])) as string[];
 					if (keys.length) await admin.send("DEL", keys);

@@ -1,17 +1,12 @@
-import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
-export {
-	TASK_SUBAGENT_PROGRESS_CHANNEL,
-	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-export type {
-	SubagentProgressPayload,
-	SubagentLifecyclePayload,
-} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import type { AgentSource } from "./task-details";
+export { TASK_SUBAGENT_PROGRESS_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "./session-observer-registry";
+export type { SubagentProgressPayload, SubagentLifecyclePayload, SubagentRunEnd } from "./session-observer-registry";
 import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { AgentSessionEvent } from "../session/agent-session";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
 const parseNumber = (value: string | undefined, defaultValue: number): number => {
 	if (value) {
@@ -31,8 +26,6 @@ export const MAX_OUTPUT_BYTES = parseNumber($env.PI_TASK_MAX_OUTPUT_BYTES, 500_0
 /** Maximum output lines per agent */
 export const MAX_OUTPUT_LINES = parseNumber($env.PI_TASK_MAX_OUTPUT_LINES, 5000);
 
-export const MAX_TASK_FILE_BYTES = 4 * 1024 * 1024;
-
 /** EventBus channel for raw subagent events */
 export const TASK_SUBAGENT_EVENT_CHANNEL = "task:subagent:event";
 
@@ -46,22 +39,11 @@ export interface SubagentEventPayload {
 const outputSchemaInputSchema = type("object | boolean | string | null");
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
-
-// Per-spawn fields the schema declares only conditionally: `sourceSession`
-// while seance is advertised, `model` while seance is advertised or per-call
-// model is enabled for task calls. Typed against SeanceTaskSchemaFields so a
-// field added there fails to compile until it is listed here too; a missed key
-// would be dropped on batch items.
-const GATED_ITEM_KEY_SET = { sourceSession: true, model: true } as const satisfies Record<SeanceItemKey, true>;
-const GATED_ITEM_KEYS = Object.keys(GATED_ITEM_KEY_SET);
+const GATED_ITEM_KEYS = ["model"] as const;
 
 /**
- * Keep a batch item's gated keys through undeclared-key deletion: argument
- * validation re-attaches only root keys, so without this an undeclared
- * `tasks[].model` or `tasks[].sourceSession` is deleted before execute()
- * instead of reaching the preflight refusal, leaving the child on its own
- * model while the caller believes it pinned another. Other stale item keys are
- * still deleted, and the wire schema is unchanged.
+ * Keep an unadvertised model through undeclared-key deletion so it reaches preflight refusal
+ * instead of silently dispatching on another model.
  */
 function keepGatedItemKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
 	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
@@ -74,10 +56,8 @@ function keepGatedItemKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I>
 	});
 }
 
-// The four schemas below are the default configuration's cached fast path, and it declares no
-// per-call `model`: `createTaskSchema` adds one only while `task.perCallModel` allows task calls
-// or seance advertises its selector list, so declaring one here would hand the fast path a field
-// the gated path hides. An undeclared `model` still reaches preflight and is refused there.
+// The cached default schemas omit per-call `model`; generated schemas declare it only
+// when task.perCallModel allows task calls. Undeclared models still reach preflight.
 export const taskItemSchema = type({
 	"name?": "string",
 	agent: "string = 'task'",
@@ -121,6 +101,9 @@ const taskSchemaNoIsolation = type({
 	"tools?": "string[]",
 	"+": "delete",
 });
+const taskSchemaWithModelGuard = keepGatedItemKeys(taskSchema);
+const taskSchemaNoIsolationWithModelGuard = keepGatedItemKeys(taskSchemaNoIsolation);
+
 function guardBatchAgent(schema: BaseType): BaseType {
 	// Inspect the input before undeclared-key deletion can erase the requested agent. Presence is the
 	// value, not the key: an own `agent` holding `undefined` names no agent, and refusing it would
@@ -149,7 +132,12 @@ const taskSchemaBatchNoIsolation = guardBatchAgent(
 		"+": "delete",
 	}),
 );
-const ALL_TASK_SCHEMAS = [taskSchema, taskSchemaNoIsolation, taskSchemaBatch, taskSchemaBatchNoIsolation] as const;
+const ALL_TASK_SCHEMAS = [
+	taskSchemaWithModelGuard,
+	taskSchemaNoIsolationWithModelGuard,
+	taskSchemaBatch,
+	taskSchemaBatchNoIsolation,
+] as const;
 
 type DynamicTaskSchema = (typeof ALL_TASK_SCHEMAS)[number];
 export type TaskSchema = typeof taskSchema;
@@ -167,16 +155,6 @@ function taskAgentSchemaRule(defaultAgent: string): string {
 	return "string";
 }
 
-/** Task fields the seance schema adds or widens; `seanceTaskSchemaFields` in ./seance must match it exactly. */
-export type SeanceTaskSchemaFields = {
-	"sourceSession?"?: FluentType<string>;
-	"model?"?: FluentType<string | string[]>;
-};
-
-type SeanceItemKey = {
-	[K in keyof SeanceTaskSchemaFields]-?: K extends `${infer Name}?` ? Name : never;
-}[keyof SeanceTaskSchemaFields];
-
 function createTaskSchema(options: {
 	isolationEnabled: boolean;
 	batchEnabled: boolean;
@@ -184,36 +162,20 @@ function createTaskSchema(options: {
 	effortEnabled: boolean;
 	evalToolsEnabled: boolean;
 	structured: boolean;
-	file: boolean;
+	steps: boolean;
 	perCallModel: boolean;
-	seanceFields: SeanceTaskSchemaFields;
 }): BaseType {
 	const agent = taskAgentSchemaRule(options.defaultAgent);
-	const taskFields = options.file ? { "task?": "string", "taskFile?": "string" } : { task: "string" };
+	const taskFields = options.steps ? { steps: "string[]" } : { task: "string" };
 	const effortField = options.effortEnabled ? { "effort?": effortRule } : {};
 	const schemaFields = options.structured
 		? { "outputSchema?": outputSchemaInputSchema, "schemaMode?": '"permissive" | "strict"' }
 		: {};
 	const toolsField = options.evalToolsEnabled ? { "tools?": "string[]" } : {};
-	// `model` is declared only when the caller may send it: a per-call selector
-	// while `task.perCallModel` allows task calls, or seance's selector list. An
-	// undeclared `model` still reaches preflight (root keys survive lenient
-	// validation; batch items keep it via keepGatedItemKeys) and is refused there.
-	//
-	// Where it IS declared, both forms are declared with it, whether or not seance is advertised.
-	// The list form used to be seance-only, and that conditional was the defect: with the narrow
-	// declaration, argument validation rewrites an array to its JSON text, so a `model: []` the
-	// caller filled with nothing reached dispatch as the string `"[]"` — a selector the caller
-	// never wrote, which the gate then refused and the gate-on message quoted back. The
-	// speculative launcher plans from the raw arguments and saw the array, so the two sides
-	// disagreed. Widening a union is backward-compatible — every call that was valid under
-	// `string` is still valid — so this adds surface rather than changing any accepted call. A
-	// populated array is still refused, by `invalidModelSelectorReason` with the exact selector
-	// form, instead of being stringified into one.
-	const gatedFields = {
-		...(options.perCallModel ? { "model?": "string | string[]" } : {}),
-		...options.seanceFields,
-	};
+	// Undeclared selectors still reach preflight through keepGatedItemKeys.
+	// Preserve arrays through validation so empty model placeholders agree with streamed planning.
+	// Populated arrays are rejected by the per-call model validator.
+	const gatedFields = options.perCallModel ? { "model?": "string | string[]" } : {};
 	if (options.batchEnabled) {
 		if (options.isolationEnabled) {
 			const item = type.raw({
@@ -256,7 +218,23 @@ function createTaskSchema(options: {
 		);
 	}
 	if (options.isolationEnabled) {
-		return type.raw({
+		return keepGatedItemKeys(
+			type.raw({
+				"name?": "string",
+				agent,
+				...taskFields,
+				solutionSpace: "string",
+				...effortField,
+				...schemaFields,
+				...toolsField,
+				...gatedFields,
+				"isolated?": "boolean",
+				"+": "delete",
+			}),
+		);
+	}
+	return keepGatedItemKeys(
+		type.raw({
 			"name?": "string",
 			agent,
 			...taskFields,
@@ -265,21 +243,9 @@ function createTaskSchema(options: {
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
-			"isolated?": "boolean",
 			"+": "delete",
-		});
-	}
-	return type.raw({
-		"name?": "string",
-		agent,
-		...taskFields,
-		solutionSpace: "string",
-		...effortField,
-		...schemaFields,
-		...toolsField,
-		...gatedFields,
-		"+": "delete",
-	});
+		}),
+	);
 }
 
 /** Build the task wire schema for the current settings and spawn policy. */
@@ -291,45 +257,33 @@ export function getTaskSchema(options: {
 	evalToolsEnabled?: boolean;
 	/** Advertise `outputSchema`/`schemaMode` (`task.structured`); default on. */
 	structured?: boolean;
-	/** Advertise `taskFile` (`task.file`); default off. */
-	file?: boolean;
+	/** Advertise `steps` instead of `task` (`task.steps`); default off. */
+	steps?: boolean;
 	defaultAgent?: string;
 	/** Advertise the per-call `model` field (`task.perCallModel` allows task calls); default off. */
 	perCallModel?: boolean;
-	/** Advertise historical source/model fields for the bundled seance agent. */
-	seanceFields?: SeanceTaskSchemaFields;
 }): TaskToolSchemaInstance {
 	const defaultAgent = options.defaultAgent ?? "task";
 	const effortEnabled = options.effortEnabled ?? false;
 	const evalToolsEnabled = options.evalToolsEnabled ?? true;
 	const structured = options.structured ?? true;
-	const file = options.file ?? false;
+	const steps = options.steps ?? false;
 	const perCallModel = options.perCallModel ?? false;
-	const seanceFields = options.seanceFields ?? {};
-	if (
-		defaultAgent === "task" &&
-		!effortEnabled &&
-		evalToolsEnabled &&
-		structured &&
-		!file &&
-		!perCallModel &&
-		!options.seanceFields
-	) {
+	if (defaultAgent === "task" && !effortEnabled && evalToolsEnabled && structured && !steps && !perCallModel) {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
-		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
+		return options.isolationEnabled ? taskSchemaWithModelGuard : taskSchemaNoIsolationWithModelGuard;
 	}
-	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${file ? "file" : "inline"}:${perCallModel ? "model" : "nomodel"}:${options.seanceFields ? "seance" : "plain"}:${defaultAgent}`;
+	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}`;
 	const cached = taskSchemaCache.get(key);
 	if (cached) return cached;
 	const schema = createTaskSchema({
 		...options,
+		steps,
 		effortEnabled,
 		evalToolsEnabled,
 		structured,
-		file,
 		defaultAgent,
 		perCallModel,
-		seanceFields,
 	});
 	taskSchemaCache.set(key, schema);
 	return schema;
@@ -353,13 +307,22 @@ export interface AgentDefinition {
 	spawns?: string[] | "*";
 	model?: string[];
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** Service tier the user tagged on a model mention (`^model:fast`); outranks `task.agentServiceTierOverrides`. */
+	serviceTier?: ServiceTierInheritSettingValue;
 	output?: unknown;
 	blocking?: boolean;
-	/** `true` = task spawns keep the `yield` tool and this agent's `output` schema even when `task.structured` is off. */
+	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */
 	structured?: boolean;
 	autoloadSkills?: string[];
+	/**
+	 * Allowlist of parent skills this agent's subagents receive: exact names or `Bun.Glob` patterns, matched like
+	 * `skills.includeSkills`. Absent = every parent skill; empty = none. `autoloadSkills` load regardless, unlisted.
+	 */
+	skills?: string[];
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */
 	readSummarize?: boolean;
+	/** When `false`, spawned sessions get no memory recall, memory tools, or autolearn, so they neither read nor write the memory bank. */
+	memory?: boolean;
 	/** Prewalk hand-off for the spawned session: `true` = switch to the default prewalk target at the first edit/write, string = custom target model pattern. */
 	prewalk?: boolean | string;
 	/** Advisor for spawned sessions of this agent: `true` = advise with the default advisor-role model, string = advise with that model pattern (optional `:level` suffix). Absent/`false` = no advisor. */

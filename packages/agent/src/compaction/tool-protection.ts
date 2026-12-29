@@ -1,4 +1,5 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { parseSpillUrl } from "@oh-my-pi/pi-utils";
 import type { AgentMessage, AgentToolCall } from "../types";
 import { compactionKeptStart } from "./compaction";
 import type { SessionEntry } from "./entries";
@@ -34,8 +35,7 @@ export function collectToolCallsById(
 /**
  * Tool calls of a summarized-away prefix `entries[0, length)` by call id: the
  * assistant entry holding each call, and in `resolved` the calls lookups have
- * read from those entries, arguments included. Built at history `revision`
- * for the prefix before `boundary` (`entries[length]`).
+ * read from those entries, arguments included.
  */
 interface PrefixToolCalls {
 	readonly revision: number;
@@ -58,19 +58,9 @@ function indexPrefixToolCalls(entries: readonly SessionEntry[], length: number, 
 }
 
 /**
- * The tool calls before a compaction boundary, kept across prune and shake
- * passes by the owner of the history: one cache per session, passed as
- * `prefixToolCalls`. It holds the calls of one prefix, so a pass at another
- * boundary, branch, or root replaces them rather than adding more. The owner
- * calls {@link clear} when it lets go of that history (another conversation
- * replaces it, or the session releases it), since the cache would otherwise
- * keep those entries until its next pass.
- *
- * `entries` is a branch path, so the boundary entry fixes the prefix before
- * it. The cache serves a pass only while the boundary entry and its index are
- * the ones it indexed and `revision()` returns the value it was built at. The
- * owner MUST change that value whenever it mutates or replaces an entry in
- * place; appends need no change, since they never land before the boundary.
+ * A session-owned cache of calls before one compaction boundary. A different boundary or revision replaces it.
+ * The owner must change revision on in-place history edits, and clear the cache when releasing the history.
+ * Appends need no revision change because they do not change the prefix.
  */
 export class PrefixToolCallCache {
 	readonly #revision: () => number;
@@ -80,14 +70,6 @@ export class PrefixToolCallCache {
 		this.#revision = revision;
 	}
 
-	/**
-	 * The call `id` among `entries[0, length)`, the prefix before the boundary
-	 * `entries[length]`. Walks that prefix again whenever the boundary entry, its
-	 * index, or `revision()` differs from the held index's, as after any in-place
-	 * rewrite the owner reports, even one that edited only entries after the
-	 * boundary, and after {@link clear}; otherwise it reads only the assistant
-	 * entry holding a call not resolved yet.
-	 */
 	get(entries: readonly SessionEntry[], length: number, id: string): AgentToolCall | undefined {
 		const revision = this.#revision();
 		let index = this.#index;
@@ -106,7 +88,7 @@ export class PrefixToolCallCache {
 		return call;
 	}
 
-	/** Drop the held prefix index and every entry and call it references; the next lookup indexes again. */
+	/** Release all entries and calls retained by the index. */
 	clear(): void {
 		this.#index = undefined;
 	}
@@ -144,11 +126,8 @@ export function resolveBoundaryIndex(entries: readonly SessionEntry[], keepBound
 
 /**
  * Tool-call lookup for results in the sent region `entries[start, end)`.
- * Calls there are indexed eagerly; the summarized-away prefix is indexed only
- * on the first miss, in `prefix` (see {@link PrefixToolCallCache}), so lookups
- * match a whole-branch scan while a session's passes walk history the
- * boundary already excludes only when that cache cannot serve them. Without a
- * session's cache, this pass indexes the prefix for itself.
+ * Calls there are indexed eagerly; the summarized-away prefix is indexed only on the first miss.
+ * A session passes its PrefixToolCallCache to reuse that index across passes.
  */
 export class SentToolCalls {
 	readonly #entries: readonly SessionEntry[];
@@ -194,14 +173,17 @@ export function isSkillReadToolResult(context: ProtectedToolContext): boolean {
 	return getReadToolPath(context)?.startsWith(SKILL_INTERNAL_URL_PREFIX) ?? false;
 }
 
-const ARTIFACT_INTERNAL_URL_PREFIX = "artifact://";
+/** Whether `path` reads a session spill (`local://N.log`, with or without a selector). */
+function isSpillPath(path: string | undefined): boolean {
+	return path !== undefined && parseSpillUrl(path) !== undefined;
+}
 
-/** Recovery reads of session artifacts — eliding one only mints another artifact and can repeat indefinitely. */
+/** Recovery reads of session spills — eliding one only mints another spill and can repeat indefinitely. */
 export function isArtifactRecoveryToolResult(context: ProtectedToolContext): boolean {
-	if (getReadToolPath(context)?.startsWith(ARTIFACT_INTERNAL_URL_PREFIX)) return true;
+	if (isSpillPath(getReadToolPath(context))) return true;
 	const meta = (context.toolResult.details as { meta?: { source?: { type?: string; value?: string } } } | undefined)
 		?.meta;
-	return meta?.source?.type === "internal" && (meta.source.value?.startsWith(ARTIFACT_INTERNAL_URL_PREFIX) ?? false);
+	return meta?.source?.type === "internal" && isSpillPath(meta.source.value);
 }
 
 export function isProtectedToolResult(

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { CustomEntry, WritableEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	MemorySessionStorage,
@@ -9,7 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
 
@@ -110,7 +111,7 @@ describe("an atomic publish an entry races on SQL storage (SQLite)", () => {
 	it("lands the rewrite without reading it back and appends the entry after it, once", async () => {
 		using dir = TempDir.createSync("@omp-superseded-sql-");
 		const dsn = `sqlite://${dir.join("sessions.db")}`;
-		const clients = [new SQL(dsn), new SQL(dsn)];
+		const clients = [openTestSqlClient(dsn), openTestSqlClient(dsn)];
 		try {
 			const storage = await SqlSessionStorage.create({ client: clients[0]! });
 			const other = await SqlSessionStorage.create({ client: clients[1]! });
@@ -156,7 +157,7 @@ describe("an atomic publish an entry races on SQL storage (SQLite)", () => {
 			// A rewrite that prunes an entry, and an entry recorded and flushed while its publish is in flight.
 			const pruned = manager.getEntries().find(entry => entry.type === "custom");
 			if (pruned?.type !== "custom") throw new Error("Expected a custom entry");
-			pruned.data = "pruned";
+			(pruned as WritableEntry<CustomEntry>).data = "pruned";
 			const rewrite = manager.rewriteEntries();
 			await parked.promise;
 			manager.appendCustomEntry("during_rewrite", { data: "x" });

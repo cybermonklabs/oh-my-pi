@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
+import { openPrivateTempFile, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { BlobStore } from "./blob-store";
 import type { SessionEntry } from "./session-entries";
@@ -68,7 +68,7 @@ export interface ColdRecord {
  * to the base64 data its blob reference stands for; a snapcompact frame
  * counts as the blob reference it stays.
  */
-function freezeAndMeasure(value: unknown): number {
+export function freezeAndMeasure(value: unknown): number {
 	let units = 0;
 	const pending: unknown[] = [value];
 	while (pending.length > 0) {
@@ -182,10 +182,17 @@ export class ColdEntryStore {
 	});
 	#materializations = 0;
 	#hydrations = 0;
+	/**
+	 * The entries made whole and not yet taken by their manager ({@link takeHydrated}), held weakly: a store can
+	 * outlive the manager that took its entries (a snapshot taken to roll a switch back still reads it), and must not
+	 * keep them.
+	 */
+	#hydrated: WeakRef<object>[] = [];
+	#recordFailures = 0;
 
 	/**
 	 * A new store: over a file under `os.tmpdir()/omp-cold-<uid>/`, a directory
-	 * that account `uid` owns alone (`openPrivateTempFileSync`), or in memory where
+	 * that account `uid` owns alone (`openPrivateTempFile`), or in memory where
 	 * the account id cannot be read (Windows) and where its file cannot be made
 	 * (`os.tmpdir()` read-only, under a regular file, full, out of descriptors,
 	 * or its directory not one the account owns alone), which last is logged
@@ -198,10 +205,7 @@ export class ColdEntryStore {
 		const uid = process.getuid?.();
 		if (uid === undefined) return new ColdEntryStore(blobs, undefined);
 		try {
-			return new ColdEntryStore(
-				blobs,
-				openPrivateTempFileSync("omp-cold", uid, "Older session entry store directory"),
-			);
+			return new ColdEntryStore(blobs, openPrivateTempFile("cold", uid, "Older session entry store directory"));
 		} catch (error) {
 			if (!openFailureLogged) {
 				openFailureLogged = true;
@@ -254,6 +258,11 @@ export class ColdEntryStore {
 		return this.#hydrations;
 	}
 
+	/** Records that could not be made ({@link noteRecordFailure}). */
+	get recordFailures(): number {
+		return this.#recordFailures;
+	}
+
 	/** The blob store image data of this store's records live in. */
 	get blobs(): BlobStore {
 		return this.#blobs;
@@ -290,13 +299,43 @@ export class ColdEntryStore {
 		return entry;
 	}
 
-	/** Count a hydration of one of this store's entries. */
-	noteHydration(): void {
-		this.#hydrations++;
+	/** Whether the materialized record is among those kept for the next field read ({@link materialize}). */
+	keepsMaterialized(record: ColdRecord): boolean {
+		return this.#cache.has(record.offset);
 	}
 
-	/** Report an entry that stays whole because its record could not be made; once per store. */
+	/** Stop keeping the materialized record for the next field read: no field read follows the read that parsed it. */
+	forgetMaterialized(record: ColdRecord): void {
+		this.#cache.delete(record.offset);
+	}
+
+	/** Count a hydration of one of this store's entries, and keep `entry` for {@link takeHydrated}. */
+	noteHydration(entry: object): void {
+		this.#hydrations++;
+		this.#hydrated.push(new WeakRef(entry));
+	}
+
+	/**
+	 * The entries made whole that `owns` claims and that are still alive: the ones a write can have left whole. The
+	 * managers that share this store (a persistent copy, a snapshot) each take only their own; the others stay for
+	 * their manager.
+	 */
+	takeHydrated(owns: (entry: object) => boolean): ReadonlySet<object> {
+		const taken = new Set<object>();
+		const others: WeakRef<object>[] = [];
+		for (const ref of this.#hydrated) {
+			const entry = ref.deref();
+			if (!entry) continue;
+			if (owns(entry)) taken.add(entry);
+			else others.push(ref);
+		}
+		this.#hydrated = others;
+		return taken;
+	}
+
+	/** Report an entry that stays whole because its record could not be made; logged once per store. */
 	noteRecordFailure(error: unknown): void {
+		this.#recordFailures++;
 		if (this.#recordFailureLogged) return;
 		this.#recordFailureLogged = true;
 		logger.warn("An older session entry stays in memory: its record could not be made", {
@@ -324,6 +363,7 @@ export class ColdEntryStore {
 	close(): void {
 		this.#closed = true;
 		this.#cache.clear();
+		this.#hydrated = [];
 		this.#pending = [];
 		this.#pendingBytes = 0;
 		this.#blocks.length = 0;

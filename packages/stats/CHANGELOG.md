@@ -4,16 +4,97 @@
 
 ### Fixed
 
-- Recovery copies count once in usage totals, including orphan-copy forks and copies cached by older `omp stats` versions. The next sync repairs readable transcripts. Deleted transcripts retain their cached rows. Copied tails stay incremental, and request details keep their physical entry ids
-- Usage stats (user message metrics, tool call and result sizes, Spotlight rows) count each entry's content as a later `entry_patch` record set it, such as an elided output's placeholder, also when the record arrives after the entry was synced; rows stored before this fix are derived again once, at the next sync
-- The trace timeline, its span drawer and the request drawer show each entry with the fields its `entry_patch` records set (an elided output's placeholder, a compaction's corrected `tokensAfter`, a retry's `retryRecovery`), and no longer return a record as an entry
-- A user message whose reply was appended after an `entry_patch` record (so the reply names the record as its parent) is linked to the reply's model and provider, as it is with the record's fields written inline, also when the record and the reply are read in different syncs
-- A session holding an entry nested more than about 40,000 levels deep no longer makes the trace's span drawer and the request detail answer HTTP 500, and the trace now shows the head of such a tool call's arguments and the tools dashboard counts their characters; a Spotlight experiment session's tool call nested more than about 25,000 levels deep no longer fails its ingest
+- Recovery and rewind copies count once in usage totals, including orphan-copy forks and copies cached by older readers. The next sync repairs readable transcripts once; deleted transcripts retain their cached rows. Copied tails stay incremental and request details keep physical entry ids.
+- Usage stats, tool sizes, Spotlight rows, and snapcompact token counts apply later `entry_patch` records; the next sync repairs rows stored before this fix once.
+- The trace timeline and request details show patched entry fields, omit patch records, and link replies through those records, including across syncs.
+- Prompts credit the retry that answered them when a failed reply was discarded; the next sync repairs links from older readers without re-importing unchanged requests.
+- Discarded requests show the final error recorded by their discard marker, including errors set after the request was first stored.
+- A session holding an entry nested more than about 40,000 levels deep (a tool's `details` or arguments, say) no longer makes the trace's span drawer and the request detail answer HTTP 500 with `Maximum call stack size exceeded`; the trace shows the head of such a tool call's arguments and the tools dashboard counts their characters, where both were left out. A Spotlight experiment session's tool call whose arguments nest more than about 25,000 levels deep no longer fails its ingest
 - The dashboard's JSON views (the span drawer's raw entry and copy button, the request drawer's payloads) show an entry nested more than 1,000 levels deep on one line instead of indented; an entry nested past the browser's `JSON.stringify` stack limit is shown instead of failing to render; a shallower entry is indented as before
-- The Frustration page's per-model table counts every answered message again; since agent notices began landing before replies, about half went uncounted
-- `omp stats` credits a prompt to the retry that answered it when the session discarded the failed reply; the first sync after upgrading re-reads every session once to repair stored credits
 - `omp stats` writes its one-time cost and agent-type repairs a batch of rows per statement instead of one statement per message or session, and syncing a Spotlight session's needed lines finds each tool call through an index instead of reading every stored needed-lines row
-- From the next upgrade on, the first `omp stats` open finds the rows its cost repairs rewrite through an index instead of reading every stored message. Known limit: the first open of this version still reads every message once to build that index, and holds the write lock while it does (3.3 to 3.6 s at 5.5 million messages with the store in memory, longer when it is read from disk), so another omp process writing stats in that window can pass its 5 s busy timeout
+- From the next upgrade on, the first `omp stats` open finds the rows its cost repairs rewrite through an index instead of reading every stored message. Known limit: the first open of this version reads every message once for each cost repair it still has to run, and holds the write lock while it does (3.3 to 3.6 s for the zero-cost repricing's index at 5.5 million messages with the store in memory, longer when it is read from disk; the no-cache input estimate's index was not measured at that size), so another omp process writing stats in that window can pass its 5 s busy timeout
+
+## [19.4.1] - 2026-12-01
+
+### Fixed
+
+- Fixed the stats database being left without its schema when setup hit a temporary SQLite lock. Retries now finish setting up the database correctly ([#21254](https://github.com/can1357/oh-my-pi/pull/21254) by [@jerryfane](https://github.com/jerryfane)).
+
+## [19.3.0] - 2026-11-28
+
+### Added
+
+- The stats database now lets you query tool approval requests and their outcomes across sessions.
+- `omp stats` now shows server-reported GitHub Copilot AI credits in the overview, model and provider views, request details, and `--summary` output. Date ranges with no reported credits show a dash instead of zero ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw)).
+
+### Fixed
+
+- Fixed live updates and synchronization in the `omp stats` dashboard when session directories are inaccessible or agents are continuously writing.
+- `omp stats` now attributes copied activity and costs to the original session even when a `/tan` clone syncs first. The next sync corrects existing misattributions ([#20805](https://github.com/can1357/oh-my-pi/pull/20805) by [@wapenshaw](https://github.com/wapenshaw)).
+- Usage history now skips unreadable session files instead of failing entirely, and forked requests remain in stats when their transcripts are temporarily unreadable ([#18566](https://github.com/can1357/oh-my-pi/issues/18566)).
+
+## [19.1.1] - 2026-11-23
+
+### Added
+
+- Added `readDailyActivity()` for reading stored daily activity without being blocked by another process writing to the stats database; it returns `null` when no stats database exists.
+
+### Fixed
+
+- Fixed Spotlight baseline and adjusted-net calculations to use consistent result sets, improving headline and step-row accuracy.
+
+## [19.0.1] - 2026-11-19
+
+### Added
+
+- Added 2d and 3d range presets with hourly buckets to the stats dashboard time selector ([#19766](https://github.com/can1357/oh-my-pi/issues/19766), [#19774](https://github.com/can1357/oh-my-pi/pull/19774) by [@thekitaev](https://github.com/thekitaev)).
+
+## [19.0.0] - 2026-11-18
+
+### Breaking Changes
+
+- Spotlight recovery counts reads from local spill files toward recovery counts; reads from artifact references in older sessions continue to count as before.
+
+### Added
+
+- Expanded the Overview's Token mix to include off-transcript model calls—such as title generation, job captions, judge queries, and cache warming—with per-source request counts, token totals, and usage shares.
+- Added a Decision models card to the Overview showing requests, tokens, and usage share by judgment use case for native judgment models.
+- Request details for title-generation and judge calls now display the generated reply or recorded judge answers.
+
+### Changed
+
+- Token mix shares for the main agent, subagents, and advisor now reflect conversation turns only, excluding side-channel model calls.
+
+### Fixed
+
+- Hardened the dashboard against DNS rebinding by rejecting requests made through unconfigured public host names. IP addresses, localhost, LAN short names, local network domains, and Tailscale names remain supported; configure reverse-proxy or other custom domains with OMP_STATS_ALLOWED_HOSTS, including wildcard subdomains such as *.example.com.
+
+## [18.22.1] - 2026-11-17
+
+### Fixed
+
+- Fixed the Gain tab undercounting savings for sessions that use snapcompact context compaction, including backfilling recent compaction history after upgrading.
+
+## [18.20.1] - 2026-11-14
+
+### Fixed
+
+- Fixed Traces tab timing so background jobs show their actual completion times, including accurate idle periods and turn durations.
+- Fixed per-model message counts on the Frustration page to include all answered messages.
+- Improved dashboard responsiveness by keeping other pages and Live status available while Spotlight rebuilds.
+- Fixed daily usage charts to group activity by the user's local calendar day instead of UTC.
+
+## [18.20.0] - 2026-11-12
+
+### Fixed
+
+- Spotlight stats count a `;`/`,` path `read` once with all its parts, and count a later read of any of its files as a re-read or a needed line ([#18713](https://github.com/can1357/oh-my-pi/pull/18713) by [@eggpeat](https://github.com/eggpeat))
+
+## [18.18.9] - 2026-11-11
+
+### Added
+
+- The Spotlight dashboard's Overhead card breaks failed results down by cause (not signed in, timeout, rate limited, HTTP status, …) and, when results failed for lack of a Stencil sign-in, says how to sign in ([#18850](https://github.com/can1357/oh-my-pi/pull/18850) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [18.18.4] - 2026-11-09
 

@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the eighth review of the member (87d725fd) that concern the
+ * Model-route regression tests (round 8) that concern the
  * advisor: Kimi K3.1 Pro's findings 4 (the advisor's history brought to a form the next route reads and fits
  * before the batch's first request, also with automatic compaction off) and 5 (a batch the advisor's route hook
  * stops is kept, not dropped). Each row runs advisor batches through a session's prompts, as the advisor reviews
@@ -134,7 +134,7 @@ function expectFittingClaudeRequest(requests: readonly RouteRequest[], summarize
 	expect(summarizers.filter(model => model.identity.class === "openai")).toEqual([]);
 }
 
-describe("c-member-tests rows: review round 8 of the member (87d725fd), advisor", () => {
+describe("model-route rows: review round 8, advisor", () => {
 	it("round 8, Kimi finding 4 (bring the advisor's history to a form the next route reads and fits): with automatic compaction off, an ordinary outage of the advisor's OpenAI route moves its batch to a small-window Claude model, and the request Claude gets is compacted and fits its window", async () => {
 		const { requests, summarizers } = await advisorMovesToSmallClaude(OVERLOADED);
 

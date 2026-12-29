@@ -7,13 +7,14 @@
  */
 import { expect, vi } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
+import { collectSecretIdsFromRichText } from "@oh-my-pi/pi-coding-agent/atoms/transform";
 import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isEvalActivity } from "@oh-my-pi/pi-coding-agent/eval/state";
 import {
 	type AppendExtractOptions,
 	countUserTurns,
-	extractMessagesFrom,
+	extractMessages,
 } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import {
 	appendClaimOf,
@@ -43,6 +44,7 @@ import {
 	isRecordedRecall,
 	recallReducer,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { secretIdsReducer } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import {
 	checkpointStartedAtFromEntry,
 	completedRewindFromEntry,
@@ -50,6 +52,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/checkpoint-entries";
 import { approvedPlanFileOf } from "@oh-my-pi/pi-coding-agent/session/cold-message";
 import { dateCwdPlacementsReducer, placementOfEntry } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
+import {
+	MODEL_FALLBACK_NOTICE_TYPE,
+	readSkillPromptDetails,
+	SKILL_PROMPT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
@@ -65,13 +72,22 @@ import {
 import { modelMentionsReducer, readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import {
 	branchFactsReducer,
+	compactionCountReducer,
 	MODEL_COOLDOWN_ENTRY_TYPE,
 	PROVIDER_FALLBACKS_ENTRY_TYPE,
+	requestedModelRoleReducer,
 	type SessionFactsAnswer,
+	samplingOverridesReducer,
 	sessionFactsReducer,
 } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { observePromptCache, promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
 import { readModelCandidatesEntry } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
+import {
+	SCHEDULED_PROMPTS_CUSTOM_TYPE,
+	type ScheduledPromptsEntryData,
+	scheduledPromptsOf,
+	scheduledPromptsReducer,
+} from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
 import {
 	buildSessionContext,
 	getLatestCompactionEntry,
@@ -80,8 +96,11 @@ import {
 import {
 	type CompactionEntry,
 	entriesAfterLatestReset,
+	isRouterModelChange,
 	PREWALK_MODEL_CHANGE_ROLE,
 	type ResumeRecord,
+	type SamplingOverrides,
+	SELECTOR_FALLBACK_SERVED_ENTRY_TYPE,
 	type SessionEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
@@ -109,7 +128,11 @@ import {
 	promptRecordsReducer,
 	toolsDigestOfEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-tools";
-import { storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import {
+	journaledPromptDigestOf,
+	journaledPromptsReducer,
+	storedPromptOfEntry,
+} from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { isUsageWindowBoundary, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import {
@@ -285,6 +308,50 @@ function appendDocuments(entries: readonly SessionEntry[], bank: string): string
 	return [...documents].sort();
 }
 
+/** The saved secret ids `SessionSecrets.load` collected from `branch` before `core.secret-ids` answered it. */
+export function referencedSecretIds(branch: readonly SessionEntry[]): string[] {
+	const ids = new Set<string>();
+	for (const entry of branch) {
+		if (entry.type === "message" && entry.message.role === "user" && entry.message.richText) {
+			for (const id of collectSecretIdsFromRichText(entry.message.richText)) ids.add(id);
+		} else if (
+			entry.type === "custom_message" &&
+			entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
+			entry.attribution === "user"
+		) {
+			const details = readSkillPromptDetails(entry.details);
+			if (!details) continue;
+			for (const rich of [details.richText, details.argsRichText]) {
+				if (!rich) continue;
+				for (const id of collectSecretIdsFromRichText(rich)) ids.add(id);
+			}
+		}
+	}
+	return [...ids];
+}
+
+/** The newest scheduled-prompt snapshot among `entries` (the whole file), as `PromptScheduler` read it before. */
+export function newestScheduledPrompts(entries: readonly SessionEntry[]): ScheduledPromptsEntryData {
+	const newest = entries.findLast(
+		entry => entry.type === "custom" && entry.customType === SCHEDULED_PROMPTS_CUSTOM_TYPE,
+	);
+	return newest?.type === "custom" ? scheduledPromptsOf(newest.data) : { nextId: 1, prompts: [] };
+}
+
+/**
+ * The newest sampling snapshot among `entries` (the whole file, every branch), as `SessionManager.getSamplingOverrides`
+ * read it before.
+ */
+export function newestSamplingOverrides(entries: readonly SessionEntry[]): SamplingOverrides | undefined {
+	const newest = entries.findLast(entry => entry.type === "sampling_change");
+	return newest?.type === "sampling_change" ? newest.sampling : undefined;
+}
+
+/** The compactions on `path`, as `SessionManager.getCompactionCount` counted them before (`SessionEntryIndex`). */
+export function branchCompactionCount(path: readonly SessionEntry[]): number {
+	return path.filter(entry => entry.type === "compaction").length;
+}
+
 const CASES: readonly ReducerCase[] = [
 	{
 		reducer: modelContextReducer as unknown as AnySessionReducer,
@@ -379,6 +446,13 @@ const CASES: readonly ReducerCase[] = [
 		project: answer => answer,
 	},
 	{
+		reducer: journaledPromptsReducer as unknown as AnySessionReducer,
+		queries: () => Object.fromEntries(PROMPT_DIGESTS.map(digest => [digest, digest])),
+		// A scan of every record of the file, on any branch, for one that stores the digest's blocks.
+		reference: ({ all }, digest) => all.some(entry => journaledPromptDigestOf(entry) === digest),
+		project: answer => answer,
+	},
+	{
 		reducer: promptCacheReducer as unknown as AnySessionReducer,
 		queries: one,
 		reference: ({ path }) => observePromptCache(path),
@@ -435,9 +509,31 @@ const CASES: readonly ReducerCase[] = [
 					entry.role === "temporary" || entry.role === PREWALK_MODEL_CHANGE_ROLE ? entry : undefined;
 				break;
 			}
+			// The newest model change no router move made, and what the branch records after it.
+			let lastModelChange: SessionEntry | undefined;
+			const servedChanges = new Set<unknown>();
+			let noticed = false;
+			for (let index = path.length - 1; index >= 0; index--) {
+				const entry = path[index]!;
+				if (entry.type === "model_change") {
+					if (isRouterModelChange(entry)) continue;
+					lastModelChange = entry;
+					break;
+				}
+				if (entry.type === "custom" && entry.customType === SELECTOR_FALLBACK_SERVED_ENTRY_TYPE) {
+					servedChanges.add((entry.data as { entryId?: unknown } | undefined)?.entryId);
+				} else if (entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE) {
+					noticed = true;
+				}
+			}
 			return {
 				credentialPins: credentialPins(path),
 				lastModelChangeRole: lastModelChangeRole(path),
+				lastModelChange,
+				// Both false while the branch holds no model change.
+				afterLastModelChange: lastModelChange
+					? { served: servedChanges.has(lastModelChange.id), noticed }
+					: { served: false, noticed: false },
 				assignedRole: lastModelChangeRole(path, { skipEphemeral: true }),
 				sessionLocalModelChange,
 				evalHistory: path.some(entry => entry.type === "message" && isEvalActivity(entry.message)),
@@ -451,6 +547,24 @@ const CASES: readonly ReducerCase[] = [
 		project: answer => answer,
 	},
 	{
+		reducer: requestedModelRoleReducer as unknown as AnySessionReducer,
+		queries: one,
+		reference: ({ path }) => lastModelChangeRole(path, { skipRouterMoves: true }),
+		project: answer => answer,
+	},
+	{
+		reducer: samplingOverridesReducer as unknown as AnySessionReducer,
+		queries: one,
+		reference: ({ all }) => newestSamplingOverrides(all),
+		project: answer => answer,
+	},
+	{
+		reducer: compactionCountReducer as unknown as AnySessionReducer,
+		queries: one,
+		reference: ({ path }) => branchCompactionCount(path),
+		project: answer => answer,
+	},
+	{
 		reducer: modelMentionsReducer as unknown as AnySessionReducer,
 		queries: one,
 		reference: ({ path }) => readModelMentions(path),
@@ -460,6 +574,18 @@ const CASES: readonly ReducerCase[] = [
 		reducer: dateCwdPlacementsReducer as unknown as AnySessionReducer,
 		queries: one,
 		reference: ({ path }) => entriesAfterLatestReset(path).flatMap(entry => placementOfEntry(entry) ?? []),
+		project: answer => answer,
+	},
+	{
+		reducer: secretIdsReducer as unknown as AnySessionReducer,
+		queries: one,
+		reference: ({ path }) => referencedSecretIds(path),
+		project: answer => answer,
+	},
+	{
+		reducer: scheduledPromptsReducer as unknown as AnySessionReducer,
+		queries: one,
+		reference: ({ all }) => newestScheduledPrompts(all),
 		project: answer => answer,
 	},
 	{
@@ -482,11 +608,11 @@ const CASES: readonly ReducerCase[] = [
 		},
 		reference: ({ all, now }, name) => {
 			const answer: Record<string, unknown> = {
-				userTurns: countUserTurns({ getEntries: () => [...all] }),
+				userTurns: countUserTurns(all),
 				documentTime: nextDocumentTime(all, now),
 			};
 			if (name === "") {
-				answer.recallMessages = sliceLastTurnsByUserBoundary(extractMessagesFrom(all, 0), 3);
+				answer.recallMessages = sliceLastTurnsByUserBoundary(extractMessages(all, 0), 3);
 				return answer;
 			}
 			const [scope, kind, ...rest] = name.split(":") as [string, string, ...string[]];
@@ -545,8 +671,9 @@ export type ReducerRead = <State, Answer, Query>(reducer: SessionReducer<State, 
 /**
  * What the open-time call sites that read through reducers give, from `read`: `AgentSession.restoreInterruptedTurn`
  * (whether a turn is restorable, its abort with an assumed exit, the results of its cut-off calls) and
- * `AgentSession.switchSession` (the abort after a recorded exit, the model candidates, and whether the branch changed
- * the thinking level and the service tier), with the session's model as the abort's fallback.
+ * `AgentSession.switchSession` (the abort after a recorded exit, the model candidates, whether the branch changed
+ * the thinking level and the service tier, and the saved secret ids it authorizes, as the SDK's open does), with the
+ * session's model as the abort's fallback.
  */
 export function callSiteAnswers(read: ReducerRead) {
 	const restorable = read(restorableTurnReducer, undefined);
@@ -559,6 +686,7 @@ export function callSiteAnswers(read: ReducerRead) {
 		modelCandidates: facts.modelCandidates,
 		hasThinkingEntry: facts.hasThinkingEntry,
 		hasServiceTierEntry: facts.hasServiceTierEntry,
+		secretIds: read(secretIdsReducer, undefined),
 	};
 }
 
@@ -572,6 +700,7 @@ export function callSiteReaders(branch: readonly SessionEntry[], now: number) {
 		modelCandidates: readModelCandidatesEntry(branch),
 		hasThinkingEntry: branch.some(entry => entry.type === "thinking_level_change"),
 		hasServiceTierEntry: branch.some(entry => entry.type === "service_tier_change"),
+		secretIds: referencedSecretIds(branch),
 	};
 }
 

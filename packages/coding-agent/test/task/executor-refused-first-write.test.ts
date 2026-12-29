@@ -91,6 +91,8 @@ async function runSubagent(artifactsDir: string, beforeFirstTurn: () => void) {
 			cwd,
 			artifactsDir,
 			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+			// The mock distinguishes assignment turns from label requests by the required yield tool.
+			outputSchema: {},
 			task: "report done",
 			index: 0,
 			id: AGENT_ID,

@@ -16,7 +16,7 @@ import {
 	retainedEntryId,
 	toCodes,
 } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
-import { extractMessagesFrom } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
+import { extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import {
 	findConversationRecall,
 	findPersistedRecall,
@@ -167,7 +167,7 @@ function recallQuery(history: readonly { role: string; content: string }[]) {
 	);
 }
 /** The recall query over every entry of `entries`, and from the memory transcript reducer's last three turns. */
-const fullRecallQuery = (entries: readonly SessionEntry[]) => recallQuery(extractMessagesFrom(entries, 0));
+const fullRecallQuery = (entries: readonly SessionEntry[]) => recallQuery(extractMessages(entries, 0));
 const resumedRecallQuery = (session: SessionManager, compactionId: string) =>
 	recallQuery(readFromRecord(session, compactionId, memoryTranscriptReducer, { recallTurns: 3 }).recallMessages ?? []);
 

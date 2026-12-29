@@ -1,15 +1,18 @@
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
+import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
+import { connectedProviderName } from "../../modes/view-model/chrome/format";
 import { type DisabledCredentialSummary, isRecoverableDisabledCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import { logger } from "@oh-my-pi/pi-utils";
 import { hasActiveAccount, toAccountIdentity } from "./usage-accounts";
 import type { AgentSession } from "../../session/agent-session";
 import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
 
-import type { LogoutAccount } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
+import type { LogoutAccount, LogoutAccountAction } from "../../modes/view-model/overlays/logout-account-selector";
 
 interface LogoutAccountOptions {
 	activeIdentity?: OAuthAccountIdentity;
 	activeApiKey?: boolean;
+	loginProvider?: string;
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -30,10 +33,12 @@ function oauthLabel(credential: OAuthAccountIdentity & { enterpriseUrl?: string 
 	return org && org !== base ? `${base} (${org})` : base;
 }
 
-function oauthDetail(row: StoredAuthCredential, label: string): string {
+function oauthDetail(provider: string, row: StoredAuthCredential, label: string): string {
 	const credential = row.credential;
 	if (credential.type === "api_key") return `stored API key #${row.id}`;
 	const parts: string[] = [];
+	// Signed in, but the grant lacks the provider's `required-scope`.
+	if (providerAccessOff(provider, credential.scope)) parts.push(`${connectedProviderName(provider)} off`);
 	const email = nonEmpty(credential.email);
 	const accountId = nonEmpty(credential.accountId);
 	const projectId = nonEmpty(credential.projectId);
@@ -70,7 +75,7 @@ function oauthMatchesActiveIdentity(
 		}
 	}
 	// When both sides carry an email it decides: Codex Team seats share an
-	// account id and Antigravity accounts share one Google project.
+	// account id.
 	if (activeIdentity.email !== undefined && credential.email !== undefined) {
 		return credential.email === activeIdentity.email;
 	}
@@ -85,23 +90,44 @@ export function toLogoutAccounts(
 	credentials: StoredAuthCredential[],
 	options: LogoutAccountOptions = {},
 ): LogoutAccount[] {
+	const loginProvider = options.loginProvider ?? provider;
+	const policy = authPolicyFor(loginProvider);
+	const disconnectLabel = policy?.signOut?.label;
+	const connection: LogoutAccount["connection"] =
+		disconnectLabel === undefined
+			? undefined
+			: {
+					disconnectLabel,
+					...(policy?.manageUrl
+						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
+						: {}),
+				};
 	return credentials
 		.map(row => {
-			const label =
-				row.credential.type === "oauth"
-					? oauthLabel(row.credential, `OAuth credential #${row.id}`)
+			const credential = row.credential;
+			const linked = credential.type === "oauth" && connection !== undefined;
+			const label = linked
+				? (nonEmpty(credential.email) ?? "Account")
+				: credential.type === "oauth"
+					? oauthLabel(credential, `OAuth credential #${row.id}`)
 					: `API key #${row.id}`;
+			const detail = linked
+				? providerAccessOff(loginProvider, credential.scope)
+					? `Connected · ${connectedProviderName(loginProvider)} off`
+					: "Connected"
+				: oauthDetail(provider, row, label);
 			const active =
-				row.credential.type === "oauth"
+				credential.type === "oauth"
 					? oauthMatchesActiveIdentity(row, options.activeIdentity)
 					: options.activeApiKey === true;
 			return {
 				credentialId: row.id,
 				provider,
 				label,
-				detail: oauthDetail(row, label),
-				type: row.credential.type,
+				detail,
+				type: credential.type,
 				active,
+				...(linked ? { connection } : {}),
 			} satisfies LogoutAccount;
 		})
 		.sort((left, right) => {
@@ -147,6 +173,7 @@ export async function listLogoutAccounts(
 	const accounts = toLogoutAccounts(provider, rows, {
 		activeIdentity: authStorage.oauth.identity(provider, sessionId),
 		activeApiKey: authStorage.keys.source(provider)?.kind === "api_key",
+		loginProvider,
 	});
 	const tombstones = await recoverableTombstones(scope => authStorage.credentials.listDisabled(scope), provider);
 	if (tombstones.length === 0) return accounts;
@@ -191,21 +218,31 @@ export async function collectLogoutProviders(
 }
 
 /**
- * Removes one stored credential and refreshes the provider's models.
- * `removed: false` means the credential was already gone; `remainingSource`
- * names the auth source that still authenticates the provider, if any.
+ * Removes one stored credential and refreshes the provider's models. The
+ * default also revokes the upstream grant where supported; `sign-out-local`
+ * only removes the stored credential. `removed: false` means it was already gone;
+ * `remainingSource` names the auth source that still authenticates the
+ * provider, if any; `signOutError` says why the provider's sign-out failed
+ * (the credential is removed regardless).
  */
 export async function logoutCredential(
-	session: Pick<AgentSession, "modelRegistry" | "sessionId" | "refreshScopedModels">,
+	session: Pick<AgentSession, "sessionId" | "refreshScopedModels"> & {
+		modelRegistry: Pick<AgentSession["modelRegistry"], "authStorage" | "refreshProvider">;
+	},
 	loginProvider: string,
 	credentialId: number,
-): Promise<{ removed: boolean; remainingSource?: string }> {
+	action: LogoutAccountAction = "disconnect",
+): Promise<{ removed: boolean; remainingSource?: string; signOutError?: string }> {
 	const provider = getOAuthCredentialProvider(loginProvider);
 	const modelRegistry = session.modelRegistry;
 	const authStorage = modelRegistry.authStorage;
 	// Reload so an id stored by another process is found, not reported missing.
 	await authStorage.credentials.reload();
-	if (!(await authStorage.credentials.removeById(provider, credentialId))) return { removed: false };
+	const { removed, signOutError } =
+		action === "sign-out-local"
+			? { removed: await authStorage.credentials.removeById(provider, credentialId), signOutError: undefined }
+			: await authStorage.oauth.signOut(provider, credentialId);
+	if (!removed) return { removed: false };
 	// Provider-scoped online refresh so the removed credential's stale
 	// endpoint/deployment models are invalidated deterministically; the
 	// default all-provider `online-if-uncached` would reuse the fresh
@@ -213,5 +250,9 @@ export async function logoutCredential(
 	// unlocked (#5780). Other providers are left untouched.
 	await modelRegistry.refreshProvider(provider, "online");
 	await session.refreshScopedModels();
-	return { removed: true, remainingSource: authStorage.keys.describe(provider, session.sessionId) };
+	return {
+		removed: true,
+		remainingSource: authStorage.keys.describe(provider, session.sessionId),
+		...(signOutError === undefined ? {} : { signOutError }),
+	};
 }

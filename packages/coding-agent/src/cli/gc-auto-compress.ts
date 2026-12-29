@@ -19,15 +19,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Subprocess } from "bun";
 import { getSessionsDir, isEnoent, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
+import { spawnDetached } from "../subprocess/detached";
 import { defaultSessionStorage } from "../session/session-storage";
 import {
 	assertSessionsOnDisk,
 	GC_AUTO_COMPRESS_DISK_ONLY_REASON,
 	SessionStorageUnsupportedError,
 } from "../session/session-storage-config";
-import { spawnDetached } from "../subprocess/shared-worker";
-import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
-import { compressMethod } from "./gc-compress";
+import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import type * as GcCompress from "./gc-compress";
 
 /** Minimum time between background runs. Sessions qualify only after days idle, so daily is enough. */
 export const GC_AUTO_COMPRESS_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -61,16 +61,18 @@ export async function scheduleGcAutoCompress(agentDir: string): Promise<Subproce
 			await Bun.write(logPath, `compress skipped: ${error.message}\n`);
 			return undefined;
 		}
+		const { compressMethod } = require("./gc-compress") as typeof GcCompress;
 		if ((await compressMethod(getSessionsDir(agentDir))) === undefined) {
 			// Stamps the interval, so the volume check also runs once a day.
 			await Bun.write(logPath, "compress skipped: unsupported on this filesystem (APFS or NTFS only)\n");
 			return undefined;
 		}
 
-		const cmd = [...resolveCliEntryCmd(), "gc", "--compress", "--apply", "--agent-dir", agentDir];
+		const spawn = resolveWorkerSpawnCmd("gc");
+		const cmd = [...spawn.cmd, "--compress", "--apply", "--agent-dir", agentDir];
 		let proc: Subprocess;
 		try {
-			({ proc } = spawnDetached(cmd, undefined, workerEnvFromParent(), logPath));
+			({ proc } = spawnDetached(cmd, spawn.cwd, workerEnvFromParent(), logPath));
 		} catch (error) {
 			// The log is truncated before the spawn; left behind, it would stamp a run that never started.
 			await fs.rm(logPath, { force: true });

@@ -19,7 +19,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { nativeWorkspace, runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-pi/pi-natives";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 const tempRoots: string[] = [];

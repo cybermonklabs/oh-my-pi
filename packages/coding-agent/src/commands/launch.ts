@@ -3,6 +3,8 @@
  */
 
 import { Command } from "@oh-my-pi/pi-utils/cli";
+import * as logger from "@oh-my-pi/pi-utils/logger";
+import { exitAfterCleanup } from "@oh-my-pi/pi-utils/postmortem";
 import { type Args as ParsedArgs, parseArgs, reportCliUsageError } from "../cli/args";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { launchHelp } from "./launch-help";
@@ -35,7 +37,8 @@ export default class Index extends Command {
 			}
 			throw error;
 		}
-		const runRootCommand = await loadRunRootCommand();
+		if (process.env.PI_TIMING) logger.startTiming();
+		const runRootCommand = await logger.time("loadRootCommand", loadRunRootCommand);
 		try {
 			await runRootCommand(parsed, args);
 		} catch (error) {
@@ -43,7 +46,6 @@ export default class Index extends Command {
 			// discovered registry) may leave live handles; exit instead of draining,
 			// after the cleanup that gives back a session lease the launch holds.
 			if (reportCliUsageError(error)) {
-				const { exitAfterCleanup } = await import("@oh-my-pi/pi-utils/postmortem");
 				return exitAfterCleanup(2);
 			}
 			throw error;

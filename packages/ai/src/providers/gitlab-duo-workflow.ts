@@ -8,7 +8,6 @@ import * as AIError from "../error";
 import { assertModelCallAllowed, ModelCallRefusedError } from "../model-call-guard";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import type {
-	Api,
 	AssistantMessage,
 	Context,
 	FetchImpl,
@@ -23,13 +22,14 @@ import type {
 	ToolResultMessage,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
-import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, notifyRequestDispatched } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
-import { withoutDispatchHold, withoutDispatchReport } from "../utils/transport-fetch";
+import { withoutDispatchHold, withoutDispatchObservation } from "../utils/transport-fetch";
 import chatmlHistoryNote from "./gitlab-duo-workflow-chatml-note.md" with { type: "text" };
 import { redactSensitiveCredentials } from "./transform-messages";
+import { createInitialAssistantMessage } from "./assistant-stream";
 
 export const GITLAB_DUO_WORKFLOW_PROVIDER_ID = "gitlab-duo-agent";
 export const GITLAB_DUO_WORKFLOW_API = "gitlab-duo-agent";
@@ -464,7 +464,7 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 	options: GitLabDuoWorkflowOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
-	const output = createAssistantMessage(model);
+	const output = createInitialAssistantMessage(model.api, model.provider, model.id);
 	stream.push({ type: "start", partial: output });
 	const state: GitLabDuoWorkflowStreamState = { stream, output, started: true, guardedModel: model };
 
@@ -1096,8 +1096,8 @@ async function runGitLabDuoWorkflow(
 	const baseUrl = normalizeGitLabBaseUrl(model.baseUrl || DEFAULT_GITLAB_BASE_URL);
 	// Setup REST calls (`/api/graphql`, `/direct_access`, `/workflows`) still wait on the caller's dispatch hold,
 	// but they carry namespace and workflow identifiers rather than the conversation: the model dispatch is
-	// reported only when the WebSocket sends the model frame below (`reportDispatch(options.beforeDispatch)`).
-	const fetchImpl = options.fetch ? withoutDispatchReport(options.fetch) : fetch;
+	// reported only when the WebSocket sends the model frame below (`notifyRequestDispatched(options.beforeDispatch)`).
+	const fetchImpl = withoutDispatchObservation(options.fetch ?? fetch);
 	const providerSessionState = getGitLabDuoWorkflowProviderSessionState(
 		options.providerSessionState,
 		baseUrl,
@@ -1410,6 +1410,21 @@ async function runGitLabDuoWorkflow(
 	let genericErrorRetries = 0;
 	let stallRestarts = 0;
 	let settledNormally = false;
+	/** Stop the current server-side workflow and continue on a fresh one (new id, no checkpoint replay). */
+	const restartOnFreshWorkflow = async (): Promise<void> => {
+		await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
+		workflowId = await createGitLabDuoWorkflow(
+			fetchImpl,
+			baseUrl,
+			apiKey,
+			createNamespaceId,
+			goal,
+			restProjectId,
+			workflowDefinition,
+			options.signal,
+		);
+		startPayload = { ...startPayload, workflowID: workflowId };
+	};
 	try {
 		for (let attempt = 0; attempt < 12; attempt++) {
 			// This loop opens a socket of its own on every restart — a reconnect,
@@ -1497,18 +1512,7 @@ async function runGitLabDuoWorkflow(
 			if (lastSocketResult === "timeout" && !timeoutReconnected) {
 				timeoutReconnected = true;
 				traceGitLabDuoWorkflow("websocket.idle_restart", { workflowId });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// The server caps each workflow at a fixed step (graph-recursion) limit.
@@ -1525,18 +1529,7 @@ async function runGitLabDuoWorkflow(
 				stepLimitRestarts++;
 				state.stepLimitRequested = false;
 				traceGitLabDuoWorkflow("websocket.step_limit_restart", { workflowId, restart: stepLimitRestarts });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// The server emitted a fresh tool-call boundary whose `ui_chat_log` total did
@@ -1552,18 +1545,7 @@ async function runGitLabDuoWorkflow(
 				stallRestarts++;
 				state.stalledRequested = false;
 				traceGitLabDuoWorkflow("websocket.stall_restart", { workflowId, restart: stallRestarts });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// The server returned its de-identified catch-all FAILED — a wrapper over a
@@ -1580,18 +1562,7 @@ async function runGitLabDuoWorkflow(
 				// Clear the stashed message: it only surfaces if the retry also fails.
 				AIError.clearErrorText(state.output);
 				traceGitLabDuoWorkflow("websocket.generic_error_retry", { workflowId, retry: genericErrorRetries });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
-				workflowId = await createGitLabDuoWorkflow(
-					fetchImpl,
-					baseUrl,
-					apiKey,
-					createNamespaceId,
-					goal,
-					restProjectId,
-					workflowDefinition,
-					options.signal,
-				);
-				startPayload = { ...startPayload, workflowID: workflowId };
+				await restartOnFreshWorkflow();
 				continue;
 			}
 			// A retryable error that exhausted its retries must surface as a real error;
@@ -2223,8 +2194,12 @@ export function runGitLabDuoWorkflowSocket(
 			// waits and the hold can outlast the call's own read.
 			if (holdsSend()) return;
 			try {
-				for (const frame of frames) ws.send(JSON.stringify(frame));
-				reportDispatch(options.beforeDispatch);
+				for (const frame of frames) {
+					const payload = JSON.stringify(frame);
+					const sentAt = Date.now();
+					ws.send(payload);
+					notifyRequestDispatched(options.beforeDispatch, sentAt);
+				}
 			} catch (error) {
 				close();
 				settle("closed", error);
@@ -2520,26 +2495,6 @@ function buildGitLabMcpToolDefinition(tool: Tool): GitLabMcpToolDefinition {
 			schema && typeof schema === "object" ? schema : { type: "object", properties: {}, required: [] },
 		),
 		isApproved: true,
-	};
-}
-
-function createAssistantMessage(model: Model<Api>): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
 	};
 }
 

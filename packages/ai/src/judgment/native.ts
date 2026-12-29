@@ -5,11 +5,14 @@
  * Each judgment API is one wire dialect: TypeSafe's System One route
  * (`POST /v1/systemone`), OpenRouter Decisions (`POST /api/alpha/decisions`,
  * same body), Cloudflare Workers AI (`POST /ai/run/{model}`, same body plus
- * top-level data URL images; `systemone.ts`), and OpenAI Decisions
- * (`POST /v1/decisions`, translated both ways; `openai-decisions.ts`).
+ * top-level data URL images; `systemone.ts`), OpenAI Decisions
+ * (`POST /v1/decisions`, translated both ways; `openai-decisions.ts`), and
+ * Gemini Decisions (`POST /v1beta/decisions`, positional question keys and an
+ * `x-goog-api-key` credential; `google-decisions.ts`).
  * Credentials flow through {@link withAuth}, so a stored key rotates on
  * 401/403 exactly like chat providers; transient 429/5xx responses retry with
- * bounded, `retry-after`-aware backoff. Endpoints that cap the questions per
+ * bounded, `retry-after`-aware backoff, except a gateway's 502 that
+ * {@link isGatewayCredentialsExhausted}. Endpoints that cap the questions per
  * request (the catalog's `judgment-questions-max`, e.g. OpenJEV at 16) get
  * oversized requests split into chunks under `maxQuestions`, at most
  * {@link CHUNK_PARALLEL} in flight at once.
@@ -19,12 +22,16 @@
  * (`rules/auth/typesafe.kdl`), `TYPESAFE_BASE_URL` overrides the API root,
  * `TYPESAFE_DEFAULT_MODEL` the model.
  */
-import { resolveJudgmentImageInput, type JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
+import {
+	type JudgmentImageInput,
+	judgmentImagePatches,
+	resolveJudgmentImageInput,
+} from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { $env, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { assertModelCallAllowed, guardModelRequest } from "../model-call-guard";
@@ -33,14 +40,24 @@ import { withInferenceUserAgent } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, notifyRequestDispatched } from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
+import { googleDecisionsWire } from "./google-decisions";
 import { openaiDecisionsWire } from "./openai-decisions";
-import { openrouterDecisionsWire, referencedImageAssets, typesafeWire, workersAiWire } from "./systemone";
+import {
+	liquidWire,
+	naceWire,
+	openrouterDecisionsWire,
+	referencedImageAssets,
+	typesafeWire,
+	workersAiWire,
+} from "./systemone";
 import {
 	type Answer,
+	idMap,
 	type Judge,
 	type JudgeOptions,
+	type JudgmentGatewayRoute,
 	type JudgmentRequest,
 	type JudgmentResult,
 	type JudgmentState,
@@ -58,6 +75,9 @@ const JUDGMENT_WIRES = {
 	"openrouter-decisions": openrouterDecisionsWire,
 	"workers-ai-systemone": workersAiWire,
 	"openai-decisions": openaiDecisionsWire,
+	"google-decisions": googleDecisionsWire,
+	"liquid-systemone": liquidWire,
+	"nace-systemone": naceWire,
 } as const satisfies Partial<Record<Api, JudgmentWire>>;
 
 /** APIs {@link NativeJudge} can serve. */
@@ -94,7 +114,12 @@ export function nativeJudgmentImageBounds(model: Model): JudgmentImageInput | un
 /** Whether `model`'s native judgment API takes these exact images: image support within every {@link nativeJudgmentImageBounds}. */
 export function nativeJudgmentAcceptsImages(model: Model, images: readonly ImageContent[]): boolean {
 	const bounds = nativeJudgmentImageBounds(model);
-	return bounds !== undefined && imageLimitViolation(images, bounds) === undefined;
+	return bounds !== undefined && judgmentImagesWithin(images, bounds);
+}
+
+/** Whether `images` fall within every cap and floor of `bounds`. */
+export function judgmentImagesWithin(images: readonly ImageContent[], bounds: JudgmentImageInput): boolean {
+	return imageLimitViolation(images, bounds) === undefined;
 }
 
 /** The bounds both `a` and `b` allow: shared MIME types, the lower of each cap, the higher of each floor. */
@@ -105,7 +130,7 @@ function intersectImageInput(a: JudgmentImageInput, b: JudgmentImageInput): Judg
 			? a.mimeTypes.filter(type => b.mimeTypes?.includes(type))
 			: (a.mimeTypes ?? b.mimeTypes);
 	if (mimeTypes !== undefined) bounds.mimeTypes = mimeTypes;
-	for (const cap of ["maxCount", "maxBytes", "maxTotalBytes", "maxPixels", "maxSide"] as const) {
+	for (const cap of ["maxCount", "maxBytes", "maxTotalBytes", "maxPixels", "maxSide", "maxTotalPatches"] as const) {
 		const limit = a[cap] === undefined ? b[cap] : b[cap] === undefined ? a[cap] : Math.min(a[cap], b[cap]);
 		if (limit !== undefined) bounds[cap] = limit;
 	}
@@ -221,11 +246,29 @@ export interface NativeJudgeCallOptions extends JudgeOptions {
 	 * no chunk succeeded or the request was not split.
 	 */
 	onPartialUsage?: (usage: Usage) => void;
+	/**
+	 * Prices one request's unbilled usage (`cost.total` 0) in place, given the route a gateway reported
+	 * serving that request with. A split judgment calls it once per chunk before summing usage, so each
+	 * chunk is priced at the model that actually served it.
+	 */
+	priceUsage?: (usage: Usage, gatewayRoute: JudgmentGatewayRoute | undefined) => void;
 }
 
-/** Non-2xx response from a native judgment API. */
+/** Non-2xx response from a native judgment API; `code` is the error envelope's `code` or `type`. */
 export class JudgmentApiError extends AIError.ProviderHttpError {
 	override readonly name = "JudgmentApiError";
+}
+
+/**
+ * Whether `error` is a gateway's 502 `upstream_credentials_exhausted` (Bifrost: every upstream key for
+ * the provider and model failed). Retrying cannot succeed until the gateway's keys change.
+ */
+export function isGatewayCredentialsExhausted(error: unknown): boolean {
+	return (
+		error instanceof AIError.ProviderHttpError &&
+		error.status === 502 &&
+		error.code === "upstream_credentials_exhausted"
+	);
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -253,9 +296,14 @@ function imageLimitViolation(images: readonly ImageContent[], limits: JudgmentIm
 		return `accepts at most ${limits.maxCount} images, got ${images.length}`;
 	}
 	let totalBytes = 0;
-	const { minPixels, maxPixels, minSide, maxSide } = limits;
+	let totalPatches = 0;
+	const { minPixels, maxPixels, minSide, maxSide, maxTotalPatches } = limits;
 	const checkDimensions =
-		minPixels !== undefined || maxPixels !== undefined || minSide !== undefined || maxSide !== undefined;
+		minPixels !== undefined ||
+		maxPixels !== undefined ||
+		minSide !== undefined ||
+		maxSide !== undefined ||
+		maxTotalPatches !== undefined;
 	const needsBytes = limits.maxBytes !== undefined || limits.maxTotalBytes !== undefined;
 	for (const [index, image] of images.entries()) {
 		const mimeType = image.mimeType.toLowerCase();
@@ -272,6 +320,7 @@ function imageLimitViolation(images: readonly ImageContent[], limits: JudgmentIm
 		const metadata = parseImageMetadata(bytes);
 		if (!metadata?.width || !metadata.height) continue;
 		const { width, height } = metadata;
+		totalPatches += judgmentImagePatches(width, height);
 		const size = `images[${index}] is ${width}x${height}`;
 		if (maxPixels !== undefined && width * height > maxPixels)
 			return `accepts images up to ${maxPixels} pixels; ${size}`;
@@ -287,6 +336,9 @@ function imageLimitViolation(images: readonly ImageContent[], limits: JudgmentIm
 	}
 	if (limits.maxTotalBytes !== undefined && totalBytes > limits.maxTotalBytes) {
 		return `accepts at most ${limits.maxTotalBytes} image bytes per request, got ${totalBytes}`;
+	}
+	if (maxTotalPatches !== undefined && totalPatches > maxTotalPatches) {
+		return `accepts at most ${maxTotalPatches} 32x32 image patches per request, got ${totalPatches}`;
 	}
 	return undefined;
 }
@@ -329,6 +381,24 @@ function checkJudgmentImages(
 		const violation = imageLimitViolation(images, limits);
 		if (violation !== undefined) throw new AIError.ValidationError(`Native judgment backend ${label} ${violation}`);
 	}
+}
+
+/**
+ * The route a Bifrost gateway reports serving a request with in place of the model `sent`, or `undefined`.
+ *
+ * Bifrost writes `x-bifrost-routing-info-requested-provider`/`-requested-model` from what the caller sent
+ * (the provider is empty for a bare model) and `x-bifrost-routing-info-provider`/`-model` from the attempt
+ * that answered. Only a different model is a route: a bare id Bifrost merely resolved to a provider, or a
+ * fallback to the same model on another provider, is not. Headers that do not echo `sent` are ignored.
+ */
+export function bifrostGatewayRoute(headers: Headers, sent: string): JudgmentGatewayRoute | undefined {
+	const requestedModel = headers.get("x-bifrost-routing-info-requested-model");
+	const provider = headers.get("x-bifrost-routing-info-provider");
+	const model = headers.get("x-bifrost-routing-info-model");
+	if (!requestedModel || !provider || !model || model === requestedModel) return undefined;
+	const requestedProvider = headers.get("x-bifrost-routing-info-requested-provider");
+	if ((requestedProvider ? `${requestedProvider}/${requestedModel}` : requestedModel) !== sent) return undefined;
+	return { provider, model };
 }
 
 export class NativeJudge implements Judge {
@@ -428,7 +498,7 @@ export class NativeJudge implements Judge {
 	): Promise<JudgmentResult<Q>> {
 		const chunks: Questions[] = [];
 		for (let start = 0; start < ids.length; start += cap) {
-			const questions: Questions = {};
+			const questions: Questions = idMap();
 			for (const id of ids.slice(start, start + cap)) questions[id] = request.questions[id];
 			chunks.push(questions);
 		}
@@ -447,6 +517,7 @@ export class NativeJudge implements Judge {
 					results[index] = await this.#judgeOnce(chunk, {
 						signal,
 						imageAssets: chunkAssets,
+						priceUsage: options?.priceUsage,
 						beforeDispatch: options?.beforeDispatch,
 					});
 				} catch (error) {
@@ -457,7 +528,7 @@ export class NativeJudge implements Judge {
 		};
 		// Settle every worker, not just the first failure, so no sibling's billed result goes uncounted.
 		await Promise.allSettled(Array.from({ length: Math.min(CHUNK_PARALLEL, chunks.length) }, drain));
-		const answers: Record<string, Answer> = {};
+		const answers: Record<string, Answer> = idMap();
 		let settled = 0;
 		let input = 0;
 		let output = 0;
@@ -475,12 +546,15 @@ export class NativeJudge implements Judge {
 			if (settled > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
 			throw signal.reason;
 		}
+		// Chunks are routed independently and priced at their own routes; any route marks the judgment as routed.
+		const gatewayRoute = results.find(result => result.gatewayRoute !== undefined)?.gatewayRoute;
 		return {
 			api: this.api,
 			provider: this.provider,
 			model: results[0].model,
 			answers: answers as JudgmentResult<Q>["answers"],
 			usage: tokenUsage(input, output, cost),
+			...(gatewayRoute === undefined ? {} : { gatewayRoute }),
 		};
 	}
 
@@ -493,19 +567,19 @@ export class NativeJudge implements Judge {
 		const hasImages = (request.images?.length ?? 0) > 0 || Object.keys(options?.imageAssets ?? {}).length > 0;
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
 		const signal = options?.signal;
-		const payload = await withAuth(
+		const { payload, headers } = await withAuth(
 			this.#apiKey,
 			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch),
 			{ signal },
 		);
-		const decoded = this.#wire.decode(payload);
+		const decoded = this.#wire.decode(payload, request);
 		if (!decoded) {
 			throw new AIError.ProviderResponseError(`${this.label} returned a malformed judgment response`, {
 				provider: this.provider,
 				kind: "envelope",
 			});
 		}
-		const answers: Record<string, Answer> = {};
+		const answers: Record<string, Answer> = idMap();
 		for (const id in request.questions) {
 			const type = request.questions[id].type;
 			if (decoded.refused.includes(id)) {
@@ -523,6 +597,8 @@ export class NativeJudge implements Judge {
 			}
 			answers[id] = answer;
 		}
+		const gatewayRoute = bifrostGatewayRoute(headers, this.model);
+		if (decoded.usage.cost.total === 0) options?.priceUsage?.(decoded.usage, gatewayRoute);
 		return {
 			api: this.api,
 			provider: this.provider,
@@ -530,6 +606,7 @@ export class NativeJudge implements Judge {
 			// Each id was checked against its question's type above.
 			answers: answers as JudgmentResult<Q>["answers"],
 			usage: decoded.usage,
+			...(gatewayRoute === undefined ? {} : { gatewayRoute }),
 		};
 	}
 
@@ -539,18 +616,20 @@ export class NativeJudge implements Judge {
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 		hold: JudgeOptions["beforeDispatch"],
-	): Promise<unknown> {
-		// `baseUrl` already took the TypeSafe endpoint when the caller named none (the constructor).
-		// A caller that named a blank or whitespace one leaves no root, so every target below would
-		// be relative.
-		if (!this.baseUrl.trim()) {
+	): Promise<{ payload: unknown; headers: Headers }> {
+		const target = this.#wire.target(this.baseUrl, this.model, key);
+		// `baseUrl` already took the TypeSafe endpoint when the caller named none (the constructor),
+		// and a wire may build its target from a root of its own. Only a target that is still not an
+		// absolute URL has no root, and is never sent.
+		if (!URL.canParse(target.url)) {
 			throw new AIError.ConfigurationError(`${this.label} did not resolve a base URL`);
 		}
-		const target = this.#wire.target(this.baseUrl, this.model, key);
 		const headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,
-			Authorization: `Bearer ${target.token}`,
+			...(target.tokenHeader === undefined
+				? { Authorization: `Bearer ${target.token}` }
+				: { [target.tokenHeader]: target.token }),
 			Accept: "application/json",
 			"Content-Type": "application/json",
 		};
@@ -572,7 +651,8 @@ export class NativeJudge implements Judge {
 					if (catalogModel) assertModelCallAllowed(catalogModel);
 					sent = true;
 					const timeout = AbortSignal.timeout(this.#timeoutMs);
-					return this.#fetch(
+					const sentAt = Date.now();
+					const pending = this.#fetch(
 						target.url,
 						withInferenceUserAgent(target.url, {
 							method: "POST",
@@ -581,6 +661,8 @@ export class NativeJudge implements Judge {
 							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 						}),
 					);
+					notifyRequestDispatched(hold, sentAt);
+					return pending;
 				});
 			} catch (error) {
 				// A hold that failed or was cancelled fails the judgment as itself:
@@ -589,12 +671,15 @@ export class NativeJudge implements Judge {
 				await Bun.sleep(backoffMs(attempt, undefined));
 				continue;
 			}
-			if (response.ok) return await response.json();
+			if (response.ok) return { payload: await response.json(), headers: response.headers };
 			const text = await response.text();
 			const error = new JudgmentApiError(`${this.label} API error (${response.status}): ${text}`, response.status, {
 				headers: response.headers,
+				code: AIError.OpenAIHttpError.parseEnvelope(tryParseJson(text), text).code,
 			});
-			const transient = response.status === 408 || response.status === 429 || response.status >= 500;
+			const transient =
+				(response.status === 408 || response.status === 429 || response.status >= 500) &&
+				!isGatewayCredentialsExhausted(error);
 			// A cyber_policy refusal is never sent again, whatever its status (a gateway relays it as a 5xx): it
 			// ends here, and the model-call guard around `judge` records it.
 			if (!transient || AIError.isCyberPolicyRefusal(text) || attempt + 1 >= MAX_ATTEMPTS) throw error;

@@ -1,6 +1,6 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for findings 17 and 18 of the sixth review of the member (9aa51ddd,
- * comment 95153588), each named after its finding (`round 6, finding N (...)`). A side request of the session's
+ * Model-route regression tests (round 6, findings 17 and 18), each named after its finding
+ * (`round 6, finding N (...)`). A side request of the session's
  * conversation (a handoff, a branch summary, an ephemeral side turn) starts from the model the session requests,
  * as the next run does, and is built for the route the router chose for it; a compaction summary asks the router
  * once over every configured summary model and its chain, so it waits only while each of them cools, and its stop
@@ -67,6 +67,12 @@ const NOTE: AgentTool = {
 };
 
 /**
+ * Sol's reply once it recovers: a handoff document, which needs its `## Goal` section (a handoff without one is
+ * rejected); a branch summary and a side turn read it as any text.
+ */
+const GOAL_DOCUMENT: MockResponse = { content: ["## Goal\nContinue the task on the requested model."] };
+
+/**
  * A session on Sol whose chain names Opus: Sol fails a turn once, Opus serves it, and the session then idles on Opus
  * until Sol's cooldown has ended. `seededLeaf` is the last entry before that turn.
  */
@@ -80,7 +86,7 @@ async function idleOnOpusAfterSolRecovered() {
 		seed: manager => {
 			seededLeaf = seedTurns(manager, rows.sol, 2);
 		},
-		answer: (model, attempt) => (routeOf(model) === SOL_ROUTE && attempt === 1 ? OVERLOADED : OK),
+		answer: (model, attempt) => (routeOf(model) === SOL_ROUTE ? (attempt === 1 ? OVERLOADED : GOAL_DOCUMENT) : OK),
 	});
 	await turn(session.live, "Fail on Sol");
 	// The outage: Sol failed, Opus served the turn, and the session serves on Opus while it still requests Sol.
@@ -139,9 +145,9 @@ function summarySession(settings: Record<string, unknown>, answer: (model: Model
 	});
 }
 
-describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests", () => {
+describe("model-route rows: review round 6, side requests", () => {
 	const SIDE_WORK: Array<[string, (live: AgentSession, seededLeaf: string) => Promise<unknown>]> = [
-		["a handoff", live => live.handoff()],
+		["a handoff", live => live.compact(undefined, { mode: "handoff" })],
 		["a branch summary", (live, seededLeaf) => live.navigateTree(seededLeaf, { summarize: true })],
 		["an ephemeral side turn", live => live.runEphemeralTurn({ promptText: "An aside" })],
 	];

@@ -40,10 +40,12 @@ function extractReasoningLevels(value: unknown): Effort[] | undefined {
 	return efforts;
 }
 
-/** What a `/v1/models` row says about its own reasoning surface. */
+/** What a discovery endpoint says about one row's own reasoning surface. */
 export type AdvertisedReasoning =
 	/** The row states it does not reason. */
 	| { kind: "none" }
+	/** The row confirms reasoning without advertising a controllable ladder, and may state whether thinking can be off. */
+	| { kind: "native"; requiresEffort?: boolean }
 	/** The row advertises an effort ladder, whether it accepts `none`, its aliases, and whether thinking can be off. */
 	| {
 			kind: "ladder";
@@ -60,8 +62,11 @@ export type AdvertisedReasoning =
  * (`supported_reasoning_levels: [{ effort }]`, `default_reasoning_level`);
  * other gateways may advertise the same fields top-level, along with
  * `reasoning_effort_map` (where an unserved request lands) and
- * `reasoning_required`. Returns undefined when the row says nothing usable
- * about reasoning.
+ * `reasoning_required`. OpenRouter-style rows carry the ladder as an object,
+ * `reasoning: { supported_efforts, default_effort, mandatory }`. A row sending
+ * both shapes keeps the flat ladder and ignores the object, and each default
+ * applies only to the ladder of its own shape. Returns undefined when the row
+ * says nothing usable about reasoning.
  *
  * An explicit non-reasoning declaration is reported as `{ kind: "none" }`
  * rather than `undefined`: the caller must be able to tell "this endpoint says
@@ -76,6 +81,7 @@ export function extractAdvertisedReasoning(item: AdvertisedReasoningFields): Adv
 /** The row fields {@link extractAdvertisedReasoning} reads. */
 type AdvertisedReasoningFields = {
 	metadata?: unknown;
+	pricing?: unknown;
 	supported_reasoning_levels?: unknown;
 	default_reasoning_level?: unknown;
 	reasoning?: unknown;
@@ -96,13 +102,28 @@ function rowDeniesReasoning(item: AdvertisedReasoningFields): boolean {
 /** The effort ladder a row advertises, whatever it says of reasoning itself. */
 function extractAdvertisedLadder(item: AdvertisedReasoningFields): AdvertisedReasoning | undefined {
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-	const raw = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
+	const reasoning = metadata?.reasoning ?? item.reasoning;
+	const flatLevels = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
+	const reasoningObject = flatLevels == null && isRecord(reasoning) ? reasoning : undefined;
+	const raw = reasoningObject ? reasoningObject.supported_efforts : flatLevels;
+	// Like the OpenRouter catalog mapper, read only `mandatory: true`: a defaulted
+	// `false` must not veto an identity lock.
+	const requiresEffort =
+		metadata?.reasoning_required ??
+		item.reasoning_required ??
+		(reasoningObject?.mandatory === true ? true : undefined);
 	const efforts = extractReasoningLevels(raw);
-	if (efforts === undefined) return undefined;
-	const rawDefault = metadata?.default_reasoning_level ?? item.default_reasoning_level;
+	if (efforts === undefined) {
+		if (reasoning === true) return { kind: "native" };
+		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
+			? { kind: "native", requiresEffort }
+			: undefined;
+	}
+	const rawDefault = reasoningObject
+		? reasoningObject.default_effort
+		: (metadata?.default_reasoning_level ?? item.default_reasoning_level);
 	const defaultLevel = advertisedReasoningEffort(rawDefault);
 	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map);
-	const requiresEffort = metadata?.reasoning_required ?? item.reasoning_required;
 	return {
 		kind: "ladder",
 		efforts,
@@ -143,30 +164,6 @@ function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effor
 }
 
 /**
- * OpenRouter's `reasoning` object (`supported_efforts`, `default_effort`,
- * `mandatory`) as a thinking surface; LiteLLM-style gateways emit the same
- * shape.
- */
-export function mapOpenRouterThinking(entry: Record<string, unknown>): ThinkingConfig | undefined {
-	const reasoning = entry.reasoning;
-	if (!isRecord(reasoning)) return undefined;
-	const supportedEfforts = reasoning.supported_efforts;
-	if (!Array.isArray(supportedEfforts)) return undefined;
-	const efforts = THINKING_EFFORTS.filter(effort => supportedEfforts.includes(effort));
-	if (efforts.length === 0) return undefined;
-	const defaultLevel =
-		typeof reasoning.default_effort === "string"
-			? THINKING_EFFORTS.find(effort => effort === reasoning.default_effort)
-			: undefined;
-	return {
-		mode: "effort",
-		efforts,
-		...(defaultLevel !== undefined && efforts.includes(defaultLevel) ? { defaultLevel } : {}),
-		...(reasoning.mandatory === true ? { requiresEffort: true } : {}),
-	};
-}
-
-/**
  * Apply what the endpoint advertises for one of its own rows. The endpoint
  * states what it accepts on the wire, so its declaration outranks the reference
  * guess: a cross-provider reference carries no thinking at all, and a custom
@@ -194,6 +191,13 @@ export function withAdvertisedEfforts(
 	if (advertised === undefined) return spec;
 	const keepsWireMode = keepsThinkingWireMode(spec.api);
 	if (advertised.kind === "none") return withoutReasoning(spec);
+	if (advertised.kind === "native") {
+		if (advertised.requiresEffort === undefined) return { ...spec, reasoning: true };
+		// Like `mapOpenRouterThinking`: keep the inherited or identity-derived ladder
+		// under the row's own lock; an explicit `false` overrides an identity lock.
+		const ladder = spec.thinking ?? resolveModelPolicy({ ...spec, reasoning: true }).thinking;
+		return { ...spec, reasoning: true, thinking: ladder && { ...ladder, requiresEffort: advertised.requiresEffort } };
+	}
 	// `defaultLevel` is not decoration: `pickInitialThinkingLevel` (sdk.ts) and
 	// the model switcher read it ahead of the user's `defaultThinkingLevel`
 	// setting, so pinning it to the ladder's first tier would start every gateway
@@ -239,16 +243,15 @@ export function withAdvertisedEfforts(
 
 /**
  * Whether a model served over `api` keeps its catalog thinking mode at another
- * endpoint: the Anthropic Messages API, the three Gemini APIs and Bedrock
- * Converse choose adaptive, budget, level or (for the GPT models Bedrock
- * serves) effort thinking on the wire, and send no `none` effort.
+ * endpoint: the Anthropic Messages API, the Gemini APIs and Bedrock Converse
+ * choose adaptive, budget, level or (for the GPT models Bedrock serves) effort
+ * thinking on the wire, and send no `none` effort.
  */
 export function keepsThinkingWireMode(api: Api): boolean {
 	return (
 		api === "anthropic-messages" ||
 		api === "google-generative-ai" ||
 		api === "google-vertex" ||
-		api === "google-gemini-cli" ||
 		api === "bedrock-converse-stream"
 	);
 }
@@ -259,7 +262,7 @@ export function keepsThinkingWireMode(api: Api): boolean {
  * endpoint declared, and its `omitReasoningEffort` would suppress the very
  * field an advertised ladder enables.
  */
-function stripBorrowedEffortCompat(spec: ModelSpec<Api>): OpenAICompat {
+export function stripBorrowedEffortCompat(spec: ModelSpec<Api>): OpenAICompat {
 	const { reasoningEffortMap: _map, omitReasoningEffort: _omit, ...compat } = (spec.compat ?? {}) as OpenAICompat;
 	return compat;
 }
@@ -279,46 +282,6 @@ export function withoutReasoning(spec: ModelSpec<Api>): ModelSpec<Api> {
 		thinking: undefined,
 		compat: { ...stripBorrowedEffortCompat(spec), supportsReasoningEffort: false },
 	} as ModelSpec<Api>;
-}
-
-/**
- * The effort ladder a row's OpenRouter-shaped `reasoning` object advertises
- * ({@link mapOpenRouterThinking}), as an advertised ladder, with the row's own
- * alias map and lock beside it. The object is taken whole: `metadata.reasoning`
- * when that is an object, else the top-level `reasoning`. `mandatory` is a
- * ladder's own flag, so it locks only when true: an explicit
- * `reasoning_required` is the endpoint's word on the lock and outranks it. With
- * neither, the ladder states no lock; {@link withAdvertisedEfforts} then reads
- * a listed `none` on a row outside the Anthropic Messages API, the Gemini APIs
- * and Bedrock Converse ({@link keepsThinkingWireMode}) as an unlocked model,
- * and otherwise the model manager's `"described"` merge keeps the catalog's
- * lock.
- */
-function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReasoning | undefined {
-	const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
-	const reasoning = isRecord(metadata?.reasoning)
-		? metadata.reasoning
-		: isRecord(entry.reasoning)
-			? entry.reasoning
-			: undefined;
-	if (!reasoning) return undefined;
-	const thinking = mapOpenRouterThinking({ reasoning });
-	if (!thinking) return undefined;
-	const listed = reasoning.supported_efforts as unknown[];
-	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? entry.reasoning_effort_map);
-	const required = metadata?.reasoning_required ?? entry.reasoning_required;
-	return {
-		kind: "ladder",
-		efforts: [...thinking.efforts],
-		acceptsNone: listed.includes("none"),
-		...(thinking.defaultLevel !== undefined ? { defaultLevel: thinking.defaultLevel } : {}),
-		...(effortMap !== undefined ? { effortMap } : {}),
-		...(typeof required === "boolean"
-			? { requiresEffort: required }
-			: reasoning.mandatory === true
-				? { requiresEffort: true }
-				: {}),
-	};
 }
 
 /**
@@ -348,13 +311,12 @@ export interface OwnFields {
  *   `reasoning` there, else top level), else `supports_reasoning`, else whether
  *   `supported_parameters` lists `reasoning`
  * - effort levels, unless the answer above is no: `supported_reasoning_levels`
- *   (strings or `{ effort }` records) with `default_reasoning_level`
- *   ({@link extractAdvertisedLadder}), else the `reasoning` object's
- *   `supported_efforts` with `default_effort` and `mandatory`
- *   ({@link reasoningObjectLadder}). The object is taken whole:
- *   `metadata.reasoning` when that is an object, else the top-level
- *   `reasoning`; every other field is read under `metadata` when the row puts
- *   it there, else at the top level. Either ladder also takes
+ *   (strings or `{ effort }` records) with `default_reasoning_level`, else the
+ *   `reasoning` object's `supported_efforts` with `default_effort` and
+ *   `mandatory` ({@link extractAdvertisedLadder}). The object is taken whole:
+ *   `metadata.reasoning` when the row puts `reasoning` there, else the
+ *   top-level `reasoning`; every other field is read under `metadata` when the
+ *   row puts it there, else at the top level. Either ladder also takes
  *   `reasoning_effort_map` (requested to served aliases) and
  *   `reasoning_required` (the effort lock, which outranks `mandatory: true`).
  *   With neither `reasoning_required` nor `mandatory: true`, a row outside the
@@ -396,7 +358,7 @@ export function withEndpointDescription<TApi extends Api>(
 				? entry.supports_reasoning
 				: parameters?.includes("reasoning"));
 	const advertised: AdvertisedReasoning | undefined =
-		reasons === false ? { kind: "none" } : (extractAdvertisedLadder(entry) ?? reasoningObjectLadder(entry));
+		reasons === false ? { kind: "none" } : extractAdvertisedLadder(entry);
 	const listedWindow =
 		own.contextWindow ??
 		toPositiveNumber(

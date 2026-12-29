@@ -32,10 +32,13 @@ export const frameDefs = {
 			retryable: doc("boolean", "Transient: resubmitting later may succeed (omp's own retries are exhausted)."),
 			"code?": doc(
 				"'cost_cap' | 'session_busy' | 'cyber_policy' | 'model_cooldown' | 'context_overflow' | 'no_route'",
-				"`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for).",
+				"`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, or after a rate limit past what is left of `retry.rateLimitMaxTotalDelayMs` when that is set, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for).",
 			),
 			"route?": "string",
-			"retryAtMs?": "number.integer",
+			"retryAtMs?": doc(
+				"number.integer",
+				"When to try again (epoch ms). For `model_cooldown`: when that cooldown ends. For a provider's HTTP 429, when what was left of `retry.rateLimitMaxTotalDelayMs` ended the turn: the time the provider named, if it named one.",
+			),
 		},
 		'Failure detail of a `prompt_result` with `status: "error"`.',
 	),
@@ -130,7 +133,14 @@ export const frameDefs = {
 		"Text appended to the running side question's latest answer.",
 	),
 	BtwRecordEvent: doc(
-		{ type: "'btw_record'", record: "BtwHistoryRecord" },
+		{
+			type: "'btw_record'",
+			record: "BtwHistoryRecord",
+			"inject?": doc(
+				"string",
+				"Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.",
+			),
+		},
 		"Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
@@ -168,6 +178,16 @@ export const frameDefs = {
 		title: "string",
 		options: "string[]",
 		"optionDetails?": "SelectOptionDetail[]",
+		"initialIndex?": doc("number.integer", "Index into `options` to focus first."),
+		"selectionMarker?": doc("'radio' | 'checkbox'", "Marker style for the first `markableCount` options."),
+		"checkedIndices?": doc(
+			"number.integer[]",
+			"For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option.",
+		),
+		"markableCount?": doc(
+			"number.integer",
+			"Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.",
+		),
 		"timeout?": "number.integer",
 	},
 	ConfirmUiRequest: {
@@ -197,7 +217,11 @@ export const frameDefs = {
 	},
 	AskUiRequest: doc(
 		{ type: UI, id: "string", method: "'ask'", questions: "AskQuestion[]", "timeout?": "number.integer" },
-		"Every question of one `ask` tool call; sent only after `set_ask_dialog` enables it.",
+		"Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it.",
+	),
+	FormUiRequest: doc(
+		{ type: UI, id: "string", method: "'form'", html: "string", "timeout?": "number.integer" },
+		"The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required.",
 	),
 	CancelUiRequest: doc(
 		{ type: UI, id: "string", method: "'cancel'", targetId: "string" },
@@ -236,12 +260,12 @@ export const frameDefs = {
 		"instructions?": "string",
 	},
 	ExtensionUiRequest: doc(
-		"SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest",
+		"SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest",
 		"Extension UI request, discriminated by `method`.",
 	),
 	AskAnswer: doc(
 		{ id: "string", selectedOptions: "string[]", "customInput?": "string" },
-		"Answer to one `ask` question: exact option labels, plus optional free text.",
+		"Answer to one `ui.askDialog` question: exact option labels, plus optional free text.",
 	),
 	ValueUiResponse: doc(
 		{ type: "'extension_ui_response'", id: "string", value: "string" },
@@ -253,14 +277,25 @@ export const frameDefs = {
 	),
 	CancelUiResponse: doc(
 		{ type: "'extension_ui_response'", id: "string", cancelled: "true", "timedOut?": "boolean" },
-		"Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` then takes its recommended answers).",
+		"Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers, a `form` its defaults).",
 	),
 	AnswersUiResponse: doc(
 		{ type: "'extension_ui_response'", id: "string", answers: "AskAnswer[]" },
 		"Answers an `ask` request: one `AskAnswer` per question, in question order.",
 	),
+	DataUiResponse: doc(
+		{
+			type: "'extension_ui_response'",
+			id: "string",
+			data: doc(
+				JSON_OBJECT,
+				"Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).",
+			),
+		},
+		"Answers a `form` request with the submitted form data.",
+	),
 	ExtensionUiResponse: doc(
-		"ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse",
+		"ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse",
 		"Host reply to an extension UI request; variants share `type` and differ by their payload key.",
 	),
 
@@ -278,6 +313,7 @@ export const frameDefs = {
 			"details?": "unknown",
 			"isError?": "boolean",
 			"useless?": "boolean",
+			"noop?": "boolean",
 			"providerMetadata?": JSON_OBJECT,
 		},
 		"Tool output: content blocks plus optional details.",

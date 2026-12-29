@@ -8,6 +8,8 @@ import {
 	byteLimit,
 	byteOffset,
 	byteWindow,
+	childDirNames,
+	childKeyName,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
@@ -15,6 +17,7 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	type TranscriptIndexSnapshot,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
@@ -28,6 +31,7 @@ import {
 	serializeTitleSlot,
 	titleUpdateFromSlot,
 } from "./session-title-slot";
+import { purgeDeletedSessionRows } from "./session-db-purge";
 
 /** A session a backend holds, as its index load lists it: its path, size in bytes and time, never its title. */
 export interface SessionStorageIndexEntry {
@@ -255,8 +259,15 @@ export interface SessionStorageBackend {
 	 * also once `byteLength` bytes have come: the storage checks a guarded
 	 * rewrite's commit guard again at that end, and fails the stream when the
 	 * guard no longer passes. A stream that fails or yields a different byte
-	 * count replaces nothing. Optional: without it the storage passes one
-	 * string to {@link writeFull} and keeps no spool for a rewrite.
+	 * count replaces nothing. `again`, when given, yields the same bytes as
+	 * `chunks`, from the start, on each call: a backend may read the body once
+	 * through it before it reads `chunks`, to decide what to write (SQL
+	 * storage on PostgreSQL finds the stored parts the body leaves as they
+	 * are).
+	 * Optional: without it the storage joins a full rewrite's lines into one
+	 * string and calls {@link writeFull}, with no spool or compressed copy, so
+	 * that rewrite holds the whole body in memory and an unusable spool does
+	 * not refuse it.
 	 */
 	writeFullStream?(
 		path: string,
@@ -265,6 +276,7 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		again?: () => AsyncIterable<Uint8Array>,
 	): Promise<void>;
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
@@ -293,16 +305,18 @@ export interface SessionStorageBackend {
 	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
 	/**
-	 * Remove `paths`. With `dir` (a key prefix ending in `/`), SQL backends
-	 * and Redis with a done path index also remove rows found under it when
-	 * the removal takes its locks. Redis without a done index removes only
-	 * `paths`. A later row is kept whole, with its parts, id row and references.
+	 * Remove each of `paths` with its time and title metadata. With `dir` (a
+	 * key prefix ending in `/`), SQL backends and Redis with a done path index
+	 * also remove rows found under it when the removal takes its locks. Redis
+	 * without a done index removes only `paths`. A later row is kept whole,
+	 * with its parts, id row and references.
 	 */
 	remove(paths: string[], dir?: string): Promise<void>;
 	/**
-	 * Move `src` to `dst`, replacing `dst`. With `noReplace` a `dst` the shared
-	 * store holds, including one another client commits while the move runs,
-	 * makes it reject with `EEXIST` naming `dst` and change neither path.
+	 * Move `src`'s bytes, time and title metadata to `dst`, replacing what
+	 * `dst` held. With `noReplace` a `dst` the shared store holds, including
+	 * one another client commits while the move runs, makes it reject with
+	 * `EEXIST` naming `dst` and change neither path.
 	 */
 	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
 	/**
@@ -311,6 +325,8 @@ export interface SessionStorageBackend {
 	 * the backend keeps no id table. Optional: a backend without it keeps none.
 	 */
 	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/** See {@link SessionStorage.findPathsNamedFor}. */
+	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[]>;
 	/**
 	 * The stored files whose id row's id starts with `prefix`: see
 	 * {@link SessionStorage.findPathsByIdPrefix}, whose rule for `prefix` the
@@ -358,8 +374,8 @@ interface IndexEntry {
 	readonly mtimeMs: number;
 	/**
 	 * Set on an entry restored after a failed removal: the backend may have
-	 * deleted part of the path (Redis deletes the file key before the
-	 * metadata), so only a later full write confirms it again.
+	 * removed the path before the removal reported its failure (a reply lost
+	 * after the store ran it), so only a later full write confirms it again.
 	 */
 	unconfirmed?: true;
 }
@@ -381,11 +397,9 @@ interface EnqueueOptions {
 	onAbort?: (error: unknown) => void;
 }
 
-/** An asynchronous write's places in its paths' write order ({@link IndexedSessionStorage}'s `#reserveAsyncWrite`). */
+/** Places taken by an asynchronous write before its first await on each path it changes. */
 interface AsyncWriteReservation {
-	/** Resolves once the write's turn comes; rejects when a backend operation it waits for failed. */
 	readonly turn: Promise<void>;
-	/** Called once the write has settled or given up: the writes behind it may go once those ahead of it have. */
 	readonly release: () => void;
 }
 
@@ -436,11 +450,9 @@ function appendsChain(lines: readonly QueuedLine[]): boolean {
 const RESOLVED = Promise.resolve();
 
 /**
- * UTF-8 bytes of appended lines that one {@link IndexedSessionStorage} holds
- * queued and unsettled, on all of its paths together, past which its
- * {@link IndexedSessionStorage.waitForAppendAdmission} waits. Not a hard
- * bound: a writer queues its line whatever the queue holds, so the queue
- * passes it by what they add while turns wait.
+ * Queued, unsettled append bytes on one store, across all its paths, above
+ * which turns wait for admission. Writers still queue their lines: this is
+ * an admission threshold, not a hard bound, and no other store holds it.
  */
 const APPEND_ADMISSION_BYTES = 64 * 1024 * 1024;
 
@@ -452,10 +464,9 @@ const APPEND_ADMISSION_BYTES = 64 * 1024 * 1024;
 const APPEND_ADMISSION_WARN_MS = 10_000;
 
 /**
- * One store's queued appends: the UTF-8 bytes of the lines every path of the
- * store queued, each counted from when it queues until its backend write
- * settles, either way; and the admissions waiting for them to fall to
- * {@link APPEND_ADMISSION_BYTES}.
+ * One store's queued appends: each line counts from when it queues until its
+ * backend write settles, either way; admissions wait for their total to fall
+ * to {@link APPEND_ADMISSION_BYTES}.
  */
 class AppendAdmission {
 	#queuedBytes = 0;
@@ -477,11 +488,7 @@ class AppendAdmission {
 		this.#waiters.clear();
 	}
 
-	/**
-	 * `undefined` at once, with nothing to await, while the queued bytes are at
-	 * or under {@link APPEND_ADMISSION_BYTES} or `signal` has fired; else a
-	 * promise that resolves once either holds.
-	 */
+	/** Nothing to await when admitted already; otherwise settle when the queue admits more or the signal fires. */
 	wait(signal: AbortSignal | undefined): Promise<void> | undefined {
 		if (this.admits || signal?.aborted) return undefined;
 		return this.#waitFor(signal);
@@ -541,9 +548,9 @@ function spelledDirPrefix(dir: string): string | undefined {
 const PARENT_SEGMENT = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 
 /**
- * The index's entries by path, grouped by directory, so a listing visits only
- * the entries of the directory it lists. A key's directory is
- * `path.resolve(path.dirname(key))`, as the listings resolve the directory
+ * The index's entries by path, grouped by directory, so a listing of a
+ * canonical directory visits only that directory's entries. A key's directory
+ * is `path.resolve(path.dirname(key))`, as the listings resolve the directory
  * they are given: keys keep the spelling their writer gave, and on Windows
  * `/sessions/x` and the `path.join`-built `\sessions\x\…` keys list as one
  * directory. A key-indexed store holds no directory entries, so a directory
@@ -551,6 +558,13 @@ const PARENT_SEGMENT = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
  * each of its child directories, at any depth. The keys with a `..` segment
  * are kept apart too ({@link climbingKeys}), so a prefix that spells one
  * (`./n/../m/x.jsonl` starts with `./n/`) finds it though it lists elsewhere.
+ *
+ * A relative key resolves from the working directory of each listing, so it is
+ * linked again when that directory changes. A key spelled otherwise than its
+ * normal form can name lexical children that resolution removes, such as `b`
+ * in `a` for `a/b/../../c/x.jsonl`: the directories such a spelling reaches
+ * list as a scan of every key does, cached until the key set or the working
+ * directory changes, and every other directory keeps the index.
  */
 class PathIndex {
 	readonly #entries = new Map<string, IndexEntry>();
@@ -563,6 +577,16 @@ class PathIndex {
 	readonly #rangeSubdirs = new Map<string, Map<string, number>>();
 	/** The keys with a `..` segment. */
 	readonly #climbing = new Set<string>();
+	/** Each relative key's resolved directory, resolved from {@link #listingCwd}. */
+	readonly #relativeDirs = new Map<string, string>();
+	/** The relative keys and the keys whose spelling is not their normal form. */
+	readonly #spelledKeys = new Set<string>();
+	/** Stays empty until the first relative key is added: absolute keys do not depend on the working directory. */
+	#listingCwd = "";
+	/** The resolved directories whose listings a spelled key can change; worked out on the first listing that needs it. */
+	#spelledAncestors: Set<string> | undefined;
+	readonly #spelledFiles = new Map<string, Map<string, readonly string[]>>();
+	readonly #spelledDirs = new Map<string, readonly string[]>();
 
 	has(key: string): boolean {
 		return this.#entries.has(key);
@@ -573,17 +597,34 @@ class PathIndex {
 	}
 
 	set(key: string, entry: IndexEntry): void {
+		this.#rebaseRelativeKeys();
 		if (!this.#entries.has(key)) {
-			this.#link(key, 1);
+			// On Windows a rooted key with no drive (`\x`) resolves against the current drive, so it moves with the
+			// working directory too.
+			const relative = !path.isAbsolute(key) || (path.sep === "\\" && !/^(?:[a-z]:[\\/]|[\\/]{2})/i.test(key));
+			if (relative && this.#relativeDirs.size === 0) this.#listingCwd = process.cwd();
+			const dir = relative ? path.resolve(this.#listingCwd, path.dirname(key)) : path.resolve(path.dirname(key));
+			this.#link(key, 1, dir);
+			if (relative) this.#relativeDirs.set(key, dir);
 			if (PARENT_SEGMENT.test(key)) this.#climbing.add(key);
+			if (relative || path.normalize(key) !== key) {
+				this.#spelledKeys.add(key);
+				this.#invalidateSpelledAncestors();
+			} else {
+				this.#invalidateSpelledListings();
+			}
 		}
 		this.#entries.set(key, entry);
 	}
 
 	delete(key: string): void {
+		this.#rebaseRelativeKeys();
 		if (this.#entries.delete(key)) {
-			this.#link(key, -1);
+			this.#link(key, -1, this.#relativeDirs.get(key) ?? path.resolve(path.dirname(key)));
+			this.#relativeDirs.delete(key);
 			this.#climbing.delete(key);
+			if (this.#spelledKeys.delete(key)) this.#invalidateSpelledAncestors();
+			else this.#invalidateSpelledListings();
 		}
 	}
 
@@ -598,16 +639,19 @@ class PathIndex {
 
 	/** The keys directly inside `dir`, a resolved directory. */
 	filesIn(dir: string): ReadonlySet<string> | undefined {
+		this.#rebaseRelativeKeys();
 		return this.#files.get(dir);
 	}
 
 	/** The names of the child directories of `dir`, a resolved directory, that hold a key at any depth. */
 	dirsIn(dir: string): ReadonlyMap<string, number> | undefined {
+		this.#rebaseRelativeKeys();
 		return this.#subdirs.get(dir);
 	}
 
 	/** Every key resolving under `dir`, including keys excluded from public directory listings. */
 	keysUnder(dir: string): string[] {
+		this.#rebaseRelativeKeys();
 		const out: string[] = [];
 		const pending = [dir];
 		for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
@@ -626,8 +670,7 @@ class PathIndex {
 	}
 
 	/** Add (`delta` 1) or drop (-1) `key` in its directory's files and in its ancestors' child counts. */
-	#link(key: string, delta: 1 | -1): void {
-		const dir = path.resolve(path.dirname(key));
+	#link(key: string, delta: 1 | -1, dir: string): void {
 		const filesByDir = isSegment(path.basename(key)) ? this.#files : this.#rangeFiles;
 		const files = filesByDir.get(dir);
 		if (delta === 1) {
@@ -656,6 +699,102 @@ class PathIndex {
 			child = parent;
 		}
 	}
+
+	/** Any key change can change a scan-equivalent listing. */
+	#invalidateSpelledListings(): void {
+		this.#spelledFiles.clear();
+		this.#spelledDirs.clear();
+	}
+
+	/** Only a spelled key or a working-directory change moves which directories need a scan-equivalent listing. */
+	#invalidateSpelledAncestors(): void {
+		this.#spelledAncestors = undefined;
+		this.#invalidateSpelledListings();
+	}
+
+	#rebaseRelativeKeys(): void {
+		if (this.#relativeDirs.size === 0) return;
+		const cwd = process.cwd();
+		if (cwd === this.#listingCwd) return;
+		this.#listingCwd = cwd;
+		for (const [key, dir] of this.#relativeDirs) {
+			this.#link(key, -1, dir);
+			const next = path.resolve(cwd, path.dirname(key));
+			this.#link(key, 1, next);
+			this.#relativeDirs.set(key, next);
+		}
+		reportKeysVisited(this.#relativeDirs.size);
+		this.#invalidateSpelledAncestors();
+	}
+
+	#usesSpelledListing(dir: string): boolean {
+		this.#rebaseRelativeKeys();
+		if (this.#spelledKeys.size === 0) return false;
+		if (!this.#spelledAncestors) {
+			const ancestors = new Set<string>();
+			for (const key of this.#spelledKeys) {
+				// A scan can name a child for a spelled key in each directory its spelling passes through; the index
+				// also counts the key under every ancestor of its resolved directory, where a scan would not (a
+				// relative key's walk stops at the cwd), so those ancestors scan too.
+				let parent = path.dirname(key);
+				for (;;) {
+					ancestors.add(path.resolve(parent));
+					const next = path.dirname(parent);
+					if (next === parent) break;
+					parent = next;
+				}
+				for (let resolved = path.resolve(path.dirname(key)); ;) {
+					ancestors.add(resolved);
+					const next = path.dirname(resolved);
+					if (next === resolved) break;
+					resolved = next;
+				}
+			}
+			reportKeysVisited(this.#spelledKeys.size);
+			this.#spelledAncestors = ancestors;
+		}
+		return this.#spelledAncestors.has(dir);
+	}
+
+	/** Original scan semantics for a directory affected by a non-canonical spelling; otherwise no fallback. */
+	spelledFilesIn(dir: string, pattern: string): readonly string[] | undefined {
+		if (!this.#usesSpelledListing(dir)) return undefined;
+		let patterns = this.#spelledFiles.get(dir);
+		const cached = patterns?.get(pattern);
+		if (cached) return cached;
+		const segments = pattern.split("/");
+		const files: string[] = [];
+		for (const key of this.#entries.keys()) {
+			const name = childKeyName(dir, key, segments.length);
+			if (name !== undefined && name.split("/").every((part, i) => matchesGlobSegment(part, segments[i]))) {
+				files.push(key);
+			}
+		}
+		reportKeysVisited(this.#entries.size);
+		if (!patterns) {
+			patterns = new Map();
+			this.#spelledFiles.set(dir, patterns);
+		}
+		patterns.set(pattern, files);
+		return files;
+	}
+
+	/** Directory names from the same key order as the scan-based storage. */
+	spelledDirsIn(dir: string): readonly string[] | undefined {
+		if (!this.#usesSpelledListing(dir)) return undefined;
+		let names = this.#spelledDirs.get(dir);
+		if (!names) {
+			names = childDirNames(dir, this.#entries.keys());
+			reportKeysVisited(this.#entries.size);
+			this.#spelledDirs.set(dir, names);
+		}
+		return names;
+	}
+
+	/** A relative key changes its resolved range with cwd, so it cannot prove an arbitrary directory empty. */
+	hasRelativeKeys(): boolean {
+		return this.#relativeDirs.size > 0;
+	}
 }
 
 function byteLength(text: string): number {
@@ -671,11 +810,14 @@ function normalizeByteLimit(maxBytes: number): number {
 const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /**
- * The bytes `[start, end)` of the text {@link IndexedSessionStorage.readText}
- * gives a session titled `title`, from its stored bytes from byte `storedFrom`
- * (`stored`): below {@link SESSION_TITLE_SLOT_BYTES} the title slot's (which
- * stands for the stored head, and for the whole of a shorter body), past it
- * the stored ones.
+ * The bytes `[start, end)` of a session titled `title`, from its stored bytes
+ * from byte `storedFrom` (`stored`): below {@link SESSION_TITLE_SLOT_BYTES}
+ * the title slot's (which stands for the stored head, and for the whole of a
+ * shorter body), past it the stored ones as they are. A character the slot's
+ * end splits stays split, where {@link IndexedSessionStorage.readText}'s
+ * decoded text holds a replacement character, so a window ends at the stored
+ * byte the read's size counts and the next window, read from there, skips
+ * nothing.
  */
 function titledWindow(
 	stored: Uint8Array,
@@ -922,15 +1064,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * own start, closes it, so later lines start the next batch.
 	 */
 	readonly #gathering = new Map<string, QueuedLine[]>();
-	/** This store's queued appends, which its turns wait on ({@link waitForAppendAdmission}). */
 	readonly #appendAdmission = new AppendAdmission();
 	/**
-	 * The last asynchronous write called on each path (`writeText`, the atomic
-	 * writes, a title update, a rename, an unlink, a delete), as a promise that
-	 * resolves, never rejects, once that write and every one called before it
-	 * on its paths have settled. A write takes its place here when it is
-	 * called ({@link #reserveAsyncWrite}), so the writes of a path go to the
-	 * backend in call order, whatever each waits for first.
+	 * Last async write called on each path. These tails resolve after all
+	 * preceding writes settle, even when preparation fails before enqueueing.
 	 */
 	readonly #asyncWriteTail = new Map<string, Promise<void>>();
 	#nextMtimeMs = 0;
@@ -1381,8 +1518,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// just before a terminal seal is still on the wire with
 		// `trackDrain: false`, and a graceful shutdown (SessionManager.close)
 		// must not return while it can still publish under a reopened path.
-		// An asynchronous write still waiting for its turn, or preparing its
-		// body, has queued nothing yet, so its place in the write order counts too.
+		// Include writes still preparing a body or waiting for their place in the path's write order.
 		while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
 			await Promise.allSettled([
 				...this.#drainPending,
@@ -1426,8 +1562,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			const entry = this.#index.get(path);
 			return entry !== undefined && !entry.unconfirmed;
 		}
-		// A removal in flight can delete the content before its op settles (Redis deletes the
-		// file key before the metadata), so the path is unconfirmed until the removal settles.
+		// A removal in flight can remove the content before its op settles (the store runs it before its reply
+		// arrives), so the path is unconfirmed until the removal settles.
 		if (frames.some(frame => frame.removal)) return false;
 		// The oldest live frame's previous entry is the last state the backend confirmed.
 		const confirmed = frames[0]?.previous;
@@ -1445,15 +1581,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * {@link SessionStorage.waitForAppendAdmission}. A wait lasts while the
-	 * lines that every path of this store has queued to append hold more than
-	 * 64 MiB, each counted from when it queues until its backend write
-	 * settles, either way; another store's queue never holds it. That is where
-	 * turns start to wait, not a hard bound: a writer's appends never wait. A
-	 * wait that lasts 10 s logs a warning once, with the bytes queued then
-	 * (`Session append admission still waiting`); a wait that waited logs the
-	 * bytes queued when it began and how long it took (`Session append
-	 * admission waited`).
+	 * Wait while this store holds over 64 MiB of queued append lines, not
+	 * another store's queue. Writers never wait for admission themselves.
+	 * A wait logs once after 10 s and records its initial bytes and elapsed
+	 * time on settlement; an already-admitted store returns nothing to await.
 	 */
 	waitForAppendAdmission(signal?: AbortSignal): Promise<void> | undefined {
 		return this.#appendAdmission.wait(signal);
@@ -1466,15 +1597,23 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Streaming {@link writeTextSync}: for a backend with a streamed write,
-	 * reads `lines` once, into a temporary file, or, where the platform has no
-	 * account ids, into compressed blocks in memory, and publishes the body
-	 * from there, so it is never one string; when the spool cannot be used it
-	 * streams the lines to the backend instead. For one without, publishes the
-	 * joined lines (see {@link FullBodies.linesSync}).
+	 * Streaming {@link writeTextSync}: with a backend that has `writeFullStream`,
+	 * spools `lines` to a temporary file, or, where the platform has no account
+	 * ids, to compressed blocks in memory, then publishes the body from there.
+	 * Without streamed writes it joins the lines directly; an unusable spool
+	 * streams repeatable lines (see {@link FullBodies.linesSync}). A subclass
+	 * or spy that intercepts {@link writeTextSync} sees full rewrites joined and
+	 * routed through it, unless it also intercepts the line writer.
 	 */
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
+		if (
+			this.writeTextSync !== IndexedSessionStorage.prototype.writeTextSync &&
+			this.writeLinesSync === IndexedSessionStorage.prototype.writeLinesSync
+		) {
+			this.writeTextSync(path, Array.from(lines).join(""), options);
+			return;
+		}
 		this.#assertExpectedSize(path, options?.expectedSize);
 		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize);
 	}
@@ -1544,12 +1683,15 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * The keys directly inside `dir` (or, for a pattern of more segments, as
 	 * many directories below it) whose names match `pattern`, visiting only the
-	 * entries of the directories it lists. `dir` must be loaded, by itself or
-	 * with a directory above it.
+	 * entries of the directories it lists, except in a directory a spelled key
+	 * reaches, which lists as a scan of every key does. `dir` must be loaded, by
+	 * itself or with a directory above it.
 	 */
 	listFilesSync(dir: string, pattern: string): string[] {
 		const resolvedDir = path.resolve(dir);
 		if (!this.#dirLoaded(resolvedDir)) throw new SessionIndexScopeError(dir);
+		const spelled = this.#index.spelledFilesIn(resolvedDir, pattern);
+		if (spelled) return [...spelled];
 		const segments = pattern.split("/");
 		const out: string[] = [];
 		let visited = 0;
@@ -1576,6 +1718,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	listDirsSync(dir: string): string[] {
 		const resolvedDir = path.resolve(dir);
 		if (!this.#dirLoaded(resolvedDir)) throw new SessionIndexScopeError(dir);
+		const spelled = this.#index.spelledDirsIn(resolvedDir);
+		if (spelled) return [...spelled];
 		const names = [...(this.#index.dirsIn(resolvedDir)?.keys() ?? [])];
 		reportKeysVisited(names.length);
 		return names;
@@ -1593,11 +1737,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			return false;
 		}
 		const resolvedDir = path.resolve(dir);
-		return (
-			this.#dirLoaded(resolvedDir) &&
-			!this.#index.filesIn(resolvedDir)?.size &&
-			!this.#index.dirsIn(resolvedDir)?.size
-		);
+		if (!this.#dirLoaded(resolvedDir) || this.#index.hasRelativeKeys()) return false;
+		const spelledFiles = this.#index.spelledFilesIn(resolvedDir, "*");
+		if (spelledFiles) {
+			return spelledFiles.length === 0 && this.#index.spelledDirsIn(resolvedDir)?.length === 0;
+		}
+		return !this.#index.filesIn(resolvedDir)?.size && !this.#index.dirsIn(resolvedDir)?.size;
 	}
 
 	/** {@link SessionStorage.listPrefixSync}: the loaded keys directly in `prefix`'s directory whose names start with its last segment. */
@@ -1622,26 +1767,30 @@ export class IndexedSessionStorage implements SessionStorage {
 		);
 	}
 
-	trackTranscriptIndex(dir: string): ((registeredPaths: ReadonlySet<string>) => boolean) | undefined {
+	/**
+	 * {@link SessionStorage.trackTranscriptIndex}: the transcript rows under `dir`, read from the per-directory
+	 * index ({@link PathIndex.keysUnder}), so a check visits only that tree's keys. A tree this storage has not
+	 * loaded has no rows to compare, and a key spelled otherwise than the tree's canonical range is not read by a
+	 * refresh of that range: both answer `undefined`, which leaves the caller to discovery.
+	 */
+	trackTranscriptIndex(dir: string): TranscriptIndexSnapshot | undefined {
 		const resolved = path.resolve(dir);
-		if (this.#backend.scopeReads !== "range" || !this.#dirLoaded(resolved)) return undefined;
+		if (this.#deferredOpen || !this.#dirLoaded(resolved)) return undefined;
 		const prefix = artifactsKeyPrefix(resolved);
+		const transcriptsUnder = (): string[] => {
+			const keys = this.#index.keysUnder(resolved);
+			reportKeysVisited(keys.length);
+			return keys.filter(key => key.endsWith(".jsonl"));
+		};
 		const before = new Map<string, IndexEntry>();
-		const keys = this.#index.keysUnder(resolved);
-		reportKeysVisited(keys.length);
-		for (const key of keys) {
-			if (!key.endsWith(".jsonl")) continue;
+		for (const key of transcriptsUnder()) {
 			const entry = this.#index.get(key);
-			// Refresh reads the canonical range, not another spelling for a key.
 			if (!entry || entry.unconfirmed || !key.startsWith(prefix)) return undefined;
 			before.set(key, entry);
 		}
 		return registeredPaths => {
 			let count = 0;
-			const currentKeys = this.#index.keysUnder(resolved);
-			reportKeysVisited(currentKeys.length);
-			for (const key of currentKeys) {
-				if (!key.endsWith(".jsonl")) continue;
+			for (const key of transcriptsUnder()) {
 				const old = before.get(key);
 				const current = this.#index.get(key);
 				if (
@@ -1676,6 +1825,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	async findPathsById(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		return this.#loadFound(() => this.#backend.findPathsById?.(id));
+	}
+
+	/** {@link SessionStorage.findPathsNamedFor}, each file loaded as {@link findPathsById} loads it. */
+	async findPathsNamedFor(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		return this.#loadFound(() => this.#backend.findPathsNamedFor?.(id));
 	}
 
 	/** {@link SessionStorage.findPathsByIdPrefix}, as the backend's id table answers it, each file loaded as {@link findPathsById} loads it. */
@@ -1953,11 +2108,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * The text from byte `offset`, at most `maxBytes` of it, and the size the
 	 * read saw: the window {@link byteWindow} cuts from the bytes
-	 * {@link readText} reads, and their size. Both come from the backend's read,
-	 * not this storage's index, so an append another process made since the
-	 * index loaded is read too. The title slot the read's title makes stands for
-	 * the first {@link SESSION_TITLE_SLOT_BYTES} stored bytes, and for the whole
-	 * of a shorter body, so with a title the size is never less than the slot's.
+	 * {@link readText} decodes, the stored ones with the slot of the read's
+	 * title over their head (see `titledWindow`), and their size. Both come
+	 * from the backend's read, not this storage's index, so an append another
+	 * process made since the index loaded is read too. The title slot the
+	 * read's title makes stands for the first {@link SESSION_TITLE_SLOT_BYTES}
+	 * stored bytes, and for the whole of a shorter body, so with a title the
+	 * size is never less than the slot's.
 	 *
 	 * Each read keeps the answers it has always given to whole numbers, and
 	 * makes any other offset or limit whole by {@link byteLimit}'s rule before
@@ -2047,12 +2204,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#backend.readChunks!(path, fromByte, maxBytes);
 	}
 
-	/**
-	 * Bytes for read-back verification, as they are stored, without the title:
-	 * chunked by the backend or encoded from a whole read. Neither is read past
-	 * the first chunk that exceeds the intended size: the stored body differs
-	 * from it once it does.
-	 */
+	/** Read raw stored bytes for confirmation, stopping at the first chunk beyond the intended body's size. */
 	async *#storedChunks(path: string, maxBytes: number): AsyncGenerator<Uint8Array> {
 		let chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
 		if (this.#backend.readChunks) {
@@ -2093,11 +2245,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
-			const previous = this.#index.get(path);
-			const mtimeMs = this.#allocMtimeMs();
-			const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
-			this.#setIndex(path, byteLength(content), mtimeMs);
-			this.#pushFrame(path, { mtimeMs, previous });
+			const { mtimeMs, title } = this.#indexWrite(path, content);
 			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
 				trackDrain: false,
 			});
@@ -2111,29 +2259,27 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Streaming {@link writeTextAtomic}: for a backend with a streamed write,
-	 * spools `lines` to a temporary file through asynchronous writes and
-	 * publishes it from there, and after a failed publish compares the stored
-	 * bytes with the spool by size and SHA-256; when the spool cannot be used
-	 * it streams the lines to the backend instead. For one without, publishes
-	 * the joined lines (see {@link FullBodies.lines}).
+	 * Streaming {@link writeTextAtomic}: asynchronously spools `lines` to a temporary file and
+	 * publishes it from there, comparing exact raw stored bytes by size and SHA-256 on a failed reply.
+	 * Without streamed writes it joins the lines directly; an unusable spool streams repeatable lines
+	 * (see {@link FullBodies.lines}). A subclass or spy that intercepts
+	 * {@link writeTextAtomic} sees full rewrites joined and routed through it,
+	 * unless it also intercepts the line writer, which keeps the streamed path.
 	 */
 	async writeLinesAtomic(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
+		if (
+			this.writeTextAtomic !== IndexedSessionStorage.prototype.writeTextAtomic &&
+			this.writeLinesAtomic === IndexedSessionStorage.prototype.writeLinesAtomic
+		) {
+			return this.writeTextAtomic(path, Array.from(lines).join(""), options);
+		}
 		await this.#publishAtomic(path, options, () => this.#bodies.lines(path, lines));
 	}
 
 	/**
-	 * Publish the body `prepare` makes once the guards pass, then settle the
-	 * optimistic index frame: a failed publish whose body the backend holds
-	 * anyway counts as landed. The write takes its place among the path's
-	 * asynchronous writes when it is called ({@link #reserveAsyncWrite}) and
-	 * prepares its body at once, while the writes called before it settle; a
-	 * write called after it waits until it has settled (its publish and any
-	 * read-back, or its failed preparation) and so have the writes called
-	 * before it. A synchronous write (`writeTextSync`, a writer's append)
-	 * still queues at once, ahead of the publish, since it sets the index at
-	 * once. A body prepared at once adds no turn before the index takes it, as
-	 * one prepared off the event loop must.
+	 * Reserve the path's write order at call time, then prepare the body while
+	 * earlier writes settle. A later async writer cannot pass this preparation
+	 * or its read-back; synchronous writers still queue and update the index at once.
 	 */
 	async #publishAtomic(
 		path: string,
@@ -2144,8 +2290,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
 		const reservation = this.#reserveAsyncWrite([path]);
-		// Awaited once the body is prepared. A preparation that fails leaves it unawaited, and a failure of what
-		// it waits for belongs to that operation's caller, not to an unhandled rejection here.
+		// Preparation may fail without awaiting the turn; its predecessor's error has its own caller.
 		reservation.turn.catch(() => {});
 		let body: FullBody | undefined;
 		try {
@@ -2164,13 +2309,11 @@ export class IndexedSessionStorage implements SessionStorage {
 			const mtimeMs = this.#allocMtimeMs();
 			this.#setIndex(path, ready.byteLength, mtimeMs);
 			this.#pushFrame(path, { mtimeMs, previous });
-			// Set when the commit guard refuses the publish, which then writes nothing.
 			let refused = false;
 			const mayPublish =
 				commitGuard &&
 				(() => {
 					if (commitGuard()) return true;
-					// Do not restore over a newer optimistic entry.
 					const current = this.#index.get(path);
 					if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
 					this.#abandonFrame(path, mtimeMs);
@@ -2221,8 +2364,9 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async #rename(src: string, dst: string, noReplace: boolean): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		// Both paths take their places at once: a write to either called after the rename lands after it.
-		await this.#inAsyncWriteOrder([src, dst], async () => {
+		const reservation = this.#reserveAsyncWrite([src, dst]);
+		try {
+			await reservation.turn;
 			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
@@ -2247,12 +2391,16 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#failFrame(dst, entry.mtimeMs);
 				throw toError(err);
 			}
-		});
+		} finally {
+			reservation.release();
+		}
 	}
 
 	async unlink(path: string): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		await this.#inAsyncWriteOrder([path], async () => {
+		const reservation = this.#reserveAsyncWrite([path]);
+		try {
+			await reservation.turn;
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
 			const previous = this.#index.get(path);
 			if (!previous) throw enoent(path);
@@ -2265,10 +2413,15 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#failFrame(path, previous.mtimeMs);
 				throw toError(err);
 			}
-		});
+		} finally {
+			reservation.release();
+		}
 	}
 
-	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
+	async deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+	): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const artifactsDir = sessionPath.slice(0, -6);
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
@@ -2276,17 +2429,28 @@ export class IndexedSessionStorage implements SessionStorage {
 		// prefix the backend's range delete takes, never by another spelling of the directory or the directory they
 		// resolve to): a key of another spelling (`target.jsonl`, `./target.jsonl`, the absolute key) stays.
 		const sessionPaths = (): string[] => [sessionPath, ...this.#keysWithPrefix(prefix)];
-		// The session and the artifacts indexed now take their places at once.
-		await this.#inAsyncWriteOrder(sessionPaths(), async () => {
+		const reservation = this.#reserveAsyncWrite(sessionPaths());
+		try {
+			await reservation.turn;
 			// The refresh captures rows committed so far. SQL, and Redis with a done
 			// path index, also remove directory rows found when deletion takes its
 			// locks. Redis without a done index removes only the captured paths.
 			await this.refresh({ prefixes: [prefix], paths: [sessionPath] });
+			await this.#awaitPath(sessionPath);
 			const sessionEntry = this.#index.get(sessionPath);
 			if (!sessionEntry) throw enoent(sessionPath);
+			// Capture the transcript before removal. History/stats are purged once
+			// the transcript is gone (on a successful remove, or after a partial
+			// remove that already dropped the transcript), so a remove that failed
+			// before touching it does not drop rows for a live session. An
+			// unreadable transcript still deletes; its id cannot be resolved.
+			let content: string | undefined;
+			try {
+				content = await this.readText(sessionPath);
+			} catch {}
 
-			// An artifact indexed since the call is removed too, once what is queued on it settles.
 			const paths = sessionPaths();
+
 			for (const path of paths) await this.#awaitPath(path);
 
 			const previous = new Map<string, IndexEntry>();
@@ -2299,17 +2463,37 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
 			}
 
+			let removeError: Error | undefined;
 			try {
 				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
 				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 			} catch (err) {
-				// A failed removal restores every index entry, even when the backend
-				// already deleted the content (the reply was lost): the session
-				// stays present but unconfirmed, and an append extends whatever the
-				// backend holds.
+				// Restore the index even if removal reached the backend before its
+				// acknowledgement failed. A manager must re-establish the row with
+				// a size-checked full publish before appending again.
 				for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
-				throw toError(err);
+				removeError = toError(err);
+				// A backend that removes the transcript before failing (a non-transactional
+				// backend, or a commit/script whose reply was lost after deleting the
+				// transcript) leaves the transcript already gone. A later retry cannot read
+				// its id back, so purge with the captured content once the backend confirms
+				// the transcript is gone.
+				let transcriptGone = false;
+				try {
+					transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+				} catch {}
+				if (!transcriptGone) throw removeError;
 			}
+			// Best-effort: a busy dashboard store never fails the delete itself.
+			try {
+				purgeDeletedSessionRows(sessionPath, {
+					content,
+					historyDbPath: options?.historyDbPath,
+					statsDbPath: options?.statsDbPath,
+					recapJournalPath: options?.recapJournalPath,
+				});
+			} catch {}
+			if (removeError) throw removeError;
 			// Tool artifacts and sidecars stay on local disk whatever holds the
 			// transcripts, so removing the session removes them as the file
 			// backend's delete does.
@@ -2324,7 +2508,9 @@ export class IndexedSessionStorage implements SessionStorage {
 					},
 				);
 			}
-		});
+		} finally {
+			reservation.release();
+		}
 	}
 
 	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */
@@ -2374,7 +2560,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * gathering lines ({@link #gathering}), or starts one, which goes to the
 	 * backend once the path's earlier operations settle. The promise is the
 	 * line's own outcome; its index frame and its bytes of this store's
-	 * queued appends ({@link #appendAdmission}) settle with it.
+	 * queued appends ({@link AppendAdmission}) settle with it.
 	 */
 	_queueAppend(path: string, line: string, append: IndexAppend, getError?: () => Error | undefined): Promise<void> {
 		const { mtimeMs } = append;
@@ -2496,6 +2682,22 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#enqueuePaths([path], task, options);
 	}
 
+	/**
+	 * Index `content` at `path` optimistically under a fresh mtime and queue its frame; returns the entry it
+	 * replaced, the mtime and the title slot update the backend publish carries.
+	 */
+	#indexWrite(
+		path: string,
+		content: string,
+	): { previous: IndexEntry | undefined; mtimeMs: number; title: SessionTitleUpdate | undefined } {
+		const previous = this.#index.get(path);
+		const mtimeMs = this.#allocMtimeMs();
+		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
+		this.#setIndex(path, byteLength(content), mtimeMs);
+		this.#pushFrame(path, { mtimeMs, previous });
+		return { previous, mtimeMs, title };
+	}
+
 	#pushFrame(path: string, frame: IndexAppend): void {
 		this.#touch(path);
 		const frames = this.#pendingFrames.get(path);
@@ -2503,12 +2705,16 @@ export class IndexedSessionStorage implements SessionStorage {
 		else this.#pendingFrames.set(path, [frame]);
 	}
 
-	#dropFrame(path: string, mtimeMs: number): void {
+	/** Remove the frame queued at `mtimeMs`; returns it with the frame queued after it, or undefined when none is. */
+	#dropFrame(path: string, mtimeMs: number): { frame: IndexAppend; next: IndexAppend | undefined } | undefined {
 		const frames = this.#pendingFrames.get(path);
-		if (!frames) return;
+		if (!frames) return undefined;
 		const index = frames.findIndex(frame => frame.mtimeMs === mtimeMs);
-		if (index >= 0) frames.splice(index, 1);
+		if (index < 0) return undefined;
+		const [frame] = frames.splice(index, 1);
+		const next = frames[index];
 		if (frames.length === 0) this.#pendingFrames.delete(path);
+		return frame ? { frame, next } : undefined;
 	}
 
 	/**
@@ -2517,14 +2723,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * previous entry, keeping the oldest live frame's previous durable state.
 	 */
 	#abandonFrame(path: string, mtimeMs: number): void {
-		const frames = this.#pendingFrames.get(path);
-		if (!frames) return;
-		const index = frames.findIndex(frame => frame.mtimeMs === mtimeMs);
-		if (index < 0) return;
-		const [abandoned] = frames.splice(index, 1);
-		const next = frames[index];
-		if (abandoned && next) next.previous = abandoned.previous;
-		if (frames.length === 0) this.#pendingFrames.delete(path);
+		const dropped = this.#dropFrame(path, mtimeMs);
+		if (dropped?.next) dropped.next.previous = dropped.frame.previous;
 	}
 
 	/**
@@ -2544,20 +2744,15 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * before it failed, so the entry it hands on is marked unconfirmed.
 	 */
 	#failFrame(path: string, mtimeMs: number): void {
-		const frames = this.#pendingFrames.get(path);
-		if (!frames) return;
-		const index = frames.findIndex(frame => frame.mtimeMs === mtimeMs);
-		if (index < 0) return;
-		const [failed] = frames.splice(index, 1);
-		if (failed === undefined) return;
-		const next = frames[index];
+		const dropped = this.#dropFrame(path, mtimeMs);
+		if (!dropped) return;
+		const { frame: failed, next } = dropped;
 		const previous =
 			failed.removal && failed.previous ? { ...failed.previous, unconfirmed: true as const } : failed.previous;
 		if (next === undefined) {
 			const current = this.#index.get(path);
 			if (current === undefined || current.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
 		} else next.previous = previous;
-		if (frames.length === 0) this.#pendingFrames.delete(path);
 	}
 
 	/**
@@ -2661,16 +2856,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Take the places of an asynchronous write on `paths` in their write order
-	 * ({@link #asyncWriteTail}), all at once, before the write's first await.
-	 * `turn` resolves once every asynchronous write called before it on any of
-	 * `paths` has settled, whatever its outcome, and then once the backend
-	 * operations queued on `paths` at that moment (the synchronous writes'; with
-	 * no write ahead, those queued now) have settled, rejecting when one of
-	 * those failed. `release`, called once the write has settled or given up,
-	 * lets the writes behind it go, but never before the writes ahead of it: a
-	 * write that fails early rejects only its own caller, and lets no later
-	 * write past those ahead of it.
+	 * Reserve all paths at once, before preparation or any await. An early
+	 * failure releases only its own place, never letting a later write pass
+	 * unsettled predecessors. Backend operations queued synchronously are
+	 * awaited when the async turn arrives, so they retain their immediate order.
 	 */
 	#reserveAsyncWrite(paths: readonly string[]): AsyncWriteReservation {
 		const unique = uniquePaths(paths);
@@ -2698,7 +2887,6 @@ export class IndexedSessionStorage implements SessionStorage {
 		};
 	}
 
-	/** Run `write` in the asynchronous write order of `paths` ({@link #reserveAsyncWrite}) once its turn comes. */
 	async #inAsyncWriteOrder(paths: readonly string[], write: () => Promise<void>): Promise<void> {
 		const reservation = this.#reserveAsyncWrite(paths);
 		try {

@@ -8,8 +8,10 @@ import { embed } from "@oh-my-pi/pi-ai/embeddings";
 import { rerank } from "@oh-my-pi/pi-ai/rerank";
 import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { submitVideo } from "@oh-my-pi/pi-ai/video";
+import { applyFinalizeResult } from "@oh-my-pi/pi-ai/providers/assistant-stream";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Api, AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 /**
  * The process-wide model-call checkpoint: a registered guard sees every call before its request is
@@ -143,7 +145,7 @@ describe("model-call guard", () => {
 			const model = createMockModel({ id: "gpt-5.5" });
 			const output = { role: "assistant", stopReason: "stop" } as AssistantMessage;
 
-			AIError.applyFinalizeResult(output, await AIError.finalize(new ModelCallRefusedError(model, reason)));
+			applyFinalizeResult(output, await AIError.finalize(new ModelCallRefusedError(model, reason)));
 
 			expect(output.errorMessage).toBe(reason);
 			expect(AIError.isCyberPolicyRefusal(output)).toBe(false);
@@ -156,7 +158,18 @@ describe("model-call guard", () => {
 			["a failure of the transport's own, with the same text (control)", false],
 		])("for a reply a transport builds itself after %s", async (_name, holdAtSend) => {
 			const api = "test-model-call-guard-own-reply" as Api;
-			const model = { api, provider: "own-reply", id: "gpt-5.5" } as Model<Api>;
+			const model = buildModel({
+				id: "gpt-5.5",
+				name: "gpt-5.5",
+				api,
+				provider: "own-reply",
+				baseUrl: "https://own-reply.invalid",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 4096,
+			});
 			// The guard holds only the transport's own read, so the call reaches the transport.
 			let atSend = false;
 			removals.push(addModelCallGuard({ refuse: () => (holdAtSend && atSend ? reason : undefined) }));
@@ -216,7 +229,18 @@ describe("model-call guard", () => {
 			["with no nested call (control)", false],
 		])("keeps the outer call's own provider refusal %s", async (_name, nested) => {
 			const api = "test-model-call-guard-nested" as Api;
-			const outer = { api, provider: "nested-outer", id: "gpt-5.5" } as Model<Api>;
+			const outer = buildModel({
+				id: "gpt-5.5",
+				name: "gpt-5.5",
+				api,
+				provider: "nested-outer",
+				baseUrl: "https://nested-outer.invalid",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 4096,
+			});
 			const child = createMockModel({ id: "child-model", handler: { content: ["hi"] } });
 			removals.push(
 				addModelCallGuard({ refuse: model => (model.id === child.id ? "held: child cools" : undefined) }),

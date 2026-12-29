@@ -15,10 +15,9 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
+import { initTheme } from "../../src/ui/theme/service";
+import { createModeTerminal } from "../helpers/mode-terminal";
 
 const tempDirs: TempDir[] = [];
 
@@ -124,16 +123,8 @@ describe("a storage provider's warnUser", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
-		const term = new VirtualTerminal(120, 32);
-		const mode = new InteractiveMode(
-			session,
-			"test",
-			() => {},
-			undefined,
-			undefined,
-			undefined,
-			new Composer({ terminal: term }),
-		);
+		const term = createModeTerminal({ columns: 120, rows: 32 });
+		const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, term.frame);
 		try {
 			const host = await loadWarningProvider("the blob tier is unreachable");
 			const shown = spyOn(mode, "showWarning");
@@ -144,6 +135,7 @@ describe("a storage provider's warnUser", () => {
 			expect(shown).toHaveBeenLastCalledWith("a blob was not stored");
 		} finally {
 			mode.stop();
+			term.dispose();
 			await session.dispose();
 			authStorage.close();
 			resetSettingsForTest();

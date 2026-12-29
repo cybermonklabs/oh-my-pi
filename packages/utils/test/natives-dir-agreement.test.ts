@@ -6,7 +6,7 @@ import * as path from "node:path";
 // names the directory pi-utils names. Both imports are relative so a copy of the tree tests
 // its own loader and resolver.
 import { initLoaderContext } from "../../natives/native/loader-state.js";
-import { __resetDirsFromEnvForTests, getNativesDir } from "../src/dirs";
+import { __resetDirsFromEnvForTests, __saveDirsForTests, getNativesDir } from "../src/dirs";
 
 const ENV_KEYS = [
 	"HOME",
@@ -21,8 +21,6 @@ const ENV_KEYS = [
 	"XDG_DATA_HOME",
 	"XDG_STATE_HOME",
 	"XDG_CACHE_HOME",
-	"PI_NATIVE_VARIANT",
-	"__PI_NATIVE_VARIANT_CACHE",
 ] as const;
 const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
 
@@ -30,8 +28,10 @@ describe("the natives directory the addon loader and pi-utils name", () => {
 	let tempRoot = "";
 	let home = "";
 	let originalEnv: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
+	let restoreDirs: () => void;
 
 	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
 		originalEnv = {};
 		for (const key of ENV_KEYS) {
 			originalEnv[key] = process.env[key];
@@ -42,7 +42,6 @@ describe("the natives directory the addon loader and pi-utils name", () => {
 		await fs.mkdir(home);
 		process.env.HOME = home;
 		process.env.USERPROFILE = home;
-		process.env.PI_NATIVE_VARIANT = "baseline";
 		vi.spyOn(os, "homedir").mockReturnValue(home);
 	});
 
@@ -53,7 +52,7 @@ describe("the natives directory the addon loader and pi-utils name", () => {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
-		__resetDirsFromEnvForTests();
+		restoreDirs();
 		await fs.rm(tempRoot, { recursive: true, force: true });
 	});
 

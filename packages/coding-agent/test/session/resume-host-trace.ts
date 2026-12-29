@@ -292,6 +292,7 @@ async function* observedChunks(
 			if (!done && iterator.return) await reads.run(scope, () => iterator.return!());
 		} catch (error) {
 			failed = true;
+			// oxlint-disable-next-line no-unsafe-finally -- only an early stop closes the source; a failed close must surface
 			throw error;
 		} finally {
 			endRead(scope, bytes, offset);

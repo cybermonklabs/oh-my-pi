@@ -3,6 +3,8 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register } from "../config/registry";
+import type { Settings } from "../config/settings";
+import type { EnvPassthrough } from "./py/runtime";
 
 // Eval (per-backend toggles; add more as new backends ship, e.g. eval.ts)
 export const cfgEvalPy = register({
@@ -43,40 +45,10 @@ export const cfgEvalAutoProvision = register({
 	},
 });
 
-const EMPTY_EVAL_ENV_PASSTHROUGH: Readonly<Record<string, readonly string[]>> = {};
-
-/**
- * Rejects an `eval.envPassthrough` value that is not `{ names?: string[], prefixes?: string[] }`.
- *
- * @throws Error naming the malformed field.
- */
-function validateEvalEnvPassthrough(value: unknown): void {
-	if (value === undefined || value === null) return;
-	if (typeof value !== "object" || Array.isArray(value)) {
-		throw new Error("Invalid eval.envPassthrough: expected { names?: string[], prefixes?: string[] }.");
-	}
-	for (const [key, entries] of Object.entries(value)) {
-		if (key !== "names" && key !== "prefixes") {
-			throw new Error(`Invalid eval.envPassthrough.${key}: only names and prefixes are supported.`);
-		}
-		if (entries === undefined || entries === null) continue;
-		if (!Array.isArray(entries) || entries.some(entry => typeof entry !== "string")) {
-			throw new Error(`Invalid eval.envPassthrough.${key}: expected a list of strings.`);
-		}
-	}
-}
-
-export const cfgEvalEnvPassthrough = register({
-	id: "eval.envPassthrough",
-	type: "record",
-	default: EMPTY_EVAL_ENV_PASSTHROUGH,
-	validate: validateEvalEnvPassthrough,
-});
-
 export const cfgEvalToolsEnabled = register({
 	id: "eval.tools.enabled",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "shell",
 		group: "Eval & Runtimes",
@@ -117,6 +89,54 @@ export const cfgEvalAutoBackgroundThresholdMs = register({
 	type: "number",
 	default: 60_000,
 });
+
+const EMPTY_STRING_ARRAY: string[] = [];
+
+function validateEvalEnvPassthrough(field: "names" | "prefixes", value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (!Array.isArray(value) || value.some(entry => typeof entry !== "string")) {
+		throw new Error(`Invalid eval.envPassthrough.${field}: expected a list of strings.`);
+	}
+}
+
+function validateEvalEnvPassthroughRecord(value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		throw new Error("Invalid eval.envPassthrough: expected { names?: string[], prefixes?: string[] }.");
+	}
+	for (const [key, entries] of Object.entries(value)) {
+		if (key !== "names" && key !== "prefixes") {
+			throw new Error(`Invalid eval.envPassthrough.${key}: only names and prefixes are supported.`);
+		}
+		validateEvalEnvPassthrough(key, entries);
+	}
+}
+
+/** Extra variable names Python kernels (and Python-hosted tool runtimes) inherit; provider API keys stay blocked. */
+export const cfgEvalEnvPassthroughNames = register({
+	id: "eval.envPassthrough.names",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	validate: raw => validateEvalEnvPassthrough("names", raw),
+	validateRaw: validateEvalEnvPassthroughRecord,
+	validateRawPath: "eval.envPassthrough",
+});
+
+/** Extra variable-name prefixes Python kernels inherit; blank prefixes are ignored. */
+export const cfgEvalEnvPassthroughPrefixes = register({
+	id: "eval.envPassthrough.prefixes",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	validate: raw => validateEvalEnvPassthrough("prefixes", raw),
+});
+
+/** User-configured env passthrough for `filterEnv`. */
+export function evalEnvPassthrough(settings: Settings): EnvPassthrough {
+	return {
+		names: cfgEvalEnvPassthroughNames.get(settings),
+		prefixes: cfgEvalEnvPassthroughPrefixes.get(settings),
+	};
+}
 
 // Runtime knobs (consumed by eval backends and the /python slash command)
 export const cfgPythonKernelMode = register({

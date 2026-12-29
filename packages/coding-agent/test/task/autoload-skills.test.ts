@@ -1,710 +1,395 @@
-import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type { ExtensionActions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import * as skillsModule from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import {
+	childSessionDefaults,
+	executorOptions,
+	mockCreateAgentSession,
+	sessionEvents,
+	yieldEnd,
+} from "../helpers/Ucodingagen10";
 
-// ── Helpers ────────────────────────────────────────────────────────────────
+afterEach(() => vi.restoreAllMocks());
 
-function createMockSession(
-	onPrompt: (params: {
-		text: string;
-		options?: PromptOptions;
-		promptIndex: number;
-		emit: (event: AgentSessionEvent) => void;
-	}) => void,
-	skills: Skill[] = [],
-): AgentSession {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
-	let promptIndex = 0;
-	const state = { messages: [] as unknown[] };
-
-	const emit = (event: AgentSessionEvent) => {
-		for (const listener of listeners) listener(event);
-	};
-
-	return {
-		...createSessionDefaults(),
-		state,
-		skills,
-		agent: { state: { systemPrompt: ["test"] } },
-		model: undefined,
-		extensionRunner: undefined,
-		sessionManager: {
-			appendSessionInit: () => {},
+function childSession(prompted = () => {}, skills: (forwarded: readonly Skill[]) => readonly Skill[] = () => []) {
+	const { emit, subscribe } = sessionEvents();
+	const sendCustomMessage = vi.fn<AgentSession["sendCustomMessage"]>(async () => true);
+	const session = {
+		...childSessionDefaults(),
+		get skills() {
+			return skills(create.mock.calls.at(-1)?.[0]?.skills ?? []);
 		},
-		getActiveToolNames: () => ["read", "yield"],
-		getEnabledToolNames: () => ["read", "yield"],
-		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			listeners.push(listener);
-			return () => {
-				const index = listeners.indexOf(listener);
-				if (index >= 0) listeners.splice(index, 1);
-			};
-		},
-		prompt: async (text: string, options?: PromptOptions) => {
-			promptIndex += 1;
-			onPrompt({ text, options, promptIndex, emit });
+		subscribe,
+		sendCustomMessage,
+		prompt: async () => {
+			prompted();
+			emit(yieldEnd({ ok: true }));
 			return true;
 		},
-		sendCustomMessage: vi.fn(async () => {}),
-		getLastAssistantMessage: () => state.messages[state.messages.length - 1],
-	} as unknown as AgentSession;
+	};
+	const create = mockCreateAgentSession(session as unknown as AgentSession);
+	return sendCustomMessage;
 }
 
-function createSessionResult(session: AgentSession): CreateAgentSessionResult {
-	return {
-		session,
-		extensionsResult:
-			{} as unknown as import("@oh-my-pi/pi-coding-agent/extensibility/extensions/types").LoadExtensionsResult,
-		setToolUIContext: () => {},
-		eventBus: new EventBus(),
-	};
+function skillAt(root: string, name: string, description = name): Skill {
+	const baseDir = path.join(root, name);
+	return { name, description, baseDir, filePath: path.join(baseDir, "SKILL.md"), source: "user" };
 }
 
-// ── Tests ──────────────────────────────────────────────────────────────────
+function loadSkills(skills: Skill[]) {
+	return runSubprocess(
+		executorOptions("subagent-skills", { settings: Settings.isolated(), skills, autoloadSkills: skills }),
+	);
+}
 
-describe("autoloadSkills in executor", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
+it("injects all autoloaded skills silently and in order before the task prompt", async () => {
+	const order: string[] = [];
+	const send = childSession(() => order.push("prompt"));
+	send.mockImplementation(async message => {
+		if (typeof message === "string") throw new Error("Expected a custom skill message");
+		order.push((message.details as { name: string }).name);
+		return true;
 	});
+	const skills = [skillAt("/skills", "alpha"), skillAt("/skills", "beta")];
+	vi.spyOn(skillsModule, "buildSkillPromptMessage").mockImplementation(async skill => ({
+		message: `Content of ${skill.name}`,
+		details: { name: skill.name, path: skill.filePath, lineCount: 1 },
+	}));
 
-	const baseAgent: AgentDefinition = {
-		name: "task",
-		description: "test",
-		systemPrompt: "test",
-		source: "bundled",
-	};
+	await loadSkills(skills);
 
-	const baseOptions = {
-		cwd: "/tmp",
-		agent: baseAgent,
-		task: "do work",
-		index: 0,
-		id: "subagent-1",
-		settings: Settings.isolated(),
-		modelRegistry: {
-			refresh: async () => {},
-		} as unknown as import("@oh-my-pi/pi-coding-agent/config/model-registry").ModelRegistry,
-		enableLsp: false,
-	};
-
-	it("calls sendCustomMessage for each autoloaded skill before prompt", async () => {
-		const mockSkills: Skill[] = [
-			{
-				name: "user-created-skill-a",
-				description: "Skill A",
-				filePath: "/skills/user-created-skill-a/SKILL.md",
-				baseDir: "/skills/user-created-skill-a",
-				source: "user",
-			},
-			{
-				name: "user-created-skill-b",
-				description: "Skill B",
-				filePath: "/skills/user-created-skill-b/SKILL.md",
-				baseDir: "/skills/user-created-skill-b",
-				source: "user",
-			},
-		];
-
-		vi.spyOn(skillsModule, "buildSkillPromptMessage").mockImplementation(async skill => ({
-			message: `Content of ${skill.name}\n\n---\n\nSkill: ${skill.filePath}`,
-			details: {
-				name: skill.name,
-				path: skill.filePath,
-				args: undefined,
-				lineCount: 1,
-			},
-		}));
-
-		const session = createMockSession(({ emit }) => {
-			emit({
-				type: "tool_execution_end",
-				toolCallId: "tool-1",
-				toolName: "yield",
-				result: {
-					content: [{ type: "text", text: "Result submitted." }],
-					details: { status: "success", data: { ok: true } },
-				},
-				isError: false,
-			});
-		}, mockSkills);
-
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		await runSubprocess({
-			...baseOptions,
-			skills: mockSkills,
-			autoloadSkillNames: mockSkills.map(skill => skill.name),
-		});
-
-		const sendCustomMessage = session.sendCustomMessage as Mock<any>;
-		expect(sendCustomMessage).toHaveBeenCalledTimes(2);
-
-		// Verify first skill
-		expect(sendCustomMessage).toHaveBeenNthCalledWith(
-			1,
+	expect(order).toEqual(["alpha", "beta", "prompt"]);
+	expect(send.mock.calls).toEqual(
+		skills.map(({ name, filePath }) => [
 			{
 				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				content: expect.stringContaining("Content of user-created-skill-a"),
+				content: expect.stringContaining(`Content of ${name}`),
 				display: false,
-				details: { name: "user-created-skill-a", path: "/skills/user-created-skill-a/SKILL.md" },
+				details: { name, path: filePath },
 			},
 			{ triggerTurn: false },
-		);
-
-		// Verify second skill
-		expect(sendCustomMessage).toHaveBeenNthCalledWith(
-			2,
-			{
-				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				content: expect.stringContaining("Content of user-created-skill-b"),
-				display: false,
-				details: { name: "user-created-skill-b", path: "/skills/user-created-skill-b/SKILL.md" },
-			},
-			{ triggerTurn: false },
-		);
-	});
-
-	it("does not call sendCustomMessage when autoloadSkillNames is empty", async () => {
-		const session = createMockSession(({ emit }) => {
-			emit({
-				type: "tool_execution_end",
-				toolCallId: "tool-1",
-				toolName: "yield",
-				result: {
-					content: [{ type: "text", text: "Result submitted." }],
-					details: { status: "success", data: { ok: true } },
-				},
-				isError: false,
-			});
-		});
-
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		await runSubprocess(baseOptions);
-
-		const sendCustomMessage = session.sendCustomMessage as Mock<any>;
-		expect(sendCustomMessage).not.toHaveBeenCalled();
-	});
-
-	it("skill messages are sent before the task prompt", async () => {
-		const callOrder: string[] = [];
-		const mockSkill: Skill = {
-			name: "user-created-skill",
-			description: "A custom skill",
-			filePath: "/skills/user-created-skill/SKILL.md",
-			baseDir: "/skills/user-created-skill",
-			source: "user",
-		};
-
-		const session = createMockSession(
-			({ emit }) => {
-				emit({
-					type: "tool_execution_end",
-					toolCallId: "tool-1",
-					toolName: "yield",
-					result: {
-						content: [{ type: "text", text: "Result submitted." }],
-						details: { status: "success", data: { ok: true } },
-					},
-					isError: false,
-				});
-			},
-			[mockSkill],
-		);
-
-		// Track sendCustomMessage call order
-		(session.sendCustomMessage as Mock<any>).mockImplementation(async () => {
-			callOrder.push("sendCustomMessage");
-		});
-
-		// Track the original prompt to capture order
-		const originalPrompt = session.prompt;
-		session.prompt = async (text: string, options?: PromptOptions) => {
-			callOrder.push("prompt");
-			return originalPrompt(text, options);
-		};
-
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		vi.spyOn(skillsModule, "buildSkillPromptMessage").mockResolvedValue({
-			message: "Skill content\n\n---\n\nSkill: /skills/user-created-skill/SKILL.md",
-			details: { name: "user-created-skill", path: "/skills/user-created-skill/SKILL.md", lineCount: 1 },
-		});
-
-		await runSubprocess({
-			...baseOptions,
-			skills: [mockSkill],
-			autoloadSkillNames: [mockSkill.name],
-		});
-
-		expect(callOrder).toEqual(["sendCustomMessage", "prompt"]);
-	});
-
-	// Regression: autoload resolution must use the child session's merged
-	// skill set (post-`resources_discover`), not the spawner's snapshot — a
-	// child-replaced skill (same name, different file) must inject the
-	// child's content, and a name the parent could not resolve must still
-	// autoload once the child contributes it.
-	it("resolves autoload names against the child session's skills, not the parent snapshot", async () => {
-		const parentSkill: Skill = {
-			name: "shared-skill",
-			description: "parent copy",
-			filePath: "/parent/skills/shared-skill/SKILL.md",
-			baseDir: "/parent/skills/shared-skill",
-			source: "omp",
-		};
-		const childReplacement: Skill = {
-			name: "shared-skill",
-			description: "child copy (extension-contributed)",
-			filePath: "/child/worktree/skills/shared-skill/SKILL.md",
-			baseDir: "/child/worktree/skills/shared-skill",
-			source: "extension:user",
-		};
-		const childOnly: Skill = {
-			name: "child-only-skill",
-			description: "exists only after child discovery",
-			filePath: "/child/worktree/skills/child-only-skill/SKILL.md",
-			baseDir: "/child/worktree/skills/child-only-skill",
-			source: "extension:user",
-		};
-
-		const session = createMockSession(
-			({ emit }) => {
-				emit({
-					type: "tool_execution_end",
-					toolCallId: "tool-1",
-					toolName: "yield",
-					result: {
-						content: [{ type: "text", text: "Result submitted." }],
-						details: { status: "success", data: { ok: true } },
-					},
-					isError: false,
-				});
-			},
-			[childReplacement, childOnly],
-		);
-
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-		vi.spyOn(skillsModule, "buildSkillPromptMessage").mockImplementation(async skill => ({
-			message: `Content of ${skill.filePath}`,
-			details: { name: skill.name, path: skill.filePath, args: undefined, lineCount: 1 },
-		}));
-
-		await runSubprocess({
-			...baseOptions,
-			skills: [parentSkill],
-			autoloadSkillNames: ["shared-skill", "child-only-skill"],
-		});
-
-		const sendCustomMessage = session.sendCustomMessage as Mock<any>;
-		expect(sendCustomMessage).toHaveBeenCalledTimes(2);
-		expect(sendCustomMessage).toHaveBeenNthCalledWith(
-			1,
-			expect.objectContaining({
-				details: { name: "shared-skill", path: childReplacement.filePath },
-			}),
-			{ triggerTurn: false },
-		);
-		expect(sendCustomMessage).toHaveBeenNthCalledWith(
-			2,
-			expect.objectContaining({
-				details: { name: "child-only-skill", path: childOnly.filePath },
-			}),
-			{ triggerTurn: false },
-		);
-	});
-
-	// Released SDK surface: `autoloadSkills` (Skill objects) predates
-	// `autoloadSkillNames` and must keep working — resolved against the child
-	// session when the name exists there (the child copy wins), and injected
-	// verbatim when the session never discovered the skill.
-	it("keeps the released autoloadSkills option working: session copy wins, caller object is the fallback", async () => {
-		const parentCopy: Skill = {
-			name: "shared-skill",
-			description: "parent copy",
-			filePath: "/parent/skills/shared-skill/SKILL.md",
-			baseDir: "/parent/skills/shared-skill",
-			source: "omp",
-		};
-		const childCopy: Skill = {
-			name: "shared-skill",
-			description: "child copy",
-			filePath: "/child/skills/shared-skill/SKILL.md",
-			baseDir: "/child/skills/shared-skill",
-			source: "extension:user",
-		};
-		const sdkOnly: Skill = {
-			name: "sdk-injected-skill",
-			description: "never discovered by the session",
-			filePath: "/sdk/skills/sdk-injected-skill/SKILL.md",
-			baseDir: "/sdk/skills/sdk-injected-skill",
-			source: "user",
-		};
-
-		const session = createMockSession(
-			({ emit }) => {
-				emit({
-					type: "tool_execution_end",
-					toolCallId: "tool-1",
-					toolName: "yield",
-					result: {
-						content: [{ type: "text", text: "Result submitted." }],
-						details: { status: "success", data: { ok: true } },
-					},
-					isError: false,
-				});
-			},
-			[childCopy],
-		);
-
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-		vi.spyOn(skillsModule, "buildSkillPromptMessage").mockImplementation(async skill => ({
-			message: `Content of ${skill.filePath}`,
-			details: { name: skill.name, path: skill.filePath, args: undefined, lineCount: 1 },
-		}));
-
-		await runSubprocess({
-			...baseOptions,
-			skills: [parentCopy],
-			autoloadSkills: [parentCopy, sdkOnly],
-		});
-
-		const sendCustomMessage = session.sendCustomMessage as Mock<any>;
-		expect(sendCustomMessage).toHaveBeenCalledTimes(2);
-		expect(sendCustomMessage).toHaveBeenNthCalledWith(
-			1,
-			expect.objectContaining({
-				details: { name: "shared-skill", path: childCopy.filePath },
-			}),
-			{ triggerTurn: false },
-		);
-		expect(sendCustomMessage).toHaveBeenNthCalledWith(
-			2,
-			expect.objectContaining({
-				details: { name: "sdk-injected-skill", path: sdkOnly.filePath },
-			}),
-			{ triggerTurn: false },
-		);
-	});
-
-	// A direct SDK caller of the exported runSubprocess() who passes `skills`
-	// gets a fixed snapshot: only callers that set mergeDiscoveredSkillPaths
-	// (the task, eval and vibe spawners) let the child's resources_discover
-	// results merge into it (PR #9379 review).
-	it("keeps a direct caller's skills fixed unless it sets mergeDiscoveredSkillPaths", async () => {
-		const supplied: Skill = {
-			name: "curated-skill",
-			description: "curated by the SDK caller",
-			filePath: "/sdk/skills/curated-skill/SKILL.md",
-			baseDir: "/sdk/skills/curated-skill",
-			source: "user",
-		};
-		const yieldNow = ({ emit }: { emit: (event: AgentSessionEvent) => void }) => {
-			emit({
-				type: "tool_execution_end",
-				toolCallId: "tool-1",
-				toolName: "yield",
-				result: {
-					content: [{ type: "text", text: "Result submitted." }],
-					details: { status: "success", data: { ok: true } },
-				},
-				isError: false,
-			});
-		};
-		const createSession = vi
-			.spyOn(sdkModule, "createAgentSession")
-			.mockImplementation(async () => createSessionResult(createMockSession(yieldNow, [supplied])));
-
-		await runSubprocess({ ...baseOptions, skills: [supplied] });
-		await runSubprocess({ ...baseOptions, skills: [supplied], mergeDiscoveredSkillPaths: true });
-
-		expect(createSession).toHaveBeenCalledTimes(2);
-		const [direct] = createSession.mock.calls[0];
-		const [spawner] = createSession.mock.calls[1];
-		expect(direct?.skills).toEqual([supplied]);
-		expect(direct?.mergeDiscoveredSkillPaths).toBe(false);
-		expect(spawner?.skills).toEqual([supplied]);
-		expect(spawner?.mergeDiscoveredSkillPaths).toBe(true);
-	});
+		]),
+	);
 });
 
-describe("autoloadSkills through task spawn", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
+it("does not send a skill message without any autoloads", async () => {
+	const send = childSession();
+	await loadSkills([]);
+	expect(send).not.toHaveBeenCalled();
+});
 
-	it("delivers a skill added after the parent session's skill list was loaded", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-late-skill-"));
-		try {
-			const baseDir = path.join(root, "late-skill");
-			const filePath = path.join(baseDir, "SKILL.md");
-			await fs.mkdir(baseDir);
-			await Bun.write(
-				filePath,
-				"---\nname: late-skill\ndescription: Added after startup.\n---\n\nLate skill body.\n",
-			);
-			const lateSkill: Skill = {
-				name: "late-skill",
-				description: "Added after startup.",
-				filePath,
-				baseDir,
-				source: "user",
-			};
+it("delivers a skill added after the parent session's skill list was loaded", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-late-skill-"));
+	try {
+		const baseDir = path.join(root, "late-skill");
+		const filePath = path.join(baseDir, "SKILL.md");
+		await fs.mkdir(baseDir);
+		await Bun.write(filePath, "---\nname: late-skill\ndescription: Added after startup.\n---\n\nLate skill body.\n");
+		const lateSkill: Skill = {
+			name: "late-skill",
+			description: "Added after startup.",
+			filePath,
+			baseDir,
+			source: "user",
+		};
 
-			let parentSkills: Skill[] = [];
-			const refreshSkills = vi.fn(async () => {
-				parentSkills = [lateSkill];
-			});
-			const parent = {
-				cwd: root,
-				hasUI: false,
-				settings: Settings.isolated({ "task.isolation.enabled": false }),
-				getSessionFile: () => null,
-				getSessionSpawns: () => "*",
-				getSessionAgents: () => [],
-				getPlanModeState: () => undefined,
-				get skills() {
-					return parentSkills;
+		let parentSkills: Skill[] = [];
+		const refreshSkills = vi.fn(async () => {
+			parentSkills = [lateSkill];
+		});
+		const parent = {
+			cwd: root,
+			hasUI: false,
+			settings: Settings.isolated({ "task.isolation.enabled": false }),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getSessionAgents: () => [],
+			getPlanModeState: () => undefined,
+			get skills() {
+				return parentSkills;
+			},
+			refreshSkills,
+		} as unknown as ToolSession;
+
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [
+				{
+					name: "late-agent",
+					description: "Autoloads a late skill",
+					systemPrompt: "test",
+					source: "project",
+					autoloadSkills: ["late-skill"],
 				},
-				refreshSkills,
-			} as unknown as ToolSession;
+			],
+			projectAgentsDir: null,
+		});
+		const send = childSession(
+			() => {},
+			forwarded => forwarded,
+		);
 
-			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
-				agents: [
-					{
-						name: "late-agent",
-						description: "Autoloads a late skill",
-						systemPrompt: "test",
-						source: "project",
-						autoloadSkills: ["late-skill"],
-					},
-				],
-				projectAgentsDir: null,
-			});
-			// The executor resolves autoload names against the child session's
-			// skills, which createAgentSession seeds from the `skills` the spawn
-			// forwards: the parent's list, read after refreshSkills.
-			const childSkills: Skill[] = [];
-			const child = createMockSession(({ emit }) => {
-				emit({
-					type: "tool_execution_end",
-					toolCallId: "tool-1",
-					toolName: "yield",
-					result: {
-						content: [{ type: "text", text: "Result submitted." }],
-						details: { status: "success", data: { ok: true } },
-					},
-					isError: false,
-				});
-			}, childSkills);
-			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-				childSkills.push(...(options?.skills ?? []));
-				return createSessionResult(child);
-			});
+		await runStructuredSubagent({
+			session: parent,
+			invocationKind: "task",
+			assignment: "do work",
+			agent: "late-agent",
+		});
 
-			await runStructuredSubagent({
-				session: parent,
-				invocationKind: "task",
-				assignment: "do work",
-				agent: "late-agent",
-			});
+		expect(refreshSkills).toHaveBeenCalledTimes(1);
+		expect(send).toHaveBeenCalledWith(
+			expect.objectContaining({
+				customType: SKILL_PROMPT_MESSAGE_TYPE,
+				content: expect.stringContaining("Late skill body."),
+			}),
+			{ triggerTurn: false },
+		);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
 
-			expect(refreshSkills).toHaveBeenCalledTimes(1);
-			expect(child.sendCustomMessage).toHaveBeenCalledWith(
-				expect.objectContaining({
-					customType: SKILL_PROMPT_MESSAGE_TYPE,
-					content: expect.stringContaining("Late skill body."),
-				}),
-				{ triggerTurn: false },
-			);
-		} finally {
-			await fs.rm(root, { recursive: true, force: true });
-		}
-	});
+it("resolves autoload names against the child's replaced and newly discovered skills", async () => {
+	const parent = skillAt("/parent", "shared");
+	const replacement = skillAt("/child", "shared");
+	const childOnly = skillAt("/child", "child-only");
+	const send = childSession(
+		() => {},
+		() => [replacement, childOnly],
+	);
+	vi.spyOn(skillsModule, "buildSkillPromptMessage").mockImplementation(async skill => ({
+		message: `Content of ${skill.filePath}`,
+		details: { name: skill.name, path: skill.filePath, lineCount: 1 },
+	}));
+	await runSubprocess(
+		executorOptions("child-autoload", {
+			settings: Settings.isolated(),
+			skills: [parent],
+			autoloadSkillNames: ["shared", "child-only"],
+		}),
+	);
+	expect(send.mock.calls.map(([message]) => (typeof message === "string" ? message : message.details))).toEqual([
+		{ name: "shared", path: replacement.filePath },
+		{ name: "child-only", path: childOnly.filePath },
+	]);
+});
 
-	// A parent session with no skills hands each subagent the one shared, frozen
-	// empty skill list (`spawnedSubagentSkills`, extensibility/skills.ts). The
-	// subagent's own extension contributes a skill through `resources_discover`
-	// at startup, and the merge (`#mergeDiscoveredSkillDirectories`,
-	// session/session-tools.ts) must replace that shared list, not write into it.
-	// Path: runStructuredSubagent with the real createAgentSession (the spy only
-	// records what it is given and what it returns), so the extension loads from
-	// its file and the real startup discovery and autoload run.
-	// If this regresses, a skill one subagent discovers leaks into every later
-	// subagent of a parent with no skills, or the discovery throws.
-	it("delivers a skill discovered by a subagent spawned from a session with no skills", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-subagent-found-skill-"));
-		const mockApiSource = "test/autoload-skills-subagent-discovery";
-		const authStorage = createInMemoryAuthStorage();
-		const agentIds = ["FoundSkillFirst", "FoundSkillSecond"];
-		const children: AgentSession[] = [];
-		try {
-			const skillsDir = path.join(root, "skills");
-			await Bun.write(
-				path.join(skillsDir, "subagent-found-skill", "SKILL.md"),
-				"---\nname: subagent-found-skill\ndescription: Found by the subagent's own extension.\n---\n\nFound skill body.\n",
-			);
-			const extPath = path.join(root, "ext", "skill-finder.ts");
-			await Bun.write(
-				extPath,
-				`export default function (pi) {
+it("keeps SDK autoloadSkills working with a child replacement and a caller-only fallback", async () => {
+	const parent = skillAt("/parent", "shared");
+	const replacement = skillAt("/child", "shared");
+	const sdkOnly = skillAt("/sdk", "sdk-only");
+	const send = childSession(
+		() => {},
+		() => [replacement],
+	);
+	vi.spyOn(skillsModule, "buildSkillPromptMessage").mockImplementation(async skill => ({
+		message: `Content of ${skill.filePath}`,
+		details: { name: skill.name, path: skill.filePath, lineCount: 1 },
+	}));
+	await runSubprocess(
+		executorOptions("sdk-autoload", {
+			settings: Settings.isolated(),
+			skills: [parent],
+			autoloadSkills: [parent, sdkOnly],
+		}),
+	);
+	expect(send.mock.calls.map(([message]) => (typeof message === "string" ? message : message.details))).toEqual([
+		{ name: "shared", path: replacement.filePath },
+		{ name: "sdk-only", path: sdkOnly.filePath },
+	]);
+});
+
+it("only lets internal spawners merge discovery, and keeps an agent's skills allowlist fixed", async () => {
+	const supplied = skillAt("/sdk", "curated");
+	const { emit, subscribe } = sessionEvents();
+	const session = {
+		...childSessionDefaults(),
+		skills: [supplied],
+		subscribe,
+		prompt: async () => {
+			emit(yieldEnd({ ok: true }));
+			return true;
+		},
+	} as unknown as AgentSession;
+	const created = mockCreateAgentSession(session);
+	const options = executorOptions("fixed-skills", { settings: Settings.isolated(), skills: [supplied] });
+	await runSubprocess(options);
+	await runSubprocess({ ...options, mergeDiscoveredSkillPaths: true });
+	await runSubprocess({ ...options, mergeDiscoveredSkillPaths: true, agent: { ...options.agent, skills: [] } });
+	expect(created.mock.calls.map(([options]) => [options?.skills, options?.mergeDiscoveredSkillPaths])).toEqual([
+		[[supplied], false],
+		[[supplied], true],
+		[[], false],
+	]);
+});
+
+// A parent session with no skills hands each subagent the one shared, frozen
+// empty skill list (`spawnedSubagentSkills`, extensibility/skills.ts). The
+// subagent's own extension contributes a skill through `resources_discover`
+// at startup, and the merge (`#mergeDiscoveredSkillDirectories`,
+// session/session-tools.ts) must replace that shared list, not write into it.
+// Path: runStructuredSubagent with the real createAgentSession (the spy only
+// records what it is given and what it returns), so the extension loads from
+// its file and the real startup discovery and autoload run.
+// If this regresses, a skill one subagent discovers leaks into every later
+// subagent of a parent with no skills, or the discovery throws.
+it("delivers a skill discovered by a subagent spawned from a session with no skills", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-subagent-found-skill-"));
+	const mockApiSource = "test/autoload-skills-subagent-discovery";
+	const authStorage = createInMemoryAuthStorage();
+	const agentIds = ["FoundSkillFirst", "FoundSkillSecond"];
+	const children: AgentSession[] = [];
+	try {
+		const skillsDir = path.join(root, "skills");
+		await Bun.write(
+			path.join(skillsDir, "subagent-found-skill", "SKILL.md"),
+			"---\nname: subagent-found-skill\ndescription: Found by the subagent's own extension.\n---\n\nFound skill body.\n",
+		);
+		const extPath = path.join(root, "ext", "skill-finder.ts");
+		await Bun.write(
+			extPath,
+			`export default function (pi) {
 	pi.on("resources_discover", () => ({ skillPaths: [${JSON.stringify(skillsDir)}] }));
 }
 `,
-			);
+		);
 
-			registerMockApi(mockApiSource);
-			authStorage.keys.setRuntime("mock", "test-key");
-			const model = createMockModel({ id: "subagent-model", handler: () => ({ content: ["Done."] }) });
-			const modelRegistry = new ModelRegistry(authStorage, path.join(root, "models.yml"));
-			const find = modelRegistry.find.bind(modelRegistry);
-			vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
-				provider === "mock" && id === model.id ? model : find(provider, id),
-			);
-			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
-			vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model]);
-			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
-				agents: [
-					{
-						name: "skill-agent",
-						description: "Autoloads the skill its extension finds",
-						systemPrompt: "test",
-						source: "project",
-						tools: ["read"],
-						autoloadSkills: ["subagent-found-skill"],
-					},
-				],
-				projectAgentsDir: null,
-			});
-
-			const parentSkills: Skill[] = [];
-			// Extension paths the parent forwards to the subagents it spawns.
-			let parentExtensionPaths = [extPath];
-			const parent = {
-				cwd: root,
-				hasUI: false,
-				settings: Settings.isolated({
-					"task.isolation.enabled": false,
-					"compaction.enabled": false,
-					"retry.enabled": false,
-					"async.enabled": false,
-					"todo.enabled": false,
-					"advisor.enabled": false,
-					modelRoles: { default: `mock/${model.id}` },
-				}),
-				authStorage,
-				modelRegistry,
-				enableMCP: false,
-				enableLsp: false,
-				enableIrc: false,
-				getSessionFile: () => null,
-				getSessionSpawns: () => "*",
-				getSessionAgents: () => [],
-				skills: parentSkills,
-				contextFiles: [],
-				promptTemplates: [],
-				rules: [],
-				get extensionPaths() {
-					return parentExtensionPaths;
+		registerMockApi(mockApiSource);
+		authStorage.keys.setRuntime("mock", "test-key");
+		const model = createMockModel({ id: "subagent-model", handler: () => ({ content: ["Done."] }) });
+		const modelRegistry = new ModelRegistry(authStorage, path.join(root, "models.yml"));
+		const find = modelRegistry.find.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
+			provider === "mock" && id === model.id ? model : find(provider, id),
+		);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model]);
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [
+				{
+					name: "skill-agent",
+					description: "Autoloads the skill its extension finds",
+					systemPrompt: "test",
+					source: "project",
+					tools: ["read"],
+					autoloadSkills: ["subagent-found-skill"],
 				},
-				customToolPaths: [],
-			} as unknown as ToolSession;
+			],
+			projectAgentsDir: null,
+		});
 
-			const forwardedSkills: Array<readonly Skill[] | undefined> = [];
-			const createAgentSession = sdkModule.createAgentSession;
-			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-				forwardedSkills.push(options?.skills);
-				const created = await createAgentSession(options);
-				children.push(created.session);
-				return created;
+		const parentSkills: Skill[] = [];
+		// Extension paths the parent forwards to the subagents it spawns.
+		let parentExtensionPaths = [extPath];
+		const parent = {
+			cwd: root,
+			hasUI: false,
+			settings: Settings.isolated({
+				"task.isolation.enabled": false,
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"async.enabled": false,
+				"todo.enabled": false,
+				"advisor.enabled": false,
+				modelRoles: { default: `mock/${model.id}` },
+			}),
+			authStorage,
+			modelRegistry,
+			enableMCP: false,
+			enableLsp: false,
+			enableIrc: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getSessionAgents: () => [],
+			skills: parentSkills,
+			contextFiles: [],
+			promptTemplates: [],
+			rules: [],
+			get extensionPaths() {
+				return parentExtensionPaths;
+			},
+			customToolPaths: [],
+		} as unknown as ToolSession;
+
+		const forwardedSkills: Array<readonly Skill[] | undefined> = [];
+		const createAgentSession = sdkModule.createAgentSession;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			forwardedSkills.push(options?.skills);
+			const created = await createAgentSession(options);
+			children.push(created.session);
+			return created;
+		});
+		const spawn = (id: string) =>
+			runStructuredSubagent({
+				session: parent,
+				invocationKind: "task",
+				assignment: "do work",
+				agent: "skill-agent",
+				structured: false,
+				identity: { id },
+				keepAlive: false,
 			});
-			const spawn = (id: string) =>
-				runStructuredSubagent({
-					session: parent,
-					invocationKind: "task",
-					assignment: "do work",
-					agent: "skill-agent",
-					structured: false,
-					identity: { id },
-					keepAlive: false,
-				});
-			const sharedEmptySkills = skillsModule.spawnedSubagentSkills([]);
+		const sharedEmptySkills = skillsModule.spawnedSubagentSkills([]);
 
-			const first = await spawn(agentIds[0]);
-			expect(first.result.exitCode, first.result.error).toBe(0);
-			// The subagent session started from the shared frozen empty list...
-			expect(forwardedSkills[0]).toBe(sharedEmptySkills);
-			// ...and its own extension's skill reached it.
-			expect(children[0]?.skills.map(skill => skill.name)).toEqual(["subagent-found-skill"]);
-			// The agent autoloads it: the skill body reaches the subagent's model.
-			const firstRequests = model.calls.length;
-			expect(firstRequests).toBeGreaterThan(0);
-			expect(JSON.stringify(model.calls[0]?.context.messages)).toContain("Found skill body.");
+		const first = await spawn(agentIds[0]);
+		expect(first.result.exitCode, first.result.error).toBe(0);
+		// The subagent session started from the shared frozen empty list...
+		expect(forwardedSkills[0]).toBe(sharedEmptySkills);
+		// ...and its own extension's skill reached it.
+		expect(children[0]?.skills.map(skill => skill.name)).toEqual(["subagent-found-skill"]);
+		// The agent autoloads it: the skill body reaches the subagent's model.
+		const firstRequests = model.calls.length;
+		expect(firstRequests).toBeGreaterThan(0);
+		expect(JSON.stringify(model.calls[0]?.context.messages)).toContain("Found skill body.");
 
-			// The same parent, now forwarding no extension, spawns again.
-			parentExtensionPaths = [];
-			const second = await spawn(agentIds[1]);
-			expect(second.result.exitCode, second.result.error).toBe(0);
-			expect(forwardedSkills[1]).toBe(sharedEmptySkills);
-			expect(children[1]?.skills).toEqual([]);
-			expect(model.calls.length).toBeGreaterThan(firstRequests);
-			for (const call of model.calls.slice(firstRequests)) {
-				expect(JSON.stringify(call.context.messages)).not.toContain("Found skill body.");
-			}
-
-			expect(parent.skills).toEqual([]);
-			const shared = skillsModule.spawnedSubagentSkills([]);
-			expect(shared).toEqual([]);
-			expect(Object.isFrozen(shared)).toBe(true);
-		} finally {
-			await Promise.all(children.map(child => child.dispose()));
-			for (const id of agentIds) AgentRegistry.global().unregister(id);
-			unregisterCustomApis(mockApiSource);
-			authStorage.close();
-			await fs.rm(root, { recursive: true, force: true });
+		// The same parent, now forwarding no extension, spawns again.
+		parentExtensionPaths = [];
+		const second = await spawn(agentIds[1]);
+		expect(second.result.exitCode, second.result.error).toBe(0);
+		expect(forwardedSkills[1]).toBe(sharedEmptySkills);
+		expect(children[1]?.skills).toEqual([]);
+		expect(model.calls.length).toBeGreaterThan(firstRequests);
+		for (const call of model.calls.slice(firstRequests)) {
+			expect(JSON.stringify(call.context.messages)).not.toContain("Found skill body.");
 		}
-	}, 30_000);
-});
+
+		expect(parent.skills).toEqual([]);
+		const shared = skillsModule.spawnedSubagentSkills([]);
+		expect(shared).toEqual([]);
+		expect(Object.isFrozen(shared)).toBe(true);
+	} finally {
+		await Promise.all(children.map(child => child.dispose()));
+		for (const id of agentIds) AgentRegistry.global().unregister(id);
+		unregisterCustomApis(mockApiSource);
+		authStorage.close();
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 30_000);
 
 describe("subagent session_init persistence ordering (regression: PR #9379 review)", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
 
-	const baseOptions = {
-		cwd: "/tmp",
-		agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" } as AgentDefinition,
-		task: "do work",
-		index: 0,
-		id: "subagent-1",
-		settings: Settings.isolated(),
-		modelRegistry: {
-			refresh: async () => {},
-		} as unknown as ModelRegistry,
-		enableLsp: false,
-	};
+	const baseOptions = executorOptions("subagent-startup", { settings: Settings.isolated() });
 
 	/**
 	 * A subagent session whose runner, session_init persistence and discovery
@@ -726,7 +411,7 @@ describe("subagent session_init persistence ordering (regression: PR #9379 revie
 		};
 		let actions: ExtensionActions | undefined;
 		return {
-			...createSessionDefaults(),
+			...childSessionDefaults(),
 			state: { messages: [] as unknown[] },
 			skills: [],
 			agent: { state: { systemPrompt: overrides.systemPromptParts } },
@@ -788,7 +473,7 @@ describe("subagent session_init persistence ordering (regression: PR #9379 revie
 			},
 		});
 
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		mockCreateAgentSession(session);
 
 		await runSubprocess({ ...baseOptions });
 
@@ -823,7 +508,7 @@ describe("subagent session_init persistence ordering (regression: PR #9379 revie
 			},
 		});
 
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		mockCreateAgentSession(session);
 
 		await runSubprocess({ ...baseOptions });
 

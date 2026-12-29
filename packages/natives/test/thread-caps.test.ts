@@ -3,7 +3,7 @@ import * as os from "node:os";
 
 const addonUrl = new URL("../native/index.js", import.meta.url).href;
 
-// Caps in crates/pi-natives: the napi runtime's scheduler workers (lib.rs), the filesystem runtime
+// Caps in crates/natives: the napi runtime's scheduler workers (lib.rs), the filesystem runtime
 // (task.rs) and Rayon's global pool (lib.rs).
 const SCHEDULER_WORKERS = 64;
 const FS_WORKERS = 64;

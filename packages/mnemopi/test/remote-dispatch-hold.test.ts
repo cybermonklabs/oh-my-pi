@@ -3,7 +3,7 @@ import type { DispatchHold, FetchImpl } from "@oh-my-pi/pi-ai";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { embed } from "@oh-my-pi/pi-mnemopi/core/embeddings";
-import { complete } from "@oh-my-pi/pi-mnemopi/core/local-llm";
+import { callConfiguredCompletion, callRemoteLlm } from "@oh-my-pi/pi-mnemopi/core/local-llm";
 import { Mnemopi, type MnemopiOptions } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { type MnemopiLlmCompleteOptions, withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -87,7 +87,7 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 
 		g.close();
 		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
-			complete("summarize", 0.3, { fetch: fetchMock }),
+			callRemoteLlm("summarize", 0.3, { fetch: fetchMock }),
 		);
 		await g.parked;
 		await tick();
@@ -114,7 +114,7 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 		});
 
 		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
-			complete("summarize", 0.3, { fetch: fetchMock }),
+			callRemoteLlm("summarize", 0.3, { fetch: fetchMock }),
 		);
 		// The retry has reached the hold the first attempt's response found closed.
 		await g.parked;
@@ -141,12 +141,48 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 		});
 
 		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
-			complete("summarize", 0.3, { fetch: fetchMock }),
+			callRemoteLlm("summarize", 0.3, { fetch: fetchMock }),
 		);
 		await tick();
 		owner.abort(new Error("memory closed"));
 		expect(await pending).toBeNull();
 		expect(sent).toEqual([]);
+	});
+
+	it("rechecks remote permission after the final hold opens", async () => {
+		const g = gate();
+		let allowed = true;
+		let holdCalls = 0;
+		const sent: boolean[] = [];
+		const fetchMock: FetchImpl = async () => {
+			sent.push(g.closed);
+			return completionReply("should not be sent");
+		};
+		const memory = memoryWith({
+			llm: {
+				baseUrl: "http://remote.test/v1",
+				apiKey: "sk-test",
+				model: "m",
+				allowRemote: () => allowed,
+			},
+			beforeDispatch: () => {
+				// The pre-deadline hold was open; pause only at the final transport hold.
+				if (++holdCalls === 2) g.close();
+				return g.hold();
+			},
+		});
+
+		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
+			callRemoteLlm("summarize", 0.3, { fetch: fetchMock }),
+		);
+		await g.parked;
+		allowed = false;
+		g.open();
+
+		expect(await pending).toBeNull();
+		expect(sent).toEqual([]);
+		// Refused, the request ends: a retry would ask the hold again.
+		expect(holdCalls).toBe(2);
 	});
 
 	it("holds a remote embedding until the hold opens", async () => {
@@ -175,8 +211,48 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 
 		g.open();
 		const rows = await pending;
-		expect(rows?.map(row => Array.from(row))).toEqual([[1, 2, 3]]);
+		expect(rows?.map(row => (row === null ? null : Array.from(row)))).toEqual([[1, 2, 3]]);
 		expect(sent).toEqual([false]);
+	});
+
+	it("rechecks embedding permission after the final hold opens", async () => {
+		const g = gate();
+		let allowed = true;
+		let holdCalls = 0;
+		const sent: boolean[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				sent.push(g.closed);
+				const { input } = (await request.json()) as { input: string[] };
+				return Response.json({ data: input.map(() => ({ embedding: [1, 2, 3] })) });
+			},
+		});
+		servers.push(server);
+		const memory = memoryWith({
+			embeddings: {
+				model: "openai/text-embedding-3-small",
+				apiUrl: server.url.href,
+				apiKey: "sk-test",
+				allowRemote: () => allowed,
+			},
+			beforeDispatch: () => {
+				// The pre-deadline hold was open; pause only at the final transport hold.
+				if (++holdCalls === 2) g.close();
+				return g.hold();
+			},
+		});
+
+		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["revoked memory"]));
+		await g.parked;
+		allowed = false;
+		g.open();
+
+		expect(await pending).toBeNull();
+		expect(sent).toEqual([]);
+		// Refused, the request ends: a retry would ask the hold again.
+		expect(holdCalls).toBe(2);
 	});
 
 	it("ends a recall's held query embedding on the recall's own signal, without sending it", async () => {
@@ -225,7 +301,10 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 			beforeDispatch: g.hold,
 		});
 
-		expect(await withMnemopiRuntimeOptions(memory.runtimeOptions, () => complete("summarize"))).toBe("custom");
+		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
+			callConfiguredCompletion("summarize", 0.3),
+		);
+		expect(await pending).toBe("custom");
 		expect(received?.beforeDispatch).toBe(g.hold);
 	});
 
@@ -241,7 +320,9 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 		const memory = memoryWith({ llm: model, beforeDispatch: g.hold });
 
 		g.close();
-		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () => complete("summarize"));
+		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
+			callConfiguredCompletion("summarize", 0.3),
+		);
 		await g.parked;
 		await tick();
 		expect(sent).toEqual([]);
@@ -303,7 +384,7 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 		try {
 			const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
 				path === "completion"
-					? complete("summarize", 0.3, { fetch: fetchMock })
+					? callRemoteLlm("summarize", 0.3, { fetch: fetchMock })
 					: embed(["held while its retry waits"]),
 			);
 			await g.parked;

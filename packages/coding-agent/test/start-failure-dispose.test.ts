@@ -73,13 +73,13 @@ describe("a session whose start fails", () => {
 		using dir = TempDir.createSync("@pi-sdk-start-failure-");
 		let jobAbort: Promise<unknown> | undefined;
 		let started: AgentSession | undefined;
-		vi.spyOn(AgentSession.prototype, "beginInitialAdvisorCostRestore").mockImplementationOnce(
-			function (this: AgentSession) {
-				started = this;
-				jobAbort = startOwnJob(this);
-				throw new Error("start failed after the session existed");
-			},
-		);
+		vi.spyOn(AgentSession.prototype, "beginInitialAdvisorCostRestore").mockImplementationOnce(function (
+			this: AgentSession,
+		) {
+			started = this;
+			jobAbort = startOwnJob(this);
+			throw new Error("start failed after the session existed");
+		});
 
 		await expect(
 			createAgentSession({

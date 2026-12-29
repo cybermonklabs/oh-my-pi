@@ -204,7 +204,6 @@ function windowsAround(boundaries: readonly number[], size: number): Array<[numb
 	return windows;
 }
 
-/** The head line every reader of `storage` gives `path`, as text: whole, its head slice, its head window and its first chunk. */
 async function headsOf(storage: SqlSessionStorage, path: string): Promise<Record<string, string>> {
 	const firstLine = (text: string): string => text.slice(0, text.indexOf("\n") + 1);
 	const chunks: Uint8Array[] = [];
@@ -217,22 +216,16 @@ async function headsOf(storage: SqlSessionStorage, path: string): Promise<Record
 	};
 }
 
-/** `line` as the head of every reader {@link headsOf} asks. */
 function everywhere(line: string): Record<string, string> {
 	return { readText: line, readTextSlices: line, readTextFrom: line, readChunks: line };
 }
 
-/** The title the head line every reader gives `path` carries, as {@link headsOf} reads it. */
 async function titlesOf(storage: SqlSessionStorage, path: string): Promise<Record<string, string | undefined>> {
 	return Object.fromEntries(
 		Object.entries(await headsOf(storage, path)).map(([reader, line]) => [reader, parseTitleSlotLine(line)?.title]),
 	);
 }
 
-/**
- * `client` refusing the next title write once `refuse.next` is set, before the statement runs, as a connection
- * lost before its commit does: the transaction it is in rolls back and stores nothing.
- */
 function refusingTitleWrites(client: SqlClient, refuse: { next: boolean }): SqlSessionStorageClient {
 	const guarded = async (executor: SqlSessionStorageTransaction, query: string, values?: unknown[]) => {
 		if (refuse.next && /^UPDATE \S+ SET title = /.test(query)) {
@@ -433,9 +426,6 @@ for (const { adapter, url } of BACKENDS) {
 			}
 		});
 
-		// If this regresses, a store that opened a session before another store renamed or cleared its title
-		// shows the old title until it refreshes, a row an older build wrote shows a title it never had, or a
-		// cleared title shows the one the stored head carries.
 		it("reads another store's rename and clear without a refresh, and a row without title metadata as stored", async () => {
 			await using db = connect();
 			const storage = await db.open();
@@ -450,12 +440,10 @@ for (const { adapter, url } of BACKENDS) {
 			const renamed: SessionTitleUpdate = { title: "New", source: "user", updatedAt: "t2" };
 			await storage.updateSessionTitle(path, renamed);
 			const peerRenamed = await headsOf(peer, path);
-			// A clear is a title update too: its empty title, not the one the stored head carries.
 			const cleared: SessionTitleUpdate = { title: "", source: "user", updatedAt: "t3" };
 			await storage.updateSessionTitle(path, cleared);
 			const peerCleared = await headsOf(peer, path);
 
-			// Rows an older build wrote: a title slot in their bytes, or a header alone, and no title metadata.
 			const storedSlot = `${serializeTitleSlot({ title: "Stored", source: "auto", updatedAt: "t0" })}${header}`;
 			for (const [file, content] of [
 				["/sessions/p/stored-slot.jsonl", storedSlot],
@@ -493,8 +481,6 @@ for (const { adapter, url } of BACKENDS) {
 			});
 		});
 
-		// If this regresses, the title of what a path held before shows over what it holds next: after a rewrite
-		// with no title slot, after its writer empties it, or on the path a session was moved onto.
 		it("carries no earlier title over a rewrite without one, a truncation, or a move onto a titled path", async () => {
 			await using db = connect();
 			const storage = await db.open();
@@ -528,8 +514,6 @@ for (const { adapter, url } of BACKENDS) {
 			}
 		});
 
-		// If this regresses, a title update the database never stored shows on this store (or its time does)
-		// until a refresh, or a later update after a failed one is lost on another store.
 		it("keeps the durable title and time on this store and another when a title write fails before it commits, and a later one wins", async () => {
 			await using db = connect();
 			const refuse = { next: false };
@@ -879,7 +863,6 @@ for (const { adapter, url } of BACKENDS) {
 
 const MYSQL_URL = BACKENDS.find(({ adapter }) => adapter === "mysql")?.url;
 
-/** One committed version of a session: the title it is written with, and the fill of its first pad. */
 interface Version {
 	readonly title: string;
 	readonly fill: string;
@@ -888,11 +871,7 @@ interface Version {
 const FIRST: Version = { title: "Title of the first version", fill: "f" };
 const SECOND: Version = { title: "Title of the other version", fill: "s" };
 
-/**
- * `version`'s body: its title slot, a header, a pad of 1 MiB of its fill, then a pad of 1 MiB every version
- * shares. Every version has one size, so a full write of one over another keeps every part boundary and the last
- * part, which MySQL's checks of a chunked read compare: a rewrite those checks do not see.
- */
+/** Equal part boundaries and an identical last part defeat the pre-snapshot MySQL page checks. */
 function versionBody(version: Version): string {
 	const pad = (id: string, fill: string): string =>
 		JSON.stringify({
@@ -908,18 +887,12 @@ function versionBody(version: Version): string {
 	return `${slot}${header}\n${pad("p0", version.fill)}\n${pad("p1", "z")}\n`;
 }
 
-/** The pair a read's text shows: the title its head carries and the fill of the pads it holds, as `<title> / <fills>`. */
 function pairOf(text: string): string {
 	const title = /"title":"([^"]*)"/.exec(text)?.[1] ?? "(no title)";
 	const fills = [FIRST, SECOND].filter(({ fill }) => text.includes(fill.repeat(64))).map(({ fill }) => fill);
 	return `${title} / ${fills.join("") || "(no pad)"}`;
 }
 
-/**
- * Counts the statements a store sends through {@link wrap}'s client (its own, its transactions' and its reserved
- * connections') from {@link arm} on, and runs the race once, right after the one numbered `at` (from 0), before its
- * result goes back.
- */
 class StatementRace {
 	#sent = 0;
 	#at: number | undefined;
@@ -961,7 +934,6 @@ class StatementRace {
 	}
 }
 
-/** A session row's title columns and time, as the documented schema stores them; undefined when no row is there. */
 interface TitleRow {
 	title: string | null;
 	title_source: string | null;
@@ -969,7 +941,7 @@ interface TitleRow {
 	mtime_ms: number;
 }
 
-/** `promise`, or a rejection naming `what` once `ms` pass without it settling, so a wait that would hang fails. */
+/** Bound real database pool waits: fake timers cannot release a leaked server connection. */
 async function within<T>(promise: Promise<T>, what: string, ms = 20_000): Promise<T> {
 	const late = Promise.withResolvers<never>();
 	const timer = setTimeout(() => late.reject(new Error(`${what} did not settle within ${ms} ms`)), ms);
@@ -982,14 +954,11 @@ async function within<T>(promise: Promise<T>, what: string, ms = 20_000): Promis
 
 describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads on MySQL", () => {
 	const connect = (): Db => new Db("mysql", MYSQL_URL ?? "");
-
-	/** A client of one connection whose transactions run at READ COMMITTED, as on a server configured for it. */
 	const readCommitted = async (db: Db): Promise<SqlClient> => {
 		const client = db.connect({ max: 1 });
 		await client.unsafe("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
 		return client;
 	};
-
 	const titleRowOf = async (db: Db, path: string): Promise<TitleRow | undefined> => {
 		const [row] = (await db.client.unsafe(
 			`SELECT title, title_source, title_updated_at, mtime_ms FROM ${db.table} WHERE path = ?`,
@@ -1005,7 +974,6 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		const peer = db.connect();
 		const storage = await SqlSessionStorage.create({
 			client: racingTitleUpdate(db.client, async (update, query, values) => {
-				// Another client applies the very same update first, so this one changes no column.
 				await peer.unsafe(query, values);
 				return update();
 			}),
@@ -1013,9 +981,7 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		});
 		const path = "/sessions/p/same-title.jsonl";
 		await storage.writeText(path, "session\n");
-
 		await storage.updateSessionTitle(path, { title: "New", source: "user", updatedAt: "t2" });
-
 		expect(await titleRowOf(db, path)).toEqual({
 			title: "New",
 			title_source: "user",
@@ -1059,9 +1025,7 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 				table: db.table,
 			});
 			await storage.writeText(path, "session\n");
-			// Another process deletes the row; this store's index still lists the session.
 			await db.sql(`DELETE FROM ${db.table} WHERE path = ?`, [path]);
-
 			await expect(
 				storage.updateSessionTitle(path, { title: "New", source: "user", updatedAt: "t2" }),
 			).rejects.toMatchObject({ code: "ENOENT" });
@@ -1071,6 +1035,105 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 			});
 		}, 60_000);
 	}
+
+	for (const reserved of [false, true]) {
+		const phases = reserved ? ["isolation", "opening", "read", "commit"] : ["opening", "read", "commit"];
+		for (const phase of phases) {
+			it(`surfaces a ${phase} failure and allows the next write and chunked read with a one-connection ${reserved ? "reserved" : "transaction-only"} client`, async () => {
+				await using db = connect();
+				const client = db.connect({ max: 1 });
+				const failure = new Error(`injected snapshot ${phase} failure`);
+				let armed = false;
+				const exec = async (executor: SqlSessionStorageTransaction, query: string, values?: unknown[]) => {
+					const fails =
+						armed &&
+						((phase === "isolation" && query.startsWith("SET TRANSACTION ")) ||
+							(phase === "opening" && query === "START TRANSACTION") ||
+							(phase === "read" && query.startsWith("SELECT start_offset, content")) ||
+							(phase === "commit" && query === "COMMIT"));
+					if (fails && phase === "commit") throw failure;
+					const result = await executor.unsafe(query, values);
+					if (fails) throw failure;
+					return result;
+				};
+				const wrapped: SqlSessionStorageClient = {
+					options: client.options,
+					unsafe: (query, values) => client.unsafe(query, values),
+					transaction: callback =>
+						client.transaction(async transaction => {
+							if (!reserved && armed && phase === "opening") throw failure;
+							await callback({ unsafe: (query, values) => exec(transaction, query, values) });
+							if (!reserved && armed && phase === "commit") throw failure;
+						}),
+					...(reserved
+						? reserveWrapped(client, connection => ({
+								unsafe: (query, values) => exec(connection, query, values),
+							}))
+						: {}),
+				};
+				const storage = await SqlSessionStorage.create({ client: wrapped, table: db.table });
+				const file = "/sessions/p/snapshot-failure.jsonl";
+				const before = versionBody(FIRST);
+				const after = versionBody(SECOND);
+				await storage.writeText(file, before);
+				const read = async (): Promise<string> => {
+					const chunks: Uint8Array[] = [];
+					for await (const chunk of storage.readChunks(file)) chunks.push(chunk);
+					return Buffer.concat(chunks).toString("utf8");
+				};
+
+				armed = true;
+				await expect(within(read(), "the failed snapshot read")).rejects.toBe(failure);
+				armed = false;
+				await within(storage.writeText(file, after), "the write after the failed snapshot");
+				expect({
+					streamed: await within(read(), "the read after the failed snapshot"),
+					stored: await db.stored(file),
+				}).toEqual({ streamed: after, stored: after });
+			}, 60_000);
+		}
+	}
+
+	it("returns a transaction-only client's connection after an early stop and preserves its default isolation", async () => {
+		await using db = connect();
+		const client = await readCommitted(db);
+		const storage = await SqlSessionStorage.create({
+			client: {
+				options: client.options,
+				unsafe: (query, values) => client.unsafe(query, values),
+				transaction: callback => client.transaction(callback),
+			},
+			table: db.table,
+		});
+		const file = "/sessions/p/fallback-early.jsonl";
+		const before = versionBody(FIRST);
+		const after = versionBody(SECOND);
+		await storage.writeText(file, before);
+		const read = storage.readChunks(file)[Symbol.asyncIterator]();
+		try {
+			const first = await within(read.next(), "the transaction-only read's first chunk");
+			expect(Buffer.from(first.value ?? []).toString("utf8")).toBe(
+				serializeTitleSlot({ title: FIRST.title, source: "user", updatedAt: "t1" }),
+			);
+		} finally {
+			await within(read.return?.(undefined) ?? Promise.resolve(undefined), "the transaction-only read's close");
+		}
+		await within(storage.writeText(file, after), "the write after a transaction-only early stop");
+		const chunks: Uint8Array[] = [];
+		await within(
+			(async () => {
+				for await (const chunk of storage.readChunks(file)) chunks.push(chunk);
+			})(),
+			"the complete transaction-only read",
+		);
+		const [level] = (await client.unsafe("SELECT @@SESSION.transaction_isolation AS level")) as Array<{
+			level: string;
+		}>;
+		expect({ streamed: Buffer.concat(chunks).toString("utf8"), level: level?.level }).toEqual({
+			streamed: after,
+			level: "READ-COMMITTED",
+		});
+	}, 60_000);
 
 	// If this regresses, a chunked read of a MySQL session from inside its title slot, on a server whose
 	// transactions run at READ COMMITTED, lays the title of one version over the bytes of another that a full write
@@ -1084,7 +1147,7 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		const connection = await readCommitted(db);
 		const race = new StatementRace();
 		const reader = await SqlSessionStorage.create({ client: race.wrap(connection), table: db.table });
-		// A store loads no row when it opens: every row first, so each read below sends the read's statements alone.
+		// Every read must send the statements the first one counts: load the index now, so no read looks its path up first.
 		await reader.refresh();
 		const read = async (): Promise<string> => {
 			const chunks: Uint8Array[] = [];
@@ -1099,8 +1162,6 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		race.arm();
 		expect(await read()).toBe(`${FIRST.title} / ${FIRST.fill}`);
 		const statements = race.sent;
-
-		// The other client's full write lands right after each statement of the read in turn.
 		const outcomes: Array<{ after: number; raced: boolean; pair: string }> = [];
 		for (let at = 0; at < statements; at++) {
 			await writer.writeText(file, versionBody(FIRST));
@@ -1121,54 +1182,58 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 	// If this regresses, a process on MySQL with the CLI's pool of two connections hangs: two reads of sessions from
 	// their head hold both connections, or one its consumer stopped keeps its own, and every append, title update and
 	// claim waits behind them for ever.
-	it("finishes two reads from the title slot at once at the CLI's pool size of 2, one stopped by its consumer, while an append and a title update wait for a connection", async () => {
-		await using db = connect();
-		// The pool the CLI opens its store with (`session-storage-config.ts`).
-		const storage = await db.open({ client: db.connect({ max: 2 }) });
-		const file = "/sessions/p/pooled.jsonl";
-		const before = versionBody(FIRST);
-		await storage.writeText(file, before);
-		const line = `${JSON.stringify({ type: "custom", customType: "note", id: "n1", parentId: null, data: "appended" })}\n`;
-		const renamed: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "t2" };
-
-		// The held read takes its first chunk and keeps its snapshot, and one connection, open.
-		const held = storage.readChunks(file)[Symbol.asyncIterator]();
-		try {
-			const heldFirst = await within(held.next(), "the held read's first chunk");
-			// The other read takes the other connection; its consumer stops after the first chunk, while the writes wait.
-			let stoppedFirst: Uint8Array | undefined;
-			let writes: Promise<unknown> | undefined;
-			const writer = storage.openWriter(file);
-			for await (const chunk of storage.readChunks(file)) {
-				stoppedFirst = chunk;
-				writes = Promise.all([writer.append(line), storage.updateSessionTitle(file, renamed)]);
-				break;
+	for (const stopAfter of [1, 3]) {
+		it(`finishes two reads from the title slot at once at the CLI's pool size of 2, one stopped after ${stopAfter} chunks, while an append and a title update wait for a connection`, async () => {
+			await using db = connect();
+			// The pool the CLI opens its store with (`session-storage-config.ts`).
+			const storage = await db.open({ client: db.connect({ max: 2 }) });
+			const file = "/sessions/p/pooled.jsonl";
+			const before = versionBody(FIRST);
+			await storage.writeText(file, before);
+			const line = `${JSON.stringify({ type: "custom", customType: "note", id: "n1", parentId: null, data: "appended" })}\n`;
+			const renamed: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "t2" };
+			const held = storage.readChunks(file)[Symbol.asyncIterator]();
+			try {
+				const heldFirst = await within(held.next(), "the held read's first chunk");
+				let stoppedFirst: Uint8Array | undefined;
+				let writes: Promise<unknown> | undefined;
+				const writer = storage.openWriter(file);
+				let stopped = 0;
+				await within(
+					(async () => {
+						for await (const chunk of storage.readChunks(file)) {
+							stoppedFirst ??= chunk;
+							if (stopped++ === 0) {
+								writes = Promise.all([writer.append(line), storage.updateSessionTitle(file, renamed)]);
+							}
+							if (stopped === stopAfter) break;
+						}
+					})(),
+					"the stopped read's completion",
+				);
+				await within(
+					writes ?? Promise.reject(new Error("the stopped read yielded nothing")),
+					"the append and the title update",
+				);
+				await within(writer.close(), "the writer's close");
+				const rest: Uint8Array[] = [];
+				for (;;) {
+					const next = await within(held.next(), "the held read's next chunk");
+					if (next.done) break;
+					rest.push(next.value);
+				}
+				const slot = Buffer.from(serializeTitleSlot(renamed), "utf-8");
+				const after = Buffer.concat([slot, Buffer.from(before + line, "utf-8").subarray(slot.length)]).toString(
+					"utf-8",
+				);
+				expect({
+					stopped: Buffer.from(stoppedFirst ?? []).equals(Buffer.from(heldFirst.value ?? [])),
+					held: Buffer.concat([heldFirst.value ?? new Uint8Array(), ...rest]).toString("utf-8") === before,
+					after: (await within(storage.readText(file), "the read after the writes")) === after,
+				}).toEqual({ stopped: true, held: true, after: true });
+			} finally {
+				await within(held.return?.(undefined) ?? Promise.resolve(undefined), "the held read's close");
 			}
-			// The stopped read's connection is back in the pool: the writes run on it while the held read holds the other.
-			await within(
-				writes ?? Promise.reject(new Error("the stopped read yielded nothing")),
-				"the append and the title update",
-			);
-			await within(writer.close(), "the writer's close");
-			const rest: Uint8Array[] = [];
-			for (;;) {
-				const next = await within(held.next(), "the held read's next chunk");
-				if (next.done) break;
-				rest.push(next.value);
-			}
-
-			const slot = Buffer.from(serializeTitleSlot(renamed), "utf-8");
-			const after = Buffer.concat([slot, Buffer.from(before + line, "utf-8").subarray(slot.length)]).toString(
-				"utf-8",
-			);
-			expect({
-				// Both reads began before the writes: each gives the session as it was.
-				stopped: Buffer.from(stoppedFirst ?? []).equals(Buffer.from(heldFirst.value ?? [])),
-				held: Buffer.concat([heldFirst.value ?? new Uint8Array(), ...rest]).toString("utf-8") === before,
-				after: (await within(storage.readText(file), "the read after the writes")) === after,
-			}).toEqual({ stopped: true, held: true, after: true });
-		} finally {
-			await within(held.return?.(undefined) ?? Promise.resolve(undefined), "the held read's close");
-		}
-	}, 60_000);
+		}, 60_000);
+	}
 });

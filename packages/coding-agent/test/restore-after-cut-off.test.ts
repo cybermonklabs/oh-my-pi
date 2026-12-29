@@ -28,8 +28,8 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	hasRestorableTurn,
-	INTERRUPTED_TURN_ERROR,
 	recordSessionActivation,
+	INTERRUPTED_TURN_ERROR,
 	SESSION_EXIT_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { activeBranch } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -40,7 +40,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { SingleResult, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import type { SingleResult, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { restoreEnvValue } from "./helpers/settings-test-state";
@@ -423,9 +423,9 @@ describe("omp --restore after the user cleared the parent of nested subagents", 
 		setSystemTime(new Date(start));
 		const cwd = root.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		recordSessionActivation(main);
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
-		recordSessionActivation(main); // the parent's last run starts
 		// Before the /clear: the parent spawned Outer, and Outer spawned Inner, which was stranded.
 		appendParentTaskTurn(main, "Outer");
 		await writeFinishedSubagent(mainFile, cwd, "Outer", "Inner");
@@ -450,19 +450,20 @@ describe("omp --restore after the user cleared the parent of nested subagents", 
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options =>
 			subagentResult(options.id, 0),
 		);
-		const restoring = await SessionManager.open(mainFile);
-		recordSessionActivation(restoring); // the restoring process starts, as `main.ts` records it
 		const session = {
-			sessionManager: restoring,
+			// A new activation follows the previous process's recorded boundary.
+			sessionManager: await SessionManager.open(mainFile),
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: vi.fn(async () => false),
 		} as unknown as AgentSession;
 
+		recordSessionActivation(session.sessionManager);
 		const outcome = await restoreSession(session);
 
 		expect(outcome.subagents).toEqual(["NewInner"]);
 		for (const id of outcome.subagents) await manager.getJob(id)?.promise;
+		await session.sessionManager.close();
 	});
 });
 

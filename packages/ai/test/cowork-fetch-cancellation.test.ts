@@ -12,6 +12,10 @@ class StubClientRequest extends http.ClientRequest {
 		super({ path: "/", createConnection: () => new net.Socket() });
 	}
 
+	override write(): boolean {
+		return true;
+	}
+
 	override end(): this {
 		return this;
 	}
@@ -29,31 +33,40 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+/** A 200 response carrying `header`, with each of `chunks` pushed to its body in turn (`null` ends the body). */
+function manualResponse(header: [string, string], ...chunks: Array<string | Buffer | null>): ManualIncomingMessage {
+	const message = new ManualIncomingMessage(new net.Socket());
+	message.statusCode = 200;
+	message.statusMessage = "OK";
+	message.headers = { [header[0]]: header[1] };
+	message.rawHeaders = header;
+	for (const chunk of chunks) message.push(chunk);
+	return message;
+}
+
+/** `https.request` answers with a 200 carrying `header` and the first body `chunk`; returns the response reader. */
+async function mockedResponse(header: [string, string], chunk: string | Buffer, signal?: AbortSignal) {
+	const message = manualResponse(header, chunk);
+	vi.spyOn(https, "request").mockImplementation((_options, callback) => {
+		if (typeof callback === "function") callback(message);
+		return new StubClientRequest();
+	});
+	const response = await coworkFetch("https://api.anthropic.com/v1/messages", {
+		headers: { accept: "text/event-stream" },
+		signal,
+	});
+	if (!response.body) throw new Error("Expected a streaming response body.");
+	const reader = response.body.getReader();
+	const first = await reader.read();
+	expect(first.done).toBe(false);
+	return { message, reader, text: new TextDecoder().decode(first.value) };
+}
+
 describe("coworkFetch response cancellation", () => {
 	it("destroys a compressed response source when its web body is cancelled", async () => {
-		const socket = new net.Socket();
-		const message = new ManualIncomingMessage(socket);
-		message.statusCode = 200;
-		message.statusMessage = "OK";
-		message.headers = { "content-encoding": "gzip" };
-		message.rawHeaders = ["content-encoding", "gzip"];
-
 		const compressed = zlib.gzipSync("event: message_stop\ndata: {}\n\n");
-		message.push(compressed.subarray(0, -8));
-
-		const request = new StubClientRequest();
-		vi.spyOn(https, "request").mockImplementation((_options, callback) => {
-			if (typeof callback === "function") callback(message);
-			return request;
-		});
-
-		const response = await coworkFetch("https://api.anthropic.com/v1/messages", {
-			headers: { accept: "text/event-stream" },
-		});
-		if (!response.body) throw new Error("Expected a streaming response body.");
-		const reader = response.body.getReader();
-		const chunk = await reader.read();
-		expect(new TextDecoder().decode(chunk.value)).toContain("event: message_stop");
+		const { message, reader, text } = await mockedResponse(["content-encoding", "gzip"], compressed.subarray(0, -8));
+		expect(text).toContain("event: message_stop");
 
 		const closed = Promise.withResolvers<void>();
 		message.once("close", closed.resolve);
@@ -70,25 +83,12 @@ describe("coworkFetch response cancellation", () => {
 // while a caller abort keeps its own error.
 describe("coworkFetch premature response close", () => {
 	async function streamingResponse(signal?: AbortSignal) {
-		const message = new ManualIncomingMessage(new net.Socket());
-		message.statusCode = 200;
-		message.statusMessage = "OK";
-		message.headers = { "content-type": "text/event-stream" };
-		message.rawHeaders = ["content-type", "text/event-stream"];
-		message.push("event: ping\ndata: {}\n\n");
-		vi.spyOn(https, "request").mockImplementation((_options, callback) => {
-			if (typeof callback === "function") callback(message);
-			return new StubClientRequest();
-		});
-		const response = await coworkFetch("https://api.anthropic.com/v1/messages", {
-			headers: { accept: "text/event-stream" },
+		const { message, reader, text } = await mockedResponse(
+			["content-type", "text/event-stream"],
+			"event: ping\ndata: {}\n\n",
 			signal,
-		});
-		if (!response.body) throw new Error("Expected a streaming response body.");
-		const reader = response.body.getReader();
-		const first = await reader.read();
-		expect(first.done).toBe(false);
-		expect(new TextDecoder().decode(first.value)).toContain("event: ping");
+		);
+		expect(text).toContain("event: ping");
 		expect(message.complete).toBe(false);
 		expect(message.readableEnded).toBe(false);
 		expect(message.destroyed).toBe(false);
@@ -102,10 +102,7 @@ describe("coworkFetch premature response close", () => {
 	it("surfaces a mid-body connection drop as a retryable socket close", async () => {
 		const { message, reader } = await streamingResponse();
 		cutOff(message);
-		const error = await reader.read().then(
-			() => undefined,
-			(reason: unknown) => reason,
-		);
+		const error = await reader.read().catch((reason: unknown) => reason);
 
 		expect(error).toBeInstanceOf(Error);
 		expect((error as Error).message).toContain("socket connection was closed unexpectedly");
@@ -119,10 +116,7 @@ describe("coworkFetch premature response close", () => {
 		const { message, reader } = await streamingResponse(controller.signal);
 		controller.abort();
 		cutOff(message);
-		const error = await reader.read().then(
-			() => undefined,
-			(reason: unknown) => reason,
-		);
+		const error = await reader.read().catch((reason: unknown) => reason);
 
 		expect((error as Error).message).toBe("aborted");
 	});
@@ -170,13 +164,11 @@ describe("coworkFetch abort listener retention", () => {
 	it("holds no listener per completed response on one long-lived signal", async () => {
 		const controller = new AbortController();
 		for (let n = 0; n < 24; n++) {
-			const message = new ManualIncomingMessage(new net.Socket());
-			message.statusCode = 200;
-			message.statusMessage = "OK";
-			message.headers = { "content-type": "text/event-stream" };
-			message.rawHeaders = ["content-type", "text/event-stream"];
-			message.push("event: message_stop\ndata: {}\n\n");
-			message.push(null);
+			const message = manualResponse(
+				["content-type", "text/event-stream"],
+				"event: message_stop\ndata: {}\n\n",
+				null,
+			);
 			vi.spyOn(https, "request").mockImplementation((_options, callback) => {
 				queueMicrotask(() => {
 					if (typeof callback === "function") callback(message);

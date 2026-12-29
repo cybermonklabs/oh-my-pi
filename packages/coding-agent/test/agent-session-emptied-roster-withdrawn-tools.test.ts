@@ -12,7 +12,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { computeNonMessageTokens, estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { computeNonMessageTokens, estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import {
@@ -82,6 +82,11 @@ async function withdrawAfterTwoPrompts(
 		"compaction.methodOrder": ["soft"],
 		"compaction.asyncEnabled": false,
 		"contextPromotion.enabled": false,
+		// Goal mode declares a standby `goal` tool from the first request, and Auto-QA puts `report_issue` on the
+		// roster whenever `bash` is off it: with both off, the requests declare the four tools these runs name, and an
+		// emptied roster holds no tool.
+		"goal.enabled": false,
+		"dev.autoqa": false,
 	});
 	const { session } = await createAgentSession({
 		...gatewaySessionOptions(tempDir),

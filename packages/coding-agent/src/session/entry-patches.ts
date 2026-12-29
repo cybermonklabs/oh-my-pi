@@ -9,65 +9,26 @@
  * reasoning (`preserveData`), and an elide pass replaces heavy content with
  * placeholders. `SessionManager.patchEntries` sets those fields on the live
  * entries and appends one record listing them ({@link toEntryPatchData}), so
- * the write's size follows the patched fields, not the transcript; when a
- * target's line holds 4 MiB or more, which a collab guest cannot fetch, it
- * rewrites the file instead, writing that line with the fields set. The
- * original lines stay in the file, so every reader that shows or derives from
- * a patched field applies the records, with the one implementation in
- * `@oh-my-pi/pi-utils/entry-patches` (this module adds logging and the message
- * cache to it):
+ * the write's size follows the patched fields, not the transcript. Readers
+ * apply them through `@oh-my-pi/pi-utils/entry-patches`; this module adds
+ * logging, message-cache invalidation, typed session fields and store masking.
  *
- * - Whole-file readers call {@link applyEntryPatches} after migration and after
- *   `applyToolResultPrunes`: `SessionManager` resume and `forkFrom`,
- *   `loadSessionMessagesReadOnly` (`history://` and `agent://` for parked
- *   agents), the HTML sub-session export, `omp anonymize`, and
- *   `omp gc --strip` to find the turn it keeps verbatim. A `SessionManager`
- *   that keeps the entries another writer appended to its file applies the
- *   records among them to the entries it holds.
- * - Memory extraction reads the rollout's records first, then its messages
- *   with them applied, so the extraction model gets an elide pass's
- *   placeholders; a storage it reads in chunks must give both reads one body.
- * - Readers of windows apply each window's records to its entries (the RPC
- *   subagent transcript, whose entries keep the records for a client that
- *   holds earlier windows) and to entries of earlier windows: the Agent Hub
- *   transcript viewer, local or over a collab host's replies, through an
- *   `EntryPatchReplay`, and Agent Activity, which shows the rows a patched
- *   turn's content yields ({@link assistantTurnContent}).
- * - The Agent Hub's history of a parked agent counts the tool calls, and
- *   finds the turn that produced output, of each turn's patched content.
- * - Readers that store what they derived apply a later record to the stored
- *   result: a stats tail read, or a `scripts/session-stats/sync.py` run
- *   (through `scripts/entry_patches.py`), that meets a record naming an entry
- *   an earlier read stored, or an entry with an id a record of an earlier read
- *   names, derives the session's rows again.
- * - The session picker applies the records of its 4 KiB prefix and its
- *   32 KiB tail window to the entries its prefix holds and to the last turn
- *   its status reads, and the records its line scan read (from the file's
- *   start to the line it stopped at), then the tail window's, to the prompt
- *   that scan finds. A record past the prefix that the tail window misses and
- *   the scan did not reach is not read, so a long session whose first prompt
- *   an elide pass shortened can still preview it in full; the prompt text the
- *   picker falls back to when no scan finds one (cut from the prefix's partial
- *   line) takes no record. Its search holds the messages of the file's first
- *   4 KiB as stored: a record that shortens an entry brings no later text
- *   into it.
- * - `omp gc --strip` strips replay data from a record's patched content as
- *   from the message's own line, and leaves a record the readers skip as
- *   written.
+ * Whole-file readers replay records after migration and tool-result prunes.
+ * Transcript viewers keep an EntryPatchReplay across windows, updating
+ * previously shown entries and holding a record read before its target.
+ * RPC subagent reads apply records within each window and retain the raw
+ * records for clients holding earlier windows; get_entries/get_tree clients
+ * hide records without applying their values again over the server's live
+ * entries. Memory extraction scans records before reading messages, through
+ * one file descriptor or verified matching storage bodies.
  *
- * Of entries that share an id, {@link applyEntryPatches}, an
- * `EntryPatchReplay`, the stats parser and the Python readers set a record's
- * fields on the last in the file only.
- *
- * The raw readers return the records unapplied, among the entries:
- * `loadSessionFile`, `loadEntriesFromFile`, `loadEntriesFromFileStream`,
- * `parseSessionEntries`, `visitSessionFile`, `visitEntriesFromFile`,
- * `visitEntriesFromFileStream` and `visitEntriesFromChunksSync`; so do
- * `get_entries`, `get_tree` and the RPC window's raw `entries`.
- * `scripts/bench-title-fork.ts` reads each session's first prompt raw, as
- * typed, since the titles it compares were made from that text. Readers of
- * other fields (header and title reads, entry ids, usage and cost) need no
- * record. Binaries older than the record show the fields as first written.
+ * Activity and parked-agent readers update the rows, tool counts and output
+ * attribution derived from patched assistant content. The session picker
+ * applies records found in its bounded prefix, tail and fallback line scan;
+ * records outside those reads remain unseen. Collab guests apply live records
+ * to their replicas, while snapshots already hold patched fields. GC strip
+ * reaches patched content too, preserving the latest replay turn and leaving
+ * malformed records intact. Binaries older than the record show original fields.
  *
  * A later full rewrite writes every patched field inline and writes each
  * record with no patches ({@link withoutEntryPatches}), so a field that a
@@ -81,7 +42,7 @@
  */
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantRetryRecovery, ContextSnapshot, Message } from "@oh-my-pi/pi-ai";
-import { cloneJsonTree, logger } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
 	applyEntryPatches as applyPatchRecords,
 	type EntryFieldsPatch as StoredEntryFieldsPatch,
@@ -106,20 +67,22 @@ import {
 	maskStoredData,
 } from "./session-entry-mask";
 
-// The record's own vocabulary lives in `@oh-my-pi/pi-utils/entry-patches`, with the
-// apply logic every package shares; the SDK publishes it from here, as it always has.
 export { ENTRY_PATCH_CUSTOM_TYPE, entryAcceptsPatch, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 
-/** Top-level entry fields a patch may set, typed as the session's entries hold them. */
+/** Top-level entry fields a patch may set. */
 export interface EntryFieldsPatch extends StoredEntryFieldsPatch {
 	readonly preserveData?: Record<string, unknown>;
+	/** `content` of a `custom_message` entry an elide pass shortened. */
 	readonly content?: CustomMessageEntry["content"];
 }
 
-/** Fields of a `message` entry's message a patch may set, typed as the session's messages hold them. */
+/** Fields of a `message` entry's message a patch may set. */
 export interface MessageFieldsPatch extends StoredMessageFieldsPatch {
+	/** Assistant `retryRecovery`: how a retry saga settled the attempt. */
 	readonly retryRecovery?: AssistantRetryRecovery;
+	/** Assistant `contextSnapshot`: the usage anchor's record of tokens a history rewrite removed. */
 	readonly contextSnapshot?: ContextSnapshot;
+	/** `content` of a user, developer, assistant or tool-result message an elide pass shortened. */
 	readonly content?: Message["content"];
 }
 
@@ -182,7 +145,7 @@ export function toEntryPatchData(patches: readonly EntryPatch[]): EntryPatchData
 	};
 }
 
-/** A session's entries by id: where a patch or prune record finds the entry it names. */
+/** A session's entries by id, including cold entries whose fields load on demand. */
 export type EntryPatchTargets = StoredEntryPatchTargets<SessionEntry>;
 
 function warnSkipped(skip: EntryPatchSkip): void {
@@ -199,10 +162,6 @@ function warnSkipped(skip: EntryPatchSkip): void {
 	}
 }
 
-/**
- * How a session's own readers apply records: each skipped record is logged,
- * and a message whose `content` a patch replaced drops its cached estimate.
- */
 export const SESSION_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
 	onSkip: warnSkipped,
 	onMessageContentSet: entry => {
@@ -210,7 +169,7 @@ export const SESSION_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
 	},
 };
 
-/** {@link SESSION_ENTRY_PATCH_HOOKS} for a window of a transcript, where a target before the window is not missing. */
+/** A window may omit an earlier target; malformed records and misfits still warn. */
 export const WINDOW_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
 	onSkip: skip => {
 		if (skip.reason !== "missing-target") warnSkipped(skip);
@@ -218,34 +177,35 @@ export const WINDOW_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
 	onMessageContentSet: SESSION_ENTRY_PATCH_HOOKS.onMessageContentSet,
 };
 
-/**
- * Set `patch`'s fields on `entry`, as `@oh-my-pi/pi-utils/entry-patches`'
- * `setPatchedFields` does, dropping the cached estimate of a message whose
- * `content` it replaced.
- */
 export function setPatchedFields(entry: SessionEntry, patch: EntryPatch): void {
 	setStoredPatchFields<FileEntry>(entry, patch, SESSION_ENTRY_PATCH_HOOKS);
 }
 
 /**
  * Set, in place, every field an `entry_patch` record in `entries` names, so
- * freshly loaded entries read as the live session's entries did
- * (`applyEntryPatches` of `@oh-my-pi/pi-utils/entry-patches`). `targets`
- * finds the entry a patch names; by default it is one of `entries`. A
- * malformed record, or a patch whose target is missing, lacks a field it
- * names, or holds `content` of another shape, is skipped with a warning.
- * Returns whether any field was set.
+ * freshly loaded entries read as the live session's entries did. `targets`
+ * finds the entry a patch names; by default it is one of `entries`. Records
+ * apply in file order, so the newest value of a field wins, and applying them
+ * again changes nothing. A record may precede its target. A malformed record,
+ * or a patch whose target is missing, lacks a field it names, or holds
+ * `content` of another shape, is skipped with a warning. Returns whether any
+ * field was set.
  */
 export function applyEntryPatches(entries: readonly FileEntry[], targets?: EntryPatchTargets): boolean {
 	return applyPatchRecords(entries, { ...SESSION_ENTRY_PATCH_HOOKS, targets });
 }
 
 /**
- * The `content` `patch` sets on the assistant turn it names, or `undefined`
- * when it sets none or names a field an assistant turn lacks: for a reader
- * that keeps only what it derived from a turn's content (its tool calls, the
- * rows it shows) and sets that again from a record.
+ * {@link applyEntryPatches} on `entries`, the complete lines of a byte range of
+ * a transcript that a reader shows as it reads. A patch whose target is not
+ * among them is skipped with no warning: its target lies before the range,
+ * where the reader returned it earlier.
  */
+export function applyEntryPatchesInWindow(entries: readonly FileEntry[]): void {
+	applyPatchRecords(entries, WINDOW_ENTRY_PATCH_HOOKS);
+}
+
+/** Content an accepted patch sets on an assistant turn, for readers that store derived rows. */
 export function assistantTurnContent(patch: StoredEntryPatch): EntryPatchContent | undefined {
 	const content = patch.message?.content;
 	return content !== undefined && patchFitsMessageRole(patch, "assistant") ? content : undefined;
@@ -262,6 +222,11 @@ export const NO_PATCHES: EntryPatchData = { patches: [] };
  */
 export function withoutEntryPatches(entry: FileEntry): FileEntry {
 	return isEntryPatchRecord(entry) ? { ...entry, data: NO_PATCHES } : entry;
+}
+
+/** Whether `data`, an `entry_patch` record's, is the form a full rewrite writes ({@link withoutEntryPatches}). */
+export function holdsNoPatches(data: unknown): boolean {
+	return isRecord(data) && Object.keys(data).length === 1 && Array.isArray(data.patches) && data.patches.length === 0;
 }
 
 /**

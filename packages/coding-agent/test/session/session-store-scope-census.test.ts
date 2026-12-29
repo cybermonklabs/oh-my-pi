@@ -40,6 +40,7 @@ import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessio
 import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import { RedisClient, SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -571,7 +572,7 @@ describe("omp gc --blobs on a store that loaded nothing (sqlite)", () => {
 
 	it("keeps the blob a session outside the launch directory names", async () => {
 		const db = home.join("sessions.db");
-		const client = new SQL(`sqlite://${db}`);
+		const client = openTestSqlClient(`sqlite://${db}`);
 		clients.push(client);
 		const writer = await SqlSessionStorage.create({ client });
 		const kept = Buffer.from("kept blob bytes");

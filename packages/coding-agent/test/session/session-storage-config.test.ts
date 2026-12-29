@@ -6,7 +6,6 @@
  * without a storage argument read and write the same table.
  */
 
-import { SQL } from "bun";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -32,6 +31,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { localBlob, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getBlobsDir, getConfigRootDir, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 /** The tables of the SQLite file at `databasePath`: none until a store's open has run its DDL. */
 function sqliteTables(databasePath: string): string[] {
@@ -451,6 +451,45 @@ describe("resolveSessionStorage", () => {
 		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
 	});
 
+	it.each(["trackTranscriptDirectories", "trackTranscriptIndex"])(
+		"refuses a storage whose %s capability is not a function",
+		async capability => {
+			const modulePath = path.join(makeTempDir("@pi-storage-provider-"), `bad-${capability}.mjs`);
+			await Bun.write(
+				modulePath,
+				`export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), { ${capability}: 1 });\n`,
+			);
+			const error = await rejection(
+				resolveSessionStorage({
+					settings: Settings.isolated(),
+					env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+				}),
+			);
+			expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+		},
+	);
+
+	it("refuses a blob tier whose readToFile capability is not callable", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "bad-blob-reader.mjs");
+		await Bun.write(
+			modulePath,
+			`export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), {
+				blobTier: {
+					store() {}, sizes() {}, read() {}, repair() {}, reference() {}, sweep() {},
+					readToFile: 1,
+				},
+			});\n`,
+		);
+		const error = await rejection(
+			resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+			}),
+		);
+		expect(error).toBeInstanceOf(SessionStorageConfigError);
+		expect(error.message).toContain("default export must return a SessionStorage");
+	});
+
 	it("session.storage: sql opens the database the setting's file names and round-trips a session through the default seam", async () => {
 		const dsnFile = await writeDsnFile("sqlite::memory:\n");
 		const settings = Settings.isolated({ "session.storage": "sql", "session.sql.dsnFile": dsnFile });
@@ -758,7 +797,7 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		expect(await storage.readText("/sessions/p/a.jsonl")).toBe('{"type":"session","id":"a"}\n');
 
 		// Another client sees the row, so it is in the database and not only in this process's view.
-		const otherClient = new SQL(`sqlite://${databasePath}`);
+		const otherClient = openTestSqlClient(`sqlite://${databasePath}`);
 		try {
 			const other = await SqlSessionStorage.create({ client: otherClient });
 			expect(await other.exists("/sessions/p/a.jsonl")).toBe(true);
