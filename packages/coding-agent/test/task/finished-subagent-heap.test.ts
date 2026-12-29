@@ -47,7 +47,7 @@
  * dirty parent checkout, names the threads each batch starts and the threads alive once every subagent parked, and
  * trims the native heap after each reading. It fails when either run starts a thread that drains a `git` call's
  * pipes ({@link PIPE_HELPER_THREAD}) or, in its last batch, more than {@link MAX_LAST_BATCH_OTHER_THREADS} threads
- * besides gitoxide's and tokio's; when the isolated run's last batch starts more than
+ * besides gitoxide's and tokio's; when, with no busy loops, the isolated run's last batch starts more than
  * {@link MAX_ISOLATED_TOKIO_EXCESS} tokio threads over the shared run's; when the isolated run does not end with
  * pi-iso's {@link ISO_POOL_THREADS} pool threads; or when a trim did not run or gave nothing back. It reports how much
  * the trimmed native heap grows per subagent, and does not bound it (see the row). `OMP_TEST_FINISHED_SUBAGENT_BUSY`
@@ -169,11 +169,16 @@ const TOKIO_THREAD = /^tokio-rt-worker$/;
 const MAX_LAST_BATCH_OTHER_THREADS = 30;
 /**
  * The most tokio threads the isolated run's last batch may start over the shared run's, in the same file run (one Job,
- * one load). A tokio thread that starts a thread per `git` call adds one for each call of that batch: about 55 or more,
- * as one unnamed thread per pi-vcs call showed (62 others idle, 20261229T020024Z-b6df75d0-6086). In the runs of
- * correct code {@link MAX_LAST_BATCH_OTHER_THREADS} names, the isolated run started 47 fewer to 3 more than
- * the shared run: the shared run's count spikes under load (63 in 20261229T021924Z-92313548-9b8a), the isolated run's
- * stayed at 2 to 16.
+ * one load), in a run with no busy loops. A tokio thread that starts a thread per `git` call adds one for each call of
+ * that batch: about 55 or more, as one unnamed thread per pi-vcs call showed (62 others idle,
+ * 20261229T020024Z-b6df75d0-6086), and the tokio plant 62 idle (20261229T041542Z-69b475e6-7865) and 76 with six busy
+ * loops (20261229T054514Z-69b475e6-d55c). Idle runs of correct code started 2 fewer to 5 more (ten runs,
+ * 20261229T041619Z-b7f54733-7696 to 20261229T053637Z-b7f54733-853e). With busy loops the row reports the excess and
+ * does not bound it: tokio's blocking threads end after 10 s idle and start again on demand, so both runs start more
+ * of them the longer a batch takes. With twelve busy loops, in runs of correct code, the isolated run's last batch
+ * started 10 to 130 of them against the shared run's 60 to 97, from 51 fewer to 33 more (20261229T041613Z-b7f54733-0017,
+ * 20261229T054034Z-b7f54733-f585, 20261229T054442Z-b7f54733-c0d1, 20261229T054506Z-b7f54733-846c,
+ * 20261229T054511Z-b7f54733-985a): more than the plant's idle run.
  */
 const MAX_ISOLATED_TOKIO_EXCESS = 20;
 /** Busy loops beside both probes of the trim row (`OMP_TEST_FINISHED_SUBAGENT_BUSY`), for its loaded runs. */
@@ -1160,9 +1165,10 @@ function lastBatchThreads(run: ProbeRun): { others: number; tokio: number } | nu
 // - no thread named as a pipe helper, during a batch or at the end;
 // - in each run's last batch, at most MAX_LAST_BATCH_OTHER_THREADS threads besides gitoxide's and tokio's, which also
 //   counts a pipe helper that sets no name and was started from a thread that is not tokio's;
-// - in the isolated run's last batch, at most MAX_ISOLATED_TOKIO_EXCESS tokio threads over the shared run's, which
-//   counts a pipe helper that sets no name and was started from a tokio thread. The shared run sets this bound, so a
-//   shared run whose tokio threads spike loosens it: the isolated run may then hide that many per-call threads more;
+// - in a run with no busy loops, in the isolated run's last batch, at most MAX_ISOLATED_TOKIO_EXCESS tokio threads over
+//   the shared run's, which counts a pipe helper that sets no name and was started from a tokio thread. The shared run
+//   sets this bound, so a shared run whose tokio threads spike loosens it: the isolated run may then hide that many
+//   per-call threads more. A loaded run reports the excess only (see MAX_ISOLATED_TOKIO_EXCESS);
 // - pi-iso's pool threads alive at the end of the isolated run;
 // - each reading's trim ran, and glibc reported memory given back. The witness trusts glibc's return value: a trim
 //   that reports a release it did not make passes.
@@ -1256,17 +1262,19 @@ describe.skipIf(!runsRows("trim"))("native memory of isolated subagents", () => 
 				report,
 			).toEqual([]);
 			// Nor did a pipe thread that set no name: it carries its creator's name, and shows in the count of threads
-			// besides gitoxide's and tokio's that the last batch started, or, when its creator is a tokio thread, in
-			// the isolated run's tokio threads over the shared run's.
+			// besides gitoxide's and tokio's that the last batch started, or, when its creator is a tokio thread and no
+			// busy loop ran, in the isolated run's tokio threads over the shared run's.
 			expect(
 				Object.entries(lastBatch)
 					.map(([name, threads]) => ({ name, others: threads!.others }))
 					.filter(({ others }) => others > MAX_LAST_BATCH_OTHER_THREADS),
 				report,
 			).toEqual([]);
-			expect(lastBatch.isolated!.tokio - lastBatch.shared!.tokio, report).toBeLessThanOrEqual(
-				MAX_ISOLATED_TOKIO_EXCESS,
-			);
+			if (BUSY_LOOPS === 0) {
+				expect(lastBatch.isolated!.tokio - lastBatch.shared!.tokio, report).toBeLessThanOrEqual(
+					MAX_ISOLATED_TOKIO_EXCESS,
+				);
+			}
 			// Isolation ran on pi-iso's pool.
 			expect(countMatching(isolated.liveThreadNames!, ISO_POOL_THREAD), report).toBe(ISO_POOL_THREADS);
 			// The trim witness: the addon counts its trims.
