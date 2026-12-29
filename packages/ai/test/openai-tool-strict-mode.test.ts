@@ -940,25 +940,31 @@ describe("OpenAI tool strict mode", () => {
 	it("keeps strict tools enabled for provider-id-only Azure Responses models (#4527)", async () => {
 		// Bundled Azure entries carry `provider: "azure"` with an empty baseUrl,
 		// so URL-only strict detection MUST NOT drop `supportsStrictMode` — the
-		// provider-id branch keeps `strict: true` on the wire for those models.
-		const model = buildModel({
+		// provider-id branch keeps `strict: true` for those models. An
+		// `openai-responses` request refuses a blank root before it builds a
+		// payload, so the wire check uses a root no URL rule marks strict-capable:
+		// the provider id stays the only Azure evidence.
+		const spec = {
 			id: "codex-mini",
 			name: "Codex Mini via Azure",
 			api: "openai-responses",
 			provider: "azure",
-			baseUrl: "",
+			baseUrl: "https://llm-gateway.example.test/v1",
 			reasoning: true,
 			input: ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 128_000,
 			maxTokens: 8192,
-		} as ModelSpec<"openai-responses">);
+		} as ModelSpec<"openai-responses">;
+		expect(buildModel({ ...spec, baseUrl: "" }).compat.supportsStrictMode).toBe(true);
 
-		const payload = (await captureResponsesPayload(model)) as {
-			tools?: Array<{ strict?: boolean }>;
-		};
+		type Payload = { tools?: Array<{ name?: string; strict?: boolean }> };
+		const payload = (await captureResponsesPayload(buildModel(spec))) as Payload;
+		expect(payload.tools?.map(tool => [tool.name, tool.strict])).toEqual([["echo", true]]);
 
-		expect(payload.tools?.[0]?.strict).toBe(true);
+		// Control: the same root under another provider id sends the tool without `strict`.
+		const control = (await captureResponsesPayload(buildModel({ ...spec, provider: "llm-gateway" }))) as Payload;
+		expect(control.tools?.map(tool => [tool.name, tool.strict])).toEqual([["echo", undefined]]);
 	});
 
 	it("sends strict=true for openai-responses tool schemas on GitHub Copilot", async () => {
