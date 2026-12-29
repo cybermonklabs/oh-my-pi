@@ -4,8 +4,8 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { mysqlIsolationReads, type MySqlTestIsolation } from "../helpers/sql-session-storage";
-import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
-const URL = process.env.OMP_TEST_SQL_MYSQL_URL;
+import { openLeaseDb, reserveWrapped, serverUrl } from "./sql-session-lease-fixture";
+const URL = serverUrl(process.env.OMP_TEST_SQL_MYSQL_URL);
 const P = "/sessions/project/current.jsonl";
 const A = "01a1f600-0000-7000-8000-00000000000a";
 const B = "01a1f600-0000-7000-8000-00000000000b";
