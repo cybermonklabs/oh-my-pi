@@ -2637,7 +2637,7 @@ type BashResult struct {
 	OutputBytes int64  `json:"outputBytes"`
 	ExitCode    *int64 `json:"exitCode,omitempty"`
 	TimedOut    *bool  `json:"timedOut,omitempty"`
-	// The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then).
+	// The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort`, `abort_and_prompt`, `abort_and_restore_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed).
 	StopUnconfirmed     *bool   `json:"stopUnconfirmed,omitempty"`
 	ArtifactID          *string `json:"artifactId,omitempty"`
 	ArtifactElidedBytes *int64  `json:"artifactElidedBytes,omitempty"`
@@ -6746,7 +6746,7 @@ type RpcResponse struct {
 	Success bool   `json:"success"`
 	// The command's `id`; absent for failures the server could not correlate.
 	ID *string `json:"id,omitempty"`
-	// Command result on success; its shape is the command's `result`.
+	// Command result on success; its shape is the command's `result`. A failure carries it only where the command says so (`abort_and_restore_queue`: the withdrawn input).
 	Data json.RawMessage `json:"data,omitempty"`
 	// Failure message when `success` is false.
 	Error *string `json:"error,omitempty"`
@@ -7955,7 +7955,7 @@ func (c Commands) PromoteQueuedMessage(ctx context.Context, p PromoteQueuedMessa
 	return out, err
 }
 
-// Abort sends "abort": Abort the current run.
+// Abort sends "abort": Abort the current run and any running shell command. Answers once the run is stopped; fails with code `stop_unconfirmed`, naming each shell command whose stop is not confirmed, when one had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a later abort fails the same way.
 func (c Commands) Abort(ctx context.Context) error {
 	return c.call(ctx, "abort", nil, 0, nil)
 }
@@ -7967,13 +7967,13 @@ type AbortAndPromptCommand struct {
 	Images []ImageContent `json:"images,omitempty"`
 }
 
-// AbortAndPrompt sends "abort_and_prompt": Abort the current run and submit a prompt; completed by its `prompt_result`.
+// AbortAndPrompt sends "abort_and_prompt": Abort the current run and submit a prompt; completed by its `prompt_result`. Fails with code `stop_unconfirmed`, as `abort` does, and then submits nothing (no `prompt_result` follows).
 // Its work completes later with a prompt_result frame carrying the request id (see WithRequestID).
 func (c Commands) AbortAndPrompt(ctx context.Context, p AbortAndPromptCommand) error {
 	return c.call(ctx, "abort_and_prompt", p, 0, nil)
 }
 
-// AbortAndRestoreQueue sends "abort_and_restore_queue": Withdraw queued user input, then abort the current run; returns the withdrawn input.
+// AbortAndRestoreQueue sends "abort_and_restore_queue": Withdraw queued user input, then abort the current run; returns the withdrawn input. Fails with code `stop_unconfirmed`, as `abort` does; the failure still carries the withdrawn input in `data`.
 func (c Commands) AbortAndRestoreQueue(ctx context.Context) (AbortAndRestoreQueueResult, error) {
 	var out AbortAndRestoreQueueResult
 	err := c.call(ctx, "abort_and_restore_queue", nil, 0, &out)
@@ -8397,7 +8397,7 @@ func (c Commands) Bash(ctx context.Context, p BashCommand) (BashResult, error) {
 	return out, err
 }
 
-// AbortBash sends "abort_bash": Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed` when it had not ended 5 seconds after the cancel.
+// AbortBash sends "abort_bash": Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed`, naming the command, when it had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a retry fails the same way.
 func (c Commands) AbortBash(ctx context.Context) error {
 	return c.call(ctx, "abort_bash", nil, 0, nil)
 }

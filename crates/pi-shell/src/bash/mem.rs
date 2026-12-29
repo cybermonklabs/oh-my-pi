@@ -13,7 +13,8 @@
 
 #![deny(
 	clippy::disallowed_methods,
-	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer (clippy.toml)"
+	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer \
+	          (clippy.toml)"
 )]
 
 use std::{
@@ -463,6 +464,24 @@ impl MemFile {
 			Self::PipeWrite(w) => (Arc::as_ptr(&w.0).addr(), MemEnd::Write),
 			Self::Buf(b) => (Arc::as_ptr(&b.pos).addr(), MemEnd::Whole),
 			Self::Capture(c) => (c.key(), MemEnd::Whole),
+		}
+	}
+
+	/// A weak handle on the shared state [`MemFile::key`] names: the key
+	/// means this object while the handle upgrades (its address is reused
+	/// once the state is freed).
+	pub fn liveness(&self) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+		fn weak<T: Send + Sync + 'static>(
+			a: &Arc<T>,
+		) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+			let strong: Arc<dyn std::any::Any + Send + Sync> = a.clone();
+			Arc::downgrade(&strong)
+		}
+		match self {
+			Self::PipeRead(r) => weak(&r.0),
+			Self::PipeWrite(w) => weak(&w.0),
+			Self::Buf(b) => weak(&b.pos),
+			Self::Capture(c) => weak(&c.0),
 		}
 	}
 

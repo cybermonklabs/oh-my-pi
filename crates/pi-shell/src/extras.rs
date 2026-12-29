@@ -62,7 +62,7 @@ use pi_builtins::extras::{ExtraKind, Fd, Invocation};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-	bash::{EnvView, FdRef, FileKind, NativeRef, OsHandle, Signal, Task},
+	bash::{EnvView, FdRef, FileKind, NativeRef, Signal, Task},
 	git::flag_on,
 	tools::ToolConfig,
 };
@@ -223,48 +223,24 @@ pub(crate) fn invocation(
 }
 
 /// The descriptor an extra gets for the engine fd object `fd`, as its
-/// input or its `output` (see the module docs). An object the shell refused
-/// for passing the input limit is lent through the engine, never as its
-/// descriptor ([`FdRef::handle_to_hand_out`]).
+/// input or its `output` (see the module docs). The input of a stream a
+/// refusal cut inside a line ([`FdRef::refused`]) is lent through the
+/// engine, which reads it as ended.
 fn open_fd(fd: &FdRef, output: bool) -> Fd {
 	if !fd.is_open() {
 		return Fd::Closed;
 	}
-	let handle = fd.handle_to_hand_out(output);
+	let handle = match () {
+		() if output => fd.os_output_handle(),
+		() if fd.refused() => None,
+		() => fd.os_handle(),
+	};
 	if let Some(handle) = handle
-		&& let Ok(file) = duplicate(handle)
+		&& let Ok(file) = crate::sys::duplicate_handle(handle)
 	{
 		return Fd::File(file);
 	}
 	Fd::Vfs(pi_vfs::File::from_handle(FdHandle { fd: Mutex::new(Some(fd.clone())) }))
-}
-
-/// A duplicate of the OS handle of an engine fd object, close-on-exec.
-#[cfg(unix)]
-fn duplicate(handle: OsHandle) -> io::Result<std::fs::File> {
-	use std::os::fd::{BorrowedFd, RawFd};
-	let raw = RawFd::try_from(handle.0).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-	// SAFETY: the engine object owning `raw` is alive (the caller holds its
-	// `FdRef`) for the duration of the borrow, which only duplicates it.
-	let fd = unsafe { BorrowedFd::borrow_raw(raw) };
-	Ok(std::fs::File::from(fd.try_clone_to_owned()?))
-}
-
-#[cfg(windows)]
-fn duplicate(handle: OsHandle) -> io::Result<std::fs::File> {
-	use std::os::windows::io::BorrowedHandle;
-	let addr =
-		usize::try_from(handle.0).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-	let raw = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(addr);
-	// SAFETY: the engine object owning the handle is alive (the caller holds
-	// its `FdRef`) for the duration of the borrow, which only duplicates it.
-	let borrowed = unsafe { BorrowedHandle::borrow_raw(raw) };
-	Ok(std::fs::File::from(borrowed.try_clone_to_owned()?))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn duplicate(_handle: OsHandle) -> io::Result<std::fs::File> {
-	Err(io::ErrorKind::Unsupported.into())
 }
 
 /// An engine fd object as a `pi_vfs` provider file: every operation polls

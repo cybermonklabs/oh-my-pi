@@ -171,6 +171,7 @@ function createMockSession(
 		abort: async () => {
 			abortCount += 1;
 			await onAbort?.();
+			return [];
 		},
 		// As AgentSession's do: teardowns registered here run when the session is disposed.
 		addDisposer: (dispose: () => void) => {

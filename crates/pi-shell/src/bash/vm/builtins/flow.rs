@@ -243,9 +243,22 @@ pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if bang_before_read(ctx, &path) {
 		return Err(Need::Park(WaitKey::Signal));
 	}
-	let ProbeResult::Bytes(Ok(text)) = ctx.probe(Probe::Read { path: path.clone() })? else {
-		ctx.err(Diag::NoSuchFile { name: file.clone() });
-		return done(127);
+	let text = match ctx.probe(Probe::Read { path: path.clone() })? {
+		ProbeResult::Bytes(Ok(text)) => text,
+		// zsh `bin_dot` prints `%e: %s`, the error with its first letter
+		// lowered, then the file: a refused input (past the input limit)
+		// says so, not `no such file or directory`.
+		ProbeResult::Bytes(Err(mut msg)) => {
+			if let Some(c) = msg.first_mut() {
+				c.make_ascii_lowercase();
+			}
+			ctx.err(Diag::Usage { msg: format!("{}: {}", msg.as_bstr(), file.as_bstr()).into() });
+			return done(127);
+		},
+		_ => {
+			ctx.err(Diag::NoSuchFile { name: file.clone() });
+			return done(127);
+		},
 	};
 	let restore = source_args(ctx, rest, false)?;
 	// zsh `bin_dot`: under FUNCTION_ARGZERO `$0` is the file as given.

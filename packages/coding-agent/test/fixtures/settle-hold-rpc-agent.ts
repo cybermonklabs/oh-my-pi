@@ -181,7 +181,8 @@ authStorage.health.model = (_provider, { signal }) => {
 const originalAbort = session.abort.bind(session);
 session.abort = async (...args) => {
 	try {
-		await originalAbort(...args);
+		// The answer is the RPC's: it names the manual bash runs whose stop is not confirmed.
+		return await originalAbort(...args);
 	} finally {
 		const gate = holdRelease;
 		holdRelease = undefined;

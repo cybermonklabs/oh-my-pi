@@ -126,7 +126,8 @@ export interface SecurityScanSession {
 		cost: number;
 		premiumRequests: number;
 	};
-	abort(options?: { reason?: string }): Promise<void>;
+	/** The scan only waits for the stop; what the session answers is not read here. */
+	abort(options?: { reason?: string }): Promise<unknown>;
 	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
 	readonly sessionFile?: string;
 }

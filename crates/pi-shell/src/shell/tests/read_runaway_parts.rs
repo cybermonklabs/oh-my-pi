@@ -70,6 +70,7 @@ fn assert_read_t_ends(command: &str, cwd: Option<&std::path::Path>) {
 /// looked at its deadline: it did not end within 150 s.
 #[test]
 fn read_t_ends_at_its_deadline_through_endless_continuation_lines() {
+	super::read_runaway_kit::alone!();
 	assert_read_t_ends(
 		r#"PATH=/definitely-missing; yes 'a\' | { read -t 1 x; echo "status=$?"; }"#,
 		None,
@@ -82,6 +83,7 @@ fn read_t_ends_at_its_deadline_through_endless_continuation_lines() {
 /// at its deadline.
 #[test]
 fn read_t_ends_at_its_deadline_through_continuation_lines_piped_from_a_file() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	continuation_lines(dir.path(), CANCEL_PARTS);
 	assert_read_t_ends(
@@ -102,6 +104,7 @@ fn assert_cancel_stops(command: &str, cwd: Option<&std::path::Path>) {
 /// its task was dropped, and the read went on using a CPU.
 #[test]
 fn a_cancel_ends_a_read_of_endless_continuation_lines() {
+	super::read_runaway_kit::alone!();
 	assert_cancel_stops(r"PATH=/definitely-missing; yes 'a\' | { read x; echo after; }", None);
 }
 
@@ -111,6 +114,7 @@ fn a_cancel_ends_a_read_of_endless_continuation_lines() {
 /// every platform).
 #[test]
 fn a_cancel_ends_a_read_of_continuation_lines_in_a_file() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	continuation_lines(dir.path(), CANCEL_PARTS);
 	assert_cancel_stops("read x < cont; echo after", Some(dir.path()));
@@ -121,6 +125,7 @@ fn a_cancel_ends_a_read_of_continuation_lines_in_a_file() {
 /// from a pipe that never runs dry. Before, the cancel did not reach it.
 #[test]
 fn a_cancel_ends_select_over_endless_empty_lines() {
+	super::read_runaway_kit::alone!();
 	assert_cancel_stops(
 		"PATH=/definitely-missing; yes '' | { select x in a; do break; done; echo after; }",
 		None,
@@ -131,6 +136,7 @@ fn a_cancel_ends_select_over_endless_empty_lines() {
 /// Before, the cancel did not reach it.
 #[test]
 fn a_cancel_ends_select_over_empty_lines_in_a_file() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	empty_lines(dir.path(), CANCEL_EMPTY_LINES);
 	assert_cancel_stops("select x in a; do break; done < empty; echo after", Some(dir.path()));
@@ -141,6 +147,7 @@ fn a_cancel_ends_select_over_empty_lines_in_a_file() {
 /// the square of n.
 #[test]
 fn read_of_continuation_lines_takes_linear_time() {
+	super::read_runaway_kit::alone!();
 	assert_linear("read x < cont; echo \"len=${#x}\"", continuation_lines, |ran, n| {
 		assert_eq!(ran.output, format!("len={}\n", n + 3), "{n} parts");
 	});
@@ -150,6 +157,7 @@ fn read_of_continuation_lines_takes_linear_time() {
 /// Before, each empty line replayed every earlier one.
 #[test]
 fn select_over_empty_lines_takes_linear_time() {
+	super::read_runaway_kit::alone!();
 	assert_linear(
 		"{ select x in a; do break; done; } 2>/dev/null < empty; echo \"x=$x\"",
 		empty_lines,
@@ -164,6 +172,7 @@ fn select_over_empty_lines_takes_linear_time() {
 /// non-zero status, nothing assigned. Before, it read all 257 MiB.
 #[test]
 fn zsh_read_of_continuation_lines_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	Fixture::create(dir.path(), "two")
 		.repeat(b"x", INPUT_MAX - (1 << 20))
@@ -188,6 +197,7 @@ fn zsh_read_of_continuation_lines_past_the_limit_fails() {
 /// each part replayed every earlier part.
 #[test]
 fn zsh_read_of_continuation_lines_takes_linear_time() {
+	super::read_runaway_kit::alone!();
 	assert_linear(
 		r#"emulate zsh -c 'read x < cont; echo "len=${#x}"'"#,
 		continuation_lines,
@@ -199,6 +209,7 @@ fn zsh_read_of_continuation_lines_takes_linear_time() {
 /// file. Before, it never yielded between parts.
 #[test]
 fn a_cancel_ends_a_zsh_read_of_continuation_lines_in_a_file() {
+	super::read_runaway_kit::alone!();
 	let dir = tempfile::tempdir().expect("temp dir");
 	continuation_lines(dir.path(), CANCEL_PARTS);
 	assert_cancel_stops("emulate zsh -c 'read x < cont; echo after'", Some(dir.path()));
@@ -208,6 +219,7 @@ fn a_cancel_ends_a_zsh_read_of_continuation_lines_in_a_file() {
 /// runs dry.
 #[test]
 fn a_cancel_ends_a_zsh_read_of_endless_continuation_lines() {
+	super::read_runaway_kit::alone!();
 	assert_cancel_stops(
 		r"PATH=/definitely-missing; yes 'a\' | emulate zsh -c 'read x; echo after'",
 		None,

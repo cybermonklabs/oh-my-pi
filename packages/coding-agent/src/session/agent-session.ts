@@ -428,7 +428,7 @@ import {
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
 } from "./async-job-delivery";
-import { type BashExecuteOptions, BashRunner, type BashRunnerHost } from "./bash-runner";
+import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type UnconfirmedBashRun } from "./bash-runner";
 import { semanticToolResult } from "./checkpoint-entries";
 import {
 	branchFactsReducer,
@@ -20930,6 +20930,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * own turn goes on. `cutOff` is for a session that is going away instead. The
 	 * agent's abort reason tells the turn's tools which it is ({@link turnAbortKind}),
 	 * so a sync subagent stops or is cut off with its parent.
+	 *
+	 * Returns the manual bash runs whose stop is not confirmed ({@link stopBash}); empty when every one
+	 * has ended. A caller that answers "stopped" (RPC `abort`) answers by it.
 	 */
 	async abort(options?: {
 		goalReason?: "interrupted" | "internal";
@@ -20946,7 +20949,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		deliverQueuedMessages?: boolean;
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
-	}): Promise<void> {
+	}): Promise<UnconfirmedBashRun[]> {
 		const userInterrupt = options?.reason === USER_INTERRUPT_LABEL;
 		const cutOff = options?.cutOff === true || options?.reason === INTERRUPTED_TURN_ERROR;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
@@ -21034,7 +21037,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(turnAbortReason, stop);
 			this.agent.abort(turnAbortReason);
-			await Promise.all([postPromptDrain, computerControlRevocation, bashStop]);
+			const [, , unconfirmedBash] = await Promise.all([postPromptDrain, computerControlRevocation, bashStop]);
 			await this.agent.waitForIdle();
 			// The run has ended. A path that disconnects before it aborts (`/compact`, `/new`, a session switch) sees no
 			// `agent_end` of that run, so what the run's preparation committed ends here: a batch of agent messages that
@@ -21099,6 +21102,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// Every message this stop stranded is back where it belongs: the drain is nobody's work now.
 			stop.stranded = 0;
+			return unconfirmedBash;
 		} finally {
 			if (this.#prewalkRollbacks.size > 0) await Promise.all(this.#prewalkRollbacks);
 			this.#stopUnwinds.delete(stop);
@@ -22578,10 +22582,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Cancel running bash commands and wait for their runs to end, up to `ABORT_STOP_WAIT_MS`:
-	 * `true` once every run has ended, `false` when one was still going (its stop is not confirmed).
+	 * Cancel running bash commands and wait for their runs to end, up to `ABORT_STOP_WAIT_MS`. Returns
+	 * the runs whose stop is not confirmed: still going at that bound, or ended by the shell with no
+	 * word of their end, now or at an earlier stop. Empty once every run has ended.
 	 */
-	stopBash(): Promise<boolean> {
+	stopBash(): Promise<UnconfirmedBashRun[]> {
 		return this.#bash.stop();
 	}
 

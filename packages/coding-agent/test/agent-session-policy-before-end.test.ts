@@ -6,15 +6,12 @@ import { dispatchWhenOpen, reportDispatch } from "@oh-my-pi/pi-ai/utils/dispatch
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 const BOUND_MS = 10_000;
-const OLDER_PROMPT = "Older task.";
-const WAITING_PROMPT = "Prompt waiting for the core.";
 const FRESH_PROMPT = "Fresh SDK task.";
 const FRESH_ANSWER = "The fresh task answered.";
 const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
@@ -31,27 +28,6 @@ function requestedPrompts(mock: MockModel, from = 0): (string | undefined)[] {
 
 function sdkPrompt(agent: Agent, text: string): Promise<void> {
 	return agent.prompt([{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }]);
-}
-
-function holdOlderResponse() {
-	const requested = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	const releaseResponse = (): void => release.resolve();
-	const respond: MockHandler = async (_context, options) => {
-		const signal = options?.signal;
-		if (signal?.aborted) releaseResponse();
-		else signal?.addEventListener("abort", releaseResponse, { once: true });
-		requested.resolve();
-		try {
-			await withTimeout(release.promise, BOUND_MS, "Older mock response was not released");
-			return signal?.aborted
-				? { stopReason: "aborted", errorMessage: "Older request stopped." }
-				: { content: ["The older task answered."] };
-		} finally {
-			signal?.removeEventListener("abort", releaseResponse);
-		}
-	};
-	return { requested: requested.promise, release: releaseResponse, respond };
 }
 
 describe("AgentSession Stop scope", () => {
@@ -116,20 +92,30 @@ describe("AgentSession Stop scope", () => {
 		// it is assigned, so there is nothing to initialise it with at its declaration.
 		// oxlint-disable-next-line prefer-const
 		let sessionForStop: AgentSession | undefined;
-		let stopped: Promise<void> | undefined;
+		let stopped: Promise<unknown> | undefined;
 		const retryEvents: string[] = [];
-		const { session, agent, mock } = await createSession([
-			{ throw: RETRIABLE_SERVER_ERROR }, { content: [FRESH_ANSWER] },
-		], core => {
-			core.subscribe(event => {
-				if (event.type !== "agent_end" || !event.messages.some(message => message.role === "assistant" && message.stopReason === "error" && message.errorMessage?.includes("503"))) return;
-				if (stop && !stopped) {
-					stopped = sessionForStop?.abort();
-					void stopped?.catch(noop);
-				}
-				sawFailureEnd.resolve();
-			});
-		});
+		const { session, agent, mock } = await createSession(
+			[{ throw: RETRIABLE_SERVER_ERROR }, { content: [FRESH_ANSWER] }],
+			core => {
+				core.subscribe(event => {
+					if (
+						event.type !== "agent_end" ||
+						!event.messages.some(
+							message =>
+								message.role === "assistant" &&
+								message.stopReason === "error" &&
+								message.errorMessage?.includes("503"),
+						)
+					)
+						return;
+					if (stop && !stopped) {
+						stopped = sessionForStop?.abort();
+						void stopped?.catch(noop);
+					}
+					sawFailureEnd.resolve();
+				});
+			},
+		);
 		sessionForStop = session;
 		session.subscribe(event => {
 			if (event.type === "auto_retry_start" || event.type === "auto_retry_end") retryEvents.push(event.type);
@@ -143,11 +129,13 @@ describe("AgentSession Stop scope", () => {
 	}
 
 	it("Policy control: the 503 reaches agent_end and the session retries it without Stop", async () => {
-		expect(await stopJustBeforeEndRegistration(false)).toEqual({ requests: [FRESH_PROMPT, FRESH_PROMPT], retryEvents: ["auto_retry_start", "auto_retry_end"] });
+		expect(await stopJustBeforeEndRegistration(false)).toEqual({
+			requests: [FRESH_PROMPT, FRESH_PROMPT],
+			retryEvents: ["auto_retry_start", "auto_retry_end"],
+		});
 	});
 
 	it("Policy entry: a stop before the session registers that real 503 end forbids a retry", async () => {
 		expect(await stopJustBeforeEndRegistration(true)).toEqual({ requests: [FRESH_PROMPT], retryEvents: [] });
 	});
-
 });

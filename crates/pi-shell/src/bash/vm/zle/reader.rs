@@ -34,7 +34,9 @@ use crate::bash::{
 		exec::{Flow, Sub, fork_message, no_vpid_for, settle_sub, start_sub, start_zsh_sub},
 		expand::{Expander, Stop},
 		jobctl, probe,
-		proc::{FrameKind, PendingWrite, Probe, ProbeResult, Scratch, ScriptKind, Slot, Vproc},
+		proc::{
+			FrameKind, OnLimit, PendingWrite, Probe, ProbeResult, Scratch, ScriptKind, Slot, Vproc,
+		},
 		state,
 		zsh::params,
 	},
@@ -1094,6 +1096,13 @@ impl Reader {
 			part:       0,
 			timeout_ns: None,
 			bash_read:  false,
+			// A refusal ends the shell ([`Line::Lost`]), which does not wait
+			// on a line that may never end. The prompt reads a terminal, so
+			// the refusal first drains the rest of the line within the
+			// terminal's bound and discards what it cannot read
+			// ([`probe::drain`]): the terminal's next reader is the shell that
+			// started this one, which would run that text as commands.
+			on_limit:   OnLimit::Leave,
 		};
 		let answer = probe::perform(k, cx, vp, &mut self.sc, &input)?;
 		self.sc.recycle();

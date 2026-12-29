@@ -34,6 +34,34 @@ const CALLER_VARS: [&str; 13] = [
 /// How long a test process may run before it is killed.
 pub const LIMIT: Duration = Duration::from_secs(30);
 
+/// Whether a row that reads 256 MiB one byte at a time (`process_input_tty`,
+/// `process_input_tty_flush`, `process_input_pin`, `process_input_tail`,
+/// `process_input_limit`) stops unchecked: it does under gVisor, where the
+/// gate's gVisor rows name the kernel in `PI_VFS_TEST_KERNEL`. There each
+/// byte is a read of gVisor's own kernel: with their bounds raised to 6600 s
+/// the terminal rows passed in 4086 to 5308 s and the pin rows in 2118 to
+/// 3782 s (sami-checks run 52701968361), against 1071 s and 346 s on the
+/// slow host runner. One bound per test serves every kernel
+/// (`.config/nextest.toml`, which the gate's bound runner reads too), so a
+/// bound for gVisor would widen it on every runner. There this prints an
+/// `UNKNOWN:` line and returns true, and the row returns: the gate reads a
+/// passing test's `UNKNOWN:` line as a self-skip, which
+/// `.github/sami-checks/known-failures.txt` names as known (`skips: `) for
+/// each such row on both gVisor set rows. The host set rows, nextest and
+/// Bazel check it.
+#[must_use]
+pub fn unchecked_on_gvisor() -> bool {
+	let unchecked = std::env::var_os("PI_VFS_TEST_KERNEL").is_some_and(|kernel| kernel == "gvisor");
+	if unchecked {
+		eprintln!(
+			"UNKNOWN: under gVisor this row reads 256 MiB a byte at a time for 35 minutes or more \
+			 (sami-checks run 52701968361), past the gVisor rows' bounds, so nothing is checked; the \
+			 host set rows check it"
+		);
+	}
+	unchecked
+}
+
 /// The fds above 2 this test process has open.
 #[cfg(unix)]
 pub fn open_fds() -> Vec<i32> {

@@ -760,15 +760,6 @@ mod format_modifiers {
 	}
 }
 
-use std::{
-	borrow::Cow,
-	cell::Cell,
-	collections::HashMap,
-	ffi::OsString,
-	io::{self, BufReader, Read, Write},
-	path::{Path, PathBuf},
-	sync::LazyLock,
-};
 #[cfg(any(
 	target_os = "linux",
 	target_vendor = "apple",
@@ -778,6 +769,15 @@ use std::{
 	target_os = "dragonfly",
 ))]
 use std::ffi::{CStr, CString};
+use std::{
+	borrow::Cow,
+	cell::Cell,
+	collections::HashMap,
+	ffi::OsString,
+	io::{self, BufReader, Read, Write},
+	path::{Path, PathBuf},
+	sync::LazyLock,
+};
 
 
 use clap::{Arg, ArgAction, ArgMatches, Command};

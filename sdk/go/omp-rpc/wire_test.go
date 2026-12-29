@@ -326,6 +326,23 @@ func TestResultDecoding(t *testing.T) {
 	}
 }
 
+func TestAFailureHandsBackItsData(t *testing.T) {
+	withdrawn := `{"steering":[{"text":"kept"}],"followUp":[]}`
+	_, err := responseData(RpcResponse{
+		Command: "abort_and_restore_queue",
+		Error:   Ptr("The stop is not confirmed"),
+		Code:    Ptr("stop_unconfirmed"),
+		Data:    json.RawMessage(withdrawn),
+	})
+	var failure *CommandError
+	if !errors.As(err, &failure) || failure.Code != "stop_unconfirmed" {
+		t.Fatalf("command error: %v", err)
+	}
+	if string(failure.Data) != withdrawn {
+		t.Fatalf("data = %s, want the withdrawn input %s", failure.Data, withdrawn)
+	}
+}
+
 func TestAStopThatIsNotConfirmedIsItsOwnState(t *testing.T) {
 	var unconfirmed BashResult
 	if err := json.Unmarshal([]byte(`{"output":"[Command cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed]\n","cancelled":false,"stopUnconfirmed":true,"truncated":false,"totalLines":1,"totalBytes":99,"outputLines":1,"outputBytes":99}`), &unconfirmed); err != nil {

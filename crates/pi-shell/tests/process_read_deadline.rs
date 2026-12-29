@@ -38,23 +38,31 @@ const KILL_AFTER: Duration = Duration::from_secs(20);
 /// it grew to in a minute.
 const GROWTH_MAX_KIB: u64 = 32 << 10;
 
-/// `RssAnon` of process `pid`, in KiB. `None` once the process is gone or
-/// has exited (a zombie has no `RssAnon` line).
-fn rss_anon_kib(pid: u32) -> Option<u64> {
+/// The resident memory of process `pid` in KiB, and the `/proc/PID/status`
+/// field it is: `RssAnon`, or `VmRSS` where the kernel has no `RssAnon`
+/// (gVisor). `VmRSS` holds the anonymous pages and the file pages beside
+/// them, so the growth of a buffer shows in either. `None` once the process
+/// is gone or has exited (a zombie has neither line).
+fn resident_kib(pid: u32) -> Option<(&'static str, u64)> {
 	// One read of 8 KiB holds the whole of `/proc/PID/status` (about 1.5 KiB).
 	let mut buf = [0_u8; 8192];
 	let n = fs::File::open(format!("/proc/{pid}/status"))
 		.and_then(|mut f| f.read(&mut buf))
 		.ok()?;
 	let text = std::str::from_utf8(&buf[..n]).ok()?;
-	let line = text.lines().find(|l| l.starts_with("RssAnon:"))?;
-	line.split_whitespace().nth(1)?.parse().ok()
+	["RssAnon", "VmRSS"].into_iter().find_map(|field| {
+		let line = text
+			.lines()
+			.find_map(|l| l.strip_prefix(field)?.strip_prefix(':'))?;
+		Some((field, line.split_whitespace().next()?.parse().ok()?))
+	})
 }
 
 /// `read -t 3 < /dev/zero` ends at its deadline with status 142 (128 +
 /// SIGALRM: bash 5.3 builtins/read.def:552), and the shell's anonymous
-/// resident memory (`RssAnon` in `/proc/PID/status`, read every 50 ms) grows
-/// by less than [`GROWTH_MAX_KIB`] from its first reading after 500 ms.
+/// resident memory (`RssAnon` in `/proc/PID/status`, or `VmRSS`, see
+/// [`resident_kib`]; read every 50 ms) grows by less than [`GROWTH_MAX_KIB`]
+/// from its first reading after 500 ms.
 /// Before, the deadline was looked at only when the read had to wait, and
 /// `/dev/zero` never waits: the read went on and its buffer grew.
 #[test]
@@ -71,8 +79,8 @@ fn read_t_of_an_endless_input_ends_at_its_deadline_with_flat_memory() {
 		std::thread::spawn(move || {
 			let mut samples = Vec::new();
 			while !done.load(Ordering::Acquire) {
-				if let Some(kib) = rss_anon_kib(pid) {
-					samples.push((started.elapsed(), kib));
+				if let Some((field, kib)) = resident_kib(pid) {
+					samples.push((started.elapsed(), field, kib));
 				}
 				std::thread::sleep(Duration::from_millis(50));
 			}
@@ -87,23 +95,30 @@ fn read_t_of_an_endless_input_ends_at_its_deadline_with_flat_memory() {
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	let base = samples
 		.iter()
-		.find(|(at, _)| *at >= Duration::from_millis(500))
-		.map(|&(_, kib)| kib);
-	let peak = samples.iter().map(|&(_, kib)| kib).max();
+		.find(|(at, ..)| *at >= Duration::from_millis(500))
+		.map(|&(_, _, kib)| kib);
+	let peak = samples.iter().map(|&(_, _, kib)| kib).max();
+	let fields: std::collections::BTreeSet<&str> =
+		samples.iter().map(|&(_, field, _)| field).collect();
 	eprintln!(
 		"read -t 3 < /dev/zero: reported after {elapsed:?}, {:?}, stdout {stdout:?}, stderr \
-		 {stderr:?}; {} RssAnon readings, first after 500 ms {base:?} KiB, peak {peak:?} KiB",
+		 {stderr:?}; {} {fields:?} readings, first after 500 ms {base:?} KiB, peak {peak:?} KiB",
 		out.status,
 		samples.len(),
 	);
 	// An instrument that read nothing has not passed.
 	let (Some(base), Some(peak)) = (base, peak) else {
-		panic!("UNKNOWN: no RssAnon reading after 500 ms ({} readings in all)", samples.len());
+		panic!(
+			"UNKNOWN: no resident memory reading after 500 ms ({} readings in all)",
+			samples.len()
+		);
 	};
-	assert!(samples.len() >= 20, "UNKNOWN: only {} RssAnon readings", samples.len());
+	assert!(samples.len() >= 20, "UNKNOWN: only {} resident memory readings", samples.len());
+	// One field throughout: a growth across two fields is no growth.
+	assert!(fields.len() == 1, "UNKNOWN: readings of two fields {fields:?}");
 	assert_eq!(stdout, "status=142\n", "stderr {stderr:?}, after {elapsed:?}");
 	assert!(elapsed >= DEADLINE, "ended before its deadline: {elapsed:?}");
 	assert!(elapsed < REPORTED_BY, "reported after {elapsed:?}");
 	let growth = peak.saturating_sub(base);
-	assert!(growth < GROWTH_MAX_KIB, "RssAnon grew by {growth} KiB (from {base} to {peak} KiB)");
+	assert!(growth < GROWTH_MAX_KIB, "{fields:?} grew by {growth} KiB (from {base} to {peak} KiB)");
 }

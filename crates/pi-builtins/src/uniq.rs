@@ -254,7 +254,8 @@ impl UniqState {
 		line_terminator: u8,
 	) -> PortResult<bool> {
 		buffer.clear();
-		let mut line = held::Held::from_vec(std::mem::take(buffer)).expect("an empty line is within the limit");
+		let mut line =
+			held::Held::from_vec(std::mem::take(buffer)).expect("an empty line is within the limit");
 		let read = line
 			.charge(beside)
 			.map_err(std::io::Error::from)
@@ -808,7 +809,8 @@ fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 		ignore_case:     matches.get_flag(options::IGNORE_CASE),
 		zero_terminated: matches.get_flag(options::ZERO_TERMINATED),
 		is_c_locale:     is_c_locale(host),
-		input_name:      in_file_name.map_or_else(|| "-".to_owned(), |name| name.to_string_lossy().into_owned()),
+		input_name:      in_file_name
+			.map_or_else(|| "-".to_owned(), |name| name.to_string_lossy().into_owned()),
 	};
 
 	if uniq.show_counts && uniq.all_repeated {
@@ -1014,7 +1016,10 @@ fn get_delimiter(matches: &ArgMatches) -> Delimiters {
 
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 mod tests {
 	use std::fs;
 
@@ -1109,11 +1114,17 @@ mod tests {
 	#[test]
 	fn a_line_past_the_limit_fails_with_the_named_error() {
 		let _limit = crate::held::TestLimit::set(9);
-		assert_eq!(uniq(&[], "0123456789\n"), (1, String::new(), "uniq: -: input longer than 9 bytes\n".to_owned()));
+		assert_eq!(
+			uniq(&[], "0123456789\n"),
+			(1, String::new(), "uniq: -: input longer than 9 bytes\n".to_owned())
+		);
 		let many = "aaaa\n".repeat(10) + "bbbb\n";
 		assert_eq!(uniq(&[], &many), (0, "aaaa\nbbbb\n".to_owned(), String::new()));
 		// The previous line counts: 4 bytes held beside a next line of 6.
 		let (code, out, err) = uniq(&[], "aaaa\nbbbbb\n");
-		assert_eq!((code, out.as_str(), err.as_str()), (1, "", "uniq: -: input longer than 9 bytes\n"));
+		assert_eq!(
+			(code, out.as_str(), err.as_str()),
+			(1, "", "uniq: -: input longer than 9 bytes\n")
+		);
 	}
 }

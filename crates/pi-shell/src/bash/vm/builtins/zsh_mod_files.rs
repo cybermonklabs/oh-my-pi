@@ -28,7 +28,7 @@ use crate::bash::{
 	vm::{
 		fsprobe::{FsAns, FsErr, FsReq, FsResult},
 		probe::absolute,
-		proc::{PendingWrite, Probe, ProbeResult},
+		proc::{OnLimit, PendingWrite, Probe, ProbeResult},
 		state,
 	},
 };
@@ -129,6 +129,7 @@ impl<'a> Fsq<'a> {
 			part:       self.part,
 			timeout_ns: None,
 			bash_read:  false,
+			on_limit:   OnLimit::Drain,
 		};
 		self.part += 1;
 		match ctx.probe(probe) {

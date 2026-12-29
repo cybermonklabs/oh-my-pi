@@ -181,6 +181,7 @@ describe("outer startup collaboration gate", () => {
 		});
 		const abort = vi.spyOn(testSession.session, "abort").mockImplementation(async () => {
 			outcome.resolve("abort");
+			return [];
 		});
 		const ensureLive = vi.spyOn(AgentLifecycleManager.global(), "ensureLive").mockImplementation(async () => {
 			outcome.resolve("agent");

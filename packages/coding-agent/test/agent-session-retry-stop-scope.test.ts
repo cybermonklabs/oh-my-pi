@@ -205,7 +205,7 @@ describe("AgentSession Stop scope", () => {
 		});
 		const olderRun = sdkPrompt(agent, OLDER_PROMPT);
 		void olderRun.catch(noop);
-		let stop: Promise<void> | undefined;
+		let stop: Promise<unknown> | undefined;
 		try {
 			await withTimeout(older.requested, BOUND_MS, "Older task did not reach the provider");
 			stop = session.abort();

@@ -458,7 +458,7 @@ describe("AgentSession concurrent prompt guard", () => {
 			modelRegistry: sharedModelRegistry,
 			extensionRunner,
 		});
-		let abortPromise: Promise<void> | undefined;
+		let abortPromise: Promise<unknown> | undefined;
 		session.subscribe(event => {
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				abortPromise = session.abort();

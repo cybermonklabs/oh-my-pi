@@ -16,6 +16,8 @@ mod output_drain;
 mod process_control;
 mod read_runaway;
 mod read_runaway_cancel;
+#[cfg(target_os = "linux")]
+mod read_runaway_drain;
 mod read_runaway_held;
 mod read_runaway_kit;
 mod read_runaway_parts;

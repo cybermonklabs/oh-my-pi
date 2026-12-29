@@ -876,7 +876,10 @@ fn merge_reader<'a>(
 
 /// Fixtures shared by the deletion and backup tests.
 #[cfg(all(test, unix))]
-#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
+#[allow(
+	clippy::disallowed_methods,
+	reason = "test code reads its own fixtures and child output, no command input"
+)]
 pub(crate) mod test_support {
 	use std::{
 		fs,

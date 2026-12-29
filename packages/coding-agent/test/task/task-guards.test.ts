@@ -159,6 +159,7 @@ function createFakeSession(config: FakeSessionConfig = {}): FakeSessionHandle {
 		abort: async () => {
 			abortCount += 1;
 			releaseHang();
+			return [];
 		},
 	};
 	return {
