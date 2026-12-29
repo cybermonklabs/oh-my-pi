@@ -213,7 +213,7 @@ function isSessionStorage(value: unknown): value is SessionStorage {
 		})
 	)
 		return false;
-	for (const property of ["crossesWorkerBoundary", "defersSyncPublish"]) {
+	for (const property of ["crossesWorkerBoundary", "defersSyncPublish", "checksAppendSize"]) {
 		const flag = Reflect.get(value, property);
 		if (flag !== undefined && typeof flag !== "boolean") return false;
 	}

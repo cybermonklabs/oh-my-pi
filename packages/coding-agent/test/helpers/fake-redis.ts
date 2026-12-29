@@ -399,9 +399,13 @@ export function createFakeRedis(): FakeRedis {
 			keepSpend(generationKey, path, summary, `${token} ${mtimeMs}`, false);
 			return [1, staged, Number(index)];
 		},
-		"-- OMP_APPEND": (keys, [line, path, mtimeMs, token, _id, summary]) => {
+		"-- OMP_APPEND": (keys, [line, path, mtimeMs, token, _id, summary, expected]) => {
 			const [fileKey, metaKey, generationKey, titleKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 4);
+			// The script's size check, before any other read and any write.
+			if (expected !== undefined && expected !== "" && byteLength(fileKey) !== Number(expected)) {
+				return [-1, strings.has(fileKey) ? byteLength(fileKey) : -1, Number(index)];
+			}
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
 			const missing = !strings.has(fileKey);
 			if (index) {

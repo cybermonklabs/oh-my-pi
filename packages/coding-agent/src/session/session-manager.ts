@@ -4338,11 +4338,16 @@ export class SessionManager {
 	/**
 	 * Whether a write conflict the store reports for a write this manager
 	 * queued is recovered (see {@link #recoverQueuedConflict}) rather than
-	 * reported: only on SQL storage that claims sessions, the one deferring
-	 * store whose appends are checked against the size this manager expects.
+	 * reported: only on a deferring store that refuses an append the size
+	 * this manager expects no longer fits. A store states that with
+	 * `checksAppendSize` (Redis storage, SQL storage that claims sessions);
+	 * a storage module written before that flag states it by claiming
+	 * sessions (`acquireSessionClaim`), which is what SQL storage did and
+	 * still does, so either capability recovers.
 	 */
 	#recoversQueuedConflicts(): boolean {
-		return this.#storage.defersSyncPublish === true && this.#storage.acquireSessionClaim !== undefined;
+		if (this.#storage.defersSyncPublish !== true) return false;
+		return this.#storage.checksAppendSize === true || this.#storage.acquireSessionClaim !== undefined;
 	}
 
 	/**
@@ -4846,11 +4851,12 @@ export class SessionManager {
 	}
 
 	/**
-	 * A write a deferred-publish store (SQL storage) queued for `sessionFile`
+	 * A write a deferred-publish store that checks appends (SQL storage that
+	 * claims sessions, Redis storage) queued for `sessionFile`
 	 * was refused with a write conflict: at confirmation, or at once by the
 	 * size this store's index holds (a full rewrite, synchronous or atomic,
 	 * that stated a size the store no longer has). Another writer that claims
-	 * nothing (an older omp) changed the file, it now holds another session,
+	 * nothing (an older omp; on Redis, any other writer) changed the file, it now holds another session,
 	 * or the size this manager expects lags what the store took. Take the
 	 * error over (`true`) and recover as a write-time conflict does, once this
 	 * manager's own queued writes have settled: read the file again, keep the

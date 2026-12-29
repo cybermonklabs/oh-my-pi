@@ -698,8 +698,11 @@ end`;
 // hash, KEYS[4] the title hash, KEYS[5] the id hash, KEYS[6] the id order
 // (see idRows), KEYS[7] the path set and KEYS[8] the size hash (see
 // PATH_INDEX); ARGV the line, the session's path, its mtime, the new
-// generation's token, the id the line's header names ("" for none) and the
-// spend summary ("" for none; see SPEND_FIELD). An
+// generation's token, the id the line's header names ("" for none), the
+// spend summary ("" for none; see SPEND_FIELD) and the size the writer
+// expects the key to hold before the line ("" or absent for none; no key
+// holds 0 bytes). A key of another size writes nothing and returns {-1, its
+// size or -1 for no key, the mark}: another writer changed it since. An
 // append that creates the key first deletes the title metadata its path may
 // hold for no body (one an older build's title update stored after the
 // session there was removed), so the session it starts shows no title it
@@ -723,6 +726,12 @@ ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${SPEND_FIELD}
 ${HEADER}
+local expected = ARGV[7]
+if expected and expected ~= "" and redis.call("STRLEN", KEYS[1]) ~= tonumber(expected) then
+	local actual = -1
+	if redis.call("EXISTS", KEYS[1]) == 1 then actual = redis.call("STRLEN", KEYS[1]) end
+	return {-1, actual, INDEXED and 1 or 0}
+end
 local token = held_token(KEYS[2], KEYS[3], ARGV[2]) or ARGV[4]
 if INDEXED then
 	redis.call("HGET", KEYS[2], ARGV[2])
@@ -1748,6 +1757,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 */
 	readonly readsStoredRows = true;
 
+	/** {@link SessionStorageBackend.checksAppendSize}: `APPEND_SCRIPT` compares the key's size before it appends. */
+	readonly checksAppendSize = true;
+
 	/** Opening a store neither enables nor fills the derived index; marked-prefix writes maintain it. */
 	async init(): Promise<void> {}
 
@@ -2373,24 +2385,31 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * may have emptied it since this store last looked). With `spend`, the
 	 * script keeps its summary in the path's spend field, bound to the
 	 * generation it gives, as its last write (see `SPEND_FIELD`); without one
-	 * it leaves the field, which the longer key no longer matches.
+	 * it leaves the field, which the longer key no longer matches. With
+	 * `expectedSize`, the script compares the key's byte length with it before
+	 * any write, and a key of another size (another writer appended, rewrote
+	 * or removed it since) stores nothing and rejects with
+	 * `SessionWriteConflictError`, as SQL storage that claims sessions does.
 	 */
 	async append(
 		path: string,
 		line: string,
 		mtimeMs: number,
-		_expectedSize?: number,
+		expectedSize?: number,
 		spend?: SessionSpend,
 	): Promise<void> {
 		const base = [this.#fileKey(path), this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
-		await this.#write(APPEND_SCRIPT, [...base, ...this.#indexKeys()], base, [
+		const { reply } = await this.#write(APPEND_SCRIPT, [...base, ...this.#indexKeys()], base, [
 			line,
 			path,
 			String(mtimeMs),
 			crypto.randomUUID(),
 			storedSessionId(line) ?? "",
 			spendArg(spend),
+			expectedSize === undefined ? "" : String(expectedSize),
 		]);
+		const [grown, actual] = writeReply(reply);
+		if (grown === -1) throw sizeConflict(path, expectedSize ?? null, actual);
 	}
 
 	/** Rejects with `ENOENT`, storing nothing, when the store holds no session at `path`. */

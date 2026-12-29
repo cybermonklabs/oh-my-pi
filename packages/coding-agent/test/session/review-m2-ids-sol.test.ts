@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { RedisClient } from "bun";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
@@ -107,6 +108,20 @@ for (const b of backends)
 			const peer = await h.another();
 			const trunc = h.storage.openWriter(P, { flags: "w" });
 			await trunc.close();
+			if (b.name === "redis") {
+				// Redis refuses an append whose stated size another writer made stale, storing nothing: the peer's
+				// batch lands at zero once it reads the path again.
+				const stale = peer.openWriter(P);
+				const refused = await stale.append(header(B)).then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+				await stale.close().catch(() => undefined);
+				await peer.drain().catch(() => undefined);
+				expect(refused).toBeInstanceOf(SessionWriteConflictError);
+				expect(await h.rows()).toEqual([]);
+				await peer.refresh?.({ paths: [P] });
+			}
 			const writer = peer.openWriter(P);
 			await Promise.all([writer.append(header(B)), writer.append('{"type":"note"}\n')]);
 			await writer.close();

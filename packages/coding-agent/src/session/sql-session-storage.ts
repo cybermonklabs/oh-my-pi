@@ -4855,6 +4855,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return this.#gate !== undefined;
 	}
 
+	/** {@link SessionStorageBackend.checksAppendSize}: a store that claims sessions checks each append's size. */
+	get checksAppendSize(): boolean {
+		return this.#gate !== undefined;
+	}
+
 	/** {@link SessionStorageBackend.scopeReads}: `"scan"` on PostgreSQL without an index on `path COLLATE "C"`. */
 	get scopeReads(): "range" | "scan" {
 		return this.#scopeReads;

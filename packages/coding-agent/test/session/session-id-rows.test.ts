@@ -14,7 +14,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { SessionStorageIndexEntry } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import { type SessionStorage, storedSessionId } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	type SessionStorage,
+	SessionWriteConflictError,
+	storedSessionId,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseTitleSlotLine, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import {
 	SqlSessionStorage,
@@ -592,6 +596,20 @@ describe("session id rows", () => {
 				await truncating.flush();
 				await truncating.close();
 				await expectRows(harness, []);
+				if (backend.name === "redis") {
+					// Redis refuses an append whose stated size another writer made stale, storing nothing: the other
+					// store appends at offset 0 once it reads the file again.
+					const stale = other.openWriter(file);
+					const refused = await stale.append(`${header(ID_B)}${turn("after the truncate")}`).then(
+						() => undefined,
+						(err: unknown) => err,
+					);
+					await stale.close().catch(() => undefined);
+					await other.drain().catch(() => undefined);
+					expect(refused).toBeInstanceOf(SessionWriteConflictError);
+					await expectRows(harness, []);
+					await other.refresh?.({ paths: [file] });
+				}
 				const appending = other.openWriter(file);
 				await appending.append(`${header(ID_B)}${turn("after the truncate")}`);
 				await appending.close();

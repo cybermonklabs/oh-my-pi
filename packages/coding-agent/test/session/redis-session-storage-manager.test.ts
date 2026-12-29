@@ -139,7 +139,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		expect(sessionFiles).toContain(bFile as string);
 	}, 30_000);
 
-	it("rejects a stale rewrite after another Redis storage appends", async () => {
+	it("takes another Redis storage's append in when a rewrite it made stale is refused", async () => {
 		const redis = createFakeRedis();
 		const firstStorage = await createLoaded({ client: redis });
 		const sharedDir = path.join(sessionRoot, "shared");
@@ -153,8 +153,13 @@ describe("SessionManager + RedisSessionStorage", () => {
 		second.appendMessage({ role: "user", content: "durable Redis peer turn", timestamp: Date.now() });
 		await second.close();
 
-		await expect(first.rewriteEntries()).rejects.toBeInstanceOf(SessionWriteConflictError);
+		// The rewrite states the size this store's view held, which the peer's append made stale: the store refuses
+		// it, and the manager reads the session again, keeps the peer's turn and publishes the whole transcript, as
+		// on SQL storage that claims sessions.
+		await first.rewriteEntries();
+		await first.flush();
 		expect(redis.strings.get(`omp:sessions:file:${sessionFile}`)).toContain("durable Redis peer turn");
+		expect(JSON.stringify(first.getEntries())).toContain("durable Redis peer turn");
 	}, 30_000);
 
 	it("does not count a session as resumable while its Redis removal is in flight", async () => {
@@ -223,13 +228,17 @@ describe("SessionManager + RedisSessionStorage", () => {
 		expect(storage.existsSync(sessionFile)).toBe(true);
 		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
-		// An append extends whatever the backend holds, which no longer includes the header.
+		// An append states the size the restored entry holds, and the key is gone: the store refuses it and stores
+		// nothing, so no body without its header appears under the path.
 		const writer = storage.openWriter(sessionFile);
-		try {
-			await writer.append("{}\n");
-		} finally {
-			await writer.close();
-		}
+		const appended = await writer.append("{}\n").then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		await writer.close().catch(() => undefined);
+		await storage.drain().catch(() => undefined);
+		expect(appended).toBeInstanceOf(SessionWriteConflictError);
+		expect(redis.strings.has(`omp:sessions:file:${sessionFile}`)).toBe(false);
 		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// A later full write replaces the content, so the backend confirms the path again.

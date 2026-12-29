@@ -154,6 +154,11 @@ export interface SessionStorageBackend {
 	 */
 	readonly readsStoredRows?: boolean;
 	/**
+	 * Set when {@link append} and {@link appendBatch} check `expectedSize` against the stored size in the step that
+	 * appends (see {@link SessionStorage.checksAppendSize}); unset, they ignore it.
+	 */
+	readonly checksAppendSize?: boolean;
+	/**
 	 * Whether a claim of this store still holds `path` (SQL storage's leased paths): the storage keeps its view of
 	 * a path a claim holds when the last session that held the path lets it go
 	 * ({@link IndexedSessionStorage.releasePath}). A backend without claims omits it.
@@ -278,9 +283,10 @@ export interface SessionStorageBackend {
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
 	 * `path` before the append, which a backend that guards appends (SQL
-	 * storage that claims sessions) checks the shared backend's size against,
-	 * rejecting with `SessionWriteConflictError` when another writer changed
-	 * the file since; others ignore it. With `spend` (`spend.size` the byte
+	 * storage that claims sessions, Redis storage) checks the shared backend's
+	 * size against, in the step that appends, rejecting with
+	 * `SessionWriteConflictError` when another writer changed the file since;
+	 * others ignore it. With `spend` (`spend.size` the byte
 	 * length the writer expects after the line), the writer's spend summary,
 	 * kept in the same transaction or script as the line (see {@link readSpend}).
 	 */
@@ -891,6 +897,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * caller tracking a durable byte size must wait for {@link drain}.
 	 */
 	readonly defersSyncPublish = true;
+	/** {@link SessionStorage.checksAppendSize}: whether the backend's appends check the size this index held. */
+	get checksAppendSize(): boolean {
+		return this.#backend.checksAppendSize === true;
+	}
 	/**
 	 * The bytes from byte `fromByte`, read from the backend in chunks. Set only
 	 * when the backend has its own {@link SessionStorageBackend.readChunks}, so a

@@ -645,6 +645,14 @@ export interface SessionStorage {
 	 */
 	readonly defersSyncPublish?: boolean;
 	/**
+	 * `true` when an append is refused, storing nothing, with {@link SessionWriteConflictError} where the session's
+	 * stored size is not the size this storage held for it before the append: another writer appended, rewrote or
+	 * removed it since. The check runs in the step that appends (SQL storage that claims sessions, Redis storage).
+	 * On a {@link defersSyncPublish} storage that sets it, `SessionManager` recovers such a refusal of a write it
+	 * queued: it reads the session again, takes in the other writer's entries and publishes the whole transcript.
+	 */
+	readonly checksAppendSize?: boolean;
+	/**
 	 * Resolve once every write this storage queued for `path` has been confirmed
 	 * by, or rejected by, the backing store. In-body backends never queue, so
 	 * they omit this; {@link defersSyncPublish} marks the backends that provide

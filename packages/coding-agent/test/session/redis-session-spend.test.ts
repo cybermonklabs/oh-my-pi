@@ -229,7 +229,9 @@ function commonCases(context: () => Ctx): void {
 		const costs = [0.5, 0.75, 1.5];
 		const start = size;
 		const summaries: string[] = [];
+		const before: string[] = [];
 		for (const [i, line] of lines.slice(1).entries()) {
+			before.push(String(size));
 			size += Buffer.byteLength(line);
 			summaries.push(encodeSpendSummary({ cost: costs[i]!, size })!);
 		}
@@ -237,7 +239,11 @@ function commonCases(context: () => Ctx): void {
 		await appendLines(storage, path, start, lines.slice(1), costs);
 		expect(sent(ctx.calls)).toEqual({ scripts: Array(3).fill("-- OMP_APPEND"), commands: [] });
 		const appends = ctx.calls.filter(call => marker(call) === "-- OMP_APPEND");
-		expect(appends.map(call => call.args.at(-1))).toEqual(summaries);
+		// Each script's ARGV (after the command, the script, the key count and the keys): ARGV[6] is the summary, and
+		// ARGV[7] the size the append expects the key to hold before its line.
+		const argv = appends.map(call => call.args.slice(3 + Number(call.args[2])));
+		expect(argv.map(args => args[5])).toEqual(summaries);
+		expect(argv.map(args => args[6])).toEqual(before);
 		expect(await spendOf(storage, path)).toBe(1.5);
 
 		const body = `${header(1)}${entry("whole")}`;
