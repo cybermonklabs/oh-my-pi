@@ -243,8 +243,16 @@ impl FdRef {
 	/// Mark this object, and every duplicate of it, as holding the tail of an
 	/// input the shell refused for passing the limit ([`FdObj::refused`]).
 	/// Every later read of any of them gives end of file.
+	///
+	/// A seekable object is also moved to its end, best effort. The mark
+	/// stops every reader that goes through the engine, but the kernel's file
+	/// position is shared with processes outside it: the one that started the
+	/// shell (`{ obash -s; cat; } < file` runs `cat` on what the shell left)
+	/// and a child started before the refusal. At the end they read end of
+	/// file. A pipe cannot be moved, and stays a limit.
 	pub(crate) fn mark_input_too_long(&self) {
 		self.0.refused.store(true, Ordering::Relaxed);
+		let _ = self.seek(crate::bash::fs::SeekFrom::End(0));
 	}
 
 	/// Whether [`Self::mark_input_too_long`] marked this object or a

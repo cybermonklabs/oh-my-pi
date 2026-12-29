@@ -30,7 +30,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use crate::obash_support::{finish, obash};
+use crate::obash_support::{command, finish, obash, obash_path};
 
 /// One byte past the input limit (`probe::INPUT_MAX`, 256 MiB).
 const PAST_LIMIT: usize = (256 << 20) + 1;
@@ -425,5 +425,43 @@ fn a_fresh_open_of_a_live_named_pipe_reads_what_the_refusal_left() {
 		"the same handle read twice must give nothing, and a fresh open of the live pipe reads what \
 		 the refusal left (this limit changed): stderr {:?}",
 		ran.stderr
+	);
+}
+
+/// The process that started the shell shares its standard input's file
+/// position: a reader after the shell (`{ obash -s; cat; } < file`) gets
+/// none of a refused FILE, because the refusal moves a seekable input to its
+/// end. Its control, with a short line, does hand `cat` the rest. A pipe
+/// cannot be moved; that case stays a limit.
+#[test]
+fn a_reader_after_the_shell_gets_nothing_of_a_refused_file() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	// `exit` ends the shell before its parser reaches the line after the
+	// read: what is left is the reader's, not the script's.
+	let small = input(dir.path(), "small", b"read -r v; exit\n", 16, b"\nTAIL\n");
+	let big = input(dir.path(), "big", b"read -r v; exit\n", PAST_LIMIT, b"\nTAIL\n");
+	let after = |stdin: &Path| {
+		let child = command("/bin/sh")
+			.args(["-c", "\"$0\" -s; cat", obash_path()])
+			.stdin(Stdio::from(fs::File::open(stdin).expect("open the input file")))
+			.spawn()
+			.expect("spawn /bin/sh");
+		let out = finish(child, KILL_AFTER);
+		(
+			String::from_utf8_lossy(&out.stdout).into_owned(),
+			String::from_utf8_lossy(&out.stderr).into_owned(),
+		)
+	};
+	let (stdout, stderr) = after(&small);
+	assert!(
+		stdout.contains("TAIL"),
+		"the control's reader after the shell got nothing, so the row proves nothing: stdout \
+		 {stdout:?} stderr {stderr:?}"
+	);
+	let (stdout, stderr) = after(&big);
+	assert!(stderr.contains(REFUSED), "the limit was not reported: stderr {stderr:?}");
+	assert!(
+		!stdout.contains("TAIL"),
+		"the reader after the shell got the refused tail: stdout {stdout:?} stderr {stderr:?}"
 	);
 }
