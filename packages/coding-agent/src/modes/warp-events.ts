@@ -166,9 +166,13 @@ function messageText(content: unknown): string {
  * Internal event bridge installed only by the top-level interactive TUI runner,
  * through `topLevelExtensions`: a child session rebinding it would report the
  * child to Warp as a session of its own.
+ * Register handlers only when Warp has negotiated the protocol at binding time.
+ * Even idle handlers would veto speculative tool launches and force a full
+ * history load at session start after a partial resume.
  */
 export function createWarpEventBridgeExtension(): ExtensionFactory {
 	return api => {
+		if (!isWarpCliAgentProtocolActive()) return;
 		let emitter: WarpEventEmitter | undefined;
 		let activePrompt: string | undefined;
 		let getCwd: (() => string) | undefined;

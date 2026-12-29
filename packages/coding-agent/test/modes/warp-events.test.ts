@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import type { ModelRegistry } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import type {
 	AgentEndEvent,
 	AgentStartEvent,
@@ -16,6 +21,10 @@ import type {
 } from "../../src/extensibility/extensions/types";
 import { createWarpEventBridgeExtension, createWarpEventEmitter } from "../../src/modes/warp-events";
 import { SILENT_ABORT_MARKER, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../src/session/messages";
+import { SessionManager } from "../../src/session/session-manager";
+import { FileSessionStorage } from "../../src/session/session-storage";
+import { CodingAgentSpeculativeExecutionHost } from "../../src/speculation/host";
+import { EventBus } from "../../src/utils/event-bus";
 import { startActiveTerminal } from "../helpers/active-terminal";
 
 const protocol = "WARP_CLI_AGENT_PROTOCOL_VERSION";
@@ -104,6 +113,14 @@ function bridge(cwd = process.cwd()) {
 	};
 }
 
+async function bindWarpBridge(sessionManager: SessionManager) {
+	const cwd = sessionManager.getCwd();
+	const runtime = new ExtensionRuntime();
+	const extension = await loadExtensionFromFactory(createWarpEventBridgeExtension(), cwd, new EventBus(), runtime);
+	const runner = new ExtensionRunner([extension], runtime, cwd, sessionManager, {} as ModelRegistry);
+	return { extension, runner };
+}
+
 function envelope(cwd = process.cwd()) {
 	return { v: 1, agent: "omp", session_id: sessionId, cwd, project: path.basename(cwd), plugin_version: VERSION };
 }
@@ -153,6 +170,70 @@ describe("Warp CLI-agent events", () => {
 		expect(createWarpEventEmitter({ sessionId })).toBeUndefined();
 		expect(write).not.toHaveBeenCalled();
 	});
+
+	it("registers no handlers outside Warp and leaves older history unread at session start", async () => {
+		delete process.env[protocol];
+		await using dir = await TempDir.create("@omp-warp-event-resume-");
+		const cwd = dir.path();
+		const options = { suppressBreadcrumb: true };
+		const writer = SessionManager.create(cwd, cwd, new FileSessionStorage(), options);
+		let file: string;
+		try {
+			writer.appendModelChange("anthropic/claude-opus-5-5");
+			// Leave more than 1 MiB before the cut so the suffix reader can open the file partially.
+			for (let index = 0; index < 3; index++) {
+				writer.appendMessage({ role: "user", content: "x".repeat(400 * 1024), timestamp: Date.now() });
+			}
+			const cut = writer.appendMessage({ role: "user", content: "kept", timestamp: Date.now() });
+			writer.appendCompaction("summary", undefined, cut, 1000);
+			await writer.ensureOnDisk();
+			file = writer.getSessionFile()!;
+		} finally {
+			await writer.close();
+		}
+		const sessionManager = await SessionManager.open(file, cwd, new FileSessionStorage(), options);
+		try {
+			expect(sessionManager.isHistoryLoaded()).toBe(false);
+			const { extension, runner } = await bindWarpBridge(sessionManager);
+
+			await runner.emit({ type: "session_start" });
+
+			expect(sessionManager.isHistoryLoaded()).toBe(false);
+			expect([...extension.handlers.keys()]).toEqual([]);
+		} finally {
+			await sessionManager.close();
+		}
+	});
+
+	it.each([
+		["outside Warp", false, { allowed: true }],
+		["in Warp", true, { allowed: false, reason: "active extension lifecycle handler" }],
+	] as const)(
+		"applies the Warp bridge's speculative task launch veto only in Warp (%s)",
+		async (_, active, expected) => {
+			if (!active) delete process.env[protocol];
+			const sessionManager = SessionManager.inMemory();
+			const { runner } = await bindWarpBridge(sessionManager);
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo", "toolInterceptor.enabled": false });
+			const toolSession = {
+				cwd: sessionManager.getCwd(),
+				settings,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+			};
+			const host = new CodingAgentSpeculativeExecutionHost(settings, toolSession, runner);
+			const args = { context: "ctx", tasks: [{ name: "Alpha", agent: "task", task: "List the files." }] };
+
+			expect(
+				host.authorizeLaunch({
+					tool: { name: "task", approval: "exec" },
+					toolCall: { type: "toolCall", id: "call-task", name: "task", arguments: args },
+					args,
+				}),
+			).toEqual(expected);
+		},
+	);
 
 	it("associates each stop with the last admitted prompt, not a continuation or queued input", () => {
 		const { send, finish, write, bodies } = bridge();
