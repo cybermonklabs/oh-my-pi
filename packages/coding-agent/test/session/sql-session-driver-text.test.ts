@@ -669,7 +669,59 @@ describe("a client whose errors, answers or options run its code when they are r
 	 * or a typed array of wider items) is read whole. The boundary's copy keeps the view's kind, so the store reads
 	 * every byte: `new Uint8Array(view)` would leave a `DataView` with no bytes at all and a 32-bit typed array with
 	 * one byte for each of its items, and the blob would come back short, with nothing to say it had.
+	 *
+	 * A view whose buffer was detached, or resized below the range the view records, holds no bytes at all, and Bun
+	 * reads its own offset and length as 0: a copy that took them would hand the caller a stored blob as no bytes and
+	 * call that a successful read. Such a view is refused, held, and the read visits nothing.
 	 */
+	async function blobThroughView(
+		view: (bytes: Uint8Array) => ArrayBufferView,
+		data: Buffer,
+	): Promise<{ handed: number; visits: Array<{ hash: string; bytes: Buffer }>; refused: string; logged: string }> {
+		const sqlite = new SQL("sqlite://:memory:");
+		const logged = loggedText();
+		let handed = 0;
+		try {
+			const client = rowsThrough(
+				{
+					options: sqlite.options,
+					unsafe: sqlite.unsafe.bind(sqlite),
+					transaction: sqlite.transaction.bind(sqlite),
+				},
+				row => {
+					for (const [key, value] of Object.entries(row)) {
+						if (!(value instanceof Uint8Array) || !data.equals(value)) continue;
+						// The client's own bytes, in a buffer of its own: the store shares nothing with the row.
+						Reflect.set(row, key, view(Uint8Array.from(value)));
+						handed++;
+					}
+					return row;
+				},
+			);
+			const storage = await SqlSessionStorage.create({ client, claims: false });
+			const hash = new Bun.SHA256().update(data).digest("hex");
+			storage.blobTier.store(hash, data, "image/png");
+			await land(storage, hash);
+			const visits: Array<{ hash: string; bytes: Buffer }> = [];
+			let refused = "";
+			try {
+				await blobRead(storage, [hash], async (found, bytes) => {
+					visits.push({ hash: found, bytes: Buffer.from(bytes) });
+				});
+			} catch (err) {
+				refused = heldDriverText(toError(err));
+			}
+			await storage.drain();
+			return { handed, visits, refused, logged: logged() };
+		} finally {
+			await sqlite.end();
+		}
+	}
+
+	/** Bytes a view of any kind here covers whole: a length of four-byte items, and no byte of another row's. */
+	const blobBytes = (): Buffer =>
+		Buffer.from(`a session image the client hands by kind ${sequence++}`.padEnd(64, "."));
+
 	const viewKinds: Record<string, (bytes: Uint8Array) => ArrayBufferView> = {
 		"a Uint8Array, the kind the drivers in use give": bytes => bytes,
 		"a DataView": bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
@@ -677,46 +729,115 @@ describe("a client whose errors, answers or options run its code when they are r
 	};
 	for (const [shape, view] of Object.entries(viewKinds)) {
 		it(`a row whose bytes the client hands as ${shape}: the store reads every byte of them`, async () => {
-			const sqlite = new SQL("sqlite://:memory:");
-			const logged = loggedText();
-			// Whole four-byte items, so a view of each kind here covers the same bytes.
-			const data = Buffer.from(`a session image the client hands by kind ${sequence++}`.padEnd(64, "."));
+			const data = blobBytes();
 			// The control for the fixture: a kind of wider items can cover these bytes at all.
 			expect(data.byteLength % 4).toBe(0);
-			const handed = { count: 0 };
-			try {
-				const client = rowsThrough(
-					{
-						options: sqlite.options,
-						unsafe: sqlite.unsafe.bind(sqlite),
-						transaction: sqlite.transaction.bind(sqlite),
-					},
-					row => {
-						for (const [key, value] of Object.entries(row)) {
-							if (!(value instanceof Uint8Array) || !data.equals(value)) continue;
-							// The client's own bytes, in a buffer of its own: the store shares nothing with the row.
-							Reflect.set(row, key, view(Uint8Array.from(value)));
-							handed.count++;
-						}
-						return row;
-					},
-				);
-				const storage = await SqlSessionStorage.create({ client, claims: false });
-				const hash = new Bun.SHA256().update(data).digest("hex");
-				storage.blobTier.store(hash, data, "image/png");
-				await land(storage, hash);
-				const blobs = new Map<string, Buffer>();
-				await blobRead(storage, [hash], async (found, bytes) => {
-					blobs.set(found, Buffer.from(bytes));
-				});
-				await storage.drain();
-				// The control: the client did hand the blob's bytes in that kind, where the store reads them back.
-				expect(handed.count).toBeGreaterThan(0);
-				expect(blobs.get(hash)?.equals(data)).toBe(true);
-				expect(logged()).not.toContain(SENTINEL);
-			} finally {
-				await sqlite.end();
-			}
+			const read = await blobThroughView(view, data);
+			// The control: the client did hand the blob's bytes in that kind, where the store reads them back.
+			expect(read.handed).toBeGreaterThan(0);
+			expect({ refused: read.refused, bytes: read.visits.map(visit => visit.bytes.toString("latin1")) }).toEqual({
+				refused: "",
+				bytes: [data.toString("latin1")],
+			});
+			expect(read.logged).not.toContain(SENTINEL);
+		}, 30_000);
+	}
+
+	/** A fixed view of `bytes` at offset 8 of a resizable buffer, which `shrink` resizes below the view's range. */
+	const resizedUnder = (bytes: Uint8Array, shrink: boolean): Uint8Array => {
+		const buffer = new ArrayBuffer(bytes.byteLength + 16, { maxByteLength: bytes.byteLength + 32 });
+		const view = new Uint8Array(buffer, 8, bytes.byteLength);
+		view.set(bytes);
+		if (shrink) buffer.resize(4);
+		return view;
+	};
+
+	it("the control: a fixed view of a resizable buffer that still holds it: the store reads every byte", async () => {
+		const data = blobBytes();
+		const read = await blobThroughView(bytes => resizedUnder(bytes, false), data);
+		// The control: the client did hand such a view where the store reads the blob's bytes back.
+		expect(read.handed).toBeGreaterThan(0);
+		expect({ refused: read.refused, bytes: read.visits.map(visit => visit.bytes) }).toEqual({
+			refused: "",
+			bytes: [data],
+		});
+	}, 30_000);
+
+	const goneViews: Record<string, (bytes: Uint8Array) => ArrayBufferView> = {
+		"whose buffer was resized below it": bytes => resizedUnder(bytes, true),
+		"whose buffer was detached": bytes => {
+			const view = Uint8Array.from(bytes);
+			view.buffer.transfer();
+			return view;
+		},
+		"that is a DataView whose buffer was detached": bytes => {
+			const copy = Uint8Array.from(bytes);
+			const view = new DataView(copy.buffer);
+			copy.buffer.transfer();
+			return view;
+		},
+	};
+	for (const [shape, view] of Object.entries(goneViews)) {
+		it(`a row whose bytes the client hands as a view ${shape}: the read is refused, held, and visits nothing`, async () => {
+			const data = blobBytes();
+			const read = await blobThroughView(view, data);
+			// The control: the client did hand such a view where the store reads the blob's bytes back.
+			expect(read.handed).toBeGreaterThan(0);
+			expect(read.visits).toEqual([]);
+			expect(read.refused).toContain("out of bounds");
+			expect(read.logged).not.toContain(SENTINEL);
+		}, 30_000);
+	}
+
+	/**
+	 * A read of a byte range answers the bytes the stored row holds, whatever kind of view the driver gave: a column
+	 * read as `new Uint8Array(view)`, or by a view's `length`, answers none of a `DataView`'s bytes and one byte in
+	 * four of a 32-bit typed array's.
+	 */
+	async function rangeThroughView(
+		view: (bytes: Uint8Array) => ArrayBufferView,
+	): Promise<{ handed: number; text: string; range: Uint8Array | undefined }> {
+		const sqlite = new SQL("sqlite://:memory:");
+		const text = transcript(ID, "a stored transcript the range reader takes bytes of");
+		let armed = false;
+		let handed = 0;
+		try {
+			const client = rowsThrough(
+				{
+					options: sqlite.options,
+					unsafe: sqlite.unsafe.bind(sqlite),
+					transaction: sqlite.transaction.bind(sqlite),
+				},
+				row => {
+					if (!armed) return row;
+					for (const [key, value] of Object.entries(row)) {
+						if (key !== "bytes" || !(value instanceof Uint8Array) || value.byteLength !== 16) continue;
+						Reflect.set(row, key, view(Uint8Array.from(value)));
+						handed++;
+					}
+					return row;
+				},
+			);
+			const storage = await SqlSessionStorage.create({ client, claims: false });
+			await storage.writeText(FILE, text);
+			armed = true;
+			const range = await storage.readBytesRange?.(FILE, 0, 16);
+			await storage.drain();
+			return { handed, text, range };
+		} finally {
+			await sqlite.end();
+		}
+	}
+
+	for (const [shape, view] of Object.entries(viewKinds)) {
+		it(`a range read whose row the client hands as ${shape}: every byte the range asked for`, async () => {
+			const read = await rangeThroughView(view);
+			// The control: the client did hand the range's own row in that kind.
+			expect(read.handed).toBe(1);
+			expect({
+				length: read.range?.byteLength,
+				text: read.range === undefined ? undefined : Buffer.from(read.range).toString("utf8"),
+			}).toEqual({ length: 16, text: read.text.slice(0, 16) });
 		}, 30_000);
 	}
 

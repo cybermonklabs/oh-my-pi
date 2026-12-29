@@ -1223,8 +1223,8 @@ interface ContentRow extends TitleColumns, SizeRow {
 interface SliceRow extends TitleColumns, SizeRow {
 	kind: number | string;
 	start_offset: number | bigint | string;
-	head: Uint8Array | null;
-	tail: Uint8Array | null;
+	head: ArrayBufferView | null;
+	tail: ArrayBufferView | null;
 }
 
 /** `readHeads` row: kind 0 is a session row, with its title, kind 1 a part in its head window. */
@@ -1232,7 +1232,7 @@ interface HeadRow extends TitleColumns, SizeRow {
 	kind: number | string;
 	path: string;
 	start_offset: number | bigint | string;
-	head: Uint8Array | null;
+	head: ArrayBufferView | null;
 }
 
 /** `readFrom` row: kind 0 is the session row (with its size and title), kind 1 a part covering the window. */
@@ -1240,7 +1240,7 @@ interface ReadFromRow extends TitleColumns {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	byte_len: number | bigint | string | null;
-	bytes: Uint8Array | null;
+	bytes: ArrayBufferView | null;
 }
 
 /**
@@ -1254,7 +1254,7 @@ interface ReadFromRow extends TitleColumns {
 interface ChunksStartRow extends TitleColumns {
 	byte_len: number | bigint | string | null;
 	content_len: number | bigint | string;
-	head: Uint8Array | null;
+	head: ArrayBufferView | null;
 	first_part: number | bigint | string;
 	first_id: number | string | null;
 	/** MySQL: the start of the session's last part (see `DialectQueries.readChunksStart`), null when there is none. */
@@ -1271,7 +1271,7 @@ interface ChunksStartRow extends TitleColumns {
 interface PartRow {
 	start_offset: number | bigint | string;
 	content: string | null;
-	cut?: Uint8Array | null;
+	cut?: ArrayBufferView | null;
 }
 
 /** `stagedBytes` row. */
@@ -1338,14 +1338,14 @@ interface ChunksPass {
 /** `selectBlobs` row. */
 interface BlobRow {
 	sha256: string;
-	content: Uint8Array;
+	content: ArrayBufferView;
 	byte_len: number | bigint | string;
 }
 
 /** `blobDigests` row. */
 interface BlobDigestRow {
 	sha256: string;
-	digest: string | Uint8Array;
+	digest: string | ArrayBufferView;
 }
 
 /** A row with only a hash column. */
@@ -3925,6 +3925,19 @@ function rowNumber(value: number | bigint | string): number {
 	if (typeof value === "bigint") return Number(value);
 	return Number.parseInt(value, 10);
 }
+
+/**
+ * A byte column of a row, as the bytes the store reads: the driver chooses which view it answers a BLOB with, and the
+ * client boundary keeps that kind ({@link byteViewCopy}), so a `DataView` or a typed array of wider items arrives
+ * here as itself. A `Uint8Array` (a `Buffer` is one) is its own bytes already; any other view is read as the bytes of
+ * its own range, so a read answers the bytes the column holds whatever kind the driver gave, where
+ * `new Uint8Array(view)` or a read of `length` would answer none or one byte in four. The value is the store's own
+ * copy by now, so its `buffer`, `byteOffset` and `byteLength` are read as any object of the store's is.
+ */
+function rowBytes(value: ArrayBufferView | null | undefined): Uint8Array | null {
+	if (value === null || value === undefined) return null;
+	return value instanceof Uint8Array ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+}
 /**
  * The title metadata a session row's title columns hold: `undefined` when no
  * title update or titled full write set its time (`title_updated_at`), as on a
@@ -4026,11 +4039,18 @@ export class SessionRenameRaceError extends Error {
 	}
 }
 
-/** Concatenate a window's pieces in byte-offset order; the session row's own bytes come first. */
-function joinSliceBytes(first: Uint8Array | null, pieces: Array<{ offset: number; bytes: Uint8Array | null }>): Buffer {
+/**
+ * Concatenate a window's pieces in byte-offset order; the session row's own bytes come first. Each piece is a byte
+ * column of a row, taken as its bytes ({@link rowBytes}) whatever view kind the driver gave.
+ */
+function joinSliceBytes(
+	first: ArrayBufferView | null,
+	pieces: Array<{ offset: number; bytes: ArrayBufferView | null }>,
+): Buffer {
 	pieces.sort((a, b) => a.offset - b.offset);
 	const chunks: Uint8Array[] = [];
-	for (const bytes of [first, ...pieces.map(piece => piece.bytes)]) {
+	for (const view of [first, ...pieces.map(piece => piece.bytes)]) {
+		const bytes = rowBytes(view);
 		if (bytes) chunks.push(bytes);
 	}
 	return Buffer.concat(chunks);
@@ -4812,6 +4832,20 @@ const dataViewBuffer = slotReader(DataView.prototype, "buffer") as (view: unknow
 const dataViewOffset = slotReader(DataView.prototype, "byteOffset") as (view: unknown) => number;
 const dataViewBytes = slotReader(DataView.prototype, "byteLength") as (view: unknown) => number;
 
+/**
+ * `%TypedArray%.prototype.at`, the engine's own, which throws for a typed array whose buffer was detached or resized
+ * below the range the view records. Such a view reads its own `byteOffset` and `byteLength` as 0, as a view of no
+ * bytes does, so {@link byteViewCopy} tells the two apart by this call; a `DataView`'s own `byteLength` getter
+ * throws for one, so it needs none. It reads one item of the view through its slots and calls nothing of the
+ * client's, not even an `at` the view brings.
+ */
+function slotProbe(prototype: object, key: PropertyKey): (...args: unknown[]) => unknown {
+	const probe: unknown = Object.getOwnPropertyDescriptor(prototype, key)?.value;
+	if (typeof probe !== "function") throw new Error(`this engine has no ${String(key)} for a byte view`);
+	return probe as (...args: unknown[]) => unknown;
+}
+const typedArrayAt = slotProbe(typedArrayPrototype, "at");
+
 /** A byte view's kind, as the boundary builds its copy: the constructor and the bytes one of its items takes. */
 interface ByteViewKind {
 	new (buffer: ArrayBufferLike, byteOffset: number, length: number): ArrayBufferView;
@@ -4849,13 +4883,28 @@ const byteViewKinds = new Map<string, ByteViewKind>(
  * all, and a 16-, 32- or 64-bit typed array one byte for each of its items). The bytes are read through the engine's
  * own slot getters alone, never through a property of the view, so a client's getter over one of them never runs. A
  * typed array kind this engine has and this boundary does not name keeps all of its bytes, as a `Uint8Array`.
+ *
+ * A view the client hands whose buffer was detached, or resized below the range the view records, holds no bytes any
+ * more: the statement is refused under {@link CLIENT_VIEW_OUT_OF_BOUNDS}, held as the client's own errors are. Bun
+ * reads such a view's own offset and length as 0, so a copy that trusted them would hand the store a column with no
+ * bytes and the read would answer, successfully, with nothing.
  */
 function byteViewCopy(view: object): ArrayBufferView {
 	const named = typedArrayKind(view);
 	const typed = typeof named === "string";
-	const buffer = typed ? typedArrayBuffer(view) : dataViewBuffer(view);
-	const offset = typed ? typedArrayOffset(view) : dataViewOffset(view);
-	const length = typed ? typedArrayBytes(view) : dataViewBytes(view);
+	let buffer: ArrayBufferLike;
+	let offset: number;
+	let length: number;
+	try {
+		if (typed) reflectApply(typedArrayAt, view, [0]);
+		buffer = typed ? typedArrayBuffer(view) : dataViewBuffer(view);
+		offset = typed ? typedArrayOffset(view) : dataViewOffset(view);
+		length = typed ? typedArrayBytes(view) : dataViewBytes(view);
+	} catch {
+		// The only throw these engine reads make: the view is detached or out of bounds (its own kind is read above,
+		// and `isByteView` has already answered that it is one).
+		throw new Error(CLIENT_VIEW_OUT_OF_BOUNDS);
+	}
 	const bytes = new Uint8Array(length);
 	bytes.set(new Uint8Array(buffer, offset, length));
 	if (view instanceof Buffer) return Buffer.from(bytes.buffer, 0, length);
@@ -4863,6 +4912,9 @@ function byteViewCopy(view: object): ArrayBufferView {
 	if (kind !== undefined) return new kind(bytes.buffer, 0, length / kind.BYTES_PER_ELEMENT);
 	return typed ? bytes : new DataView(bytes.buffer, 0, length);
 }
+
+/** The refusal of a client's byte view that is out of bounds; the store holds it as a client error. */
+const CLIENT_VIEW_OUT_OF_BOUNDS = "a client's byte view is out of bounds: its buffer was detached or resized under it";
 
 /**
  * How deep the client boundary ({@link heldErrorsClient}) copies a value of a statement's answer. A row of a database
@@ -8455,8 +8507,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#readOne(operation, this.#q.readSlices, { path, prefix: prefixBytes, suffix: suffixBytes }),
 		)) as SliceRow[];
 		let session: SliceRow | undefined;
-		const headParts: Array<{ offset: number; bytes: Uint8Array | null }> = [];
-		const tailParts: Array<{ offset: number; bytes: Uint8Array | null }> = [];
+		const headParts: Array<{ offset: number; bytes: ArrayBufferView | null }> = [];
+		const tailParts: Array<{ offset: number; bytes: ArrayBufferView | null }> = [];
 		for (const row of rows) {
 			const kind = rowNumber(row.kind);
 			if (kind === 0) session = row;
@@ -8504,7 +8556,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#readOne("readHeads", query, { ...listValues("p", batch), prefix: prefixBytes }),
 			)) as HeadRow[];
 			const sessions = new Map<string, HeadRow>();
-			const parts = new Map<string, Array<{ offset: number; bytes: Uint8Array | null }>>();
+			const parts = new Map<string, Array<{ offset: number; bytes: ArrayBufferView | null }>>();
 			for (const row of rows) {
 				if (rowNumber(row.kind) === 0) {
 					sessions.set(row.path, row);
@@ -8529,10 +8581,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async readRange(path: string, offset: number, bytes: number): Promise<Uint8Array | null> {
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("readRange", this.#q.readRange, { path, ...readFromBounds(offset, bytes) }),
-		)) as Array<{ bytes: Uint8Array | null }>;
+		)) as Array<{ bytes: ArrayBufferView | null }>;
 		if (rows.length === 0) return null;
 		const sink = new ConcatSink();
-		for (const row of rows) if (row.bytes?.byteLength) sink.append(row.bytes);
+		for (const row of rows) {
+			const bytes = rowBytes(row.bytes);
+			if (bytes?.byteLength) sink.append(bytes);
+		}
 		return sink.flush() ?? new Uint8Array(0);
 	}
 
@@ -8556,7 +8611,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		)) as ReadFromRow[];
 		let size: number | undefined;
 		let session: ReadFromRow | undefined;
-		const pieces: Array<{ offset: number; bytes: Uint8Array | null }> = [];
+		const pieces: Array<{ offset: number; bytes: ArrayBufferView | null }> = [];
 		for (const row of rows) {
 			if (rowNumber(row.kind) !== 0) {
 				pieces.push({ offset: rowNumber(row.start_offset), bytes: row.bytes });
@@ -8907,7 +8962,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let skip = Math.max(0, fromByte - pass.next);
 		// SQLite: the last part fetched, which the next page's query finds unchanged; none yet.
 		let last = this.#adapter === "sqlite" ? { last: -1, last_content: "" } : undefined;
-		const head = row.head && row.head.byteLength > 0 ? row.head : undefined;
+		const rowHead = rowBytes(row.head);
+		const head = rowHead && rowHead.byteLength > 0 ? rowHead : undefined;
 		// The first query gave the head, or, for a read whose storage lays the title over its bytes and that
 		// runs in no snapshot, the title: the end check pairs it with the pages, as a head.
 		if (head || (pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot)) pass.sources++;
@@ -8934,7 +8990,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (start >= stop) break;
 				// The part that holds the cut, the pass's last, comes back as its bytes before it, which no page follows.
 				if (last && part.content !== null) last = { last: start, last_content: part.content };
-				const bytes: Uint8Array = part.cut ?? Buffer.from(part.content!, "utf8");
+				const bytes: Uint8Array = rowBytes(part.cut) ?? Buffer.from(part.content!, "utf8");
 				// MySQL: the part's digest, computed once when the tail check and the read's digest both take it.
 				let digest: Buffer | undefined;
 				if (pass.tail?.start === start) {
@@ -9911,7 +9967,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** A blob row's bytes; for a parted blob, its parts' bytes in order (a missing part leaves bytes that do not hash to the key). */
 	async #wholeBlob(row: BlobRow): Promise<Buffer> {
-		const content = Buffer.from(row.content.buffer, row.content.byteOffset, row.content.byteLength);
+		const bytes = rowBytes(row.content) ?? new Uint8Array(0);
+		const content = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 		if (rowNumber(row.byte_len) === content.byteLength) return content;
 		const keys = content.toString("latin1").match(/[0-9a-f]{64}/g) ?? [];
 		const parts = new Map<string, Buffer>();
@@ -9921,7 +9978,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#readOne("blob.read", query, listValues("h", batch)),
 			)) as BlobRow[];
 			for (const part of rows) {
-				parts.set(part.sha256, Buffer.from(part.content.buffer, part.content.byteOffset, part.content.byteLength));
+				const partBytes = rowBytes(part.content) ?? new Uint8Array(0);
+				parts.set(part.sha256, Buffer.from(partBytes.buffer, partBytes.byteOffset, partBytes.byteLength));
 			}
 		}
 		return Buffer.concat(keys.map(key => parts.get(key) ?? Buffer.alloc(0)));
@@ -9939,14 +9997,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				for (const row of (await this.#exclusive(() =>
 					this.#readOne("blob.wrong", query, values),
 				)) as BlobDigestRow[]) {
-					const digest = typeof row.digest === "string" ? row.digest : Buffer.from(row.digest).toString("latin1");
+					const digest =
+						typeof row.digest === "string"
+							? row.digest
+							: Buffer.from(rowBytes(row.digest) ?? new Uint8Array(0)).toString("latin1");
 					if (digest.toLowerCase() !== row.sha256) wrong.push(row.sha256);
 				}
 				continue;
 			}
 			const query = this.#q.selectBlobs(batch.length);
 			for (const row of (await this.#exclusive(() => this.#readOne("blob.wrong", query, values))) as BlobRow[]) {
-				if (rowNumber(row.byte_len) === row.content.byteLength && blobSha256(row.content) !== row.sha256) {
+				const content = rowBytes(row.content) ?? new Uint8Array(0);
+				if (rowNumber(row.byte_len) === content.byteLength && blobSha256(content) !== row.sha256) {
 					wrong.push(row.sha256);
 				}
 			}
