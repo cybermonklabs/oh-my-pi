@@ -363,6 +363,25 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(await loadLegacyPiModule(entry)).toMatchObject({ value: "second" });
 	});
 
+	// A `require()` caches the JSON file by its path, not under the reload tag: a load that evaluates the graph again
+	// for an edit to it must read it afresh, not the value it parsed first.
+	it("evaluates the graph again when only a JSON file it requires changed, and reads it afresh", async () => {
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "json-require-reload-ext", type: "module" }),
+			"settings.json": JSON.stringify({ value: "first" }),
+			"index.js": 'const settings = require("./settings.json"); export const value = settings.value;',
+		});
+		const entry = path.join(dir, "index.js");
+		const first = await loadLegacyPiModule(entry);
+		expect(first).toMatchObject({ value: "first" });
+		await fs.writeFile(path.join(dir, "settings.json"), JSON.stringify({ value: "second" }), "utf8");
+		const edited = await loadLegacyPiModule(entry);
+		expect({ evaluatedAgain: edited !== first, value: (edited as { value: string }).value }).toEqual({
+			evaluatedAgain: true,
+			value: "second",
+		});
+	});
+
 	it("evaluates the graph again when only a JSON file of a bare dependency it imports changed", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({ name: "bare-json-edit-reload-ext", type: "module" }),
@@ -375,6 +394,75 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		const data = path.join(dir, "node_modules/json-data-dep/data.json");
 		await fs.writeFile(data, JSON.stringify({ value: "second" }), "utf8");
 		expect(await loadLegacyPiModule(entry)).toMatchObject({ value: "second" });
+	});
+
+	// A package whose `import` and `require` conditions select different JSON files: a load reads the one its caller's
+	// condition selects, so an edit to that one alone evaluates the graph again and reads it afresh, and an edit to the
+	// other one alone does not evaluate it again.
+	it.each(["require", "import"] as const)(
+		"evaluates the graph again only when the JSON file the %s condition selects changed, and reads it afresh",
+		async condition => {
+			const source =
+				condition === "require"
+					? 'const data = require("conditional-json-dep"); export const value = data.value;'
+					: 'import data from "conditional-json-dep"; export const value = data.value;';
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: `conditional-json-${condition}-ext`, type: "module" }),
+				"node_modules/conditional-json-dep/package.json": JSON.stringify({
+					name: "conditional-json-dep",
+					version: "1.0.0",
+					exports: { import: "./import.json", require: "./require.json" },
+				}),
+				"node_modules/conditional-json-dep/import.json": JSON.stringify({ value: "first import" }),
+				"node_modules/conditional-json-dep/require.json": JSON.stringify({ value: "first require" }),
+				"index.js": source,
+			});
+			const entry = path.join(dir, "index.js");
+			const dependency = path.join(dir, "node_modules/conditional-json-dep");
+			const unused = condition === "require" ? "import" : "require";
+			const first = await loadLegacyPiModule(entry);
+			expect(first).toMatchObject({ value: `first ${condition}` });
+			expect(await loadLegacyPiModule(entry)).toBe(first);
+			await fs.writeFile(
+				path.join(dependency, `${condition}.json`),
+				JSON.stringify({ value: `second ${condition}` }),
+			);
+			const edited = await loadLegacyPiModule(entry);
+			await fs.writeFile(path.join(dependency, `${unused}.json`), JSON.stringify({ value: `second ${unused}` }));
+			const afterUnusedEdit = await loadLegacyPiModule(entry);
+			expect({
+				evaluatedAgain: edited !== first,
+				value: (edited as { value: string }).value,
+				evaluatedAgainForUnused: afterUnusedEdit !== edited,
+			}).toEqual({ evaluatedAgain: true, value: `second ${condition}`, evaluatedAgainForUnused: false });
+		},
+	);
+
+	// The same for a package `imports` alias whose conditions select different JSON files, read by a `require()`:
+	// Bun resolves an alias to a data file itself, with the `require` condition.
+	it("evaluates the graph again only when the JSON file a required alias selects changed", async () => {
+		const dir = await writePackage({
+			"package.json": JSON.stringify({
+				name: "conditional-alias-json-ext",
+				type: "module",
+				imports: { "#settings": { import: "./import.json", require: "./require.json" } },
+			}),
+			"import.json": JSON.stringify({ value: "first import" }),
+			"require.json": JSON.stringify({ value: "first require" }),
+			"index.js": 'const settings = require("#settings"); export const value = settings.value;',
+		});
+		const entry = path.join(dir, "index.js");
+		const first = await loadLegacyPiModule(entry);
+		expect(first).toMatchObject({ value: "first require" });
+		await fs.writeFile(path.join(dir, "require.json"), JSON.stringify({ value: "second require" }));
+		const edited = await loadLegacyPiModule(entry);
+		await fs.writeFile(path.join(dir, "import.json"), JSON.stringify({ value: "second import" }));
+		const afterUnusedEdit = await loadLegacyPiModule(entry);
+		expect({
+			evaluatedAgain: edited !== first,
+			value: (edited as { value: string }).value,
+			evaluatedAgainForUnused: afterUnusedEdit !== edited,
+		}).toEqual({ evaluatedAgain: true, value: "second require", evaluatedAgainForUnused: false });
 	});
 
 	it("reloads an edited relative helper module on same-process re-import", async () => {

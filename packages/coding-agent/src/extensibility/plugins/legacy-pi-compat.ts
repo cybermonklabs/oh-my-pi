@@ -2909,8 +2909,12 @@ const reloadedExtensionGraphs = new Map<string, { fingerprint: string; load: Pro
  *   the hash even when both targets stay in the graph with the same sources. A CommonJS or synchronous module is held
  *   rewritten already.
  * - The path and bytes of each file a relative, alias or bare dependency specifier resolves to that is no module of
- *   the graph: JSON settings, a text asset, any file Bun reads itself. An edit to one evaluates the graph again, which
- *   imports a relative one and a bare dependency's again under its reload tag, although no source of it changed.
+ *   the graph: JSON settings, a text asset, any file Bun reads itself. Each specifier resolves as the load resolves
+ *   it: a `require()` with the `require` condition and a CommonJS lookup, an `import` with the `import` condition, so
+ *   a package (or `imports` alias) whose conditions select different files is hashed by the file its caller gets.
+ *   An edit to one evaluates the graph again, which imports a relative one and a bare dependency's again under its
+ *   reload tag, and requires the data files in `requiredDataFiles` afresh ({@link forgetRequiredDataFiles}), although
+ *   no source changed.
  * - The entry's bytes, which the load runs (`entryBytes`).
  * A rewrite, a parse or a read that fails is hashed as that failure, so a graph the load cannot run never matches one
  * it ran. Every field is hashed as its label, its byte length and its bytes.
@@ -2920,7 +2924,7 @@ async function extensionGraphFingerprint(graph: {
 	readonly commonJsPaths: ReadonlySet<string>;
 	readonly synchronousSourcePaths: ReadonlySet<string>;
 	readonly entryBytes?: Uint8Array;
-}): Promise<string> {
+}): Promise<{ readonly digest: string; readonly requiredDataFiles: readonly string[] }> {
 	const hasher = new Bun.CryptoHasher("sha256");
 	const utf8 = new TextEncoder();
 	const field = (label: string, value: string | Uint8Array): void => {
@@ -2930,6 +2934,7 @@ async function extensionGraphFingerprint(graph: {
 	};
 	const failure = (error: unknown): string => `\0failed: ${error instanceof Error ? error.message : String(error)}`;
 	const dataFiles = new Set<string>();
+	const requiredDataFiles = new Set<string>();
 	for (const modulePath of [...graph.modules.keys()].sort()) {
 		const source = graph.modules.get(modulePath)!;
 		let loaded: string;
@@ -2954,20 +2959,36 @@ async function extensionGraphFingerprint(graph: {
 			if (remapLegacyPiSpecifier(specifier) || specifier === "typebox" || specifier === "@sinclair/typebox")
 				continue;
 			const label = `${kind} ${modulePath} ${specifier}`;
+			// What Bun itself resolves the specifier to, with the condition of the reference's kind.
+			const resolveAsBun = (): string =>
+				kind === "require"
+					? createRequire(modulePath).resolve(specifier)
+					: Bun.resolveSync(specifier, path.dirname(modulePath));
+			let resolved: string | null;
 			let target: string | null;
 			try {
-				if (specifier.startsWith(".")) target = Bun.resolveSync(specifier, path.dirname(modulePath));
+				if (specifier.startsWith(".")) resolved = resolveAsBun();
 				else if (specifier.startsWith("#")) {
-					target = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, modulePath));
-				} else target = await resolveExtensionBareDependency(specifier, modulePath);
-				if (target !== null) target = await realpathOrSelf(target);
+					// An alias to a source module is the graph's; one to a data file is left to Bun, which resolves it
+					// with the caller's condition.
+					resolved =
+						packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, modulePath)) ??
+						resolveAsBun();
+				} else {
+					resolved =
+						kind === "require"
+							? await resolveExtensionBareRequire(specifier, modulePath)
+							: await resolveExtensionBareDependency(specifier, modulePath);
+				}
+				target = resolved === null ? null : await realpathOrSelf(resolved);
 			} catch (error) {
 				field(label, failure(error));
 				continue;
 			}
 			// Not a file of the extension (a built-in, a name that resolves nowhere): the load reports it itself.
-			if (target === null) continue;
-			if (!graph.modules.has(target)) dataFiles.add(target);
+			if (resolved === null || target === null || graph.modules.has(target)) continue;
+			dataFiles.add(target);
+			if (kind === "require") requiredDataFiles.add(resolved).add(target);
 		}
 	}
 	for (const dataFile of [...dataFiles].sort()) {
@@ -2978,7 +2999,24 @@ async function extensionGraphFingerprint(graph: {
 		}
 	}
 	if (graph.entryBytes) field("entry bytes", graph.entryBytes);
-	return hasher.digest("hex");
+	return { digest: hasher.digest("hex"), requiredDataFiles: [...requiredDataFiles].sort() };
+}
+
+/** Data files Bun's `require()` parses and caches by path. A native addon is not one: it is never loaded twice. */
+const REQUIRED_DATA_EXTENSIONS = [".json", ".jsonc", ".json5", ".toml", ".yaml", ".yml"] as const;
+
+/**
+ * Drops `files`, data files the graph requires, from the process's `require` cache, so a load that evaluates the graph
+ * again reads each of them afresh. An `import` carries the load's reload tag and so is a module of its own each load,
+ * but a `require()` is keyed by the file's path alone: without this, a graph evaluated again for an edited settings
+ * file it requires gets the settings it read first. A holder of the old value keeps it, as after a Node reload.
+ */
+function forgetRequiredDataFiles(entryRealPath: string, files: readonly string[]): void {
+	const cache = createRequire(entryRealPath).cache;
+	for (const file of files) {
+		const extension = path.extname(file).toLowerCase();
+		if ((REQUIRED_DATA_EXTENSIONS as readonly string[]).includes(extension)) delete cache[file];
+	}
 }
 
 /**
@@ -3034,9 +3072,10 @@ export async function reloadLegacyPiModule(resolvedPath: string): Promise<Reload
 	const graph = await collectExtensionModules(entryRealPath);
 	// An entry the walk could not read (a bundled virtual one) has no fingerprint: it is evaluated again, as before.
 	if (!graph.modules.has(entryRealPath)) return importReloadedGraph(entryRealPath, graph);
-	const fingerprint = await extensionGraphFingerprint(graph);
+	const { digest: fingerprint, requiredDataFiles } = await extensionGraphFingerprint(graph);
 	const last = reloadedExtensionGraphs.get(entryRealPath);
 	if (last?.fingerprint === fingerprint) return last.load;
+	forgetRequiredDataFiles(entryRealPath, requiredDataFiles);
 	// Recorded before the import settles, so concurrent loads of the same graph (a batch of isolated subagents
 	// starting together) share this one evaluation.
 	const load = importReloadedGraph(entryRealPath, graph);
