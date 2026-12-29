@@ -20,6 +20,7 @@ import type { JobWidgetView } from "../../tools/details/job-widget";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJob,
+	type AsyncJobBackgroundOptions,
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
@@ -157,7 +158,7 @@ export type AsyncJobManagerProtocol = {
 	getRunningJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getRecentJobs: RpcMethod<[limit: number | undefined, filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getAllJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
-	backgroundJob: RpcMethod<[jobId: string], boolean>;
+	backgroundJob: RpcMethod<[jobId: string, options?: AsyncJobBackgroundOptions], boolean>;
 	releaseForegroundJob: RpcMethod<[jobId: string], void>;
 	getDeliveryState: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobDeliveryState>;
 	hasPendingDeliveries: RpcMethod<[filter: AsyncJobFilter | undefined], boolean>;

@@ -118,26 +118,48 @@ async function namedJournalEntries(root: string, name: string): Promise<string[]
 	return candidates;
 }
 
-export type PersistedJournalAliasMatch = (journal: string) => boolean | Promise<boolean>;
+export type PersistedJournalAliasMatch = (journal: string) => Promise<boolean>;
+
+/** The root transcript of `hint`'s tree by the local files alone; a session store can be slow or out. */
+function localTreeRoot(hint: string): string {
+	let journal = path.resolve(hint);
+	for (;;) {
+		const parent = `${path.dirname(journal)}.jsonl`;
+		if (parent === journal || !fs.existsSync(parent)) return journal;
+		journal = parent;
+	}
+}
 
 /**
- * Check whether a pending roster lookup can reach an attached journal by this name.
+ * Check whether a pending roster lookup from `hint`'s tree can reach an attached journal by this name.
  * Probes only filesystem entries and physical file identity, leaving the roster to bind the alias.
+ * `lookupRoot` finds the tree's root in an indexed store, whose transcripts need not be local files.
  */
-export function persistedJournalAliasMatcher(rootFile: string, name: string): PersistedJournalAliasMatch | undefined {
+export function persistedJournalAliasMatcher(
+	hint: string,
+	name: string,
+	lookupRoot?: () => Promise<string | undefined>,
+): PersistedJournalAliasMatch | undefined {
 	const filename = `${name}.jsonl`;
-	if (persistedPeerJournalId(filename) !== name) return undefined;
-	const root = sessionTreeRoot(rootFile);
-	const rootEntry = path.join(root.artifactsPrefix, filename);
+	if (!hint.endsWith(".jsonl") || persistedPeerJournalId(filename) !== name) return undefined;
+	let root: string | Promise<string> | undefined;
 	let candidates: Promise<string[]> | undefined;
-	return journal => {
+	return async journal => {
 		const file = path.resolve(journal);
-		if (path.basename(file) === filename && file.startsWith(root.artifactsPrefix)) return true;
+		const sameName = path.basename(file) === filename;
 		// A file-less or virtual transcript cannot have a physical hard link.
-		if (!fs.existsSync(file)) return false;
-		if (isSameJournalFile(rootEntry, file)) return true;
-		candidates ??= namedJournalEntries(root.artifactsPrefix, name);
-		return candidates.then(entries => entries.some(entry => isSameJournalFile(entry, file)));
+		const onDisk = fs.existsSync(file);
+		if (!sameName && !onDisk) return false;
+		// Roster discovery cannot bind a different-name copy of a locally held journal to its live writer.
+		if (lookupRoot && !sameName && sessionJournalLiveness(file) === "copy") return false;
+		// Indexed roots can still contain materialized journals with physical aliases.
+		root ??= lookupRoot ? lookupRoot().then(stored => stored ?? localTreeRoot(hint)) : localTreeRoot(hint);
+		const { artifactsPrefix } = sessionTreeRoot(await root);
+		if (sameName && file.startsWith(artifactsPrefix)) return true;
+		if (!onDisk) return false;
+		if (isSameJournalFile(path.join(artifactsPrefix, filename), file)) return true;
+		candidates ??= namedJournalEntries(artifactsPrefix, name);
+		return (await candidates).some(entry => isSameJournalFile(entry, file));
 	};
 }
 

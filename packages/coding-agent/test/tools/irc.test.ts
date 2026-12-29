@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -14,6 +16,7 @@ import type { AsyncNotifyEntry } from "@oh-my-pi/pi-coding-agent/session/async-n
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, sessionJournalLiveness } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -1021,6 +1024,155 @@ describe("IRC", () => {
 				if (failedSend) expect(bus.unansweredSends("0-C", 0)).toEqual([]);
 			},
 		);
+
+		it("uses one explicit wake reply through an unbound hard-link journal", async () => {
+			using tmp = TempDir.createSync("@omp-irc-wake-hard-link-");
+			const storage = new FileSessionStorage();
+			const root = SessionManager.create(tmp.path(), tmp.path(), storage);
+			await root.ensureOnDisk();
+			const rootFile = root.getSessionFile()!;
+			const artifacts = rootFile.slice(0, -".jsonl".length);
+			fs.mkdirSync(artifacts, { recursive: true });
+			const journal = SessionManager.create(tmp.path(), artifacts, storage);
+			await journal.ensureOnDisk();
+			journal.claimForWriting();
+			const journalFile = journal.getSessionFile()!;
+			const aliasFile = path.join(artifacts, "CallerLink.jsonl");
+			fs.linkSync(journalFile, aliasFile);
+			expect(sessionJournalLiveness(aliasFile)).toBe("here");
+			const caller = makeFakeSession();
+			registry.register({
+				id: "0-Caller",
+				displayName: "caller",
+				kind: "sub",
+				session: caller.session,
+				sessionFile: journalFile,
+			});
+			const { jobManager } = parentJobs();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const discover = persistedAgents.ensurePersistedRoster;
+			const scan = vi.spyOn(persistedAgents, "ensurePersistedRoster").mockImplementation(async (...args) => {
+				entered.resolve();
+				await release.promise;
+				return discover(...args);
+			});
+			const peer = registerIdleSubagent("0-Answerer", {
+				jobManager,
+				beforeFinish: async () => {
+					const write = new WriteTool({
+						cwd: tmp.path(),
+						hasUI: false,
+						settings: Settings.isolated(),
+						taskDepth: 1,
+						agentRegistry: registry,
+						asyncJobManager: jobManager,
+						getAgentId: () => "0-Answerer",
+						getSessionFile: () => rootFile,
+						getSessionSpawns: () => null,
+						sessionManager: root,
+					});
+					const reply = await write.execute("alias-reply", {
+						path: "agent://CallerLink",
+						content: "explicit alias reply",
+					});
+					expect(reply.details?.message?.jobId).toEqual(expect.any(String));
+				},
+			});
+			try {
+				expect((await send("0-Caller", "0-Answerer", "status?")).outcome).toBe("woken");
+				await entered.promise;
+				expect(registry.get("CallerLink")).toBeUndefined();
+				await withTimeout(peer.turnFinished(), 1_000, "Wake turn waited for the alias roster to open");
+				const beforeRelease = caller.delivered.map(message => message.body);
+				const pending = bus.unansweredSends("0-Caller", 0);
+				release.resolve();
+				await peer.settled();
+				expect(registry.get("CallerLink")?.id).toBe("0-Caller");
+				expect(caller.delivered.map(message => message.body)).toEqual(["explicit alias reply"]);
+				expect(beforeRelease).toEqual([]);
+				expect(pending).toMatchObject([{ to: "0-Answerer", pendingReply: true }]);
+				expect(bus.unansweredSends("0-Caller", 0)).toEqual([]);
+			} finally {
+				release.resolve();
+				await peer.settled();
+				scan.mockRestore();
+				await jobManager.dispose();
+				await journal.close();
+				await root.close();
+			}
+		});
+
+		it("tells a waiter that a queued send under an unknown name is not its reply, and counts it for the agent it is for", async () => {
+			using tmp = TempDir.createSync("@omp-irc-pending-names-");
+			const rootFile = tmp.join("root.jsonl");
+			const askerFile = tmp.join("root", "Asker.jsonl");
+			const linkFile = tmp.join("root", "AskerLink.jsonl");
+			await Bun.write(rootFile, sessionJsonl("pending-names-root"));
+			await Bun.write(askerFile, sessionJsonl("pending-names-asker"));
+			fs.linkSync(askerFile, linkFile);
+			const asker = makeFakeSession();
+			registry.register({
+				id: "Asker",
+				displayName: "asker",
+				kind: "sub",
+				session: asker.session,
+				sessionFile: askerFile,
+			});
+			registerFake("Answerer");
+			expect((await send("Asker", "Answerer", "status?")).outcome).toBe("injected");
+			const pendingReply = () => bus.unansweredSends("Asker", 0)[0]?.pendingReply ?? false;
+			const track = (target: string, options: Parameters<IrcBusApi["trackQueuedSend"]>[3]) => {
+				const settled = Promise.withResolvers<void>();
+				bus.trackQueuedSend("Answerer", [target], settled.promise, options);
+				return settled.resolve;
+			};
+			let changes = 0;
+			let changed = Promise.withResolvers<void>();
+			const stop = bus.onQueuedSendSettled("Asker", () => {
+				changes++;
+				changed.resolve();
+			});
+			const nextChange = async (what: string) => {
+				await withTimeout(changed.promise, 1_000, `The waiter heard nothing of ${what}`);
+				changed = Promise.withResolvers<void>();
+			};
+
+			// Another agent's name: it may be the asker's until its journal is compared.
+			const settleOther = track("Someone", { sessionFileHint: rootFile });
+			expect(pendingReply()).toBe(true);
+			const [undecided] = bus.pendingReplyDeliveries("Answerer", "Asker", 0);
+			await withTimeout(undecided, 1_000, "The name check did not end the pending delivery");
+			await nextChange("the name check");
+			expect(pendingReply()).toBe(false);
+			expect(bus.pendingReplyDeliveries("Answerer", "Asker", 0)).toEqual([]);
+			settleOther();
+			await nextChange("the settled send it once asked about");
+
+			// Another name of the asker's own journal: pending until the send settles.
+			const settleLink = track("AskerLink", { sessionFileHint: rootFile });
+			const [delivery] = bus.pendingReplyDeliveries("Answerer", "Asker", 0);
+			expect(await Promise.race([delivery, Bun.sleep(50).then(() => "pending")])).toBe("pending");
+			expect(pendingReply()).toBe(true);
+			settleLink();
+			await nextChange("the settled reply");
+			await delivery;
+			expect(pendingReply()).toBe(false);
+
+			// A name that delivery resolves without its case, and a wake turn's automatic answer.
+			const settleCased = track("asker", { resolveLocalNames: true });
+			expect(pendingReply()).toBe(true);
+			expect(bus.pendingReplyDeliveries("Answerer", "Asker", 0)).toHaveLength(1);
+			settleCased();
+			await nextChange("the settled reply under another case");
+			const settleRelay = track("Asker", { wakeRelay: true });
+			expect(pendingReply()).toBe(true);
+			expect(bus.pendingReplyDeliveries("Answerer", "Asker", 0)).toEqual([]);
+			settleRelay();
+			await nextChange("the settled automatic answer");
+			expect(changes).toBe(5);
+			stop();
+		});
 
 		it("defers the wake fallback behind a queued miscased reply to a restored caller", async () => {
 			using dir = TempDir.createSync("@omp-wake-queued-cased-reply-");

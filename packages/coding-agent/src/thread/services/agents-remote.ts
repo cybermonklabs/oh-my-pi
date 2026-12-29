@@ -293,6 +293,7 @@ export class RemoteIrcBus
 		sentSince: "callSync",
 		unansweredSends: "callSync",
 		trackQueuedSend: "callSync",
+		pendingReplyDeliveries: "callSync",
 		onQueuedSendSettled: "callSync",
 		lastMessageAt: "callSync",
 		wait: "call",

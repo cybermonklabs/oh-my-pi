@@ -46,7 +46,7 @@ afterEach(async () => {
 	InternalUrlRouter.resetForTests();
 });
 
-function makeWriteTool(sessionFile: string | null = null): WriteTool {
+function makeWriteTool(sessionFile: string | null = null, jobManager: AsyncJobManager | null = manager): WriteTool {
 	const registry = AgentRegistry.global();
 	registry.register({ id: "Main", displayName: "main", kind: "main", session: null });
 	const session: ToolSession = {
@@ -54,7 +54,7 @@ function makeWriteTool(sessionFile: string | null = null): WriteTool {
 		hasUI: false,
 		settings: Settings.isolated(),
 		agentRegistry: registry,
-		asyncJobManager: manager,
+		asyncJobManager: jobManager ?? undefined,
 		getAgentId: () => "Main",
 		getSessionFile: () => sessionFile,
 		getSessionSpawns: () => null,
@@ -353,24 +353,44 @@ it("admits a managed shell job while eight accepted peer writes await delivery",
 	expect(delivered).toEqual(bodies);
 });
 
-it("rejects a full job manager without handing off the message", async () => {
+it("delivers a queued peer message while all execution slots are occupied", async () => {
 	const write = makeWriteTool();
-	const reached: string[] = [];
-	registerPeer("Peer", msg => {
-		reached.push(msg.body);
+	const release = Promise.withResolvers<string>();
+	const delivered: string[] = [];
+	registerPeer("Peer", message => {
+		delivered.push(message.body);
 	});
-	const gate = Promise.withResolvers<string>();
-	for (let index = 0; index < 8; index++) manager.register("task", "occupy slot", () => gate.promise);
+	while (!manager.atCapacity) manager.register("task", "occupied slot", () => release.promise);
 	try {
-		const result = await write.execute("message-full", { path: "agent://Peer", content: "must stay unsent" });
-		expect(result.isError).toBe(true);
-		expect(result.details?.message?.jobId).toBeUndefined();
-		expect(manager.getAllJobs({ ownerId: "Main" })).toEqual([]);
-		expect(manager.getAllJobs()).toHaveLength(8);
-		expect(reached).toEqual([]);
+		const result = await write.execute("queued-send", { path: "agent://Peer", content: "while tasks wait" });
+		expect(result.isError).toBe(false);
+		const jobId = result.details?.message?.jobId;
+		if (!jobId) throw new Error("Expected the send to return a queued message job");
+		const delivery = manager.getJob(jobId);
+		await delivery?.promise;
+		expect(delivery?.status).toBe("completed");
+		expect(delivered).toEqual(["while tasks wait"]);
+		expect(manager.atCapacity).toBe(true);
+		for (const queued of [false, true]) {
+			expect(() => manager.register("task", "another task", async () => "unexpected", { queued })).toThrow(
+				"Background job limit reached",
+			);
+		}
 		expect(ownerNotices).toEqual([]);
 	} finally {
-		gate.resolve("");
+		release.resolve("");
 		await manager.waitForAll();
 	}
+});
+
+it("retains the native direct receipt when the session has no job manager", async () => {
+	const write = makeWriteTool(null, null);
+	const received: string[] = [];
+	registerPeer("Peer", message => {
+		received.push(message.body);
+	});
+	const result = await write.execute("direct-only", { path: "agent://Peer", content: "delivered inline" });
+	expect(received).toEqual(["delivered inline"]);
+	expect(result.details?.message?.receipts).toEqual([{ to: "Peer", outcome: "injected" }]);
+	expect(ownerNotices).toEqual([]);
 });
