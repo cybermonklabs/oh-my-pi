@@ -132,6 +132,10 @@ export const eventDefs = {
 			doc(`${JSON_OBJECT}[]`, "Persisted retry errors whose presentation changed when the retry settled."),
 			[],
 		),
+		"turnStopped?": doc(
+			"boolean",
+			"Set when the user's stop also ended the turn: recovery wrote the aborted record for it. Supersession and a process exit end a retry with the same words and write nothing.",
+		),
 	},
 	CacheWarmingStartEvent: doc(
 		{ type: "'cache_warming_start'", phase: "CacheWarmingPhase", provider: "string", model: "string" },

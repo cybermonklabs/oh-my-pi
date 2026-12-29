@@ -81,6 +81,14 @@ export type AgentSessionEvent =
 			/** Epoch ms when the failing credential's limit resets, as the provider stated it; absent when the provider stated no time. Covers only the account this run used; another stored account may become usable sooner. */
 			resetAtMs?: number;
 			retryErrors?: RetryErrorUpdate[];
+			/**
+			 * Set when the user's stop ended the turn as well: recovery wrote the
+			 * aborted record for it. Supersession and a process exit end a retry
+			 * with the same words and write nothing, so only this says which end
+			 * this was — the session's last assistant message cannot, because a
+			 * reused session can already hold an earlier job's stopped turn.
+			 */
+			turnStopped?: boolean;
 	  }
 	| ({ type: "cache_warming_start" } & CacheWarmingRefreshStart)
 	| ({ type: "cache_warming_end" } & CacheWarmingRefreshEnd)

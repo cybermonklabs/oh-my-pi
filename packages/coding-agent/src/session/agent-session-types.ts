@@ -561,6 +561,12 @@ export interface QueuedInputAdmission {
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
+	/**
+	 * The run this prompt belongs to. The session binds it as the owner of the turn the prompt
+	 * starts, and of every continuation of that turn, so a monitor attached to the session reads
+	 * only the turns its own run asked for. Without it the turn gets an owner of its own.
+	 */
+	runToken?: object;
 	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */

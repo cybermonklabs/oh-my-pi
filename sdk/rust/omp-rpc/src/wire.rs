@@ -3900,6 +3900,9 @@ pub struct AutoRetryEndEvent {
 	/// Persisted retry errors whose presentation changed when the retry settled.
 	#[serde(rename = "retryErrors", default = "default_auto_retry_end_event_retry_errors")]
 	pub retry_errors: Vec<Map<String, Value>>,
+	/// Set when the user's stop also ended the turn: recovery wrote the aborted record for it. Supersession and a process exit end a retry with the same words and write nothing.
+	#[serde(rename = "turnStopped", default, skip_serializing_if = "Option::is_none")]
+	pub turn_stopped: Option<bool>,
 }
 
 /// A prompt-cache refresh was handed to the provider.

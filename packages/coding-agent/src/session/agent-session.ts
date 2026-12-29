@@ -688,6 +688,8 @@ const TITLE_DRIFT_JUDGE_TIMEOUT_MS = 15_000;
 import { LoopGuards, type StreamGuardsHost, StreamingEditGuard } from "./stream-guards";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
+import { SessionTurnOwner, type TurnOwnership } from "./turn-ownership";
+export type { TurnOwnership } from "./turn-ownership";
 
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import { cfgBrowserEnabled, cfgBrowserFreezeOnTurnEnd, cfgBrowserIdleCloseSec } from "../tools/browser/settings";
@@ -1876,6 +1878,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#unregisterAsyncDeliverySink: (() => void) | undefined;
 	#unsubscribeAsyncJobSettled: (() => void) | undefined;
 	#unsubscribeAsyncDeliverySettled: (() => void) | undefined;
+	#unsubscribeJobRegistered: (() => void) | undefined;
 	/**
 	 * Async-delivery generation, bumped on every session transition that evicts
 	 * this owner's jobs (see {@link AgentSession.#cancelOwnAsyncJobs}). Stamped
@@ -1886,8 +1889,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver:
-		| ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
+		| ((records: AgentMessage[], turn?: TurnOwnership) => ((error?: unknown) => void | Promise<void>) | undefined)
 		| undefined;
+	/** Which run owns the turn this session is running ({@link SessionTurnOwner}). */
+	readonly #turns = new SessionTurnOwner(() => this.isFinishingTurn());
 	/** Active {@link holdIrcWakes} holds. */
 	#ircWakeHolds = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #wakeForIrc}). */
@@ -3080,26 +3085,74 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * An open observation whose turn has ended is only waiting for owned async work
 	 * (see {@link #finishTurnObservation}). A new wake or user prompt supersedes it:
 	 * it is finalized now with its own turn's outcome, and the new turn gets a fresh
-	 * monitor. Later async-result continuations then belong to the new turn. An
-	 * observation whose turn is still running means the caller is about to lose the
-	 * prompt race (AgentBusyError), so nothing is started.
+	 * monitor. Later async-result continuations then belong to the new turn.
+	 *
+	 * An observation whose turn has not ended is still that turn's, and nothing is
+	 * started. The caller either loses the prompt race (AgentBusyError), or starts a
+	 * continuation the turn's own handlers scheduled while its runner waits for them —
+	 * a retry, a reminder, a rescue — which continues that turn and stays with its
+	 * owner, as every turn with no new records does ({@link SessionTurnOwner.bind}).
 	 */
 	#startTurnObservation(records: AgentMessage[]): TurnObservation | undefined {
 		const open = this.#openTurnObservation;
-		if (open) {
-			if (!open.turnEnded) return undefined;
-			void this.#closeTurnObservation(open);
-		}
+		if (open && !open.turnEnded) return undefined;
+		if (open) void this.#closeTurnObservation(open);
+		const turn = this.#turns.observe(records);
 		let finish: TurnObservation["finish"] | undefined;
 		try {
-			finish = this.#ircWakeTurnObserver?.(records);
+			finish = this.#ircWakeTurnObserver?.(records, { owner: turn.owner, continues: turn.continues });
 		} catch (error) {
 			logger.warn("Turn observer failed to start", { error: String(error) });
 		}
-		if (!finish) return undefined;
+		if (!finish) {
+			turn.revert();
+			return undefined;
+		}
 		const observation: TurnObservation = { finish, turnEnded: false, closed: false, turnError: undefined };
 		this.#openTurnObservation = observation;
 		return observation;
+	}
+
+	/**
+	 * The run that owns the turn in flight, or the last one to run. `undefined` until a run claims
+	 * one: a session nobody claimed reads as everybody's, which is what an interactive session is.
+	 */
+	liveTurnOwner(): object | undefined {
+		return this.#turns.live();
+	}
+
+	/**
+	 * Whether the run `token` names owns the turn in flight, or the last one to run: the one
+	 * ownership check ({@link SessionTurnOwner.owns}). A session nobody claimed is everybody's.
+	 */
+	ownsTurn(token: object): boolean {
+		return this.#turns.owns(token);
+	}
+
+	/**
+	 * Registers `token` as the owner of every turn the session starts to continue work it already
+	 * holds: a background job the run owns, a retry of its turn, a turn restored for it. A turn
+	 * that new input starts — a prompt, an IRC wake — gets an owner of its own instead. Returns
+	 * the release, which only drops a hold this token still has.
+	 */
+	holdTurnContinuations(token: object, awaitingTurn?: () => boolean): () => void {
+		return this.#turns.holdContinuations(token, awaitingTurn);
+	}
+
+	/**
+	 * Binds the owner of a turn the session is starting, and returns what it bound.
+	 *
+	 * A run that asked for the turn passes its own `token`: as it takes the session's next turn, and
+	 * again when its prompt wins the turn it asked for. Otherwise the records decide. No records — a
+	 * turn the session starts itself to go on with the one before it — keep that turn's owner. Records
+	 * that only deliver finished work — a background job's result, a launch completion — continue the
+	 * work of whoever holds the continuations, because that work's answer and its failure are theirs.
+	 * New input is a turn of its own, but only {@link #startTurnObservation} mints an owner for it,
+	 * and only once an observer takes it: a turn nobody else reports on stays with the run that is
+	 * reading the session, as it did before any of this existed.
+	 */
+	bindTurnOwner(records: readonly AgentMessage[], token?: object): object {
+		return this.#turns.bind(records, token);
 	}
 
 	/**
@@ -3775,6 +3828,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			appendSessionMessage: message => this.#appendSessionMessage(message),
 			persistedAssistantEntryId: message => (message as PersistedAssistantMessage)[kPersistedSessionEntryId],
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
+			sessionEntryConfirmed: entryId => this.sessionManager.isEntryConfirmed(entryId),
+			drainSessionWrites: () => this.sessionManager.drainAppendConfirmations(),
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
 			syncAfterModelChange: (previousEditMode, previousModel, options) =>
 				this.#tools.syncAfterModelChange(previousEditMode, previousModel, options),
@@ -4021,10 +4076,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						return;
 					}
 					prepared = true;
+					// Every turn the session starts gets an owner, including one that opens no
+					// observation of its own: a delivery of a run's own work reaching the session
+					// while another run's observation is still attached is still that run's turn.
 					observation =
 						this.#ircWakeTurnObserver && !this.#openTurnObservation
 							? this.#startTurnObservation(messages)
-							: undefined;
+							: (this.bindTurnOwner(messages), undefined);
 					// The observer is an outside callback and can end the session: the turn is unclaimed, so
 					// disposal discards the deliveries as the check after the preparation does.
 					if (this.#isDisposed) {
@@ -4332,6 +4390,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(this.#agentId, (jobId, text, job) =>
 				this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
 			);
+			// A job this agent registers belongs to the run whose turn started it: the turn that later
+			// delivers its result continues that run's work ({@link SessionTurnOwner.noteJobStarted}).
+			// No turn of this session started another agent's job; one handed over to this agent when
+			// its owner is cancelled keeps the default owner when it is delivered here.
+			const agentId = this.#agentId;
+			this.#unsubscribeJobRegistered = manager.onJobRegistered?.(job => {
+				if (job.ownerId === agentId) this.#turns.noteJobStarted(job.id);
+			});
 			if (this.#agentKind === "main") {
 				const checkDeferredEnd = () => this.#inLogContext(() => this.#maybeFinishDeferredAgentEnd());
 				this.#unsubscribeAsyncJobSettled = manager.onJobSettled(checkDeferredEnd);
@@ -9377,6 +9443,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.markPrimaryCallDispatched();
 	}
 
+	/**
+	 * Whether the request that produced this assistant reply reached the
+	 * provider. A turn a local gate ended before the call and one the caller
+	 * stopped after it was sent both end empty and unbilled; the transport's own
+	 * dispatch mark is what tells them apart.
+	 */
+	replyWasDispatched(message: AgentMessage): boolean {
+		return this.#tools.replyWasDispatched(message);
+	}
+
 	openAIResponsesPrefix(model: Model, context: Context): OpenAIResponsesPrefixStore | undefined {
 		if (!isAppendOnlyModel(model)) return undefined;
 		return this.#appendOnlyResponses.store(model, context, context.replaceSystemPromptPrefix);
@@ -10050,6 +10126,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsubscribeAsyncJobSettled = undefined;
 		this.#unsubscribeAsyncDeliverySettled?.();
 		this.#unsubscribeAsyncDeliverySettled = undefined;
+		this.#unsubscribeJobRegistered?.();
+		this.#unsubscribeJobRegistered = undefined;
 		const manager = this.#ownedAsyncJobManager;
 		// The kind of the session's end reaches the subagents of its jobs (eval `agent()`
 		// handles, workpool batches; {@link turnAbortKind}): the dispose says it
@@ -14209,6 +14287,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			followUpBatch?: PromptFollowUps;
 			/** A hidden drain's take shares this run's claim but is released by the drain's own finally. */
 			queuedTake?: NextTurnTake;
+			/** The run this prompt belongs to; see {@link PromptOptions.runToken}. */
+			runToken?: object;
 		},
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
@@ -14565,6 +14645,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// Only this prompt's successful claim wakes steers parked on its dispatch.
 					this.#wakeDispatchLiveWaiters();
+					// The turn this prompt just won belongs to the run that sent it, and so does
+					// every continuation of it ({@link bindTurnOwner}). A prompt that lost the race
+					// never gets here, so it takes no turn of anybody else's.
+					if (options?.runToken !== undefined) this.bindTurnOwner([], options.runToken);
 					unstartedRun = undefined;
 					if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
 					if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
@@ -19672,13 +19756,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	trackIrcReply(pending: Promise<void>): void {
 		this.#irc.trackReply(pending);
 	}
+	/**
+	 * Whether the session is still finishing the turn it last ran: an automatic
+	 * retry it has scheduled, or a resume it is waiting to run. The request such
+	 * work sends continues the turn that failed, so it belongs to the run that
+	 * asked for that turn. Between the failed turn's `agent_end` and the retry's
+	 * `agent_start` nothing else says so, and a monitor that attaches in that gap
+	 * (an IRC wake arriving during a backoff) would otherwise read the
+	 * continuation as a turn of its own. The session holds the promises, so the
+	 * answer comes from the session rather than from the event stream's shape.
+	 */
+	isFinishingTurn(): boolean {
+		return this.#recovery.retryPromise !== undefined || this.#ttsr.resumeGate !== undefined;
+	}
 
 	/**
 	 * Installs task-executor monitoring around kept-alive subagent turns that
 	 * have no executor caller: IRC wakes, focused prompts and bare continuations.
 	 */
 	setIrcWakeTurnObserver(
-		observer: ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined) | undefined,
+		observer:
+			| ((records: AgentMessage[], turn?: TurnOwnership) => ((error?: unknown) => void | Promise<void>) | undefined)
+			| undefined,
 	): void {
 		this.#ircWakeTurnObserver = observer;
 	}

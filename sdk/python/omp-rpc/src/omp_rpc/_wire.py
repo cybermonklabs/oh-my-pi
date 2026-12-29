@@ -1150,6 +1150,8 @@ class AutoRetryEndEvent:
     """Epoch ms when the failing credential's limit resets, as the provider stated it; absent when the provider stated no time. Covers only the account this run used; another stored account may become usable sooner."""
     retry_errors: tuple[JsonObject, ...] = ()
     """Persisted retry errors whose presentation changed when the retry settled."""
+    turn_stopped: bool | None = None
+    """Set when the user's stop also ended the turn: recovery wrote the aborted record for it. Supersession and a process exit end a retry with the same words and write nothing."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2604,6 +2606,7 @@ def parse_auto_retry_end_event(value: object, path: str = "AutoRetryEndEvent") -
         kind=optional(payload, "kind", decode_str, path),
         reset_at_ms=optional(payload, "resetAtMs", decode_int, path),
         retry_errors=defaulted(payload, "retryErrors", array(decode_json_object), path, ()),
+        turn_stopped=optional(payload, "turnStopped", decode_bool, path),
     )
 
 

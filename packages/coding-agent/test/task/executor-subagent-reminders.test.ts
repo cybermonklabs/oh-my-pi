@@ -809,7 +809,7 @@ describe("runSubprocess yield reminders", () => {
 		expect(result.stderr).toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
 	});
 
-	it("fails an unstructured run that ends without a final message", async () => {
+	it("reminds, then fails an unstructured run that ends without a final message", async () => {
 		const prompts: string[] = [];
 		const session = createMockSession(({ text, emit, state }) => {
 			prompts.push(text);
@@ -821,8 +821,11 @@ describe("runSubprocess yield reminders", () => {
 
 		const result = await runSubprocess({ ...baseOptions, id: "subagent-prose-empty", structured: false });
 
-		expect(prompts).toHaveLength(1);
+		// The run is asked twice for the final message it owes before the empty
+		// end is reported; see test/task/executor-empty-final.test.ts.
+		expect(prompts).toHaveLength(3);
 		expect(result.exitCode).toBe(1);
+		expect(result.endedEmpty).toBe(true);
 		expect(result.stderr).toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
 	});
 

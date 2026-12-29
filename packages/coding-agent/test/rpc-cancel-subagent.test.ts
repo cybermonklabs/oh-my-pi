@@ -119,6 +119,8 @@ describe("handleRpcCancelSubagent", () => {
 	 * the run's drive ends with the job still running; the job then ignores the
 	 * cancel of the run's cleanup until the test finishes it, which keeps the
 	 * subagent idle, holding its session and listed running through that cleanup.
+	 * The failed turn's assistant message reaches listeners as `message_end`, as
+	 * AgentSession emits it: that event is where a run reads its provider failure.
 	 *
 	 * With `setupFails`, the run fails before its first prompt: the session
 	 * enables the parent-owned `todo` tool, and taking it away throws.
@@ -199,7 +201,7 @@ describe("handleRpcCancelSubagent", () => {
 		const runAssignment = () => {
 			startEvalJob();
 			if (!options.firstTurnFails) return;
-			lastAssistant = {
+			const failed: AssistantMessage = {
 				role: "assistant",
 				content: [],
 				api: "openai-responses",
@@ -217,6 +219,11 @@ describe("handleRpcCancelSubagent", () => {
 				errorMessage: "provider exploded",
 				timestamp: Date.now(),
 			};
+			lastAssistant = failed;
+			for (const listener of listeners) {
+				listener({ type: "message_start", message: failed } as AgentSessionEvent);
+				listener({ type: "message_end", message: failed } as AgentSessionEvent);
+			}
 		};
 		const emitYield = () => {
 			for (const listener of listeners) {

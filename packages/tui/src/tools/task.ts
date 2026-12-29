@@ -2612,6 +2612,12 @@ export interface SingleResult {
 	/** The soft request budget in effect for this run. Present only when {@link budgetCrossed} is true. */
 	softRequestBudget?: number;
 	/**
+	 * The run ended with no final message: its reminders are spent and it hands
+	 * back nothing. The agent itself is alive and holds its context, so a parent
+	 * resumes it with a message rather than reading the run as a dead child.
+	 */
+	endedEmpty?: boolean;
+	/**
 	 * The worker thread that ran the subagent died before the run settled (a crash, or
 	 * its process's exit ending its workers); `error` names the worker. The run's turn
 	 * stays in the subagent's transcript as the worker left it.

@@ -12,9 +12,15 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type {
+	AgentSession,
+	AgentSessionEvent,
+	PromptOptions,
+	TurnOwnership,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionTurnOwner } from "@oh-my-pi/pi-coding-agent/session/turn-ownership";
 import {
 	attachIrcWakeTurnMonitor,
 	buildBudgetNotice,
@@ -87,8 +93,10 @@ function createMockSession(
 	let disposeCount = 0;
 	const disposers: Array<() => void> = [];
 	let promptIndex = 0;
+	// One tracker for the fake, so a wake turn's owner is the live owner, as in `AgentSession`.
+	const turns = new SessionTurnOwner(() => false);
 	let ircWakeTurnObserver:
-		| ((records: CustomMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
+		| ((records: CustomMessage[], turn?: TurnOwnership) => ((error?: unknown) => void | Promise<void>) | undefined)
 		| undefined;
 
 	const emit = (event: AgentSessionEvent) => {
@@ -97,7 +105,7 @@ function createMockSession(
 	};
 
 	const session: Partial<AgentSession> = {
-		...createSessionDefaults(),
+		...createSessionDefaults(turns),
 		state: { messages: [] } as never,
 		agent: { state: { systemPrompt: ["test"] } } as never,
 		model: { api: "anthropic-messages" } as never,
@@ -138,7 +146,8 @@ function createMockSession(
 				attribution: "agent",
 				timestamp: msg.ts,
 			};
-			const finishObservation = ircWakeTurnObserver?.([record]);
+			const turn = turns.observe([record]);
+			const finishObservation = ircWakeTurnObserver?.([record], { owner: turn.owner, continues: turn.continues });
 			const yieldMessage = {
 				role: "assistant" as const,
 				content: [
@@ -356,6 +365,43 @@ describe("runSubprocess soft request budget", () => {
 		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 		expect(summary).toContain("crossed its soft request budget");
 		expect(summary).toContain(`write agent://${id}`);
+	});
+
+	// Regression (INFRA-9191): the reminder ladder gained an unstructured arm that
+	// ends on a final message. A budget stop must keep its own shape in that arm —
+	// one forced wrap-up turn with the tools off — whatever the run has said so
+	// far. Keying the wrap-up on "has it answered yet" skipped it for a run that
+	// had spoken, and the parent lost the partial report it asked for.
+	it("an unstructured budget stop still drives one tool-disabled wrap-up turn after the run has spoken", async () => {
+		const id = "BudgetReporter";
+		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+			if (promptIndex === 1) {
+				// Free-running exploration that SAYS something: budget 2 → stop at 3.
+				for (let i = 1; i <= 3; i++) {
+					const message = assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop");
+					pushMessage(message);
+					emit({ type: "message_end", message } as unknown as AgentSessionEvent);
+				}
+				return;
+			}
+			const wrapUp = assistantText("Partial findings: the API surface is in src/api.");
+			pushMessage(wrapUp);
+			emit({ type: "message_end", message: wrapUp } as unknown as AgentSessionEvent);
+			emit({ type: "agent_end", messages: [wrapUp] } as unknown as AgentSessionEvent);
+		});
+		mockCreateAgentSession(handle.session);
+
+		const result = await runSubprocess({ ...baseOptions(id), structured: false as const });
+
+		expect(handle.prompts).toHaveLength(2);
+		expect(handle.prompts[1]?.options?.synthetic).toBe(true);
+		// No yield tool to name in an unstructured run: the wrap-up turn answers
+		// with text and nothing else.
+		expect(handle.prompts[1]?.options?.toolChoice).toBe("none");
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("Partial findings");
+		expect(result.endedEmpty).toBeUndefined();
+		expect(result.budgetCrossed).toBe(true);
 	});
 
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {

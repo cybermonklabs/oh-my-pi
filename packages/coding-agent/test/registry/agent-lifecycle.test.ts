@@ -10,6 +10,7 @@ import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/p
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionStub {
@@ -339,6 +340,146 @@ describe("AgentLifecycleManager", () => {
 		lifecycle.adopt("5-Sub", { idleTtlMs: 0 });
 
 		await expect(lifecycle.ensureLive("5-Sub")).rejects.toThrow(/cannot be revived.*no reviver registered/);
+	});
+
+	// Round-three review finding 6: a cold-revivable park is not unreachable. The
+	// relay reads this answer to tell a waker whether messaging the agent can
+	// still work, and a "no" there sends it to re-dispatch work one message would
+	// have resumed. Only the async factory knows, so the sync answer is `unknown`.
+	it("answers unknown for a parked ref a persisted factory could still revive, which ensureLive proves", async () => {
+		const revived = makeSessionStub();
+		registry.register({
+			id: "Cold-Reach",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile: "/tmp/Cold-Reach.jsonl",
+			status: "parked",
+		});
+
+		// No factory installed yet: nothing on this box can rebuild the reviver.
+		expect(lifecycle.messageReachability("Cold-Reach")).toBe("unreachable");
+
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => async () => revived.session,
+			() => TTL,
+		);
+		expect(lifecycle.messageReachability("Cold-Reach")).toBe("unknown");
+
+		// The control for the answer: a message does reach it.
+		expect(await lifecycle.ensureLive("Cold-Reach")).toBe(revived.session);
+		expect(lifecycle.messageReachability("Cold-Reach")).toBe("live");
+	});
+
+	// Round-one review of the rebuild, finding 7: a kill stops the turns, it does
+	// not take the transcript away. Answering "gone" for a killed agent whose work
+	// a message would resume makes a lane's work look lost; a release, which does
+	// take the transcript away, still answers no.
+	it("answers unknown for a killed ref a persisted factory could still revive, and unreachable once released", async () => {
+		const revived = makeSessionStub();
+		const live = makeSessionStub();
+		const ref = registry.register({
+			id: "Killed-Reach",
+			displayName: "task",
+			kind: "sub",
+			session: live.session,
+			sessionFile: "/tmp/Killed-Reach.jsonl",
+			status: "idle",
+		});
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => async () => revived.session,
+			() => TTL,
+		);
+		expect(lifecycle.messageReachability("Killed-Reach")).toBe("live");
+
+		// The kill: the ref stays registered as terminal `aborted`, its transcript
+		// on disk.
+		expect(await lifecycle.release("Killed-Reach", ref, { tombstone: true })).toBe(true);
+		expect(registry.get("Killed-Reach")).toMatchObject({ status: "aborted", session: null });
+		expect(lifecycle.messageReachability("Killed-Reach")).toBe("unknown");
+
+		// The control, so this is not a blanket yes for anything killed: a ref with
+		// no transcript on disk has nothing to rebuild from, and the answer is no.
+		const bare = registry.register({
+			id: "Killed-Bare",
+			displayName: "task",
+			kind: "sub",
+			session: makeSessionStub().session,
+			status: "idle",
+		});
+		expect(await lifecycle.release("Killed-Bare", bare, { tombstone: true })).toBe(true);
+		expect(lifecycle.messageReachability("Killed-Bare")).toBe("unreachable");
+	});
+
+	it("answers revivable for a parked ref holding its own reviver, and unreachable once released", async () => {
+		const revived = makeSessionStub();
+		const live = makeSessionStub();
+		registry.register({
+			id: "Warm-Reach",
+			displayName: "task",
+			kind: "sub",
+			session: live.session,
+			sessionFile: "/tmp/Warm-Reach.jsonl",
+			status: "idle",
+		});
+		lifecycle.adopt("Warm-Reach", { idleTtlMs: 0, revive: async () => revived.session });
+		expect(lifecycle.messageReachability("Warm-Reach")).toBe("live");
+
+		await lifecycle.park("Warm-Reach");
+		expect(lifecycle.messageReachability("Warm-Reach")).toBe("revivable");
+
+		await lifecycle.release("Warm-Reach");
+		expect(lifecycle.messageReachability("Warm-Reach")).toBe("unreachable");
+	});
+
+	// Sol review round 1 (2026-12-29): a release tears the ref down while its row
+	// still reads `idle`, and the result the parent reads is rendered in that
+	// window. Telling it to message an address `ensureLive` then refuses sends it
+	// to a door that is already shut.
+	it("tells a parent nothing to resume while the agent is being released", async () => {
+		const disposing = Promise.withResolvers<void>();
+		const holdDispose = Promise.withResolvers<void>();
+		const id = "Releasing-Summary";
+		const ref = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			status: "idle",
+			session: {
+				dispose: () => {
+					disposing.resolve();
+					return holdDispose.promise;
+				},
+				addDisposer: () => {},
+			} as unknown as AgentSession,
+		});
+		const result = {
+			id,
+			agent: "task",
+			endedEmpty: true,
+			exitCode: 1,
+			requests: 3,
+			output: "",
+			stderr: "",
+			durationMs: 5,
+			truncated: false,
+		} as unknown as Parameters<typeof formatTaskResultSummary>[0];
+		const render = (): string => formatTaskResultSummary(result, { totalDurationMs: 5 });
+		// The control: before the release, the same result names the resume path.
+		expect(render()).toContain(`write agent://${id}`);
+
+		const released = lifecycle.release(id, ref);
+		await disposing.promise;
+		try {
+			expect(registry.get(id)?.status).toBe("idle");
+			expect(lifecycle.messageReachability(id)).toBe("unreachable");
+			await expect(lifecycle.ensureLive(id)).rejects.toThrow("being released");
+			expect(render()).not.toContain("write agent://");
+		} finally {
+			holdDispose.resolve();
+			await released;
+		}
+		expect(render()).not.toContain("write agent://");
 	});
 
 	it("ensureLive cold-revives a parked ref via the persisted factory and rejoins the lifecycle", async () => {
