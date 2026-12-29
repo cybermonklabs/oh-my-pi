@@ -861,6 +861,60 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("Race-ParkOnce")?.session).toBeNull();
 	});
 
+	it("park tells the adoption to let go of what only a live agent needs", async () => {
+		const stub = makeSessionStub();
+		const parked: string[] = [];
+		registerIdleSub("Park-Hook", stub.session, "/tmp/Park-Hook.jsonl");
+		lifecycle.adopt("Park-Hook", {
+			idleTtlMs: 0,
+			onPark: () => parked.push(registry.get("Park-Hook")?.status ?? "gone"),
+			revive: async () => makeSessionStub().session,
+		});
+
+		await lifecycle.park("Park-Hook");
+
+		// Once per park, with the ref already parked: the hook never sees a live agent.
+		expect(parked).toEqual(["parked"]);
+
+		// And again on the next park of the revived agent.
+		await lifecycle.ensureLive("Park-Hook");
+		await lifecycle.park("Park-Hook");
+		expect(parked).toEqual(["parked", "parked"]);
+	});
+
+	it("a cancelled park leaves the adoption holding what the live agent needs", async () => {
+		const stub = makeSessionStub();
+		let parkHooks = 0;
+		registerIdleSub("Park-Hook-Cancel", stub.session, "/tmp/Park-Hook-Cancel.jsonl");
+		lifecycle.adopt("Park-Hook-Cancel", { idleTtlMs: 0, onPark: () => parkHooks++ });
+
+		// Same tick as the park: ensureLive cancels it before the detach commits.
+		const parking = lifecycle.park("Park-Hook-Cancel");
+		const kept = await lifecycle.ensureLive("Park-Hook-Cancel");
+		await parking;
+
+		expect(kept).toBe(stub.session);
+		expect(registry.get("Park-Hook-Cancel")?.status).toBe("idle");
+		expect(parkHooks).toBe(0);
+	});
+
+	it("a park hook that throws does not stop the park", async () => {
+		const stub = makeSessionStub();
+		registerIdleSub("Park-Hook-Throws", stub.session, "/tmp/Park-Hook-Throws.jsonl");
+		lifecycle.adopt("Park-Hook-Throws", {
+			idleTtlMs: 0,
+			onPark: () => {
+				throw new Error("park hook blew up");
+			},
+		});
+
+		await lifecycle.park("Park-Hook-Throws");
+
+		expect(stub.disposeCalls()).toBe(1);
+		expect(registry.get("Park-Hook-Throws")?.status).toBe("parked");
+		expect(registry.get("Park-Hook-Throws")?.session).toBeNull();
+	});
+
 	it("dispose failure still leaves the agent parked and detached", async () => {
 		const stub = makeSessionStub(async () => {
 			throw new Error("dispose blew up");

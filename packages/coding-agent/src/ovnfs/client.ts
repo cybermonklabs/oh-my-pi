@@ -45,6 +45,15 @@ interface Pending {
 	reject(reason: unknown): void;
 }
 
+/**
+ * Hears a request's life at the daemon: `sent` once its frame is written, then `ended` once the daemon can no longer
+ * act on it (it answered, also after a cancel, or the connection closed). A request never sent hears neither.
+ */
+export interface RequestTrack {
+	sent(): void;
+	ended(): void;
+}
+
 /** An authenticated connection to one daemon, multiplexing calls by request id. */
 class Connection {
 	readonly #conn: net.Socket;
@@ -104,9 +113,11 @@ class Connection {
 
 	/**
 	 * Run `op`. Aborting `signal` sends `{"cancel": id}` and rejects with
-	 * `signal.reason` at once; the connection stays open for other calls.
+	 * `signal.reason` at once; the connection stays open for other calls. A
+	 * daemon may still finish the request before it reads the cancel: `track`
+	 * hears when it answered, and the connection waits for that answer.
 	 */
-	call(op: string, args: object, signal?: AbortSignal): Promise<unknown> {
+	call(op: string, args: object, signal?: AbortSignal, track?: RequestTrack): Promise<unknown> {
 		if (signal?.aborted) return Promise.reject(signal.reason);
 		if (this.#closed) return Promise.reject(this.#closed);
 		if (!this.#ops?.has(op)) {
@@ -115,8 +126,12 @@ class Connection {
 		const id = this.#next++;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		const onAbort = () => {
-			if (!this.#pending.delete(id)) return;
-			this.#idle();
+			if (!this.#pending.has(id)) return;
+			// A tracked request stays pending until the daemon answers it.
+			if (!track) {
+				this.#pending.delete(id);
+				this.#idle();
+			}
 			if (!this.#closed) this.#conn.write(frame({ cancel: id }));
 			reject(signal?.reason);
 		};
@@ -124,15 +139,18 @@ class Connection {
 		this.#pending.set(id, {
 			resolve: value => {
 				signal?.removeEventListener("abort", onAbort);
+				track?.ended();
 				resolve(value);
 			},
 			reject: reason => {
 				signal?.removeEventListener("abort", onAbort);
+				track?.ended();
 				reject(reason);
 			},
 		});
 		this.#conn.ref();
 		this.#conn.write(frame({ id, [op]: args }));
+		track?.sent();
 		return promise;
 	}
 
@@ -237,12 +255,19 @@ function connection(socket: string, signal?: AbortSignal): Promise<Connection> {
  * Run `op` on the daemon at `socket` over the shared connection. Rejects with
  * {@link OvnfsError} for a daemon error, with the socket error (e.g.
  * `ECONNREFUSED`, `ENOENT`) when it cannot connect, and with `signal.reason`
- * once `signal` aborts (the daemon is told to cancel).
+ * once `signal` aborts (the daemon is told to cancel). `track` hears when the
+ * request was sent and when the daemon ended it ({@link RequestTrack}).
  */
-export async function callSocket<T>(socket: string, op: string, args: object, signal?: AbortSignal): Promise<T> {
+export async function callSocket<T>(
+	socket: string,
+	op: string,
+	args: object,
+	signal?: AbortSignal,
+	track?: RequestTrack,
+): Promise<T> {
 	const conn = await connection(socket, signal);
 	// Replies are the daemon's api shapes; callers name the one their op returns.
-	return conn.call(op, args, signal) as Promise<T>;
+	return conn.call(op, args, signal, track) as Promise<T>;
 }
 
 /** The optional request fields the daemon at `socket` honors; empty for one that names none. */

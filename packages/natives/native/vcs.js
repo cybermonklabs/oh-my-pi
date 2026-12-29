@@ -1,4 +1,3 @@
-import { $ } from "bun";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { loadNative } from "./loader-state.js";
@@ -92,9 +91,12 @@ export function clone(url, target, options = {}, signal) {
 	return api().vcsGitClone(url, target, options, signal);
 }
 
-/** Sever a copied working tree from shared git metadata. */
-export function detachGitDir(worktreeRoot, sourceCommonDir, signal) {
-	return api().vcsDetachGitDir(worktreeRoot, sourceCommonDir, signal);
+/**
+ * Sever a copied working tree from shared git metadata. `signal` ends a wait
+ * for the source's worktree registration lock; `onNotice` hears what it says.
+ */
+export function detachGitDir(worktreeRoot, sourceCommonDir, signal, onNotice) {
+	return api().vcsDetachGitDir(worktreeRoot, sourceCommonDir, signal, onNotice);
 }
 
 /**
@@ -150,16 +152,14 @@ export async function copyGitObjects(isolationRoot, sourceRoot) {
 }
 
 /**
- * Run Git's checkout hook in a newly created linked worktree, using the same
- * null old HEAD and branch-switch flag as `git worktree add`.
+ * Run the checkout hook of the checkout `sourceRoot` in its newly created
+ * linked worktree, as `git worktree add` run in `sourceRoot` runs it: the hook
+ * file itself, with the null old HEAD and the branch-switch flag, without
+ * `GIT_DIR` or `GIT_WORK_TREE`. Exit status 0 and no output when there is no
+ * hook to run.
  */
-export async function runPostCheckoutHook(worktreeRoot, head) {
-	const nullOid = "0".repeat(head.length);
-	const result = await $`git hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
-		.cwd(worktreeRoot)
-		.quiet()
-		.nothrow();
-	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+export async function runPostCheckoutHook(sourceRoot, worktreeRoot, head) {
+	return api().isoRunPostCheckoutHook(sourceRoot, worktreeRoot, head);
 }
 
 /** Join patch fragments, preserving each part's trailing newline. */

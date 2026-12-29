@@ -28,6 +28,7 @@ use std::{
 	time::Duration,
 };
 
+use pi_iso::pipes::ChildIo;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
@@ -49,13 +50,20 @@ pub const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 pub const OUTPUT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
-/// How long a synchronous call waits for its pipes once it killed git: a
-/// process that left git's process tree (a daemon git started) can hold a
-/// write end for as long as it lives, and the call must not wait for it.
-const PIPE_DRAIN: Duration = Duration::from_secs(5);
-/// The longest sleep between two checks of a synchronous call's child.
+/// The longest wait for a synchronous call's pipes before the child's exit
+/// status is read again.
 const SYNC_POLL: Duration = Duration::from_millis(10);
+/// How long a call reads its child's pipes once the child has exited (or, for
+/// a synchronous call, been killed). The output is complete at the child's
+/// exit, unless a process it started (a hook's background job, a credential
+/// helper) still holds a write end; the call must not wait for that process to
+/// end. rcopy bounds the same wait (`Limits::drain`).
+const PIPE_DRAIN: Duration = Duration::from_secs(5);
 const TRUNCATION_MARKER: &str = "\n[git subprocess output truncated at the capture limit]\n";
+/// Ends a call's stderr when its pipes were still open [`PIPE_DRAIN`] after git
+/// exited and reading stopped: a process git started held them.
+const DRAIN_CUT_MARKER: &str =
+	"\n[git exited, and a process it started still held its pipes 5 s later; reading stopped]\n";
 
 /// Cancels a synchronous git call, and ends what it runs at the moment it
 /// fires.
@@ -375,24 +383,26 @@ impl EnvSink for tokio::process::Command {
 /// UTF-8 character locale. `LC_ALL` must go: it outranks `LC_MESSAGES`, so
 /// leaving it inherited would hand back localized diagnostics.
 ///
+/// The repository-local variables (`pi_iso::git_process::LOCAL_GIT_ENV`, what
+/// `git rev-parse --local-env-vars` prints) each point git at another
+/// repository, index, object store or config than the one this crate names.
+///
 /// The `*_PATHSPECS` variables are global pathspec modes, so an inherited
 /// `GIT_LITERAL_PATHSPECS=1` would make the `:(literal)` magic this crate
 /// builds match a filename containing that prefix (i.e. nothing), and
 /// `GIT_ICASE_PATHSPECS=1` would match case variants the caller did not ask
 /// for. Explicit magic is only explicit once they are gone.
 fn apply_env(cmd: &mut impl EnvSink) {
-	for stripped in [
-		"GIT_DIR",
-		"GIT_COMMON_DIR",
-		"GIT_WORK_TREE",
-		"GIT_INDEX_FILE",
-		"GIT_OBJECT_DIRECTORY",
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	let pathspecs = [
 		"GIT_LITERAL_PATHSPECS",
 		"GIT_GLOB_PATHSPECS",
 		"GIT_NOGLOB_PATHSPECS",
 		"GIT_ICASE_PATHSPECS",
-	] {
+	];
+	for stripped in pi_iso::git_process::LOCAL_GIT_ENV
+		.into_iter()
+		.chain(pathspecs)
+	{
 		cmd.unset(stripped);
 	}
 	if let Some(lc_all) = std::env::var_os("LC_ALL") {
@@ -443,6 +453,11 @@ pub(crate) const fn detach_from_terminal(_cmd: &mut std::process::Command) {}
 
 /// Run `git` asynchronously with bounded capture and a deadline.
 /// Non-zero exits are returned in [`CliOutput`], not raised.
+///
+/// The deadline and `options.cancel` cover the whole call: git's run, and the
+/// wait for its pipes after it exits. That wait is also bounded by
+/// [`PIPE_DRAIN`]; when the bound ends it, the call returns git's exit status
+/// and what was read, its stderr marked ([`DRAIN_CUT_MARKER`]).
 pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Result<CliOutput> {
 	let argv = hardened_args(args, options.read_only);
 	let mut cmd = tokio::process::Command::new("git");
@@ -472,13 +487,16 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 
 	let stdout = child.stdout.take().expect("stdout piped");
 	let stderr = child.stderr.take().expect("stderr piped");
-	let stdout_task = tokio::spawn(read_capped(stdout));
-	let stderr_task = tokio::spawn(read_capped(stderr));
+	let stdout_capture = Arc::new(Mutex::new(Capture::default()));
+	let stderr_capture = Arc::new(Mutex::new(Capture::default()));
+	let mut stdout_task = tokio::spawn(read_capped(stdout, Arc::clone(&stdout_capture)));
+	let mut stderr_task = tokio::spawn(read_capped(stderr, Arc::clone(&stderr_capture)));
 
 	let timeout = options.timeout.unwrap_or(COMMAND_TIMEOUT);
+	let deadline = tokio::time::Instant::now() + timeout;
 	let cancel = options.cancel.clone().unwrap_or_default();
 	let exit = tokio::select! {
-		status = tokio::time::timeout(timeout, child.wait()) => match status {
+		status = tokio::time::timeout_at(deadline, child.wait()) => match status {
 			Ok(status) => status.map_err(Error::Io)?,
 			Err(_elapsed) => {
 				terminate(&mut child).await;
@@ -495,13 +513,56 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 		},
 	};
 
-	let stdout = stdout_task
-		.await
-		.map_err(|err| Error::backend("git run", err))??;
-	let stderr = stderr_task
-		.await
-		.map_err(|err| Error::backend("git run", err))??;
-	Ok(CliOutput { exit_code: exit.code().unwrap_or(-1), stdout, stderr })
+	// The output is complete once git exits, unless a process it started still
+	// holds a write end of a pipe: read on until EOF, for at most `PIPE_DRAIN`,
+	// and stop at the call's deadline or cancel.
+	enum Drain {
+		/// Both pipes reached their end, or a read failed.
+		Read(Result<()>),
+		/// [`PIPE_DRAIN`] passed first.
+		Bound,
+		Deadline,
+		Canceled,
+	}
+	let drained_by = tokio::time::Instant::now() + PIPE_DRAIN;
+	let read = async {
+		for task in [&mut stdout_task, &mut stderr_task] {
+			task
+				.await
+				.map_err(|err| Error::backend("git run", err))?
+				.map_err(Error::Io)?;
+		}
+		Ok::<(), Error>(())
+	};
+	let drain = tokio::select! {
+		read = read => Drain::Read(read),
+		() = tokio::time::sleep_until(drained_by.min(deadline)) => {
+			if drained_by <= deadline { Drain::Bound } else { Drain::Deadline }
+		},
+		() = cancel.cancelled() => Drain::Canceled,
+	};
+	// A task still reading holds its pipe open: abort it (a no-op on one that
+	// ended).
+	stdout_task.abort();
+	stderr_task.abort();
+	let drain_cut = match drain {
+		Drain::Read(read) => {
+			read?;
+			false
+		},
+		Drain::Bound => true,
+		Drain::Deadline => {
+			return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
+		},
+		Drain::Canceled => return Err(Error::Canceled),
+	};
+	let stdout = Capture::take(&stdout_capture);
+	let stderr = Capture::take(&stderr_capture);
+	Ok(CliOutput {
+		exit_code: exit.code().unwrap_or(-1),
+		stdout:    captured_text(stdout.bytes, stdout.truncated, false),
+		stderr:    captured_text(stderr.bytes, stderr.truncated, drain_cut),
+	})
 }
 
 /// Run `git` asynchronously and map a non-zero exit to [`Error::Cli`].
@@ -557,8 +618,8 @@ pub(crate) fn prefers_in_process(err: &Error) -> bool {
 
 /// Synchronous bounded runner with a caller-chosen deadline; render paths pass
 /// [`SYNC_TIMEOUT`] so a stalled git cannot freeze the UI. Stdout/stderr are
-/// drained concurrently with capped retention, so output larger than the OS
-/// pipe buffer can never stall the child into a spurious timeout.
+/// drained while the child runs, with capped retention, so output larger than
+/// the OS pipe buffer can never stall the child into a spurious timeout.
 pub(crate) fn run_sync(cwd: &Path, args: &[String], timeout: Duration) -> Result<CliOutput> {
 	run_sync_capped(cwd, args, timeout, OUTPUT_LIMIT_BYTES, None)
 }
@@ -681,63 +742,58 @@ fn run_sync_impl(
 	if let (Some(cancel), Some(tree)) = (cancel, &tree) {
 		cancel.enter(tree);
 	}
-	let stdout = spawn_sync_reader("git-cli-stdout", child.stdout.take(), limit);
-	let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), limit);
-	std::thread::scope(|scope| {
-		// The writer runs beside the deadline loop: a child that stops reading
-		// must still be killed on time, and the kill closes the pipe, which
-		// unblocks the writer before the scope joins it.
-		if let Some(write) = write
-			&& let Some(mut pipe) = child.stdin.take()
-		{
-			let writer = std::thread::Builder::new()
-				.name("git-cli-stdin".into())
-				.spawn_scoped(scope, move || {
-					use std::io::Write;
-					// A child that exits early closes the pipe; its exit status
-					// is the answer, not this write error.
-					let _ = pipe.write_all(write.stdin);
-				});
-			if let Err(err) = writer {
-				// The dropped pipe reads as an empty input; the child must not
-				// act on it.
-				kill_tree(&mut child, tree.as_deref());
-				if let Some(cancel) = cancel {
-					cancel.leave();
-				}
-				let _ = child.wait();
-				return Err(Error::backend("git spawn stdin writer", err));
+	// The calling thread drains stdout and stderr and feeds stdin between reads
+	// of the exit status ([`ChildIo`]): a call starts no thread. A helper thread
+	// per pipe and call could each get a glibc malloc arena of its own, which
+	// keeps the output it read after the thread ends.
+	let stdin = write.map(|write| Arc::new(write.stdin.to_vec()));
+	let io = match ChildIo::new(
+		child.stdout.take(),
+		child.stderr.take(),
+		child.stdin.take(),
+		stdin,
+		limit,
+	) {
+		Ok(io) => io,
+		Err(err) => {
+			// The pipes are closed: stdin reads as empty, and the child must not
+			// act on it.
+			kill_tree(&mut child, tree.as_deref());
+			if let Some(cancel) = cancel {
+				cancel.leave();
 			}
-		}
-		wait_sync(argv, child, tree.as_ref(), [stdout, stderr], timeout, cancel, allow_index_write)
-	})
+			let _ = child.wait();
+			return Err(Error::backend("git set up its pipes", err));
+		},
+	};
+	wait_sync(argv, child, tree.as_ref(), io, timeout, cancel, allow_index_write)
 }
 
 /// Deadline loop and output collection for [`run_sync_impl`].
 ///
-/// The loop checks the child, `cancel` and the deadline every [`SYNC_POLL`].
-/// A fired cancel or the deadline ends git's process tree
-/// ([`terminate_sync`]). A git that exited before the loop saw the fired
-/// cancel (the cancel's own SIGTERM ends it at once) still makes the call
-/// [`Error::Canceled`], and what it started is killed. The pipe readers are
-/// then waited on for at most [`PIPE_DRAIN`]: a process outside the tree can
-/// keep a pipe open, and a reader still blocked after that is left to end
-/// with it. After a normal exit the readers are waited on until git's pipes
-/// close, unless `cancel` fires meanwhile, which kills what is left of the
-/// tree and starts the [`PIPE_DRAIN`] bound. git is reaped last, after
-/// `cancel` stopped naming its tree.
+/// The loop checks the child, `cancel` and the deadline between pumps of the
+/// pipes, each of at most [`SYNC_POLL`]. A fired cancel or the deadline ends
+/// git's process tree ([`terminate_sync`]). A git that exited before the loop
+/// saw the fired cancel (the cancel's own SIGTERM ends it at once) still makes
+/// the call [`Error::Canceled`], and what it started is killed. The pipes are
+/// then read until their end, for at most [`PIPE_DRAIN`]: a process outside
+/// the tree can keep one open, and a call whose drain that bound ended says so
+/// in its stderr ([`DRAIN_CUT_MARKER`]). A `cancel` that fires during the
+/// drain of a normal exit kills what is left of the tree and starts the bound
+/// again. git is reaped last, after `cancel` stopped naming its tree.
 ///
 /// An `index_writer` (the stat-cache refresh) that a cancel or the deadline
 /// finds running on unix is never killed: a SIGKILL can land while it holds
 /// `index.lock`, which git removes from its SIGTERM handler alone. It gets the
 /// cancel's SIGTERM and SIGCONT; the call returns [`Error::Canceled`] (or
 /// [`Error::CliTimeout`]) at once, and [`reap_writer`] waits for git off this
-/// thread, asking it again at the deadline.
+/// thread, with its pipes, so a handler that writes more than a pipe holds
+/// still reaches the line that removes the lock.
 fn wait_sync(
 	argv: &[String],
 	mut child: std::process::Child,
 	tree: Option<&Arc<ProcessTree>>,
-	readers: [Option<std::thread::JoinHandle<String>>; 2],
+	mut io: ChildIo,
 	timeout: Duration,
 	cancel: Option<&GitCancel>,
 	index_writer: bool,
@@ -750,6 +806,10 @@ fn wait_sync(
 	let cancelled = || cancel.is_some_and(GitCancel::is_cancelled);
 	let group = tree.map(Arc::as_ref);
 	let deadline = std::time::Instant::now() + timeout;
+	// Off unix there is no SIGTERM to leave an index writer with: it ends as
+	// any call does.
+	#[cfg(not(unix))]
+	let _ = index_writer;
 	let polled = loop {
 		match child_has_exited(&mut child) {
 			Ok(true) if cancelled() => {
@@ -759,11 +819,10 @@ fn wait_sync(
 				break Ok(End::Canceled);
 			},
 			Ok(true) => break Ok(End::Exited),
-			Ok(false)
-				if index_writer
-					&& cfg!(unix)
-					&& (cancelled() || std::time::Instant::now() >= deadline) =>
-			{
+			// unix only: the reaper takes `io` to its thread, which the Windows
+			// pipes cannot go to.
+			#[cfg(unix)]
+			Ok(false) if index_writer && (cancelled() || std::time::Instant::now() >= deadline) => {
 				let canceled = cancelled();
 				// The cancel signalled the group itself; without a tree it
 				// could not. Past the deadline the reaper asks at once.
@@ -773,9 +832,11 @@ fn wait_sync(
 				if let Some(cancel) = cancel {
 					cancel.leave();
 				}
-				// The readers are detached: they end when git's pipes close.
-				drop(readers);
-				reap_writer(child, tree.cloned(), deadline);
+				// The pipes go to the reaper with the child: it reads them until
+				// git exits, so a SIGTERM handler that writes more than a pipe
+				// holds still reaches the line that removes the lock, and git
+				// never reads EPIPE from a call that has returned.
+				reap_writer(child, tree.cloned(), deadline, io);
 				return Err(if canceled {
 					Error::Canceled
 				} else {
@@ -783,17 +844,22 @@ fn wait_sync(
 				});
 			},
 			Ok(false) if cancelled() => {
-				terminate_sync(&mut child, group, TERMINATE_GRACE);
+				terminate_sync(&mut child, group, &mut io, TERMINATE_GRACE);
 				break Ok(End::Canceled);
 			},
 			Ok(false) if std::time::Instant::now() >= deadline => {
-				terminate_sync(&mut child, group, TERMINATE_GRACE);
+				terminate_sync(&mut child, group, &mut io, TERMINATE_GRACE);
 				break Ok(End::Deadline);
 			},
-			Ok(false) => std::thread::sleep(SYNC_POLL),
+			Ok(false) => {
+				if let Err(err) = io.pump(SYNC_POLL) {
+					terminate_sync(&mut child, group, &mut io, TERMINATE_GRACE);
+					break Err(Error::backend("git wait for its pipes", err));
+				}
+			},
 			Err(err) => {
 				kill_tree(&mut child, group);
-				break Err(err);
+				break Err(Error::Io(err));
 			},
 		}
 	};
@@ -804,43 +870,60 @@ fn wait_sync(
 				cancel.leave();
 			}
 			let _ = child.wait();
-			return Err(Error::Io(err));
+			return Err(err);
 		},
 	};
-	let finished = || {
-		readers.iter().all(|reader| {
-			reader
-				.as_ref()
-				.is_none_or(std::thread::JoinHandle::is_finished)
-		})
-	};
-	let mut drain_by = (!matches!(end, End::Exited)).then(|| std::time::Instant::now() + PIPE_DRAIN);
-	while !finished() {
-		match drain_by {
-			Some(by) if std::time::Instant::now() >= by => break,
-			None if cancelled() => {
-				// git exited, but what it started still holds its pipes: the
-				// caller gave up, so end them too.
-				kill_tree(&mut child, group);
-				end = End::Canceled;
-				drain_by = Some(std::time::Instant::now() + PIPE_DRAIN);
-			},
-			_ => std::thread::sleep(SYNC_POLL),
+	// The output is complete once git exits, unless a process it started still
+	// holds a write end: read on until the pipes end, for at most
+	// [`PIPE_DRAIN`]. A cancel during the drain of a normal exit ends what git
+	// started, and starts the bound again.
+	let mut drain_by = std::time::Instant::now() + PIPE_DRAIN;
+	let mut watch_cancel = matches!(end, End::Exited) && cancel.is_some();
+	let mut drain_failed = None;
+	while !io.is_finished() {
+		let left = drain_by.saturating_duration_since(std::time::Instant::now());
+		if left.is_zero() {
+			break;
+		}
+		if watch_cancel && cancelled() {
+			// git exited, but what it started still holds its pipes: the caller
+			// gave up, so end them too.
+			kill_tree(&mut child, group);
+			end = End::Canceled;
+			watch_cancel = false;
+			drain_by = std::time::Instant::now() + PIPE_DRAIN;
+			continue;
+		}
+		// A cancel is seen between pumps, so each pump is short while one can
+		// still arrive.
+		let wait = if watch_cancel {
+			left.min(SYNC_POLL)
+		} else {
+			left
+		};
+		if let Err(err) = io.pump(wait) {
+			drain_failed = Some(err);
+			break;
 		}
 	}
+	let drain_cut = !io.is_finished();
 	if let Some(cancel) = cancel {
 		cancel.leave();
 	}
 	let status = child.wait()?;
-	// A reader still blocked is detached: it ends when the last holder of its
-	// pipe closes it.
-	let [stdout, stderr] = readers.map(|reader| {
-		reader
-			.filter(std::thread::JoinHandle::is_finished)
-			.map_or_default(|h| h.join().unwrap_or_default())
-	});
+	let (stdout_truncated, stderr_truncated) = io.truncated();
+	// A child that exits early closes its stdin; its exit status is the answer,
+	// not how the write went.
+	let (stdout, stderr, _stdin) = io.finish();
+	if let Some(err) = drain_failed {
+		return Err(Error::backend("git wait for its pipes", err));
+	}
 	match end {
-		End::Exited => Ok(CliOutput { exit_code: status.code().unwrap_or(-1), stdout, stderr }),
+		End::Exited => Ok(CliOutput {
+			exit_code: status.code().unwrap_or(-1),
+			stdout:    captured_text(stdout, stdout_truncated, false),
+			stderr:    captured_text(stderr, stderr_truncated, drain_cut),
+		}),
 		End::Deadline => Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) }),
 		End::Canceled => Err(Error::Canceled),
 	}
@@ -863,15 +946,29 @@ fn wait_sync(
 /// When no thread can be started the wait runs here, and the call returns
 /// late rather than SIGKILL git mid-write: after the deadline's report it
 /// returns and leaves git unreaped.
+///
+/// The reaper reads `io` while it waits, in place of a sleep: a SIGTERM
+/// handler that writes more than a pipe holds still reaches the line that
+/// removes the lock. The pipes close when the reaper ends.
+#[cfg(unix)]
 fn reap_writer(
 	child: std::process::Child,
 	tree: Option<Arc<ProcessTree>>,
 	deadline: std::time::Instant,
+	io: ChildIo,
 ) {
+	/// Reads `io` for at most [`SYNC_POLL`] (see [`ChildIo::pump`]), or sleeps
+	/// that long when the wait on the pipes fails.
+	fn pause(io: &mut ChildIo) {
+		if io.pump(SYNC_POLL).is_err() {
+			std::thread::sleep(SYNC_POLL);
+		}
+	}
 	fn reap(
 		mut child: std::process::Child,
 		tree: Option<Arc<ProcessTree>>,
 		deadline: std::time::Instant,
+		mut io: ChildIo,
 		detached: bool,
 	) {
 		let group = tree.as_deref();
@@ -889,7 +986,7 @@ fn reap_writer(
 					while std::time::Instant::now() < grace
 						&& matches!(child_has_exited(&mut child), Ok(false))
 					{
-						std::thread::sleep(SYNC_POLL);
+						pause(&mut io);
 					}
 					if matches!(child_has_exited(&mut child), Ok(false)) {
 						eprintln!(
@@ -902,7 +999,7 @@ fn reap_writer(
 						}
 					}
 				},
-				Ok(false) => std::thread::sleep(SYNC_POLL),
+				Ok(false) => pause(&mut io),
 			}
 		}
 		let _ = child.wait();
@@ -911,17 +1008,17 @@ fn reap_writer(
 	let reaper = std::thread::Builder::new()
 		.name("git-cli-reap".into())
 		.spawn(move || {
-			if let Ok((child, tree)) = receive.recv() {
-				reap(child, tree, deadline, true);
+			if let Ok((child, tree, io)) = receive.recv() {
+				reap(child, tree, deadline, io, true);
 			}
 		});
 	match reaper {
 		Ok(_) => {
-			if let Err(std::sync::mpsc::SendError((child, tree))) = send.send((child, tree)) {
-				reap(child, tree, deadline, false);
+			if let Err(std::sync::mpsc::SendError((child, tree, io))) = send.send((child, tree, io)) {
+				reap(child, tree, deadline, io, false);
 			}
 		},
-		Err(_) => reap(child, tree, deadline, false),
+		Err(_) => reap(child, tree, deadline, io, false),
 	}
 }
 
@@ -956,7 +1053,10 @@ fn term_tree(child: &std::process::Child, tree: Option<&ProcessTree>) {
 /// git unlinks its lock files (`index.lock`, ref locks) from its SIGTERM
 /// handler and cannot on SIGKILL. A deadline that only SIGKILLs leaves a stale
 /// lock behind, and every later write in that worktree fails until someone
-/// deletes it by hand.
+/// deletes it by hand. `io`'s pipes are drained through the grace period: a
+/// handler that writes more than a pipe holds (git's messages, a hook's
+/// output) would otherwise wait on the full pipe until the SIGKILL, its lock
+/// still held.
 ///
 /// The tree gets the SIGTERM with git, and the SIGKILL once git has exited or
 /// the grace ended: a hook, filter or submodule `git status` that git started
@@ -964,20 +1064,32 @@ fn term_tree(child: &std::process::Child, tree: Option<&ProcessTree>) {
 /// is left unreaped (see [`child_has_exited`]). Without a tree (Windows when
 /// the Job could not be made) the signals reach git alone; off unix there is no
 /// SIGTERM to give `grace` to, so the kill is the only signal.
-fn terminate_sync(child: &mut std::process::Child, tree: Option<&ProcessTree>, grace: Duration) {
+fn terminate_sync(
+	child: &mut std::process::Child,
+	tree: Option<&ProcessTree>,
+	io: &mut ChildIo,
+	grace: Duration,
+) {
 	term_tree(child, tree);
 	#[cfg(unix)]
 	{
 		let deadline = std::time::Instant::now() + grace;
+		// A wait on the pipes that fails stops the draining, not the grace
+		// period.
+		let mut draining = true;
 		while std::time::Instant::now() < deadline {
 			if matches!(child_has_exited(child), Ok(true) | Err(_)) {
 				break;
 			}
-			std::thread::sleep(SYNC_POLL);
+			if draining {
+				draining = io.pump(SYNC_POLL).is_ok();
+			} else {
+				std::thread::sleep(SYNC_POLL);
+			}
 		}
 	}
 	#[cfg(not(unix))]
-	let _ = grace;
+	let _ = (grace, io);
 	kill_tree(child, tree);
 }
 
@@ -992,47 +1104,14 @@ fn kill_tree(child: &mut std::process::Child, tree: Option<&ProcessTree>) {
 	}
 }
 
-/// Drain a child stream on a helper thread, mirroring [`read_capped`].
-///
-/// `None` when the stream is absent or the thread cannot be spawned (e.g.
-/// under the same memory pressure that motivates the CLI path); dropping the
-/// stream then closes the pipe, so a chatty child fails with EPIPE and
-/// surfaces as a non-zero exit instead of a hang.
-fn spawn_sync_reader(
-	name: &'static str,
-	stream: Option<impl std::io::Read + Send + 'static>,
-	limit: usize,
-) -> Option<std::thread::JoinHandle<String>> {
-	let stream = stream?;
-	std::thread::Builder::new()
-		.name(name.into())
-		.spawn(move || read_capped_sync(stream, limit))
-		.ok()
-}
-
-/// Synchronous mirror of [`read_capped`]: cap retention at `limit` while
-/// draining to EOF so the child never blocks.
-fn read_capped_sync(mut stream: impl std::io::Read, limit: usize) -> String {
-	let mut retained: Vec<u8> = Vec::new();
-	let mut buf = [0u8; 8 * 1024];
-	let mut truncated = false;
-	loop {
-		let n = match stream.read(&mut buf) {
-			Ok(0) | Err(_) => break,
-			Ok(n) => n,
-		};
-		if truncated {
-			continue;
-		}
-		let remaining = limit - retained.len();
-		if n <= remaining {
-			retained.extend_from_slice(&buf[..n]);
-		} else {
-			retained.extend_from_slice(&buf[..remaining]);
-			truncated = true;
-		}
-	}
+/// Text of `retained` output: marked when reading stopped at [`PIPE_DRAIN`]
+/// with a pipe still open (`drain_cut`), then when the child gave more than the
+/// cap kept (`truncated`; [`is_truncated`] reads that mark at the end).
+fn captured_text(retained: Vec<u8>, truncated: bool, drain_cut: bool) -> String {
 	let mut text = String::from_utf8_lossy_owned(retained);
+	if drain_cut {
+		text.push_str(DRAIN_CUT_MARKER);
+	}
 	if truncated {
 		text.push_str(TRUNCATION_MARKER);
 	}
@@ -1053,33 +1132,45 @@ fn spawn_error(cwd: &Path, err: std::io::Error) -> Error {
 	Error::Io(err)
 }
 
-/// Read a stream to completion, capping retention at [`OUTPUT_LIMIT_BYTES`]
-/// while continuing to drain so the child never blocks on a full pipe.
-async fn read_capped(mut stream: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
-	let mut retained: Vec<u8> = Vec::new();
+/// What a reader task of [`run`] has read, where the call still finds it when
+/// it stops the task before the pipe's end.
+#[derive(Default)]
+struct Capture {
+	/// The first [`OUTPUT_LIMIT_BYTES`] bytes.
+	bytes:     Vec<u8>,
+	/// Whether more came than `bytes` keeps.
+	truncated: bool,
+}
+
+impl Capture {
+	/// What `capture` holds, leaving it empty.
+	fn take(capture: &Mutex<Self>) -> Self {
+		std::mem::take(&mut *capture.lock().unwrap_or_else(PoisonError::into_inner))
+	}
+}
+
+/// Read a stream to completion into `capture`, capping retention at
+/// [`OUTPUT_LIMIT_BYTES`] while continuing to drain so the child never blocks
+/// on a full pipe.
+async fn read_capped(
+	mut stream: impl tokio::io::AsyncRead + Unpin,
+	capture: Arc<Mutex<Capture>>,
+) -> std::io::Result<()> {
 	let mut buf = [0u8; 8 * 1024];
-	let mut truncated = false;
 	loop {
-		let n = stream.read(&mut buf).await.map_err(Error::Io)?;
+		let n = stream.read(&mut buf).await?;
 		if n == 0 {
-			break;
+			return Ok(());
 		}
-		if truncated {
-			continue;
-		}
-		let remaining = OUTPUT_LIMIT_BYTES - retained.len();
-		if n <= remaining {
-			retained.extend_from_slice(&buf[..n]);
+		let mut kept = capture.lock().unwrap_or_else(PoisonError::into_inner);
+		let room = OUTPUT_LIMIT_BYTES - kept.bytes.len();
+		if n <= room {
+			kept.bytes.extend_from_slice(&buf[..n]);
 		} else {
-			retained.extend_from_slice(&buf[..remaining]);
-			truncated = true;
+			kept.bytes.extend_from_slice(&buf[..room]);
+			kept.truncated = true;
 		}
 	}
-	let mut text = String::from_utf8_lossy_owned(retained);
-	if truncated {
-		text.push_str(TRUNCATION_MARKER);
-	}
-	Ok(text)
 }
 
 /// SIGTERM, grace period, then SIGKILL.
@@ -1378,8 +1469,9 @@ wait $sleeper
 			.stdout(Stdio::null())
 			.stderr(Stdio::null())
 			.spawn()?;
+		let mut io = ChildIo::new(None, None, None, None, 0)?;
 		let started = std::time::Instant::now();
-		terminate_sync(&mut child, None, Duration::from_millis(200));
+		terminate_sync(&mut child, None, &mut io, Duration::from_millis(200));
 		// `terminate_sync` leaves the reap to its caller: the wait returns at
 		// once only when the kill already ended the child.
 		child.wait()?;
@@ -1631,5 +1723,355 @@ exec sleep 120
 			"the reaper left the SIGTERM-ignoring child of the writer running"
 		);
 		Ok(())
+	}
+
+	/// Set on a copy of this test binary that runs one test alone (see
+	/// [`rerun_alone`]); its value is the test's own.
+	#[cfg(unix)]
+	const ALONE: &str = "PI_VCS_TEST_ALONE";
+
+	/// Runs the test `name` of this module again, alone, in a copy of this test
+	/// binary of its own, with `stubs` first on `PATH` and [`ALONE`] set to
+	/// `value`, and checks that it passed and printed `report`. A stub `git`
+	/// there runs in place of git, and no other test's threads or children share
+	/// that process.
+	#[cfg(unix)]
+	fn rerun_alone(name: &str, stubs: &Path, value: &OsStr, report: &str) {
+		let path = std::env::join_paths(
+			std::iter::once(stubs.to_path_buf())
+				.chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+		)
+		.expect("PATH");
+		let name = format!(
+			"{}::{name}",
+			module_path!()
+				.split_once("::")
+				.expect("crate-qualified module path")
+				.1
+		);
+		let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+			.args(["--exact", &name, "--nocapture", "--test-threads=1"])
+			.env(ALONE, value)
+			.env("PATH", path)
+			.output()
+			.expect("re-exec test binary");
+		let text = format!(
+			"{}{}",
+			String::from_utf8_lossy(&child.stdout),
+			String::from_utf8_lossy(&child.stderr)
+		);
+		assert!(child.status.success(), "{text}");
+		// A filter that matches no test passes too: the report says this one ran.
+		assert!(text.contains(report), "UNKNOWN: {name} did not run alone: {text}");
+	}
+
+	/// git's SIGTERM handler can write more than a pipe holds before it removes
+	/// its lock (git's own messages, a hook's output): the deadline drains the
+	/// pipes through the grace period, so the handler finishes and the lock
+	/// goes.
+	///
+	/// A stub `git` holds a lock until SIGTERM; its handler writes 1 MiB to
+	/// stderr, then removes the lock.
+	#[cfg(unix)]
+	#[test]
+	fn run_sync_deadline_drains_git_while_its_sigterm_handler_writes() {
+		const REPORT: &str = "deadline with a SIGTERM handler that writes 1 MiB:";
+		if let Some(dir) = std::env::var_os(ALONE) {
+			let dir = Path::new(&dir);
+			let started = std::time::Instant::now();
+			let err = run_sync(dir, &["status".to_owned()], Duration::from_millis(300)).unwrap_err();
+			let elapsed = started.elapsed();
+			let entered = dir.join("term-entered").exists();
+			let lock = dir.join("index.lock").exists();
+			println!("{REPORT} {elapsed:?}, handler entered {entered}, lock left {lock}");
+			assert!(matches!(err, Error::CliTimeout { .. }), "{err:?}");
+			assert!(entered, "UNKNOWN: the stub's SIGTERM handler never ran");
+			assert!(
+				!lock,
+				"the SIGTERM handler waited on a full pipe and was killed before it removed its lock"
+			);
+			assert!(elapsed < TERMINATE_GRACE, "the runner waited out the grace period: {elapsed:?}");
+			return;
+		}
+		let dir = tempfile::tempdir().expect("tempdir");
+		let stubs = tempfile::tempdir().expect("tempdir");
+		let d = dir.path().display();
+		crate::testprog::write(
+			&stubs.path().join("git"),
+			&format!(
+				"#!/bin/sh\ntrap 'touch \"{d}/term-entered\"; head -c 1048576 /dev/zero >&2; rm -f \
+				 \"{d}/index.lock\"; exit 143' TERM\ntouch \"{d}/index.lock\"\nwhile :; do sleep 0.1; \
+				 done\n"
+			),
+		);
+		rerun_alone(
+			"run_sync_deadline_drains_git_while_its_sigterm_handler_writes",
+			stubs.path(),
+			dir.path().as_os_str(),
+			REPORT,
+		);
+	}
+
+	/// Once git exits, a synchronous call returns within [`PIPE_DRAIN`] with
+	/// git's output, though a process git started still holds git's stderr, and
+	/// its stderr says that reading stopped ([`DRAIN_CUT_MARKER`]).
+	///
+	/// A stub `git` prints a line and exits, leaving `sleep 30` behind with its
+	/// stderr.
+	#[cfg(unix)]
+	#[test]
+	fn run_sync_returns_though_a_process_git_started_holds_its_stderr() {
+		const REPORT: &str = "call with a leftover holding stderr:";
+		if let Some(dir) = std::env::var_os(ALONE) {
+			let dir = Path::new(&dir);
+			let started = std::time::Instant::now();
+			let out = run_sync(dir, &["status".to_owned()], SYNC_TIMEOUT);
+			let elapsed = started.elapsed();
+			let pid: Option<libc::pid_t> = std::fs::read_to_string(dir.join("leftover.pid"))
+				.ok()
+				.and_then(|pid| pid.trim().parse().ok());
+			// SAFETY: kill(2) with signal 0 only checks that the process exists.
+			let alive = pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
+			if let Some(pid) = pid {
+				// SAFETY: plain kill(2) on the stub's leftover.
+				unsafe {
+					libc::kill(pid, libc::SIGKILL);
+				}
+			}
+			println!("{REPORT} {elapsed:?}, leftover alive when it returned {alive}: {out:?}");
+			let out = out.expect("the stub exits 0");
+			assert_eq!((out.exit_code, out.stdout.as_str()), (0, "out\n"));
+			assert_eq!(out.stderr, DRAIN_CUT_MARKER, "the result does not say the drain was cut");
+			assert!(
+				elapsed < PIPE_DRAIN + Duration::from_secs(5),
+				"the call waited for the process that held git's stderr: {elapsed:?}"
+			);
+			// Checked after the bound: a leftover that ended early would let the
+			// call pass the bound without holding anything.
+			assert!(alive, "UNKNOWN: the leftover was gone when the call returned");
+			return;
+		}
+		let dir = tempfile::tempdir().expect("tempdir");
+		let stubs = tempfile::tempdir().expect("tempdir");
+		let d = dir.path().display();
+		crate::testprog::write(
+			&stubs.path().join("git"),
+			&format!(
+				"#!/bin/sh\nsleep 30 </dev/null >/dev/null &\necho $! > \"{d}/leftover.pid\"\necho \
+				 out\n"
+			),
+		);
+		rerun_alone(
+			"run_sync_returns_though_a_process_git_started_holds_its_stderr",
+			stubs.path(),
+			dir.path().as_os_str(),
+			REPORT,
+		);
+	}
+
+	/// A process git started may keep a pipe from ever running dry: the drain
+	/// after git's exit still ends at [`PIPE_DRAIN`], and the call's stderr says
+	/// that reading stopped. `/dev/zero` stands for that pipe: a read never
+	/// finds it empty, so a reader that reads until the pipe would block never
+	/// stops.
+	#[cfg(unix)]
+	#[test]
+	fn run_sync_drain_bound_holds_against_a_pipe_that_never_runs_dry()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let child = std::process::Command::new("true").spawn()?;
+		let zero = std::process::ChildStdout::from(std::os::fd::OwnedFd::from(std::fs::File::open(
+			"/dev/zero",
+		)?));
+		let io = ChildIo::new(Some(zero), None, None, None, 1024)?;
+		let (sent, answer) = std::sync::mpsc::channel();
+		let started = std::time::Instant::now();
+		// On a thread of its own: a drain that never ends fails this test
+		// instead of hanging it.
+		std::thread::spawn(move || {
+			let _ = sent.send(wait_sync(
+				&["status".to_owned()],
+				child,
+				None,
+				io,
+				SYNC_TIMEOUT,
+				None,
+				false,
+			));
+		});
+		let out = answer
+			.recv_timeout(PIPE_DRAIN + Duration::from_secs(10))
+			.map_err(|_| {
+				"the drain still read a pipe that never runs dry 15 s after the child exited"
+			})??;
+		let elapsed = started.elapsed();
+		println!("drain of a pipe that never runs dry: {elapsed:?}, stderr {:?}", out.stderr);
+		assert!(
+			elapsed < PIPE_DRAIN + Duration::from_secs(3),
+			"the drain outran its bound: {elapsed:?}"
+		);
+		assert_eq!((out.exit_code, out.stderr.as_str()), (0, DRAIN_CUT_MARKER));
+		Ok(())
+	}
+
+	/// The asynchronous runner bounds its wait for git's pipes too: once git
+	/// exits, a process git started that holds git's stderr ends the wait at
+	/// [`PIPE_DRAIN`] (the call returns git's status, its stderr marked), at the
+	/// call's deadline (a timeout), or at its cancel.
+	///
+	/// A stub `git` prints a line and exits, leaving `sleep 30` behind with its
+	/// stderr; each call kills the one it left.
+	#[cfg(unix)]
+	#[test]
+	fn async_runner_bounds_the_wait_for_pipes_a_process_git_started_holds() {
+		const REPORT: &str = "async calls with a leftover holding stderr:";
+		if let Some(dir) = std::env::var_os(ALONE) {
+			let dir = Path::new(&dir);
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.expect("runtime");
+			// One call; how long it took, and whether the leftover still ran
+			// when it returned (then killed).
+			let call = |options: RunOptions| {
+				runtime.block_on(async {
+					let started = std::time::Instant::now();
+					let out = run(dir, &["status".to_owned()], &options).await;
+					let elapsed = started.elapsed();
+					let pid: Option<libc::pid_t> = std::fs::read_to_string(dir.join("leftover.pid"))
+						.ok()
+						.and_then(|pid| pid.trim().parse().ok());
+					// SAFETY: kill(2) with signal 0 only checks that the process
+					// exists.
+					let alive = pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
+					if let Some(pid) = pid {
+						// SAFETY: plain kill(2) on the stub's leftover.
+						unsafe {
+							libc::kill(pid, libc::SIGKILL);
+						}
+					}
+					let _ = std::fs::remove_file(dir.join("leftover.pid"));
+					(out, elapsed, alive)
+				})
+			};
+			// Each call's bound is checked before its leftover: one that ended
+			// early would let the call pass its bound without holding anything.
+			let (bound, bound_ms, alive) = call(RunOptions::default());
+			println!("{REPORT} no deadline {bound_ms:?} (leftover alive {alive}): {bound:?}");
+			let bound = bound.expect("the stub exits 0");
+			assert_eq!((bound.exit_code, bound.stdout.as_str()), (0, "out\n"));
+			assert!(
+				bound_ms < PIPE_DRAIN + Duration::from_secs(5),
+				"the call waited for the process that held git's stderr: {bound_ms:?}"
+			);
+			assert_eq!(bound.stderr, DRAIN_CUT_MARKER, "the result does not say the drain was cut");
+			assert!(alive, "UNKNOWN: the leftover was gone when the call returned");
+			let (deadline, deadline_ms, alive) =
+				call(RunOptions { timeout: Some(Duration::from_secs(1)), ..RunOptions::default() });
+			println!("{REPORT} 1 s deadline {deadline_ms:?} (leftover alive {alive}): {deadline:?}");
+			assert!(
+				matches!(deadline, Err(Error::CliTimeout { .. }))
+					&& deadline_ms < Duration::from_secs(4),
+				"the deadline did not cover the wait for git's pipes: {deadline_ms:?}, {deadline:?}"
+			);
+			assert!(alive, "UNKNOWN: the leftover was gone when the call returned");
+			let cancel = CancellationToken::new();
+			let canceller = cancel.clone();
+			runtime.spawn(async move {
+				tokio::time::sleep(Duration::from_millis(500)).await;
+				canceller.cancel();
+			});
+			let (cancelled, cancelled_ms, alive) =
+				call(RunOptions { cancel: Some(cancel), ..RunOptions::default() });
+			println!(
+				"{REPORT} cancel at 0.5 s {cancelled_ms:?} (leftover alive {alive}): {cancelled:?}"
+			);
+			assert!(
+				matches!(cancelled, Err(Error::Canceled)) && cancelled_ms < Duration::from_secs(4),
+				"the cancel did not cover the wait for git's pipes: {cancelled_ms:?}, {cancelled:?}"
+			);
+			assert!(alive, "UNKNOWN: the leftover was gone when the call returned");
+			return;
+		}
+		let dir = tempfile::tempdir().expect("tempdir");
+		let stubs = tempfile::tempdir().expect("tempdir");
+		let d = dir.path().display();
+		crate::testprog::write(
+			&stubs.path().join("git"),
+			&format!(
+				"#!/bin/sh\nsleep 30 </dev/null >/dev/null &\necho $! > \"{d}/leftover.pid\"\necho \
+				 out\n"
+			),
+		);
+		rerun_alone(
+			"async_runner_bounds_the_wait_for_pipes_a_process_git_started_holds",
+			stubs.path(),
+			dir.path().as_os_str(),
+			REPORT,
+		);
+	}
+
+	/// Once the child's pipes reach their end, the drain after its exit returns:
+	/// it does not sleep out what is left of [`PIPE_DRAIN`]. The child is reaped
+	/// first, so the first pump after its exit finds both pipes at their end.
+	#[cfg(windows)]
+	#[test]
+	fn run_sync_drain_returns_as_soon_as_the_pipes_close()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let mut child = std::process::Command::new("cmd.exe")
+			.args(["/D", "/C", "echo drain-control"])
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()?;
+		assert!(child.wait()?.success(), "UNKNOWN: the child did not exit 0");
+		let io = ChildIo::new(child.stdout.take(), child.stderr.take(), None, None, 1024)?;
+		let started = std::time::Instant::now();
+		let out =
+			wait_sync(&["drain-control".to_owned()], child, None, io, SYNC_TIMEOUT, None, false)?;
+		let elapsed = started.elapsed();
+		println!("drain of closed pipes: {elapsed:?}: {out:?}");
+		assert_eq!(out.stdout.trim(), "drain-control", "UNKNOWN: the child's output was lost");
+		assert!(
+			elapsed < Duration::from_secs(2),
+			"the drain slept after both pipes closed: {elapsed:?}"
+		);
+		Ok(())
+	}
+
+	/// A synchronous git call drains its child's pipes and feeds its stdin on
+	/// the calling thread, and starts no thread: a helper thread per pipe and
+	/// call could each get a glibc arena of its own, which keeps the output it
+	/// read after the thread ends.
+	///
+	/// A stub `git` first on `PATH` reports its parent's thread count while the
+	/// call waits on it. The test runs alone, so no other test's threads are
+	/// counted.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn sync_runner_starts_no_thread() {
+		const REPORT: &str = "threads while the call waited on git:";
+		if std::env::var_os(ALONE).is_some() {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let before = std::fs::read_dir("/proc/self/task")
+				.expect("list threads")
+				.count();
+			let out = run_sync_write(dir.path(), &["apply".to_owned()], SYNC_TIMEOUT, &SyncWrite {
+				stdin: b"patch",
+				env:   &[],
+			})
+			.expect("the stub exits 0");
+			let during: usize = out.stdout.trim().parse().expect("the stub's thread count");
+			println!("{REPORT} {during}, before it: {before}");
+			assert_eq!(during, before, "{out:?}");
+			assert_eq!(out.stderr, "err\n");
+			return;
+		}
+		let stubs = tempfile::tempdir().expect("tempdir");
+		// Time for the call to start any thread it starts, the count, output on
+		// both pipes, and stdin read to its end.
+		crate::testprog::write(
+			&stubs.path().join("git"),
+			"#!/bin/sh\nsleep 0.3\nls /proc/$PPID/task | wc -l\necho err >&2\ncat >/dev/null\n",
+		);
+		rerun_alone("sync_runner_starts_no_thread", stubs.path(), OsStr::new("1"), REPORT);
 	}
 }

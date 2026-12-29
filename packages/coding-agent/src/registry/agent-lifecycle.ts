@@ -186,6 +186,13 @@ export interface AdoptOptions {
 	 * the lifecycle stops holding the worker for the hook's reply.
 	 */
 	onRelease?: (wait?: AbortSignal) => Promise<void>;
+	/**
+	 * Lets go of what only a live agent needs, each time the agent parks: the text its job widget read
+	 * while it ran, which the parent would otherwise hold for as long as the parked agent stays adopted.
+	 * Runs after the ref is `parked`, before the session is disposed; it must not throw and must not
+	 * block. A revived agent starts without what the hook dropped.
+	 */
+	onPark?: () => void;
 }
 
 interface AdoptedAgent {
@@ -201,6 +208,7 @@ interface AdoptedAgent {
 	/** A plain-data reviver's {@link AgentReviveState.dropped}, until it is called with {@link reviveState}. */
 	reviveDropped?: (state: unknown) => void;
 	onRelease?: AdoptOptions["onRelease"];
+	onPark?: AdoptOptions["onPark"];
 	timer?: NodeJS.Timeout;
 }
 
@@ -486,6 +494,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			reviveState: revive === undefined ? undefined : heldReviveState(revive),
 			reviveDropped: revive === undefined || typeof revive === "function" ? undefined : revive.dropped,
 			onRelease: opts.onRelease,
+			onPark: opts.onPark,
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
@@ -678,6 +687,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				park.detached = true;
 				this.#registry.detachSession(id, ref);
 				this.#registry.setStatus(id, "parked", ref);
+				this.#firePark(id);
 
 				// The run's final spend, as the dispose hands it off once the run drained (never on a drain deadline). A
 				// session bridged from another thread carries it back in its dispose's reply.
@@ -734,9 +744,25 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			detached: true,
 		};
 		this.#parks.set(id, park);
+		this.#firePark(id);
 		void park.promise.then(() => {
 			if (this.#parks.get(id) === park) this.#parks.delete(id);
 		});
+	}
+
+	/**
+	 * Tell the adoption of `id` that its agent no longer runs, so it can let go of what only a live agent
+	 * needs (see {@link AdoptOptions.onPark}). A hook that throws is logged and parking goes on: the park
+	 * is already committed when this runs.
+	 */
+	#firePark(id: string): void {
+		const onPark = this.#adopted.get(id)?.onPark;
+		if (!onPark) return;
+		try {
+			onPark();
+		} catch (error) {
+			logger.warn("AgentLifecycleManager: a park hook failed", { id, error: String(error) });
+		}
 	}
 
 	/**
@@ -994,6 +1020,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				reviver: reviveWithClosure,
 				reviveState: coldReviver,
 				onRelease: prior?.onRelease,
+				onPark: prior?.onPark,
 			};
 		}
 		// Also checked before a cold adoption: a kill that completed while the factory awaited left the ref

@@ -4,16 +4,18 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
-import { setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { setWorktreesDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as client from "../../src/ovnfs/client";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import * as daemon from "../../src/ovnfs/daemon";
 import { ISOLATION_OWNER_FILE } from "../../src/task/isolation-ownership";
 import * as isolationRunner from "../../src/task/isolation-runner";
 import { OVNFS_CHECKOUT_FILE, ovnfsWorkspace, releaseOvnfsCheckout } from "../../src/task/ovnfs";
+import { formatTaskResultSummary } from "../../src/task/result-summary";
 import * as executorModule from "../../src/task/executor";
 import * as worktreeModule from "../../src/task/worktree";
 import { taskIsolationBaseDir } from "../../src/task/worktree";
@@ -462,7 +464,172 @@ describe("ovnfs checkout recovery", () => {
 		expect(start?.base).toBe("b_1");
 		expect(captured.mock.calls).toEqual([[`/mnt/ovnfs/${start?.name}`, repo]]);
 		expect(committed).toHaveBeenCalledTimes(1);
-		expect(committed.mock.calls[0]?.[1]).toBe(baseline);
+		// The run keeps its baseline in a file and reads it back to commit, so the commit gets an equal copy.
+		expect(committed.mock.calls[0]?.[1]).toEqual(baseline);
 		expect(committed.mock.calls[0]?.[5]).toEqual({ rootPatch: binaryPatch, nestedPatches: [] });
 	});
+});
+
+/** Writes one admin-protocol frame: a little-endian u32 length, then the JSON. */
+function sendFrame(socket: net.Socket, message: object): void {
+	const bytes = Buffer.from(JSON.stringify(message));
+	const size = Buffer.alloc(4);
+	size.writeUInt32LE(bytes.length);
+	socket.write(Buffer.concat([size, bytes]));
+}
+
+describe("an ovnfs workspace open its launch cancels", () => {
+	it("tells the daemon to cancel the checkout request, hears the cancel while the reply is held, and removes a checkout the daemon still made", async () => {
+		using tmp = TempDir.createSync("@omp-ovnfs-cancel-");
+		const root = tmp.path();
+		const socketPath = path.join(root, "admin.sock");
+		const sockets = new Set<net.Socket>();
+		const controlNew = Promise.withResolvers<void>();
+		const controlCancel = Promise.withResolvers<void>();
+		const workspaceNew = Promise.withResolvers<void>();
+		const workspaceReply = Promise.withResolvers<void>();
+		let controlId: number | undefined;
+		let workspaceId: number | undefined;
+		const cancelledIds: number[] = [];
+		/** Checkouts the daemon made and nothing removed, and what it did, in order. */
+		const made = new Set<string>();
+		const events: string[] = [];
+		const checkoutRemoved = Promise.withResolvers<void>();
+		// A daemon that holds its reply to the workspace's `new` until the row lets it go, then makes the checkout: it
+		// read the cancel too late.
+		const listener = net.createServer(socket => {
+			sockets.add(socket);
+			socket.on("close", () => sockets.delete(socket));
+			let buffer = Buffer.alloc(0);
+			socket.on("data", (chunk: Buffer) => {
+				buffer = Buffer.concat([buffer, chunk]);
+				while (buffer.length >= 4) {
+					const length = buffer.readUInt32LE();
+					if (buffer.length < length + 4) return;
+					const wire = JSON.parse(buffer.subarray(4, 4 + length).toString());
+					buffer = buffer.subarray(4 + length);
+					if (wire.hello) {
+						sendFrame(socket, { welcome: { version: client.PROTOCOL_VERSION, ops: ["new", "rm", "ping"] } });
+					} else if (typeof wire.cancel === "number") {
+						cancelledIds.push(wire.cancel);
+						if (wire.cancel === controlId) controlCancel.resolve();
+					} else if (wire.new?.name === "direct-control") {
+						controlId = wire.id;
+						controlNew.resolve();
+					} else if (wire.new?.name?.startsWith("omp-ovnfscancel-")) {
+						workspaceId = wire.id;
+						workspaceNew.resolve();
+						const name: string = wire.new.name;
+						void workspaceReply.promise.then(() => {
+							made.add(name);
+							events.push("new answered");
+							sendFrame(socket, { id: wire.id, ok: { checkout: { name, path: path.join(root, name) } } });
+						});
+					} else if (wire.rm) {
+						if (made.delete(wire.rm.checkout)) {
+							events.push("rm removed");
+							sendFrame(socket, { id: wire.id, ok: {} });
+							checkoutRemoved.resolve();
+						} else {
+							events.push("rm not_found");
+							sendFrame(socket, { id: wire.id, error: { code: "not_found", message: "no such checkout" } });
+						}
+					} else if (wire.ping) {
+						sendFrame(socket, { id: wire.id, ok: {} });
+					}
+				}
+			});
+		});
+		const listening = Promise.withResolvers<void>();
+		listener.on("error", listening.reject);
+		listener.listen(socketPath, listening.resolve);
+		await listening.promise;
+		const savedEnv = process.env.OMP_WORKTREE_DIR;
+		delete process.env.OMP_WORKTREE_DIR;
+		setWorktreesDir(path.join(root, "wt"));
+		vi.spyOn(daemon, "startDaemon").mockResolvedValue({ socket: socketPath, mount: root });
+		try {
+			// The control: a direct call its caller cancels sends the daemon a cancel frame and needs no reply.
+			const direct = new AbortController();
+			const directCall = client
+				.callSocket(socketPath, "new", { name: "direct-control" }, direct.signal)
+				.catch(error => error);
+			await controlNew.promise;
+			direct.abort("direct call cancelled");
+			expect(await directCall).toBe("direct call cancelled");
+			await controlCancel.promise;
+
+			const id = "OvnfsCancel";
+			const abort = new AbortController();
+			const launch = isolationRunner.runIsolatedSubprocess({
+				baseOptions: {
+					cwd: root,
+					id,
+					index: 0,
+					task: "test",
+					keepAlive: false,
+					signal: abort.signal,
+					agent: { name: "task", description: "task agent", systemPrompt: "test", source: "bundled" },
+				},
+				context: { repoRoot: root },
+				openWorkspace: ovnfsWorkspace(path.join(root, "ovnfs")),
+				agentId: id,
+				mergeMode: "patch",
+				artifactsDir: root,
+				buildFailureResult: error => ({
+					id,
+					index: 0,
+					agent: "task",
+					agentSource: "bundled",
+					task: "test",
+					assignment: "test",
+					exitCode: 1,
+					output: "",
+					stderr: String(error),
+					error: String(error),
+					truncated: false,
+					durationMs: 0,
+					requests: 0,
+					tokens: 0,
+				}),
+			});
+			await workspaceNew.promise;
+			abort.abort("caller cancelled during the checkout");
+			// Frames on the one connection keep their order: the ping's reply says the daemon read what the
+			// cancel sent before it.
+			await client.callSocket(socketPath, "ping", {});
+			const cancelSent = workspaceId !== undefined && cancelledIds.includes(workspaceId);
+			// The bound only ends the wait of a launch that never settles while the daemon holds its reply (the
+			// defect); a launch that hears its cancel settles first.
+			const whileHeld = await Promise.race([launch, Bun.sleep(5_000).then(() => undefined)]);
+			// The daemon now makes the checkout and answers `new`. A removal sent before that answer found nothing
+			// and left the checkout; the one that follows it removes the checkout.
+			workspaceReply.resolve();
+			const result = whileHeld ?? (await launch);
+			await Promise.race([checkoutRemoved.promise, Bun.sleep(5_000)]);
+			expect({
+				cancelSent,
+				resultWhileReplyHeld: whileHeld !== undefined,
+				abortReason: formatTaskResultSummary(result, { totalDurationMs: 0 }).match(
+					/<abort-reason>(.*)<\/abort-reason>/,
+				)?.[1],
+				events,
+				leftCheckouts: [...made],
+			}).toEqual({
+				cancelSent: true,
+				resultWhileReplyHeld: true,
+				abortReason: "Cancelled before start",
+				events: ["new answered", "rm removed"],
+				leftCheckouts: [],
+			});
+		} finally {
+			vi.restoreAllMocks();
+			setWorktreesDir(undefined);
+			if (savedEnv === undefined) delete process.env.OMP_WORKTREE_DIR;
+			else process.env.OMP_WORKTREE_DIR = savedEnv;
+			workspaceReply.resolve();
+			for (const socket of sockets) socket.destroy();
+			listener.close();
+		}
+	}, 20_000);
 });
