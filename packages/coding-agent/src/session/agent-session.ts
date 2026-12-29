@@ -2253,8 +2253,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #maintenance: SessionMaintenance;
 
-	// Branch summarization state
-	#branchSummaryAbortController: AbortController | undefined = undefined;
+	// Branch summarization state: the abort controller of each tree navigation in flight whose branch summary
+	// `abortBranchSummary` stops (a summarizing one from the moment it is asked for; any other while its hook runs).
+	readonly #branchSummaryAborts = new Set<AbortController>();
 
 	readonly #handoff: SessionHandoff;
 
@@ -21853,10 +21854,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Cancel in-progress branch summarization.
+	 * Cancel in-progress branch summarization: every summarizing tree navigation in flight, also one that still
+	 * waits behind an earlier session transition, resolves `{ cancelled: true, aborted: true }` and commits nothing.
 	 */
 	abortBranchSummary(): void {
-		this.#branchSummaryAbortController?.abort();
+		for (const controller of this.#branchSummaryAborts) controller.abort();
 	}
 
 	/**
@@ -24620,20 +24622,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<NavigateTreeResult> {
 		// Public and called by hosts directly (ACP, RPC, an extension's context): its branch summary is this
 		// session's model call, in its model-call scope, so the process's guards key it on this session.
+		// A summarizing navigation is abortable (`abortBranchSummary`: Esc in /tree, RPC abort_branch_summary) from the
+		// moment it is asked for, so an abort while it waits behind an earlier session transition is not lost.
+		const summaryAbort = new AbortController();
+		if (options.summarize) this.#branchSummaryAborts.add(summaryAbort);
 		return this.#inLogContext(() =>
-			this.#enterSessionTransition("navigate the session tree", () => this.#navigateTreeInScope(targetId, options)),
-		);
+			this.#enterSessionTransition("navigate the session tree", () =>
+				this.#navigateTreeInScope(targetId, options, summaryAbort),
+			),
+		).finally(() => this.#branchSummaryAborts.delete(summaryAbort));
 	}
 
 	async #navigateTreeInScope(
 		targetId: string,
 		options: NonNullable<Parameters<AgentSession["navigateTree"]>[1]>,
+		summaryAbort: AbortController,
 	): Promise<NavigateTreeResult> {
 		using _transition = this.#beginSessionTransition();
+		// An abort of the summary that has landed by a check below cancels the navigation: each await before the
+		// commit is followed by one, so nothing is committed after an abort.
+		const summarySignal = summaryAbort.signal;
+		const summaryAborted = () => options.summarize === true && summarySignal.aborted;
 		// The target and the branch it starts can be older than the newest compaction's cut: those entries are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		await this.#bash.flushPending();
 		const oldLeafId = this.sessionManager.getLeafId();
+		if (summaryAborted()) return { cancelled: true, aborted: true };
 
 		const targetEntry = this.sessionManager.getEntry(targetId);
 		if (!targetEntry) {
@@ -24716,8 +24730,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			userWantsSummary: options.summarize ?? false,
 		};
 
-		// Set up abort controller for summarization
-		this.#branchSummaryAbortController = new AbortController();
+		// The hook's signal; a navigation without a summary is abortable only while its hook runs, as before.
+		this.#branchSummaryAborts.add(summaryAbort);
 		let hookSummary: { summary: string; details?: unknown } | undefined;
 		let fromExtension = false;
 
@@ -24726,11 +24740,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const result = (await this.#extensionRunner.emit({
 				type: "session_before_tree",
 				preparation,
-				signal: this.#branchSummaryAbortController.signal,
+				signal: summarySignal,
 			})) as SessionBeforeTreeResult | undefined;
 
 			if (result?.cancel) {
-				return { cancelled: true };
+				// A hook that answers an abort with its own cancel still reports the abort: /tree reopens its picker.
+				return summaryAborted() ? { cancelled: true, aborted: true } : { cancelled: true };
 			}
 
 			if (result?.summary && options.summarize) {
@@ -24739,14 +24754,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		// An abort (`abortBranchSummary`: Esc in /tree, RPC abort_branch_summary) that lands while the hook runs or
-		// while the summary's route is chosen cancels the navigation as one during the summary request does (there
-		// generateBranchSummary answers `aborted`).
-		const summarySignal = this.#branchSummaryAbortController.signal;
-		if (options.summarize && summarySignal.aborted) {
-			this.#branchSummaryAbortController = undefined;
-			return { cancelled: true, aborted: true };
-		}
+		// An abort that lands while the hook runs or while the summary's route is chosen cancels the navigation as one
+		// during the summary request does (there generateBranchSummary answers `aborted`).
+		if (summaryAborted()) return { cancelled: true, aborted: true };
 
 		// Run default summarizer if needed
 		let summaryText: string | undefined;
@@ -24758,19 +24768,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (summarySignal.aborted) return undefined;
 				throw error;
 			});
-			if (!chosen) {
-				this.#branchSummaryAbortController = undefined;
-				return { cancelled: true, aborted: true };
-			}
+			if (!chosen) return { cancelled: true, aborted: true };
 			const { route: model } = chosen;
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
+			if (summaryAborted()) return { cancelled: true, aborted: true };
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
 			}
 			const result = await generateBranchSummary(entriesToSummarize, {
 				model,
 				apiKey: this.#modelRegistry.resolver(model, this.sessionId),
-				signal: this.#branchSummaryAbortController.signal,
+				signal: summarySignal,
 				customInstructions: this.#obfuscateTextForProvider(options.customInstructions),
 				reserveTokens: cfgBranchSummaryReserveTokens.get(this.settings),
 				metadata: this.agent.metadataForProvider(model.provider),
@@ -24783,10 +24791,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return stream.result();
 				},
 			});
-			this.#branchSummaryAbortController = undefined;
-			if (result.aborted) {
-				return { cancelled: true, aborted: true };
-			}
+			// A provider answer that arrives after the abort, and an answer the summarizer gives without reading the
+			// signal ("No content to summarize"), are not committed.
+			if (result.aborted || summaryAborted()) return { cancelled: true, aborted: true };
 			if (result.error) {
 				throw new Error(result.error);
 			}
@@ -24916,7 +24923,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.followBranchDeclarations();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 
-		this.#branchSummaryAbortController = undefined;
+		// Committed: an abort from here on has nothing to cancel.
+		this.#branchSummaryAborts.delete(summaryAbort);
 
 		// Report a committed `ask` re-answer so the interactive caller can resume
 		// the agent via `resumeAfterAskReanswer()` *after* rebuilding its

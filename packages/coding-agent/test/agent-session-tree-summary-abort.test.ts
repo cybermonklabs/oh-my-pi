@@ -1,11 +1,13 @@
 /**
- * A branch summary abort (`abortBranchSummary`: Esc in `/tree`, RPC `abort_branch_summary`) that lands before the
- * summary request — while the `session_before_tree` hook runs, or while the summary's route reads its key —
- * cancels the navigation: `navigateTree` resolves `{ cancelled: true, aborted: true }` and leaves the session as it
- * was. No model request is made, so the file needs no API key.
+ * A branch summary abort (`abortBranchSummary`: Esc in `/tree`, RPC `abort_branch_summary`) cancels a summarizing
+ * navigation wherever it lands before the commit: `navigateTree` resolves `{ cancelled: true, aborted: true }` and
+ * leaves the session as it was. The provider is a stand-in or is never reached, so the file needs no API key.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { assistantMsg, createTestSession, type TestSessionContext, userMsg } from "./utilities";
 
 type AbortPoint = { at: "hook"; hookSummary?: string } | { at: "key read" };
@@ -63,5 +65,298 @@ describe("a branch summary abort before the summary request", () => {
 
 	it("resolves cancelled and aborted, not an AbortError, when the abort lands while the route reads its key", async () => {
 		await navigateAbortingAt({ at: "key read" });
+	});
+});
+
+/** Where a navigation is held while the test aborts its summary (or does not). */
+type HeldPoint =
+	| "wait behind an earlier transition"
+	| "history load"
+	| "history load, default summarizer"
+	| "bash flush"
+	| "hook that cancels"
+	| "key read after the route"
+	| "summary request"
+	| "session_tree after the commit";
+
+/** The points where a hook supplies the summary; at the others the default summarizer makes it. */
+const HOOK_SUMMARY_POINTS: readonly HeldPoint[] = [
+	"wait behind an earlier transition",
+	"history load",
+	"bash flush",
+	"session_tree after the commit",
+];
+
+/** What a held navigation did. */
+interface HeldNavigation {
+	/** The navigation's result, or the message it threw. */
+	result: unknown;
+	before: { entries: number; leaf: string | null };
+	sessionManager: TestSessionContext["sessionManager"];
+	/** Branch summaries written. */
+	summaryWrites: number;
+	keyReads: number;
+	/** Summary requests sent to the stand-in provider. */
+	requests: number;
+	/** Whether the summary request's signal was aborted right after the abort (undefined: no request yet). */
+	requestAbortedAtAbort: boolean | undefined;
+	/** `session_before_tree` calls of the summarizing navigation when the test aborted, and in all. */
+	summaryHookCallsAtAbort: number;
+	summaryHookCalls: number;
+}
+
+describe("a branch summary abort at each point of a navigation", () => {
+	let ctx: TestSessionContext | undefined;
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await ctx?.cleanup();
+		ctx = undefined;
+	});
+
+	/**
+	 * Navigates to the first user message with a summary, holds the navigation at `point`, aborts the summary there
+	 * when `abort` is set, then lets the navigation go on. The stand-in provider answers with a summary once the hold
+	 * ends, also after an abort. A row whose navigation never reached its point fails with "UNKNOWN".
+	 */
+	async function navigateHeldAt(point: HeldPoint, abort: boolean): Promise<HeldNavigation> {
+		const held = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const hold = async () => {
+			held.resolve();
+			await release.promise;
+		};
+		const hookSummary = HOOK_SUMMARY_POINTS.includes(point);
+		let summaryHookCalls = 0;
+		const emit = async (event: { type: string; preparation?: { userWantsSummary: boolean } }) => {
+			if (event.type === "session_tree") {
+				await hold();
+				return undefined;
+			}
+			// The earlier transition: a navigation without a summary, held in its hook, which then cancels it.
+			if (point === "wait behind an earlier transition" && event.preparation?.userWantsSummary === false) {
+				await hold();
+				return { cancel: true };
+			}
+			summaryHookCalls++;
+			if (point === "hook that cancels") {
+				await hold();
+				return { cancel: true };
+			}
+			return { summary: { summary: "hook summary" } };
+		};
+		let requests = 0;
+		let requestSignal: AbortSignal | undefined;
+		const sideStreamFn: StreamFn = (_model, _context, options) => {
+			requests++;
+			requestSignal = options?.signal;
+			const events = new AssistantMessageEventStream();
+			void hold().then(() => events.push({ type: "done", reason: "stop", message: assistantMsg("late summary") }));
+			return events;
+		};
+		ctx = await createTestSession({
+			inMemory: true,
+			extensionRunner: {
+				hasHandlers: (type: string) =>
+					(type === "session_before_tree" && (hookSummary || point === "hook that cancels")) ||
+					(type === "session_tree" && point === "session_tree after the commit"),
+				emit,
+			} as unknown as ExtensionRunner,
+			sideStreamFn,
+		});
+		const { session, sessionManager } = ctx;
+		const target = sessionManager.appendMessage(userMsg("first"));
+		sessionManager.appendMessage(assistantMsg("first reply"));
+		sessionManager.appendMessage(userMsg("second"));
+		sessionManager.appendMessage(assistantMsg("second reply"));
+		const before = { entries: sessionManager.getEntries().length, leaf: sessionManager.getLeafId() };
+		const summaryWrites = vi.spyOn(sessionManager, "branchWithSummary");
+		if (point === "history load" || point === "history load, default summarizer") {
+			vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValueOnce(false);
+			vi.spyOn(sessionManager, "loadHistory").mockImplementationOnce(hold);
+		}
+		if (point === "bash flush") vi.spyOn(BashRunner.prototype, "flushPending").mockImplementationOnce(hold);
+		let keyReads = 0;
+		vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => {
+			keyReads++;
+			// The route's choice reads the key first; the navigation reads it again after the route.
+			if (point === "key read after the route" && keyReads === 2) {
+				await hold();
+				return undefined;
+			}
+			return "fixture-key";
+		});
+		vi.spyOn(session.modelRegistry, "resolver").mockReturnValue(() => Promise.resolve("fixture-key"));
+
+		const earlier =
+			point === "wait behind an earlier transition" ? session.navigateTree(target, { summarize: false }) : undefined;
+		const navigation = session
+			.navigateTree(target, { summarize: true })
+			.catch((error: Error) => ({ threw: error.message }));
+		const reached = await Promise.race([held.promise.then(() => true), navigation.then(() => false)]);
+		expect(reached, `UNKNOWN: the navigation ended before the ${point}`).toBe(true);
+		const summaryHookCallsAtAbort = summaryHookCalls;
+		if (abort) session.abortBranchSummary();
+		const requestAbortedAtAbort = requestSignal?.aborted;
+		release.resolve();
+		const result = await navigation;
+		if (earlier) expect(await earlier).toEqual({ cancelled: true });
+		return {
+			result,
+			before,
+			sessionManager,
+			summaryWrites: summaryWrites.mock.calls.length,
+			keyReads,
+			requests,
+			requestAbortedAtAbort,
+			summaryHookCallsAtAbort,
+			summaryHookCalls,
+		};
+	}
+
+	function expectNothingCommitted(row: HeldNavigation) {
+		expect({ entries: row.sessionManager.getEntries().length, leaf: row.sessionManager.getLeafId() }).toEqual(
+			row.before,
+		);
+		expect(row.summaryWrites).toBe(0);
+	}
+
+	function expectSummaryCommitted(row: HeldNavigation) {
+		expect(row.result).toMatchObject({ cancelled: false });
+		expect(row.summaryWrites).toBe(1);
+		expect(row.sessionManager.getLeafId()).not.toBe(row.before.leaf);
+	}
+
+	// Before the hook: the navigation waits behind an earlier transition, loads history, or flushes bash output.
+	// /tree shows "Summarizing branch... (Esc to cancel)" from before it calls navigateTree.
+
+	it("control: without an abort, a navigation that waited behind an earlier one commits its hook summary", async () => {
+		const row = await navigateHeldAt("wait behind an earlier transition", false);
+		expect(row.summaryHookCallsAtAbort).toBe(0);
+		expectSummaryCommitted(row);
+	});
+
+	it("cancels when the abort lands while the navigation waits behind an earlier session transition", async () => {
+		const row = await navigateHeldAt("wait behind an earlier transition", true);
+		expect(row.summaryHookCallsAtAbort).toBe(0);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+		expect(row.summaryHookCalls).toBe(0);
+	});
+
+	it("control: without an abort, the hook summary commits after the history load", async () => {
+		const row = await navigateHeldAt("history load", false);
+		expect(row.summaryHookCallsAtAbort).toBe(0);
+		expectSummaryCommitted(row);
+	});
+
+	it("cancels, without asking the hook, when the abort lands while the history loads", async () => {
+		const row = await navigateHeldAt("history load", true);
+		expect(row.summaryHookCallsAtAbort).toBe(0);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+		expect(row.summaryHookCalls).toBe(0);
+	});
+
+	it("cancels before any key read when the abort lands while the history loads (default summarizer)", async () => {
+		const row = await navigateHeldAt("history load, default summarizer", true);
+		expect({ result: row.result, keyReads: row.keyReads, requests: row.requests }).toEqual({
+			result: { cancelled: true, aborted: true },
+			keyReads: 0,
+			requests: 0,
+		});
+		expectNothingCommitted(row);
+	});
+
+	it("control: without an abort, the hook summary commits after the bash flush", async () => {
+		const row = await navigateHeldAt("bash flush", false);
+		expect(row.summaryHookCallsAtAbort).toBe(0);
+		expectSummaryCommitted(row);
+	});
+
+	it("cancels, without asking the hook, when the abort lands while pending bash output is flushed", async () => {
+		const row = await navigateHeldAt("bash flush", true);
+		expect(row.summaryHookCallsAtAbort).toBe(0);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+		expect(row.summaryHookCalls).toBe(0);
+	});
+
+	// In the hook: a hook that answers the abort with its own cancel.
+
+	it("control: a hook's cancel without an abort is an ordinary cancel", async () => {
+		const row = await navigateHeldAt("hook that cancels", false);
+		expect(row.result).toEqual({ cancelled: true });
+		expectNothingCommitted(row);
+	});
+
+	it("reports the abort when the hook it lands in answers with its own cancel", async () => {
+		const row = await navigateHeldAt("hook that cancels", true);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+	});
+
+	// After the route: the navigation's own key read, and the summary request.
+
+	it("control: without an abort, no key after the route is an error", async () => {
+		const row = await navigateHeldAt("key read after the route", false);
+		expect(row.keyReads).toBe(2);
+		expect(row.result).toEqual({ threw: "No API key for anthropic" });
+		expectNothingCommitted(row);
+	});
+
+	it("cancels instead of failing when the abort lands in the key read after the route and no key comes", async () => {
+		const row = await navigateHeldAt("key read after the route", true);
+		expect(row.keyReads).toBe(2);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+		expect(row.requests).toBe(0);
+	});
+
+	it("control: without an abort, the provider's summary commits", async () => {
+		const row = await navigateHeldAt("summary request", false);
+		expect(row.requests).toBe(1);
+		expectSummaryCommitted(row);
+	});
+
+	it("does not commit a provider's summary that arrives after the abort", async () => {
+		const row = await navigateHeldAt("summary request", true);
+		expect(row.requests).toBe(1);
+		expect(row.requestAbortedAtAbort).toBe(true);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+	});
+
+	// After the commit nothing is left to cancel.
+
+	it("control: an abort after the commit, while session_tree runs, leaves the navigation committed", async () => {
+		const row = await navigateHeldAt("session_tree after the commit", true);
+		expectSummaryCommitted(row);
+	});
+
+	// After the route, on a branch whose entries give the summarizer no message (only a model change): the summarizer
+	// answers "No content to summarize" without reading the signal.
+	it("cancels when the abort lands after the route on a branch with nothing to summarize", async () => {
+		ctx = await createTestSession({ inMemory: true });
+		const { session, sessionManager } = ctx;
+		sessionManager.appendMessage(userMsg("first"));
+		const target = sessionManager.appendMessage(assistantMsg("one"));
+		sessionManager.appendModelChange("anthropic/claude-sonnet-4-5");
+		vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => "test-key");
+		const registry = session.modelRegistry as unknown as { resolver: (...args: unknown[]) => unknown };
+		const resolver = registry.resolver.bind(session.modelRegistry);
+		let resolvers = 0;
+		vi.spyOn(registry, "resolver").mockImplementation((...args: unknown[]) => {
+			resolvers++;
+			session.abortBranchSummary();
+			return resolver(...args);
+		});
+		const summaryWrites = vi.spyOn(sessionManager, "branchWithSummary");
+		const before = { entries: sessionManager.getEntries().length, leaf: sessionManager.getLeafId() };
+		const result = await session.navigateTree(target, { summarize: true }).catch((e: unknown) => `threw: ${e}`);
+		expect(resolvers).toBeGreaterThan(0);
+		expect(result).toEqual({ cancelled: true, aborted: true });
+		expect({ entries: sessionManager.getEntries().length, leaf: sessionManager.getLeafId() }).toEqual(before);
+		expect(summaryWrites).not.toHaveBeenCalled();
 	});
 });

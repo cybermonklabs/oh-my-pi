@@ -4,7 +4,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -58,6 +58,8 @@ export interface TestSessionOptions {
 	asyncJobManager?: AsyncJobManagerApi;
 	/** The model the session's agent calls (default: the bundled anthropic/claude-sonnet-4-5) */
 	model?: Model;
+	/** The provider call of the session's side requests (branch summaries, compaction), e.g. a stand-in provider */
+	sideStreamFn?: StreamFn;
 }
 
 /**
@@ -148,6 +150,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		extensionRunner: options.extensionRunner,
 		obfuscator: options.obfuscator,
 		asyncJobManager: options.asyncJobManager,
+		sideStreamFn: options.sideStreamFn,
 	});
 
 	// Must subscribe to enable session persistence
