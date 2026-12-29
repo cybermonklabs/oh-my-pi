@@ -1456,6 +1456,8 @@ interface SessionManagerStateSnapshot {
 	 * the file the manager expects still measures those bytes.
 	 */
 	durable: { count: number; size: number } | undefined;
+	/** The file the manager expected at {@link sessionFile}: a restore after it held another file expects this one again. */
+	expectedFile: ExpectedFile | undefined;
 	/**
 	 * The wanted revision the file the manager expected then carried, which only a whole write or a read changes: a
 	 * restore that still finds that file carrying it knows the file's body is the one the capture found, appends aside.
@@ -8793,6 +8795,7 @@ export class SessionManager {
 				this.#durable?.generation === this.#entriesGeneration && this.#durable.issued === this.#durable.confirmed
 					? { count: this.#durable.confirmed, size: this.#durable.confirmedSize }
 					: undefined,
+			expectedFile: this.#expected.at(this.#sessionFile),
 			heldRevision: this.#heldRevision,
 			owedNothing: !this.#rewriteRequired,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
@@ -8905,8 +8908,12 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionFile = snapshot.sessionFile;
 		// Which file is at the path is no state a restore rolls back: the expected one stays while it describes the
-		// restored path, and otherwise only a file storage measured stands for the file there.
+		// restored path, and otherwise only a file storage measured stands for the file there. That is the one expected
+		// when the path was left, with what it held then: what another writer or a clone appended since is no part of
+		// it, so the next write meets a conflict and takes it in, also on a store that knows a file by its size alone.
 		if (handed) this.#adoptMeasured(handed.file, undefined);
+		const asLeft = this.#persist && !this.#expected.at(snapshot.sessionFile) ? snapshot.expectedFile : undefined;
+		if (asLeft) this.#adoptMeasured(asLeft, snapshot.heldRevision);
 		if (snapshot.sessionFile && this.#persist && !this.#expected.at(snapshot.sessionFile)) {
 			try {
 				this.#adoptStored(snapshot.sessionFile);
@@ -8915,11 +8922,12 @@ export class SessionManager {
 			}
 		}
 		// Entries of another writer's this manager took in since the capture are in the file and not in the restored
-		// entries, so the file it expects is one it no longer holds whole: its next write reads that file back.
+		// entries, so the file it expects is one it no longer holds whole: its next write reads that file back. A
+		// manager that returns holds the entries of the session it leaves, which say nothing about this file.
 		const restored = new Set(snapshot.entries.map(entry => entry.id));
 		const kept = snapshot.sessionFile ? this.#expected.at(snapshot.sessionFile) : undefined;
-		if (kept && this.#entries.some(entry => !restored.has(entry.id) && !this.#recordedHere.has(entry))) {
-			this.#adoptMeasured(unknownExpectedFile(kept), undefined);
+		if (kept && !asLeft && this.#entries.some(entry => !restored.has(entry.id) && !this.#recordedHere.has(entry))) {
+			this.#adoptMeasured(snapshot.expectedFile ?? unknownExpectedFile(kept), undefined);
 		}
 		// The file is still the body the capture found, appends aside, when it carries the revision it carried then:
 		// only a whole write or a read changes that.
@@ -9100,15 +9108,21 @@ export class SessionManager {
 	 * {@link SessionExclusiveStopError} and records no session as left.
 	 * Entries of the session left that wait for a key-indexed store to load
 	 * its file are written to it first; when that load fails, the switch
-	 * rejects with the failure and changes nothing.
+	 * rejects with the failure and changes nothing. `leaving` runs in the step
+	 * that leaves the session, once the other file is loaded: entries recorded
+	 * until then belong to the session left, so a caller that can roll the
+	 * switch back captures its state there.
 	 */
 	async setSessionFile(
 		sessionFile: string,
-		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } },
+		options?: {
+			claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void };
+			leaving?: () => void;
+		},
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 		const previousSessionFile = this.#sessionFile;
-		const switched: { left?: { id: string; file: string } } = {};
+		const switched: { left?: { id: string; file: string }; leaving?: () => void } = { leaving: options?.leaving };
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
@@ -9139,7 +9153,7 @@ export class SessionManager {
 	async #setSessionFileClaiming(
 		sessionFile: string,
 		claim: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } | undefined,
-		switched: { left?: { id: string; file: string } },
+		switched: { left?: { id: string; file: string }; leaving?: () => void },
 	): Promise<void> {
 		const storage = this.#storage;
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
@@ -9213,9 +9227,9 @@ export class SessionManager {
 			/**
 			 * Set to the session the switch leaves, read once the drain and the claim release are over (see
 			 * {@link setSessionFile}): a write the drain runs, or a lease loss while the claim waited, can move the
-			 * session to a sibling, and that sibling is the session left.
+			 * session to a sibling, and that sibling is the session left. `leaving` runs right before it is left.
 			 */
-			switched?: { left?: { id: string; file: string } };
+			switched?: { left?: { id: string; file: string }; leaving?: () => void };
 			/**
 			 * {@link open}'s choice of workspace: the cwd of the header it probed, and the session dir
 			 * and launch cwd it chose from. A transcript replaced since records its own, which then chooses.
@@ -9416,6 +9430,7 @@ export class SessionManager {
 			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 			// A writer a write opened since then is the session left's too: its appends go there.
 			if (this.#writer) this.#closeWriterEventually();
+			options?.switched?.leaving?.();
 			if (reprobed) {
 				const workspace = SessionManager.#openWorkspace(
 					recordedCwd,

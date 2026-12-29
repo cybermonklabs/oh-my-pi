@@ -650,8 +650,8 @@ describe("AgentSession advisor toggle", () => {
 		const targetSessionFile = SessionManager.createEmptySessionFile(tempDir.path());
 		const failure = new Error("switch failed before advisor reset");
 		const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
-		vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
-			await setSessionFile(file);
+		vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async (file, options) => {
+			await setSessionFile(file, options);
 			throw failure;
 		});
 
@@ -671,8 +671,8 @@ describe("AgentSession advisor toggle", () => {
 		const targetSessionFile = SessionManager.createEmptySessionFile(tempDir.path());
 		await writeAdvisorTranscript(targetSessionFile, "__advisor.jsonl", [0.25]);
 		const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
-		vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
-			await setSessionFile(file);
+		vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async (file, options) => {
+			await setSessionFile(file, options);
 			// Reproduce an old advisor finishing after the target file became active.
 			appendAdvisorCost(advisor, 9, 2);
 		});
