@@ -132,6 +132,7 @@ const fn plain<'a>(argv: &'a [*const c_char], envp: &'a [*const c_char]) -> vfor
 		ignored: 0,
 		limits:  &[],
 		host:    None,
+		last:    None,
 	}
 }
 
@@ -151,6 +152,8 @@ fn spawns_neither_allocate_nor_lock() {
 	// These allocate: before the lock.
 	vfork::prepare().unwrap();
 	let host = omp_builtins::HostFiles::list(&[]);
+	let taken = AtomicBool::new(false);
+	let last = || taken.store(true, Ordering::Relaxed);
 	for (program, expected) in [(c"/bin/sh", Ok(7)), (c"/nonexistent/program", Err(libc::ENOENT))] {
 		let argv = [program.as_ptr(), c"-c".as_ptr(), c"exit 7".as_ptr(), ptr::null()];
 		let child = vfork::Child {
@@ -161,12 +164,14 @@ fn spawns_neither_allocate_nor_lock() {
 			ignored: 1 << (libc::SIGPIPE - 1),
 			limits: &limits,
 			host: Some(&host),
+			last: Some(&last),
 			..plain(&argv, &envp)
 		};
 		// SAFETY: `child`'s strings and arrays outlive the spawn.
 		let spawned = with_allocator_locked(|| unsafe { vfork::spawn(&child) });
 		let got = spawned.map(exit_status).map_err(|failure| failure.errno());
 		assert_eq!(got, expected, "{program:?}");
+		assert!(taken.swap(false, Ordering::Relaxed), "{program:?}: no last step");
 	}
 }
 

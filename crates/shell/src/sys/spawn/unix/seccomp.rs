@@ -5,13 +5,23 @@
 //! the program: static binaries, `env -i`, interpreters started without
 //! their environment.
 //!
-//! **Handshake.** [`ChildSetup::new`] makes a socket pair before the fork.
+//! **Handshake.** [`ChildSetup::new`] makes a socket pair before the child.
 //! As its last step before `execve` the child installs the filter
 //! ([`ChildSetup::install_in_child`]), which yields the filter's listener,
 //! and passes the listener to the parent over the socket (`SCM_RIGHTS`).
 //! [`ParentChannel::start_supervisor`] hands the parent's end to a thread
-//! that serves every listener arriving on it (one spawn may fork more than
-//! once) until the socket ends.
+//! that serves every listener arriving on it (one spawn may start more than
+//! one child) until the socket ends.
+//!
+//! The child is a vfork child (`vfork`), or the fork that opens its
+//! redirections itself (`fork_redirs`). A vfork child shares the host's
+//! memory, and the thread that started it waits for its exec, so the step
+//! makes system calls alone, on data prepared before the child. The filter,
+//! `PR_SET_NO_NEW_PRIVS` and the descriptors are the child's own: none of
+//! them reaches the host. After the install the child sends one message,
+//! which waits for nobody, closes two descriptors and execs; the filter
+//! notifies of none of these calls ([`TRACED`]), so the child never waits
+//! for the supervisor while the host waits for the child.
 //!
 //! **Supervision.** For each notification the thread reads the call's paths
 //! from the caller's memory (`process_vm_readv`), resolves relative ones
@@ -52,7 +62,7 @@ use std::{
 use omp_vfs::ChangeCollector;
 
 use self::arch::{AUDIT_ARCH, TRACED};
-use super::errno;
+use super::{dup_above, errno};
 
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 const SECCOMP_GET_ACTION_AVAIL: libc::c_uint = 2;
@@ -493,7 +503,7 @@ mod arch {
 	pub(super) const WATCHED: &[Watched] = &[];
 }
 
-/// The filter, built before any fork: the forked child only reads it.
+/// The filter, built before any child, which only reads it.
 /// Empty where tracking is unsupported.
 static FILTER: LazyLock<Vec<SockFilter>> = LazyLock::new(|| {
 	let calls = TRACED.iter().map(|call| (call.nr, call.gate));
@@ -672,19 +682,24 @@ pub(super) struct ParentChannel {
 const LOST_LISTENER: &[u8] = b"omp: file-change tracking: cannot pass the seccomp listener on\n";
 
 impl ChildSetup {
-	/// Both halves of a tracked spawn; builds the filter, so the forked
-	/// child only reads it. `Unsupported` on architectures without tracking.
-	pub(super) fn new() -> io::Result<(Self, ParentChannel)> {
+	/// Both halves of a tracked spawn; builds the filter, so the child only
+	/// reads it. The child's socket is numbered `floor` or above, where none of
+	/// the descriptors the child installs before the filter replaces it.
+	/// `Unsupported` on architectures without tracking.
+	pub(super) fn new(floor: RawFd) -> io::Result<(Self, ParentChannel)> {
 		let filter: &'static [SockFilter] = &FILTER;
 		if filter.is_empty() {
 			return Err(io::ErrorKind::Unsupported.into());
 		}
-		let (parent, child) = socket_pair()?;
+		let (parent, mut child) = socket_pair()?;
+		if child.as_raw_fd() < floor {
+			child = dup_above(child.as_raw_fd(), floor)?;
+		}
 		Ok((Self { sock: child, filter }, ParentChannel { sock: parent }))
 	}
 
-	/// The child keeps this socket through any early descriptor sweep, until
-	/// [`Self::install_in_child`] sends the listener and closes it.
+	/// The child keeps this socket when it closes the host's descriptors,
+	/// until [`Self::install_in_child`] sends the listener and closes it.
 	pub(super) fn socket_fd(&self) -> RawFd {
 		self.sock.as_raw_fd()
 	}
@@ -696,28 +711,38 @@ impl ChildSetup {
 	/// A child holding the filter but unable to pass its listener on exits
 	/// with status 126: every call the filter traps would fail with `ENOSYS`.
 	///
-	/// Async-signal-safe: no allocation, no lock.
+	/// Makes system calls alone, those that are cancellation points in a libc
+	/// without its wrapper: no allocation, no lock. `errno`, which a vfork
+	/// child shares with the thread that cloned it, stays as it was.
 	///
 	/// # Safety
 	///
-	/// Call in the forked child as its last step before `execve`: the filter
-	/// traps every later call, and a trapped call waits for a supervisor the
-	/// parent starts only after the launch. The child must then exec or
-	/// `_exit` without dropping `self`, whose descriptor this closes.
+	/// Call in the child, with a descriptor table of its own, as its last step
+	/// before `execve`: the filter traps every later call. The child must then
+	/// exec or `_exit` without dropping `self`, whose descriptor this closes.
 	pub(super) unsafe fn install_in_child(&self) {
 		let sock = self.sock.as_raw_fd();
 		// SAFETY: the caller's contract is `install_filter`'s; the caller
-		// owns `sock` and is about to exec.
+		// owns `sock` and is about to exec. libc's errno location of the
+		// calling thread is always valid.
 		unsafe {
+			let errno = libc::__errno_location();
+			let before = *errno;
 			if let Ok(Some(listener)) = install_filter(self.filter, SECCOMP_FILTER_FLAG_NEW_LISTENER) {
 				let sent = send_fd(sock, listener);
-				libc::close(listener);
+				libc::syscall(libc::SYS_close, listener);
 				if !sent {
-					libc::write(2, LOST_LISTENER.as_ptr().cast(), LOST_LISTENER.len());
+					libc::syscall(
+						libc::SYS_write,
+						libc::STDERR_FILENO,
+						LOST_LISTENER.as_ptr(),
+						LOST_LISTENER.len(),
+					);
 					libc::_exit(126);
 				}
 			}
-			libc::close(sock);
+			libc::syscall(libc::SYS_close, sock);
+			*errno = before;
 		}
 	}
 }
@@ -746,12 +771,12 @@ fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
 /// the listener when `flags` asks for one, `None` when it does not, or the
 /// errno of a refused `prctl` or `seccomp`.
 ///
-/// Async-signal-safe: no allocation, no lock.
+/// Makes system calls alone: no allocation, no lock.
 ///
 /// # Safety
 ///
-/// Call in a forked child as its last step before `execve`: the filter
-/// applies to every later call of the process and of everything it starts.
+/// Call in a child as its last step before `execve`: the filter applies to
+/// every later call of the process and of everything it starts.
 unsafe fn install_filter(
 	filter: &[SockFilter],
 	flags: libc::c_ulong,
@@ -825,7 +850,8 @@ const fn message(iov: &mut libc::iovec, control: &mut Control) -> libc::msghdr {
 }
 
 /// Sends `fd` over `sock` with a byte of payload; false when it could not.
-/// Async-signal-safe.
+/// Makes system calls alone, not the libc's `sendmsg`, a cancellation point:
+/// a vfork child, which shares the host's thread state, calls it.
 fn send_fd(sock: RawFd, fd: RawFd) -> bool {
 	let mut byte = [1u8];
 	let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: byte.len() };
@@ -842,7 +868,8 @@ fn send_fd(sock: RawFd, fd: RawFd) -> bool {
 	}
 	loop {
 		// SAFETY: `msg` and the buffers it points at are live for the call.
-		if unsafe { libc::sendmsg(sock, &raw const msg, libc::MSG_NOSIGNAL) } >= 0 {
+		if unsafe { libc::syscall(libc::SYS_sendmsg, sock, &raw const msg, libc::MSG_NOSIGNAL) } >= 0
+		{
 			return true;
 		}
 		if errno() != libc::EINTR {
@@ -1568,7 +1595,7 @@ mod tests {
 		/// Runs `program` with `args` in the directory under the filter, until
 		/// it exits.
 		fn run(&self, program: &str, args: &[&str]) -> ExitStatus {
-			let (setup, channel) = ChildSetup::new().unwrap();
+			let (setup, channel) = ChildSetup::new(3).unwrap();
 			let mut command = Command::new(program);
 			command
 				.args(args)

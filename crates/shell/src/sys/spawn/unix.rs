@@ -5,16 +5,18 @@
 //! spawning thread (whose own signal mask never changes), that, on data
 //! prepared before the clone, places itself, takes a foreground job's
 //! terminal, sets the umask and cwd, installs the fds, sets every signal's
-//! disposition, empties its signal mask, sets its OOM adjustment, its nice
-//! value and the resource limits, and execs the program. The clone copies
-//! none of the host's memory, and the kernel lets a vfork child set its own
-//! OOM adjustment without changing the host's. The adjustment, 1000, has the
-//! kernel kill the external and what it starts before the host when it
-//! picks one process to kill for lack of memory; it does not spare the host
-//! when a cgroup is killed as a whole (`memory.oom.group=1`). The nice
-//! value, 19, has the host's threads run first where the external's and
-//! theirs want the same CPU; the external still gets every CPU the host
-//! leaves.
+//! disposition, empties its signal mask, sets its OOM adjustment and the
+//! resource limits, installs the filter that tracks the program's file
+//! changes where the spawn reports them (`seccomp`), and execs the program.
+//! The clone copies none of the host's memory, and the kernel lets a vfork
+//! child set its own OOM adjustment without changing the host's. The
+//! adjustment, 1000, has the kernel kill the external and what it starts
+//! before the host when it picks one process to kill for lack of memory; it
+//! does not spare the host when a cgroup is killed as a whole
+//! (`memory.oom.group=1`). The spawner gives the external its nice value
+//! after the exec ([`omp_builtins::lower_tool_priority`]): the host's threads
+//! get more of a CPU they and the external's want, and the external still
+//! gets every CPU the host leaves.
 //!
 //! On macOS, `posix_spawn` whenever it can express the spec: placement via
 //! `POSIX_SPAWN_SETSID`/`SETPGROUP`, stdio and extra fds via `adddup2`, cwd
@@ -25,10 +27,8 @@
 //! whose umask differs from the process's, or that ignores a signal the host
 //! does not ignore, takes the fork path: std's `Command` with an
 //! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
-//! `setsid`), the only path on other Unix systems.
-//! Linux spawns that track file changes also keep this fork path, with the
-//! OOM adjustment and the nice value set before the filter's existing
-//! listener handshake.
+//! `setsid`), the only path on other Unix systems. Linux never takes it: a
+//! `fork` copies the page tables of the whole host.
 //!
 //! A spec with redirections for the process to apply
 //! ([`SpawnSpec::redirs`]) takes a bare `fork`: the other paths wait for the
@@ -81,14 +81,18 @@ use std::{
 	io::Read as _,
 	os::{
 		fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
-		unix::{ffi::OsStrExt, fs::OpenOptionsExt as _, process::CommandExt},
+		unix::{ffi::OsStrExt, fs::OpenOptionsExt as _},
 	},
 	path::Path,
-	process::{Command, Stdio},
 	sync::{Arc, LazyLock},
 	task::{Context, Poll},
 	thread,
 	time::{Duration, Instant},
+};
+#[cfg(not(target_os = "linux"))]
+use std::{
+	os::unix::process::CommandExt,
+	process::{Command, Stdio},
 };
 
 use bstr::BString;
@@ -638,6 +642,18 @@ fn floor(fds: &[(i32, Source)]) -> RawFd {
 	fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1
 }
 
+/// The lowest number above every fd that `redirs` set, copy or close.
+#[cfg(target_os = "linux")]
+fn floor_of_redirs(redirs: &ChildRedirs) -> RawFd {
+	let highest = redirs.list.iter().map(|redir| match redir {
+		ChildRedir::Open { fds, .. } => fds.iter().copied().max().unwrap_or(0),
+		ChildRedir::Dup { fd, src, .. } => (*fd).max(*src),
+		ChildRedir::Close { fd } => *fd,
+		ChildRedir::Fail { .. } => 0,
+	});
+	highest.max().unwrap_or(0).saturating_add(1)
+}
+
 /// A close-on-exec copy of `fd`, numbered `floor` or above.
 fn dup_above(fd: RawFd, floor: RawFd) -> io::Result<OwnedFd> {
 	// SAFETY: fcntl on an fd we hold; returns a new descriptor.
@@ -792,6 +808,7 @@ impl Handover {
 /// no copy can be made, through `tty`. `SIGTTOU` is blocked for it, as the
 /// child is in the background group by then; the child exits after its
 /// error. Async-signal-safe when `rest` is.
+#[cfg(any(test, not(target_os = "linux")))]
 fn hand_over_in_child(
 	tty: RawFd,
 	floor: RawFd,
@@ -1183,8 +1200,10 @@ fn try_start(
 		&& seccomp::supported()
 		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
 	{
-		match seccomp::ChildSetup::new() {
-			Ok((setup, channel)) => (Some(Arc::new(setup)), Some(channel)),
+		// Above every fd the child sets: setting one would close the socket.
+		let floor = floor(&fds).max(redirs.as_ref().map_or(0, floor_of_redirs));
+		match seccomp::ChildSetup::new(floor) {
+			Ok((setup, channel)) => (Some(setup), Some(channel)),
 			Err(_) => (None, None),
 		}
 	} else {
@@ -1572,14 +1591,16 @@ fn best_exec(
 	}
 	#[cfg(not(target_os = "macos"))]
 	let _ = state;
-	// Keep file-change tracking's existing fork handshake: its child installs
-	// the listener after all setup, before exec, and receives the same OOM
-	// adjustment.
 	#[cfg(target_os = "linux")]
-	if seccomp.is_none() {
-		return vfork_exec(prog, fds, place);
+	{
+		vfork_exec(prog, fds, place, seccomp)
 	}
-	fork_exec(prog, fds, place, seccomp.cloned())
+	#[cfg(not(target_os = "linux"))]
+	{
+		// Always `None`: only Linux tracks.
+		let _ = seccomp;
+		fork_exec(prog, fds, place)
+	}
 }
 
 /// What [`after_exec`] runs.
@@ -1719,13 +1740,19 @@ impl Exec {
 }
 
 /// The Linux path: a vfork child (`vfork`) that sets up and execs the
-/// program from what is prepared here, before the clone. A spawn that failed
+/// program from what is prepared here, before the clone, with the filter that
+/// tracks its file changes installed last (`seccomp`). A spawn that failed
 /// after the program's exec fails with an error carrying [`vfork::Ran`] as
 /// its inner error, and is not retried. A failure after the child made its
 /// group the terminal's foreground gives the terminal back
 /// ([`Handover::give_back`]).
 #[cfg(target_os = "linux")]
-fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Result<(i32, Place)> {
+fn vfork_exec(
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+	seccomp: Option<&Seccomp>,
+) -> io::Result<(i32, Place)> {
 	let exec = Exec::new(prog)?;
 	let fds: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
 	let limits = limits(prog);
@@ -1743,6 +1770,11 @@ fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Re
 		any(target_arch = "x86_64", target_arch = "aarch64")
 	))]
 	let ignored_set = ignored_set | internal::ignored_bits();
+	let track = seccomp.map(|setup| {
+		// SAFETY: the child's last step before its exec, on a descriptor table
+		// of its own.
+		move || unsafe { setup.install_in_child() }
+	});
 	let mut child = vfork::Child {
 		path:    exec.path(),
 		argv:    exec.argv.as_ptr().cast(),
@@ -1757,10 +1789,17 @@ fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Re
 		ignored: ignored_set,
 		limits:  &limits,
 		host:    None,
+		last:    track.as_ref().map(|track| track as &(dyn Fn() + Sync)),
 	};
 	// The thread's launcher starts before the spawn: its start allocates.
 	vfork::prepare()?;
-	let host = omp_builtins::HostFiles::list(prog.image.as_slice());
+	// The child still needs what it execs and its tracking socket.
+	let kept: Vec<RawFd> = prog
+		.image
+		.into_iter()
+		.chain(seccomp.map(seccomp::ChildSetup::socket_fd))
+		.collect();
+	let host = omp_builtins::HostFiles::list(&kept);
 	child.host = Some(&host);
 	let handover = Handover::of(prog.tty);
 	retry_join(
@@ -1785,17 +1824,13 @@ fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Re
 	})
 }
 
-/// The fork path: std's `Command` (fork, stdio, cwd, process group) plus an
-/// async-signal-safe `pre_exec` that finishes the setup and calls `execve`
-/// itself. std would `execvp`, whose libc retries a file without `#!` as a
-/// `/bin/sh` script; the engine must see `ENOEXEC` instead and run such a
+/// The fork path (off Linux): std's `Command` (fork, stdio, cwd, process group)
+/// plus an async-signal-safe `pre_exec` that finishes the setup and calls
+/// `execve` itself. std would `execvp`, whose libc retries a file without `#!`
+/// as a `/bin/sh` script; the engine must see `ENOEXEC` instead and run such a
 /// script in-engine, like bash.
-fn fork_exec(
-	prog: &Program<'_>,
-	fds: &[(i32, Source)],
-	place: Place,
-	seccomp: Option<Seccomp>,
-) -> io::Result<(i32, Place)> {
+#[cfg(not(target_os = "linux"))]
+fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Result<(i32, Place)> {
 	let exec = Exec::new(prog)?;
 	let mut cmd = Command::new(OsStr::from_bytes(prog.path));
 	cmd.current_dir(OsStr::from_bytes(prog.cwd));
@@ -1820,12 +1855,6 @@ fn fork_exec(
 	let limits = limits(prog);
 	let session = place == Place::Session;
 	let tty = prog.tty;
-	#[cfg(all(
-		target_os = "linux",
-		target_env = "gnu",
-		any(target_arch = "x86_64", target_arch = "aarch64")
-	))]
-	let internal_ignored = internal::ignored();
 	let before = Handover::of(tty).map(|handover| handover.before);
 	// The least descriptor no redirection of the child's replaces or closes:
 	// the child's copy of its terminal for a give-back goes there or above.
@@ -1839,18 +1868,6 @@ fn fork_exec(
 	if let Place::Group(pgid) = place {
 		cmd.process_group(pgid);
 	}
-	// The child still needs its tracking socket, the terminal for a give-back,
-	// and what it execs.
-	#[cfg(target_os = "linux")]
-	let host = {
-		let kept: Vec<RawFd> = seccomp
-			.iter()
-			.map(|setup| setup.socket_fd())
-			.chain(tty)
-			.chain(prog.image)
-			.collect();
-		omp_builtins::HostFiles::list(&kept)
-	};
 	// SAFETY: the hook runs in the forked child before exec and calls only
 	// async-signal-safe functions (umask, dup2, close, signal, setsid,
 	// signal-mask restoration, execve, and the terminal's handover) on data
@@ -1861,8 +1878,6 @@ fn fork_exec(
 			// capture that field (a bare `Vec<*mut c_char>`, not `Send`) instead
 			// of the `Exec` whose `Send`/`Sync` covers the pointers.
 			let exec = &exec;
-			#[cfg(target_os = "linux")]
-			omp_builtins::prefer_oom_kill();
 			let rest = || {
 				libc::umask(mask);
 				for &(target, src) in &extra {
@@ -1873,8 +1888,6 @@ fn fork_exec(
 				for &target in &closed {
 					libc::close(target);
 				}
-				#[cfg(target_os = "linux")]
-				host.close();
 				for (n, &ign) in ignore.iter().enumerate().skip(1) {
 					let n = n as i32;
 					if n == libc::SIGKILL || n == libc::SIGSTOP {
@@ -1882,15 +1895,8 @@ fn fork_exec(
 					}
 					libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
 				}
-				#[cfg(all(
-					target_os = "linux",
-					target_env = "gnu",
-					any(target_arch = "x86_64", target_arch = "aarch64")
-				))]
-				internal::apply(internal_ignored);
-				// Dispositions are now the program's: unblock every signal,
-				// including glibc's own signals 32 and 33. A forked child reports
-				// a refused restore over std's pipe.
+				// Dispositions are now the program's: unblock every signal. A
+				// forked child reports a refused restore over std's pipe.
 				let empty = std::mem::zeroed::<libc::sigset_t>();
 				crate::sys::try_restore_mask(&empty)?;
 				if session && libc::setsid() < 0 {
@@ -1900,10 +1906,6 @@ fn fork_exec(
 					if libc::setrlimit(*res, lim) != 0 {
 						return Err(io::Error::last_os_error());
 					}
-				}
-				// Last: the filter must not see the setup above.
-				if let Some(setup) = &seccomp {
-					setup.install_in_child();
 				}
 				libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
 				// Only reached when exec failed: std reports this errno.
@@ -3631,15 +3633,14 @@ pub(super) fn has_seccomp_tracking() -> bool {
 	}
 }
 
-/// The child's half of seccomp tracking, shared by every fork of one spawn
-/// (a retried join, a measuring helper's fallback); the last reference,
-/// dropped after the launch, closes the parent's copy of the child socket.
+/// The child's half of seccomp tracking, which every child of one spawn uses
+/// (a retried join, a measuring helper's fallback, a busy program's next try);
+/// dropped after the launch, it closes the parent's copy of the child socket.
 #[cfg(target_os = "linux")]
-type Seccomp = Arc<seccomp::ChildSetup>;
+type Seccomp = seccomp::ChildSetup;
 
 /// Placeholder off Linux: never constructed (`seccomp` stays `None`).
 #[cfg(not(target_os = "linux"))]
-#[derive(Clone)]
 struct Seccomp(());
 
 #[cfg(not(target_os = "linux"))]

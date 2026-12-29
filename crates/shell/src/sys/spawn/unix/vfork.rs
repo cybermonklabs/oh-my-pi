@@ -28,7 +28,8 @@
 //! working directory, installs the fds and closes the closed ones and those
 //! it has from the host ([`omp_builtins::HostFiles`]), empties its signal mask,
 //! sets its OOM adjustment to 1000 (best effort; before the limits, so a low
-//! open-files limit cannot refuse it), sets the resource limits and execs. It
+//! open-files limit cannot refuse it), sets the resource limits, takes the
+//! spawner's last step where it has one ([`Child::last`]) and execs. It
 //! runs at the host's nice value, as the launcher waits for its exec; the
 //! spawner lowers the program after it ([`omp_builtins::lower_tool_priority`]).
 //! A failed step, a refused disposition or mask change
@@ -118,7 +119,7 @@ pub(super) type Resource = libc::__rlimit_resource_t;
 pub(super) type Resource = c_int;
 
 /// What the child does before it execs: C strings and NULL-terminated
-/// pointer arrays the caller keeps alive, and plain data.
+/// pointer arrays the caller keeps alive, plain data, and a last step.
 pub(super) struct Child<'a> {
 	/// The program to exec.
 	pub(super) path:    *const c_char,
@@ -148,6 +149,13 @@ pub(super) struct Child<'a> {
 	pub(super) limits:  &'a [(Resource, libc::rlimit)],
 	/// The host's descriptors, closed before the exec.
 	pub(super) host:    Option<&'a omp_builtins::HostFiles>,
+	/// The spawner's own step, the last before the exec: the filter that
+	/// tracks the program's file changes, which must not see the steps above.
+	/// It has the child's limits: system calls on data prepared before the
+	/// clone, with no wait for another thread of the host's, whose locks and
+	/// memory the child shares. It returns, or ends the child with `_exit`;
+	/// the spawn then counts as started, and the child's status tells.
+	pub(super) last:    Option<&'a (dyn Fn() + Sync)>,
 }
 
 /// A step of the child (see the module docs), in their order.
@@ -979,6 +987,9 @@ unsafe fn run(child: &Child<'_>, handed: &AtomicI32) -> (Step, c_int) {
 			if set_limit(*resource, limit) != 0 {
 				return (Step::Limits, errno_now());
 			}
+		}
+		if let Some(last) = child.last {
+			last();
 		}
 		#[cfg(test)]
 		if FAKE_BUSY_EXEC.load(Ordering::Relaxed) {
