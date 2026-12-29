@@ -884,21 +884,27 @@ function keysOfSessions(files: readonly string[]): (key: string) => boolean {
 /**
  * A rejection of {@link IndexedSessionStorage.drainSessions} that carries a write failure the scan collected
  * AFTER every path it covered went quiet: the scan did its work, and a caller needs no wider drain to be sure
- * the writes settled. A rejection without this mark says only that the scan stopped.
+ * the writes settled. A rejection that is not one of these says only that the scan stopped.
+ *
+ * The fact lives in the REJECTION, not on the failure: a mark written onto the error object travels with an error
+ * that another path raised, survives into a second scan that reuses it, and cannot be written at all onto a frozen
+ * error, where the attempt throws a TypeError of its own in place of the failure.
  */
-const SESSION_SCAN_REPORTED = Symbol.for("omp.session.scanReported");
-
-/** Mark `error` as a failure a finished session scan reports ({@link sessionScanReported}). */
-export function markSessionScanReported<T>(error: T): T {
-	if (error !== null && typeof error === "object") (error as Record<symbol, unknown>)[SESSION_SCAN_REPORTED] = true;
-	return error;
+export class SessionScanReportedError extends Error {
+	constructor(readonly failure: unknown) {
+		super(toError(failure).message, { cause: failure });
+		this.name = "SessionScanReportedError";
+	}
 }
 
-/** Whether `error` came from a session scan that finished ({@link markSessionScanReported}). */
+/** Whether `error` says a session scan finished and is reporting a write failure it collected. */
 export function sessionScanReported(error: unknown): boolean {
-	return (
-		error !== null && typeof error === "object" && (error as Record<symbol, unknown>)[SESSION_SCAN_REPORTED] === true
-	);
+	return error instanceof SessionScanReportedError;
+}
+
+/** The failure a scan rejection carries, or `error` itself for any other rejection. */
+export function sessionScanFailure(error: unknown): unknown {
+	return error instanceof SessionScanReportedError ? error.failure : error;
 }
 
 export class IndexedSessionStorage implements SessionStorage {
@@ -1461,27 +1467,91 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	/** {@link SessionStorage.drainSessions}. */
+	/**
+	 * {@link SessionStorage.drainSessions}.
+	 *
+	 * THE INVARIANT THIS SET IS BUILT TO KEEP, and the reason this method, not the close that calls it, is where it
+	 * is written: every path that can still receive a write is in the drain set before any step that can yield, and
+	 * it leaves the set only when the store says it is quiet. An operation that reserves a path before a yield keeps
+	 * the position it took, so a later write cannot overtake it and an earlier one cannot erase what followed it.
+	 *
+	 * Membership alone is not enough, and that is the whole of the second sentence: a reservation that gives its
+	 * place up while it waits is in the set and still loses the write, which is how a deferred delete came to erase
+	 * a write accepted after it ({@link deleteSessionWithArtifacts}).
+	 *
+	 * A caller that ADMITS a write (every write entry point here) and a caller that HANDS OFF a path (a switch, a
+	 * branch, a move, a delete, a session left behind) both owe this set an entry before they yield. A new caller
+	 * belongs on the list in the close that reads this set ({@link SessionManager.close}), with the cell that proves
+	 * it, not in a repair after a loss.
+	 */
 	async drainSessions(files: () => readonly string[]): Promise<void> {
 		const covered = new Set<string>();
+		let failure: unknown;
 		for (;;) {
 			// What is open comes from _openWork, which a backend overrides to add its own work (SQL waits for the
 			// release of a left session's claim there). The paths are read separately, for the failures below.
 			for (const path of this._pathsWithQueuedWrites().filter(keysOfSessions(files()))) covered.add(path);
 			const open = this._openWork(files());
-			if (open.length === 0) break;
-			await Promise.allSettled(open);
+			if (open.length > 0) {
+				await Promise.allSettled(open);
+				continue;
+			}
+			// Every path the scan covered is quiet NOW, and this turn does not yield again before it has taken
+			// their failures: a write that failed on one of them left its failure for that path's own drain, and
+			// after a close nothing drains these paths again, so an await here would both widen the window a new
+			// write can arrive in and leave the failure reported to nobody. The failures are read from the
+			// store's own record rather than through drain(), which would yield.
+			//
+			// A path whose write FAILED BEFORE this scan began holds no queued work, so no look above can see it.
+			// Its failure is NOT taken here: a sibling manager may hold that session open, and its own drain owes
+			// it the report. A closing session says what it can see instead ({@link refusedWritePaths}), so the
+			// refusal is not silent and is still there for the manager it belongs to.
+			for (const path of covered) failure ??= this.#takeFailure(path);
+			// Then one more look, with the microtasks of that turn let through first: a write a caller queued
+			// while the scan was reading the last path (a `queueMicrotask`, the continuation of an append that
+			// had just resumed) has taken its place by then, and it is still this scan's to wait for. The
+			// failures above were taken BEFORE this yield, so nothing queued here can carry one away.
+			await Promise.resolve();
+			if (this._openWork(files()).length === 0) break;
 		}
-		// Every path the scan covered is quiet now. A write that failed on one of them left its failure for that
-		// path's own drain, and after a close nothing drains these paths again, so it would be reported to nobody:
-		// they are drained here, and the first failure is thrown with the mark that says the scan did finish.
-		let failure: unknown;
-		for (const path of covered) {
-			await this.drain(path).catch(error => {
-				failure ??= error;
-			});
+		if (failure !== undefined) throw new SessionScanReportedError(failure);
+	}
+
+	/**
+	 * The failure stored for `path`, taken out of the store's record so it is reported once, or `undefined`. The
+	 * synchronous half of {@link drain}: no await, so a caller keeps the quiet it has just observed.
+	 */
+	#takeFailure(path: string): unknown {
+		const own = this.#drainErrors.get(path);
+		this.#drainErrors.delete(path);
+		const unconfirmed = this.#unconfirmedFailure;
+		if (own !== undefined) {
+			unconfirmed?.reportedTo.add(path);
+			return own;
 		}
-		if (failure !== undefined) throw markSessionScanReported(failure);
+		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
+			unconfirmed.reportedTo.add(path);
+			return unconfirmed.error;
+		}
+		return undefined;
+	}
+
+	/**
+	 * {@link SessionStorage.pendingWritePaths}. The set the drain waits on, read without waiting: before this,
+	 * nothing outside this class could ask which paths still hold a write, so an operator watching a session that
+	 * would not close saw exactly what one watching a slow disk saw.
+	 */
+	pendingWritePaths(): readonly string[] {
+		return this._pathsWithQueuedWrites();
+	}
+
+	/**
+	 * {@link SessionStorage.refusedWritePaths}. The paths holding a write failure that no drain has reported yet,
+	 * read WITHOUT taking it: the manager that owns such a session must still learn of it from its own drain, and
+	 * a session that closes beside it must still be able to say that the refusal is there.
+	 */
+	refusedWritePaths(): readonly string[] {
+		return [...this.#drainErrors.keys()];
 	}
 
 	/** What is open now on the session files `files` and their subagents' transcripts ({@link keysOfSessions}). */
@@ -2372,28 +2442,23 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
 		// The artifact keys can be named only once the index is open, so this is the one write path that must
-		// wait for the open before it reserves them. The SESSION key's place is taken first all the same: a
-		// delete that has reserved nothing is invisible to a close's scan, which then returns while it is in
-		// flight. The place is given up in the same turn as the real reservation below, so the path is never
-		// quiet in between.
-		const opening = this.#reserveAsyncWrite([sessionPath]);
-		// Its turn is never awaited: the reservation below does the ordering. See #publishAtomic on why this
-		// rejection belongs to no caller here.
-		opening.turn.catch(() => {});
-		let openingReleased = false;
-		const releaseOpening = (): void => {
-			if (openingReleased) return;
-			openingReleased = true;
-			opening.release();
-		};
+		// wait for the open before it reserves them. The SESSION key's place is taken first all the same, and it
+		// is KEPT: a delete that has reserved nothing is invisible to a close's scan, which then returns while it
+		// is in flight, and a delete that gives its place up to take a new one after the open runs AFTER a write
+		// admitted meanwhile, which that write's bytes then do not survive. Keeping the place is the order half
+		// of the drain invariant (see {@link drainSessions}): the position taken before the yield is the position
+		// the work runs in.
+		const reservation = this.#reserveAsyncWrite([sessionPath]);
+		// See #publishAtomic on why this rejection belongs to no caller here; the turn is awaited below.
+		reservation.turn.catch(() => {});
 		try {
-			await this.#deleteSessionWithArtifacts(sessionPath, releaseOpening);
+			await this.#deleteSessionWithArtifacts(sessionPath, reservation);
 		} finally {
-			releaseOpening();
+			reservation.release();
 		}
 	}
 
-	async #deleteSessionWithArtifacts(sessionPath: string, reserved: () => void): Promise<void> {
+	async #deleteSessionWithArtifacts(sessionPath: string, reserved: AsyncWriteReservation): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const artifactsDir = sessionPath.slice(0, -6);
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
@@ -2401,10 +2466,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		// prefix the backend's range delete takes, never by another spelling of the directory or the directory they
 		// resolve to): a key of another spelling (`target.jsonl`, `./target.jsonl`, the absolute key) stays.
 		const sessionPaths = (): string[] => [sessionPath, ...this.#keysWithPrefix(prefix)];
-		// The session and the artifacts indexed now take their places at once. The placeholder goes in the same
-		// turn, after this call has reserved them: #reserveAsyncWrite reads the path's tail synchronously, so it
-		// chains behind the placeholder rather than waiting for it.
-		const ordered = this.#inAsyncWriteOrder(sessionPaths(), async () => {
+		// The artifact keys, nameable only now, take their places beside the session key's reservation, which this
+		// call has held since before the open. The work waits for both turns and runs in both places.
+		const artifacts = this.#reserveAsyncWrite(this.#keysWithPrefix(prefix));
+		artifacts.turn.catch(() => {});
+		const ordered = (async () => {
+			await reserved.turn;
+			await artifacts.turn;
 			// The refresh captures rows committed so far. SQL, and Redis with a done
 			// path index, also remove directory rows found when deletion takes its
 			// locks. Redis without a done index removes only the captured paths.
@@ -2451,9 +2519,12 @@ export class IndexedSessionStorage implements SessionStorage {
 					},
 				);
 			}
-		});
-		reserved();
-		await ordered;
+		})();
+		try {
+			await ordered;
+		} finally {
+			artifacts.release();
+		}
 	}
 
 	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */

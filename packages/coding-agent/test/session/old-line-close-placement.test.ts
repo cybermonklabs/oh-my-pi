@@ -143,7 +143,10 @@ for (const which of ["rejected path drain", "drop", "same-ID switch during close
 					await finalDrainStarted.promise;
 					await owner.setSessionFile(b);
 					expect(owner.getSessionFile()).toBe(b);
-					expect(owner.getLeftSessions()).toEqual([]);
+					// The switch leaves a tree whose filename holds no id, so the departure is recorded BY FILE: a
+					// close that kept no record of it would scan the new file alone and leave the old worker behind
+					// (same-id-switch-idless.test.ts). Before the drain member this list was empty here.
+					expect(owner.getLeftSessions()).toEqual([{ file: a, id: A }]);
 					releaseFinalDrain.resolve();
 				}
 				const returnedWhileHeld = await Promise.race([closing.then(() => true), Bun.sleep(250).then(() => false)]);

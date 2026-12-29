@@ -106,6 +106,14 @@ function openLibc(library: string) {
 // real git first on PATH, and the test-runtime marker. Each change goes into the C environment
 // and `process.env`.
 const testEnv = createTestChildEnv(process.env);
+// A SETTING THE SHELL EXPORTED DOES NOT REACH A TEST, AND NOTHING SAYS SO. This loop removes every
+// name `isMachineEnvName` holds, which is all of `PI_*`, `OMP_*`, `MNEMOPI_*`, `OTEL_*`, `GIT_*` and
+// `JJ_*` except `PI_TEST_*` and `OMP_TEST_*` and the few in `KEEP`. So `OMP_FOO=1 bun test …` runs
+// with `OMP_FOO` unset, the code reads its default, and the run still passes: a timing knob swept
+// this way reports the same number at every value, which reads as "the knob does nothing". To give a
+// test a different value, export a setter from the module that holds the setting and call it in the
+// test (`setSessionWaitSaysAfterMs`, `setSessionCloseDrainBoundMs`), or name the variable
+// `OMP_TEST_*` (as `OMP_TEST_SQL_POSTGRES_URL` is) when a child process must inherit it.
 for (const name of Object.keys(process.env)) {
 	if (name in testEnv) continue;
 	setProcessEnvironment(name, undefined);

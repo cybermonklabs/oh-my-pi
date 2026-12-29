@@ -152,7 +152,7 @@ import {
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type { SessionStorageChunk } from "./indexed-session-storage";
-import { sessionScanReported } from "./indexed-session-storage";
+import { sessionScanFailure, sessionScanReported } from "./indexed-session-storage";
 import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
@@ -370,6 +370,22 @@ const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
 
 /** How often an open that waits on a session's file lease (see `#waitForOpenFileClaim`) tries to take it again. */
 const OPEN_FILE_CLAIM_RETRY_MS = 100;
+
+/**
+ * How long a close or a flush waits for the store before it says what it waits for, and how often it says it again
+ * ({@link SessionManager.#sayWhileWaiting}). Short enough that an operator reading a log sees the wait while the
+ * session is still in it, long enough that an ordinary busy store says nothing. `OMP_SESSION_WAIT_SAYS_MS` sets it,
+ * and {@link setSessionWaitSaysAfterMs} sets it in process, which is the only way under `bun test`: the test
+ * preload strips every `OMP_` variable that is not `OMP_TEST_`.
+ */
+const SESSION_WAIT_SAYS_AFTER_MS = 5_000;
+
+let sessionWaitSaysAfterMs = Number(process.env.OMP_SESSION_WAIT_SAYS_MS) || SESSION_WAIT_SAYS_AFTER_MS;
+
+/** Set how long a close or a flush waits before it says what it waits for; `undefined` restores the default. */
+export function setSessionWaitSaysAfterMs(ms: number | undefined): void {
+	sessionWaitSaysAfterMs = ms ?? SESSION_WAIT_SAYS_AFTER_MS;
+}
 
 /**
  * `moveTo` refused and left the session where it was: another live omp
@@ -6724,8 +6740,10 @@ export class SessionManager {
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
 		// Keyed by the file, and recorded whatever the id: a switch to another file of the SAME session id leaves the
-		// first file behind all the same, and a subagent of it can still write there.
-		if (left) this.#recordLeftSession(left.id, left.file);
+		// first file behind all the same, and a subagent of it can still write there. A reload of the key this
+		// manager already holds leaves nothing, so it records nothing: a current path is in the close's scope as
+		// the current path, and a departure entry for it would outlive the switch that never happened.
+		if (left && left.file !== this.#sessionFile) this.#recordLeftSession(left.id, left.file);
 		// The paths this switch left settle before it returns: the session left and each sibling or fork a move off it
 		// made, their writes and the releases of the claims that fence them. A drain of one path waits for that path
 		// alone, so the drains of this manager's current file during the switch no longer cover them; no other
@@ -8567,6 +8585,12 @@ export class SessionManager {
 					];
 				}
 
+				// The old key leaves the current position here, so it enters the drain set here, BEFORE the
+				// assignment and before anything can yield: a subagent that started a write under the old tree
+				// (`<old-without-.jsonl>/…`) keeps writing there, and a close reaches those keys only through this
+				// record. A filename that carries no session id gives a lease matcher nothing to recover them by,
+				// so the record is the only route, whatever the name.
+				if (sessionPathChanged) this.#recordLeftSession(this.#sessionId, oldSessionFile);
 				this.#sessionFile = newSessionFile;
 				// The freshness expectation must describe the NEW path. A successful
 				// rename carried this manager's tracked bytes to `newSessionFile`, so
@@ -8876,9 +8900,15 @@ export class SessionManager {
 			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 			// on IndexedSessionStorage during `flushSync`) so callers relying on
 			// flush() see the write durably visible to readers.
-			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
-			}).catch(() => undefined);
+			// A flush waits for this session alone, and says so while it waits: the pod hold of 2026-12-29 reached
+			// the store through a flush on the route-hold path, and no line of that log names it.
+			await this.#sayWhileWaiting(
+				`the drain of ${this.#sessionFile ?? "this session"}`,
+				this.#sessionFile,
+				this.#scheduleDiskWork(async () => {
+					await this.#storage.drain(this.#sessionFile);
+				}),
+			).catch(() => undefined);
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
 			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle();
@@ -9037,6 +9067,37 @@ export class SessionManager {
 	}
 
 	/**
+	 * Say what a close or a flush is waiting for while `step` runs, from {@link SESSION_WAIT_SAYS_AFTER_MS} on and
+	 * again at every such interval: the wait's name, the path it waits for, how long it has waited, and how many
+	 * paths in the store still hold a write ({@link SessionStorage.pendingWritePaths}).
+	 *
+	 * A wait that says nothing is the reason the pod hold of 2026-12-29 looked like a slow disk: thirteen sessions
+	 * waited about 96 minutes and not one line names a path, a duration or a session behind it, in a log with 175
+	 * transaction restarts in it. The wait names are the ones the close deadline uses when it gives up, so an
+	 * operator reads the same words while it waits and when it stops waiting.
+	 */
+	async #sayWhileWaiting<T>(wait: string, path: string | undefined, step: Promise<T>): Promise<T> {
+		const started = Date.now();
+		const timer = setInterval(() => {
+			const pending = this.#storage.pendingWritePaths?.() ?? [];
+			logger.warn("A session is still waiting for the session store", {
+				wait,
+				path,
+				waitedMs: Date.now() - started,
+				pendingPaths: pending.length,
+				pending: pending.slice(0, 5),
+				sessionFile: this.#sessionFile,
+			});
+		}, sessionWaitSaysAfterMs);
+		timer.unref();
+		try {
+			return await step;
+		} finally {
+			clearInterval(timer);
+		}
+	}
+
+	/**
 	 * Write the entries storage is missing, then close the append writer and,
 	 * unless a clone still holds it, the store of older entry bodies, so its
 	 * descriptor and disk are freed now rather than at a collection. A manager
@@ -9104,7 +9165,11 @@ export class SessionManager {
 			// A refusal this drain takes is the only report the store keeps of it, so it is held and logged below
 			// rather than dropped: the whole-store drain that used to log it then has none left to report.
 			let refused: unknown;
-			await this.#storage.drain(closing).catch(error => {
+			await this.#sayWhileWaiting(
+				`the drain of ${closing ?? "this session"}`,
+				closing,
+				this.#storage.drain(closing),
+			).catch(error => {
 				refused ??= error;
 			});
 			// The transcripts of this session's subagents land too: the process may exit once its owner closed. So
@@ -9118,23 +9183,42 @@ export class SessionManager {
 			if (this.#storage.drainSessions) {
 				// A scan that stopped before its paths went quiet has established nothing, so the store is drained
 				// whole after it, as it is for a store with no scan at all. A failure the scan collected once its
-				// paths were quiet carries its own mark, and needs no second drain.
-				const scanned = await this.#storage
-					.drainSessions(() => [...closed, ...this.getLeftSessions().map(left => left.file)])
-					.then(
-						() => true,
+				// paths were quiet arrives as a SessionScanReportedError, and needs no second drain.
+				// The CALL is inside the try with its await: a store whose drainSessions throws before it returns a
+				// promise would otherwise leave this close with no wait at all.
+				let scanned = false;
+				try {
+					await this.#sayWhileWaiting(
+						"the scan of this session and the sessions it left",
+						closing,
+						this.#storage.drainSessions(() => [...closed, ...this.getLeftSessions().map(left => left.file)]),
+					);
+					scanned = true;
+				} catch (error) {
+					refused ??= sessionScanFailure(error);
+					scanned = sessionScanReported(error);
+				}
+				if (!scanned)
+					await this.#sayWhileWaiting("the drain of the whole store", undefined, this.#storage.drain()).catch(
 						error => {
 							refused ??= error;
-							return sessionScanReported(error);
 						},
 					);
-				if (!scanned)
-					await this.#storage.drain().catch(error => {
-						refused ??= error;
-					});
 			} else
-				await this.#storage.drain().catch(error => {
-					refused ??= error;
+				await this.#sayWhileWaiting("the drain of the whole store", undefined, this.#storage.drain()).catch(
+					error => {
+						refused ??= error;
+					},
+				);
+			// A refusal recorded before the scan began sits on a path with nothing queued, so no scan can see it,
+			// and it belongs to the manager that holds that session: its own drain must still report it. This
+			// close says it is there and takes nothing, so the refusal is not silent either way.
+			const held = this.#storage.refusedWritePaths?.() ?? [];
+			if (held.length > 0)
+				logger.warn("The session store still holds a write failure no drain has reported", {
+					closed,
+					paths: held.slice(0, 5),
+					pathCount: held.length,
 				});
 			if (refused !== undefined)
 				logger.warn("The session store refused a write, maybe another session's, before a session closed", {

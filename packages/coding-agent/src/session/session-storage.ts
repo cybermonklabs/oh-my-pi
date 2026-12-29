@@ -1019,14 +1019,36 @@ export interface SessionStorage {
 	 * Wait until one look at the store finds no write queued on the session
 	 * files that `files` returns, nor on their subagents' transcripts. `files`
 	 * is called again at each look, so a session or a write added during a
-	 * wait counts too. A write of any other session is not waited for. Reports
-	 * no failure and takes none: each stays for its own path's {@link drain}.
-	 * For an owner that closes, after which the process may exit. A store
-	 * whose writes are complete when the call returns omits it. A store that
-	 * queues writes and omits it is drained as a whole at a close, which takes
-	 * every failure of any session and logs the first.
+	 * wait counts too. A write of any other session is not waited for. For an
+	 * owner that closes, after which the process may exit. A store whose
+	 * writes are complete when the call returns omits it. A store that queues
+	 * writes and omits it is drained as a whole at a close, which takes every
+	 * failure of any session and logs the first.
+	 *
+	 * Failures: once the paths are quiet, the failure stored for each path the
+	 * scan covered is taken, so no later drain reports it, and the first is
+	 * thrown as a `SessionScanReportedError` carrying it: that rejection says
+	 * the scan FINISHED. Any other rejection, or a throw before the promise is
+	 * returned, says only that the scan stopped, and the caller must drain the
+	 * store as a whole before it relies on any write having settled.
 	 */
 	drainSessions?(files: () => readonly string[]): Promise<void>;
+	/**
+	 * The paths with a write queued now that has not settled, for an operator
+	 * or a session to read before it ends anything. Read-only: it waits for
+	 * nothing and takes no failure. A store whose writes are complete when the
+	 * call returns omits it.
+	 */
+	pendingWritePaths?(): readonly string[];
+	/**
+	 * The paths holding a write failure that no {@link drain} has reported yet,
+	 * read without taking it: the manager that owns the session must still
+	 * learn of it from its own drain. For a close, which can then say that a
+	 * refusal is there without taking the report away from that manager, and
+	 * for an operator asking what the store is holding. A store whose writes
+	 * are complete when the call returns omits it.
+	 */
+	refusedWritePaths?(): readonly string[];
 	/**
 	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
 	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start
