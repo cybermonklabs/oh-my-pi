@@ -124,6 +124,17 @@ interface RegisteredReducer {
 const registry = new Map<string, RegisteredReducer>();
 /** Registrations of older reducer objects remain valid only for a rebind of the same owner and declaration. */
 const registrations = new WeakMap<object, RegisteredReducer>();
+/**
+ * The registry's ids in sorted order, the order identities are read in, while every id is a string. The registry only
+ * grows, so the list is current while it is as long as the registry.
+ */
+let sortedIds: readonly string[] | undefined;
+/**
+ * The last digest the memo took and what it was taken over: each identity's fields but its settings (id, owner,
+ * version, scope, retention, module hash), in id order, then the canonical text of each identity's settings (undefined
+ * where they serialize to nothing).
+ */
+let lastDigest: { readonly parts: readonly unknown[]; readonly digest: string } | undefined;
 
 interface ValidatedReducerState {
 	readonly encoded: string;
@@ -140,9 +151,14 @@ function registered(): Map<string, RegisteredReducer> {
 	return registry;
 }
 
+/** The order `canonical` gives an object's keys. */
+function byKey([a]: [string, unknown], [b]: [string, unknown]): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function canonical(value: unknown): string {
 	return JSON.stringify(value, (_key, item) =>
-		isRecord(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : item,
+		isRecord(item) ? Object.fromEntries(Object.entries(item).sort(byKey)) : item,
 	);
 }
 
@@ -206,7 +222,13 @@ export function sessionReducerIdentities(): {
 	settings: unknown;
 }[] {
 	const reducers = registered();
-	return [...reducers.keys()].sort().map(id => {
+	let ids = sortedIds;
+	if (ids?.length !== reducers.size) {
+		ids = [...reducers.keys()].sort();
+		// An id outside its type sorts by its string conversion at the time, so it is sorted again on every call.
+		sortedIds = ids.every(id => typeof id === "string") ? ids : undefined;
+	}
+	return ids.map(id => {
 		const { reducer, owner, moduleHash, settings } = reducers.get(id)!;
 		return {
 			id,
@@ -220,12 +242,77 @@ export function sessionReducerIdentities(): {
 	});
 }
 
+/** Whether `JSON.stringify` serializes `value` without running code: a string, number, boolean, null or undefined. */
+function jsonPrimitive(value: unknown): boolean {
+	return value == null || typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+}
+
+/**
+ * `canonical(identity)` for an identity whose fields other than its settings are JSON primitives, given `settings`,
+ * the canonical text of its settings (undefined where they serialize to nothing).
+ */
+function identityText(identity: object, settings: string | undefined): string {
+	const fields: string[] = [];
+	for (const [key, value] of Object.entries(identity).sort(byKey)) {
+		const text = key === "settings" ? settings : JSON.stringify(value);
+		if (text !== undefined) fields.push(`${JSON.stringify(key)}:${text}`);
+	}
+	return `{${fields.join(",")}}`;
+}
+
+/**
+ * The digest of `identities` as it is defined, with no memo. The memo stays: its parts give the text it was taken over
+ * whole, so it holds whenever they recur.
+ */
+function definedDigest(identities: readonly object[]): string {
+	return new Bun.CryptoHasher("sha256").update(canonical(identities)).digest("hex");
+}
+
+/** What `canonical({ settings })` starts with when the settings serialize to something. */
+const SETTINGS_KEY = `{${JSON.stringify("settings")}:`;
+
 /**
  * A digest of every registered reducer's identity ({@link sessionReducerIdentities}): a record stores the digest it
- * was built under, and its states are read, and built on, only under the same.
+ * was built under, and its states are read, and built on, only under the same. The identities, settings functions
+ * included, are read on every call; the hash is taken again when one of them serializes otherwise than at the last
+ * call, and on every call whose serialization runs code other than the settings. Code that changes how
+ * `JSON.stringify` serializes while the digest serializes (a `toJSON` that installs another on a shared prototype, or
+ * replaces a builtin the serialization uses) is outside what the digest is taken over.
  */
 export function sessionReducersDigest(): string {
-	return new Bun.CryptoHasher("sha256").update(canonical(sessionReducerIdentities())).digest("hex");
+	const identities = sessionReducerIdentities();
+	// The memo serializes only the settings, so it keeps the digest's calls into code only where JSON.stringify calls
+	// into nothing else: no inherited `toJSON` on the identities, and no field but the settings outside JSON's
+	// primitives (a declaration field outside its type). Elsewhere the digest is taken as defined.
+	if ("toJSON" in identities) return definedDigest(identities);
+	const parts: unknown[] = [];
+	// The fields are named: `Object.entries` here took a digest of 30 identities from 7-10 us to 17-22 us.
+	for (const { id, owner, version, scope, retains, moduleHash } of identities) {
+		parts.push(id, owner, version, scope, retains, moduleHash);
+	}
+	if (!parts.every(jsonPrimitive)) return definedDigest(identities);
+	// Each settings value is serialized once, in id order, after every settings function ran, and under the key the
+	// digest serializes it under (a value's `toJSON` is given that key).
+	const texts = identities.map(({ settings }) => {
+		if (settings === undefined) return undefined;
+		const text = canonical({ settings });
+		return text.startsWith(SETTINGS_KEY) ? text.slice(SETTINGS_KEY.length, -1) : undefined;
+	});
+	for (const text of texts) parts.push(text);
+	const last = lastDigest;
+	if (
+		last !== undefined &&
+		last.parts.length === parts.length &&
+		parts.every((part, at) => Object.is(part, last.parts[at]))
+	) {
+		return last.digest;
+	}
+	// The text the digest is defined over, built from the settings text just compared: no settings value is serialized
+	// twice.
+	const text = `[${identities.map((identity, at) => identityText(identity, texts[at])).join(",")}]`;
+	const digest = new Bun.CryptoHasher("sha256").update(text).digest("hex");
+	lastDigest = { parts, digest };
+	return digest;
 }
 
 export function encodeReducerState(state: unknown): string {
@@ -246,11 +333,14 @@ export function decodeReducerState(snapshot: SessionReducerSnapshot, id: string)
 }
 
 /**
- * Whether `value` is a snapshot of the registered reducers under the current digest; with `validateStates`, also
- * whether every state decodes and its reducer takes it.
+ * Whether `value` is a snapshot of the registered reducers under the current digest (`digest`, when the caller took it
+ * for this read already); with `validateStates`, also whether every state decodes and its reducer takes it.
  */
-export function validReducerSnapshot(value: unknown, validateStates = false): value is SessionReducerSnapshot {
-	const digest = sessionReducersDigest();
+export function validReducerSnapshot(
+	value: unknown,
+	validateStates = false,
+	digest = sessionReducersDigest(),
+): value is SessionReducerSnapshot {
 	if (!isRecord(value) || value.digest !== digest || !isRecord(value.states)) return false;
 	const reducers = registered();
 	if (Object.keys(value.states).length !== reducers.size) return false;
@@ -353,7 +443,9 @@ export interface ReducerResumeBase {
  * The newest record on `path` whose states a read at `now` can start from, with the index in `entries` of its cut
  * entry: one built under the current digest, no later than `now`, whose cut entry `entries` holds, and after whose cut
  * no patch or prune record changes an entry before the cut (its states were folded from that entry as it was). With
- * `only`, the record of the compaction of that id alone.
+ * `only`, the record of the compaction of that id alone. `digest` is the current digest when the caller took it for
+ * this read already: each record admitted is checked against it, as the read is taken under it, and a settings value
+ * that code the read runs changes counts from the next read.
  */
 export function reducerResumeBase(
 	entries: readonly SessionEntry[],
@@ -361,6 +453,7 @@ export function reducerResumeBase(
 	now: number,
 	sessionId: string,
 	only?: string,
+	digest?: string,
 ): ReducerResumeBase | undefined {
 	for (let index = path.length - 1; index >= 0; index--) {
 		const entry = path[index]!;
@@ -368,7 +461,7 @@ export function reducerResumeBase(
 		// without a resume record has no `resume` key, and is passed over without that read.
 		if (entry.type !== "compaction" || !Object.hasOwn(entry, "resume")) continue;
 		if (only !== undefined && entry.id !== only) continue;
-		const record = validatedResumeRecord(entry.resume, sessionId);
+		const record = validatedResumeRecord(entry.resume, sessionId, digest === undefined ? undefined : { digest });
 		if (!record || !(now >= record.builtAt)) continue;
 		const start = entries.findIndex(candidate => candidate.id === record.cutEntryId);
 		if (start !== -1 && !changesBeforeCut(entries, start)) return { record, start };
@@ -529,7 +622,7 @@ export class SessionReducerReads {
 			const found =
 				records === false
 					? undefined
-					: reducerResumeBase(entries, path, now, sessionId, records === true ? undefined : records);
+					: reducerResumeBase(entries, path, now, sessionId, records === true ? undefined : records, digest);
 			const base = found && servesReducer(found, reducer) ? found : undefined;
 			if (!base && !holdsEveryEntry) throw pastReducerBound(reducer, "no usable resume record");
 			try {
