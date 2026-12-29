@@ -6693,7 +6693,10 @@ export class SessionManager {
 	 * {@link SessionExclusiveStopError} and records no session as left.
 	 * Entries of the session left that wait for a key-indexed store to load
 	 * its file are written to it first; when that load fails, the switch
-	 * rejects with the failure and changes nothing.
+	 * rejects with the failure and changes nothing. It also rejects, and
+	 * changes nothing, while storage lacks entries of a sibling the session
+	 * moved to during the switch, or of a file whose read after a write
+	 * conflict got no answer. This asks for no such read: {@link flush} does.
 	 *
 	 * `onLeave` must stay synchronous with target adoption: a rollback snapshot
 	 * taken before the final drain misses outgoing writes, and one taken
@@ -6710,7 +6713,10 @@ export class SessionManager {
 		this.#refuseSwitchWhileHeld();
 		const previousSessionFile = this.#sessionFile;
 		const leftMark = this.#leftSessionsMark;
-		const switched: { left?: { id: string; file: string }; onLeave?: () => void } = { onLeave: options?.onLeave };
+		const switched: { from: string | undefined; left?: { id: string; file: string }; onLeave?: () => void } = {
+			from: previousSessionFile,
+			onLeave: options?.onLeave,
+		};
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
@@ -6749,7 +6755,7 @@ export class SessionManager {
 	async #setSessionFileClaiming(
 		sessionFile: string,
 		claim: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } | undefined,
-		switched: { left?: { id: string; file: string }; onLeave?: () => void },
+		switched: { from: string | undefined; left?: { id: string; file: string }; onLeave?: () => void },
 	): Promise<void> {
 		const storage = this.#storage;
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
@@ -6986,7 +6992,12 @@ export class SessionManager {
 			 * {@link setSessionFile}): a write the drain runs, or a lease loss while the claim waited, can move the
 			 * session to a sibling, and that sibling is the session left.
 			 */
-			switched?: { left?: { id: string; file: string }; onLeave?: () => void };
+			switched?: {
+				/** The session file before the wait for the target's claim, during which it can move to a sibling. */
+				from: string | undefined;
+				left?: { id: string; file: string };
+				onLeave?: () => void;
+			};
 			/**
 			 * {@link open}'s choice of workspace: the cwd of the header it probed, and the session dir and launch
 			 * cwd it chose from. A transcript replaced since records its own, which then chooses.
@@ -7109,8 +7120,15 @@ export class SessionManager {
 				await this.#drainBeforeSwitch();
 				// A close that held its transcript while the target loaded keeps this manager on it.
 				this.#refuseSwitchWhileHeld();
-				// Nothing but the sibling holds what a write moved there. Another caller's drain can have taken its refusal.
-				if (this.#sessionFile && this.#sessionFile !== priorSessionFile && this.#lacksEntries()) {
+				// Nothing but the sibling holds what a write moved there, and another caller's drain can have taken its
+				// refusal. An unanswered read after a write conflict refused nothing: the next one can still store the
+				// entries. Any other refused write lets the switch go, so that no store can keep a person here.
+				const switchedFrom = options?.switched ? options.switched.from : priorSessionFile;
+				if (
+					this.#sessionFile &&
+					(this.#sessionFile !== switchedFrom || this.#unreadFile === this.#sessionFile) &&
+					this.#lacksEntries()
+				) {
 					throw this.#diskFailure ?? new SessionStillWrittenError();
 				}
 			} catch (error) {

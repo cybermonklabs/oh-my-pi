@@ -5,24 +5,36 @@
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database; a lease taken over needs a lease row, so
  * that case runs on PostgreSQL and MySQL only.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type {
-	SessionAcquireOptions,
-	SessionStorageScope,
-	SessionStorageWriter,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
+	type SessionAcquireOptions,
+	type SessionStorageScope,
+	type SessionStorageWriter,
+	SessionWriteConflictError,
+	storeUnavailable,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type { SQL } from "bun";
+import { RefusingSqlClient } from "../helpers/refusing-session-stores";
+import { useAgentDir } from "../helpers/settings-test-state";
+import {
+	appendAsOlderBuild,
 	LEASE_BACKENDS,
 	type LeaseDb,
 	LeaseProcess,
 	openLeaseDb,
+	rejection,
+	reserveWrapped,
 	ROW_LEASE_BACKENDS,
 	transcript,
 	until,
+	userTurn,
 } from "./sql-session-lease-fixture";
 
 /** Timings under which no heartbeat runs during a test. */
@@ -122,6 +134,35 @@ function slowLoad(store: SqlSessionStorage, file: string, gate: Promise<void>, a
 			};
 		},
 	});
+}
+
+/**
+ * A store of `db`, and the client that refuses its writes of each session path `refusesPath` accepts while a refusal is
+ * set. MySQL writes in a client's transaction and PostgreSQL on a reserved connection, so both go through it too.
+ */
+async function refusingStore(db: LeaseDb, refusesPath: (file: string) => boolean) {
+	let link: RefusingSqlClient | undefined;
+	const store = await db.open({
+		lease: STILL,
+		load: false,
+		wrap: client => {
+			const refusing = new RefusingSqlClient(client as InstanceType<typeof SQL>);
+			link = refusing;
+			refusing.refusesPath = refusesPath;
+			const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+				unsafe: (query, values) => refusing.unsafe(query, values, connection),
+			});
+			return {
+				options: client.options,
+				unsafe: wrap(client).unsafe,
+				transaction: callback => client.transaction(connection => callback(wrap(connection))),
+				end: () => client.end?.() ?? Promise.resolve(),
+				...reserveWrapped(client, wrap),
+			};
+		},
+	});
+	if (!link) throw new Error("expected the refusing SQL client");
+	return { store, refusing: link };
 }
 
 /** A subagent transcript `name` under `parent`'s artifacts directory, as the task tool writes its first line. */
@@ -1476,8 +1517,298 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	});
 }
 
+for (const { adapter, url } of LEASE_BACKENDS) {
+	describe.skipIf(!url)(`a switch away from a session with an unstored entry, on SQL storage (${adapter})`, () => {
+		const OWED = "THE-ENTRY-NOT-STORED";
+		const FOREIGN = "THE-OTHER-WRITERS-ENTRY";
+
+		/** A stored session open on `store` under its claim, and `leave`, which switches to another stored one. */
+		async function opened(db: LeaseDb, store: SqlSessionStorage) {
+			const ownId = Bun.randomUUIDv7();
+			const targetId = Bun.randomUUIDv7();
+			const own = fileOf(db, ownId);
+			const target = fileOf(db, targetId);
+			const targetContent = transcript(targetId, "the next session", db.dir.path());
+			await store.writeText(own, transcript(ownId, "the outgoing session", db.dir.path()));
+			await store.writeText(target, targetContent);
+			await store.drain();
+			const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+			await manager.claimOpenedSession();
+			const leave = () => manager.setSessionFile(target, { claim: { waitMs: 0 } });
+			const at = () => ({ id: manager.getSessionId(), file: manager.getSessionFile() });
+			return {
+				manager,
+				leave,
+				at,
+				own: { id: ownId, file: own },
+				target: { id: targetId, file: target },
+				targetContent,
+			};
+		}
+
+		for (const conflicted of [false, true]) {
+			it(`leaves it by the second switch when the store refuses ${conflicted ? "to publish it after another writer's entry was read back" : "its append"}`, async () => {
+				// If this regresses, a store that refuses every write keeps a person in the session.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await using cleanup = new AsyncDisposableStack();
+				useAgentDir(cleanup, db.dir.join("agent"));
+				cleanup.defer(() => vi.restoreAllMocks());
+				let refused = "";
+				const { store, refusing } = await refusingStore(db, file => file === refused);
+				refusing.refusal = "read-only";
+				const { manager, leave, at, own, target, targetContent } = await opened(db, store);
+				cleanup.defer(async () => {
+					refused = "";
+					await manager.close();
+				});
+				if (conflicted) {
+					await appendAsOlderBuild(db, own.file, "f0re1001", FOREIGN);
+					const readChunks = store.readChunks.bind(store);
+					vi.spyOn(store, "readChunks").mockImplementation(async function* (file: string, ...rest: unknown[]) {
+						if (file === own.file) refused = own.file;
+						yield* Reflect.apply(readChunks, store, [file, ...rest]);
+					});
+				} else refused = own.file;
+				manager.appendMessage(userTurn(OWED));
+				await rejection(manager.flush());
+				expect(refusing.refused).toBeGreaterThan(0);
+				expect(manager.getEntries().some(entry => entry.id === "f0re1001")).toBe(conflicted);
+
+				await leave().catch(() => undefined);
+				if (at().id !== target.id) await leave();
+
+				expect(at()).toEqual(target);
+				expect((await db.row(own.file))?.content).not.toContain(OWED);
+				expect((await db.row(target.file))?.content).toBe(targetContent);
+			});
+		}
+
+		it("stays in it while the store gives no answer to the read of a file another writer changed, and leaves it once a flush has read that file", async () => {
+			// If this regresses, the switch drops an entry that the next read of the file lets the session store.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			await using cleanup = new AsyncDisposableStack();
+			useAgentDir(cleanup, db.dir.join("agent"));
+			cleanup.defer(() => vi.restoreAllMocks());
+			const store = await db.open({ lease: STILL, load: false });
+			const { manager, leave, at, own, target, targetContent } = await opened(db, store);
+			let answers = false;
+			cleanup.defer(async () => {
+				answers = true;
+				await manager.close();
+			});
+			await appendAsOlderBuild(db, own.file, "f0re1001", FOREIGN);
+			const unanswered = storeUnavailable("the outgoing readback got no answer");
+			const readChunks = store.readChunks.bind(store);
+			vi.spyOn(store, "readChunks").mockImplementation(async function* (file: string, ...rest: unknown[]) {
+				if (!answers && file === own.file) throw unanswered;
+				yield* Reflect.apply(readChunks, store, [file, ...rest]);
+			});
+			manager.appendMessage(userTurn(OWED));
+			expect(await rejection(manager.flush())).toBe(unanswered);
+			expect(await rejection(leave())).toBe(unanswered);
+			expect(await rejection(leave())).toBe(unanswered);
+			expect(at()).toEqual(own);
+
+			answers = true;
+			await manager.flush();
+			await leave();
+
+			expect(at()).toEqual(target);
+			const saved = (await db.row(own.file))?.content ?? "";
+			expect([OWED, FOREIGN].map(text => saved.split(text).length - 1)).toEqual([1, 1]);
+			expect((await db.row(target.file))?.content).toBe(targetContent);
+		});
+	});
+}
+
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a switch that waits for another holder's lease, on SQL storage (${adapter})`, () => {
+		for (const fails of [true, false]) {
+			it(`keeps an outgoing entry when another writer's readback ${fails ? "fails" : "succeeds"} during the target load`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await using cleanup = new AsyncDisposableStack();
+				useAgentDir(cleanup, db.dir.join("agent"));
+				cleanup.defer(() => vi.restoreAllMocks());
+				const base = await db.open({ lease: STILL, load: false });
+				const ownId = Bun.randomUUIDv7();
+				const targetId = Bun.randomUUIDv7();
+				const own = fileOf(db, ownId);
+				const target = fileOf(db, targetId);
+				const targetContent = transcript(targetId, "the next session", db.dir.path());
+				await base.writeText(own, transcript(ownId, "the outgoing session", db.dir.path()));
+				await base.writeText(target, targetContent);
+				await base.drain();
+				const targetAsked = Promise.withResolvers<void>();
+				const targetGate = Promise.withResolvers<void>();
+				const readbackAsked = Promise.withResolvers<void>();
+				const readbackGate = Promise.withResolvers<void>();
+				const store = slowLoad(base, target, targetGate.promise, targetAsked.resolve);
+				const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+				await manager.claimOpenedSession();
+				const readFailure = storeUnavailable("the outgoing readback got no answer");
+				let armed = false;
+				let firstRead = true;
+				const readChunks = base.readChunks.bind(base);
+				vi.spyOn(base, "readChunks").mockImplementation(async function* (file: string, ...rest: unknown[]) {
+					if (armed && firstRead && file === own) {
+						firstRead = false;
+						readbackAsked.resolve();
+						await readbackGate.promise;
+						if (fails) throw readFailure;
+					}
+					yield* Reflect.apply(readChunks, base, [file, ...rest]);
+				});
+				const drain = base.drain.bind(base);
+				vi.spyOn(base, "drain").mockImplementation(async file => {
+					try {
+						await drain(file);
+					} catch (error) {
+						if (file === own && error instanceof SessionWriteConflictError) readbackGate.resolve();
+						throw error;
+					}
+				});
+				const owed = "MY-PRE-HANDOFF-ENTRY";
+				const foreign = "THE-OTHER-WRITERS-ENTRY";
+				const switching = manager.setSessionFile(target, { claim: { waitMs: 0 } }).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				cleanup.defer(async () => {
+					targetGate.resolve();
+					readbackGate.resolve();
+					await switching;
+					await manager.close();
+				});
+				await Promise.race([
+					targetAsked.promise,
+					switching.then(() => {
+						throw new Error("the switch settled before loading its target");
+					}),
+				]);
+				await appendAsOlderBuild(db, own, "f0re1001", foreign);
+				armed = true;
+				const entry = manager.appendMessage(userTurn(owed));
+				await Promise.race([
+					readbackAsked.promise,
+					switching.then(() => {
+						throw new Error("the switch settled before the outgoing readback");
+					}),
+				]);
+				targetGate.resolve();
+				const failure = await switching;
+				expect(failure).toBe(fails ? readFailure : undefined);
+				expect({
+					id: manager.getSessionId(),
+					file: manager.getSessionFile(),
+					kept: manager.getEntries().some(held => held.id === entry),
+				}).toEqual({
+					id: fails ? ownId : targetId,
+					file: fails ? own : target,
+					kept: fails,
+				});
+				await manager.close();
+				const saved = (await db.row(own))?.content ?? "";
+				expect(saved.split(owed).length - 1).toBe(1);
+				expect(saved.split(foreign).length - 1).toBe(1);
+				expect((await db.row(target))?.content).toBe(targetContent);
+				expect(await db.paths()).toEqual([own, target].sort());
+			});
+		}
+
+		for (const when of ["claim", "load"] as const) {
+			it(`keeps a refused outgoing sibling and its claim when it moves during the target ${when}`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await using cleanup = new AsyncDisposableStack();
+				useAgentDir(cleanup, db.dir.join("agent"));
+				const ownId = Bun.randomUUIDv7();
+				const targetId = Bun.randomUUIDv7();
+				const own = fileOf(db, ownId);
+				const target = fileOf(db, targetId);
+				let sibling = "";
+				const { store: base, refusing } = await refusingStore(db, file => file === sibling);
+				refusing.refusal = "permission";
+				const targetContent = transcript(targetId, "the next session", db.dir.path());
+				await base.writeText(own, transcript(ownId, "the outgoing session", db.dir.path()));
+				await base.writeText(target, targetContent);
+				await base.drain();
+				const targetAsked = Promise.withResolvers<void>();
+				const targetGate = Promise.withResolvers<void>();
+				const store = new Proxy(base, {
+					get(raw, key) {
+						const value: unknown = Reflect.get(raw, key, raw);
+						if (typeof value !== "function") return value;
+						if (key !== (when === "claim" ? "acquireSessionClaim" : "readText")) return value.bind(raw);
+						return async (...args: unknown[]) => {
+							if (args.includes(target)) {
+								targetAsked.resolve();
+								await targetGate.promise;
+							}
+							return value.apply(raw, args);
+						};
+					},
+				});
+				const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+				await manager.claimOpenedSession();
+				manager.onPersistenceNotice(notice => {
+					sibling = notice.to;
+				});
+				const switching = manager.setSessionFile(target, { claim: { waitMs: 0 } }).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				cleanup.defer(async () => {
+					refusing.refusal = undefined;
+					targetGate.resolve();
+					await switching;
+					await manager.close();
+				});
+				await Promise.race([
+					targetAsked.promise,
+					switching.then(() => {
+						throw new Error("the switch settled before reaching the target gate");
+					}),
+				]);
+				await db.sql(`UPDATE ${db.leaseTable} SET holder = @1 WHERE session_id = @2`, ["0".repeat(32), ownId]);
+				const owed = "REFUSED-FRESH-SIBLING";
+				const entry = manager.appendMessage(userTurn(owed));
+				await rejection(manager.flush());
+				expect(refusing.refused).toBeGreaterThan(0);
+				expect(sibling).not.toBe("");
+				const siblingId = manager.getSessionId();
+				const persistenceFailure = manager.getPersistenceFailure();
+				refusing.refusal = undefined;
+				targetGate.resolve();
+				const failure = await switching;
+				expect(failure).toBeInstanceOf(Error);
+				expect(failure).toBe(persistenceFailure);
+				expect({
+					id: manager.getSessionId(),
+					file: manager.getSessionFile(),
+					kept: manager.getEntries().some(held => held.id === entry),
+				}).toEqual({ id: siblingId, file: sibling, kept: true });
+				await base.drain();
+				const contender = await db.open({ lease: STILL });
+				const outgoingClaim = await contender.acquireSessionClaim?.(siblingId, sibling, {
+					writer: true,
+					waitMs: 0,
+				});
+				const targetClaim = await contender.acquireSessionClaim?.(targetId, target, { writer: true, waitMs: 0 });
+				try {
+					expect(outgoingClaim).toBeNull();
+					expect(targetClaim).toBeFunction();
+				} finally {
+					outgoingClaim?.();
+					targetClaim?.();
+				}
+				await manager.close();
+				const copies = await Promise.all(
+					[own, sibling, target].map(async file => ((await db.row(file))?.content ?? "").split(owed).length - 1),
+				);
+				expect(copies).toEqual([0, 1, 0]);
+				expect((await db.row(target))?.content).toBe(targetContent);
+			});
+		}
+
 		for (const loads of [true, false]) {
 			it(`${loads ? "opens its target only once" : "refuses its target when"} the store ${loads ? "has loaded" : "cannot load"} the sibling a write moved the session to, and keeps that write`, async () => {
 				// If this regresses, the switch opens its target while the write still waits for the store to load the
