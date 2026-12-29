@@ -248,10 +248,26 @@ export interface SessionBlobTier {
 	 * A session written before the tier has no such rows of its own.
 	 */
 	reference(sessionPath: string, hashes: readonly string[]): Promise<void>;
+	/** Whether a successful full reference backfill marked this tier complete. */
+	referencesComplete?(): Promise<boolean>;
+	/** Mark references complete only after every stored transcript's references have been backfilled. */
+	markReferencesComplete?(): Promise<void>;
+	/**
+	 * Add references without claiming the session: a backfill must cover sessions another process holds too.
+	 * Only hashes the tier holds are referenced, with the same blob-row locks as an ordinary reference write.
+	 */
+	backfillReferences?(sessionPath: string, hashes: readonly string[]): Promise<void>;
+	/** Of `hashes`, those named by any reference. */
+	referenced?(hashes: readonly string[]): Promise<Set<string>>;
+	/**
+	 * Hashes referenced by stored sessions, excluding dangling paths and parted blobs' own references.
+	 * Marked GC follows these roots' part lists so missing part-reference rows cannot hide needed parts.
+	 */
+	referenceRoots?(): Promise<Set<string>>;
 	/**
 	 * `omp gc`'s sweep: delete the blobs created before `beforeMs` that no
-	 * session's references name and `referenced` (the hashes named in any
-	 * transcript gc read, with the parts each parted one lists) lacks, and the
+	 * session's references name and `referenced` (the hashes GC read from
+	 * transcripts or complete references, with the parts each parted one lists) lacks, and the
 	 * parts of a deleted parted blob that `referenced` lacks. Without `apply`,
 	 * only counts.
 	 */

@@ -652,6 +652,8 @@ interface DialectQueries {
 	 * (MySQL's is {@link referencedOne}).
 	 */
 	referenced(count: number): Statement;
+	/** Hashes referenced by paths with a session row, excluding parted blobs' own references and the marker. */
+	referenceRoots: Statement;
 	/**
 	 * MySQL: whether a reference row names `@h`, read with a shared lock through the `sha256` index, so it sees
 	 * the latest commits, and locks only the first entry of `@h` (or, with none, the gap where it would be).
@@ -660,9 +662,7 @@ interface DialectQueries {
 	/** Drop the reference of `@path` to `@sha256`. */
 	deleteRef: Statement;
 	/**
-	 * The references (path and hash) of paths that have no session row (deleted by a build that kept no
-	 * references), but a parted blob's: a mark an earlier build wrote (`#omp-refs-complete`) is one, so the sweep
-	 * drops it.
+	 * References of paths with no session row, excluding parted blobs' own references and the complete marker.
 	 */
 	danglingRefs: Statement;
 	/** PostgreSQL and SQLite: drop the reference of `@path` to `@sha256` while `@path` has no session row. */
@@ -1471,6 +1471,8 @@ const BLOB_READ_BATCH = 100;
 const HEAD_READ_BATCH = 100;
 /** Bytes one blob read asks for (a larger blob is read alone), so a read holds at most about this much at a time. */
 const BLOB_READ_BYTES = 16 * 1024 * 1024;
+const REFS_COMPLETE_PATH = "#omp-refs-complete";
+const REFS_COMPLETE_HASH = "0".repeat(64);
 /**
  * Tries of one blob write before the transcript write waiting for it fails; the blob stays queued for the next.
  * An error whose repairs are spent ends them at once (see {@link SqlSessionStorageBackend.repairsSpent}).
@@ -1727,6 +1729,7 @@ type PgOperation =
 	| "blob.wrong"
 	| "blob.repair"
 	| "blob.reference"
+	| "blob.mark"
 	| "blob.sweep";
 /** The SQLSTATE of a PostgreSQL server error (Bun's `errno`), or `undefined` for any other error. */
 function pgSqlstate(error: unknown): string | undefined {
@@ -2951,11 +2954,12 @@ function buildQueries(
 		),
 		refsOf: count => sql(`SELECT sha256, path FROM ${refs} WHERE path IN (${inList("p", count)})`),
 		referenced: count => sql(`SELECT DISTINCT sha256 FROM ${refs} WHERE sha256 IN (${inList("h", count)})`),
+		referenceRoots: sql(`SELECT DISTINCT r.sha256 AS sha256 FROM ${refs} AS r JOIN ${table} AS f ON f.path = r.path`),
 		referencedOne: mysql ? sql(`SELECT sha256 FROM ${refs} WHERE sha256 = @h LIMIT 1 LOCK IN SHARE MODE`) : undefined,
 		deleteRef: sql(`DELETE FROM ${refs} WHERE path = @path AND sha256 = @sha256`),
 		danglingRefs: sql(
 			`SELECT r.path AS path, r.sha256 AS sha256 FROM ${refs} AS r ` +
-				`WHERE substr(r.path, 1, ${BLOB_PARTS_PATH.length}) <> '${BLOB_PARTS_PATH}' ` +
+				`WHERE r.path <> '${REFS_COMPLETE_PATH}' AND substr(r.path, 1, ${BLOB_PARTS_PATH.length}) <> '${BLOB_PARTS_PATH}' ` +
 				`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = r.path)`,
 		),
 		// The statement looks for the session row again: PostgreSQL's look sees every commit before it, and SQLite
@@ -3966,6 +3970,26 @@ class SqlBlobTier implements SessionBlobTier {
 	async reference(sessionPath: string, hashes: readonly string[]): Promise<void> {
 		await this.land(hashes);
 		await this.#backend.addReferences(sessionPath, hashes);
+	}
+
+	referencesComplete(): Promise<boolean> {
+		return this.#backend.referencesComplete();
+	}
+
+	markReferencesComplete(): Promise<void> {
+		return this.#backend.markReferencesComplete();
+	}
+
+	backfillReferences(sessionPath: string, hashes: readonly string[]): Promise<void> {
+		return this.#backend.backfillReferences(sessionPath, hashes);
+	}
+
+	referenced(hashes: readonly string[]): Promise<Set<string>> {
+		return this.#backend.referencedBlobs(hashes);
+	}
+
+	referenceRoots(): Promise<Set<string>> {
+		return this.#backend.referencedBlobRoots();
 	}
 
 	sweep(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
@@ -7581,6 +7605,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
+	/** Backfill held sessions too: adding references needs blob-row locks, not the session's write claim. */
+	async backfillReferences(path: string, hashes: readonly string[]): Promise<void> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const named = new Set(hashes);
+		await this.#withBlobRefs(named, allowGone =>
+			this.#transaction("blob.reference", transaction => this.#addRefs(transaction, path, named, allowGone)),
+		);
+	}
+
 	/**
 	 * Run `write` (a transcript write that adds references to `named`). When a
 	 * delete took a blob of this store's that it names after the blob landed
@@ -7899,11 +7933,48 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return lists;
 	}
 
+	async referencesComplete(): Promise<boolean> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const rows = (await this.#exclusive(() =>
+			this.#readOne("blob.mark", this.#q.refsOf(1), listValues("p", [REFS_COMPLETE_PATH])),
+		)) as RefRow[];
+		return rows.some(row => row.sha256 === REFS_COMPLETE_HASH);
+	}
+
+	async markReferencesComplete(): Promise<void> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		await this.#transaction("blob.mark", async transaction => {
+			await run(transaction, this.#q.insertRef, { path: REFS_COMPLETE_PATH, sha256: REFS_COMPLETE_HASH });
+		});
+	}
+
+	async referencedBlobs(hashes: readonly string[]): Promise<Set<string>> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const named = new Set<string>();
+		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
+			const rows = (await this.#exclusive(() =>
+				this.#readOne("blob.mark", this.#q.referenced(batch.length), listValues("h", batch)),
+			)) as HashRow[];
+			for (const row of rows) named.add(row.sha256);
+		}
+		return named;
+	}
+
+	async referencedBlobRoots(): Promise<Set<string>> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const rows = (await this.#exclusive(() => this.#readOne("blob.mark", this.#q.referenceRoots, {}))) as HashRow[];
+		return new Set(rows.map(row => row.sha256));
+	}
+
 	/**
 	 * `omp gc`'s sweep of the blob table: drop the references of paths that
 	 * have no session row, then delete each blob row created before `beforeMs`
-	 * that no reference names and `referenced` (the hashes gc found named in
-	 * any session's transcript, with the parts each parted one lists) lacks, as
+	 * that no reference names and `referenced` (the hashes GC read from
+	 * transcripts or complete references, with their listed parts) lacks, as
 	 * a session delete does (see {@link #deleteOrphans}), but for a part of a
 	 * deleted parted blob that `referenced` holds. Without `apply`, only counts.
 	 */
