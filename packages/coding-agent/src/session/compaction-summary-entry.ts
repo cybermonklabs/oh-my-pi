@@ -19,6 +19,8 @@ import type { CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compactio
  */
 export interface Journal {
 	readonly copiedFrom?: Journal;
+	/** The working directories it had in this process, whose `secrets.yml` files mask it (`SessionManager.storeMask`). */
+	projects?: Set<string>;
 }
 
 /** Whether `journal` was copied, at any remove, from `ancestor`. */
