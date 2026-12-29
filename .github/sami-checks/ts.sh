@@ -216,6 +216,13 @@ pg)
 	python3 "$tool/pg.py" check "$SC_TREE" "$SC/res" "$shard" "$SC_PG_SHARDS" > "$SC/res/logs/pg-guards-$shard.log" 2>&1
 	grc=$?
 	cat "$SC/res/logs/pg-guards-$shard.log"
+	# The check's own witness. A run of it that ends before its summary line (it died on the tree, say)
+	# leaves a log that holds no finding, which reads exactly like a clean one; and a shard whose count
+	# is 0 enumerated nothing. Either is NOT RUN, and this row is red for it.
+	if ! grep -Eq "^PG shard $shard/$SC_PG_SHARDS: .* [1-9][0-9]* case\(s\) ran" "$SC/res/logs/pg-guards-$shard.log"; then
+		echo "::error::pg.py check wrote no \"PG shard $shard/$SC_PG_SHARDS: ... case(s) ran\" line with a count above 0: it enumerated nothing, so this shard is NOT RUN, not a pass"
+		grc=1
+	fi
 	python3 "$tool/sc.py" plain "$grc" "$(($(date +%s) - s))" ts-pg "guards $shard/$SC_PG_SHARDS" \
 		"$SC/res/logs/pg-guards-$shard.log" > "$SC/res/ts-pg-guards-$shard.json"
 	[ "$grc" = 0 ] || exit "$grc"

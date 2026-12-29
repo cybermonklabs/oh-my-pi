@@ -280,6 +280,11 @@ def check(tree, res_dir, shard, shards):
             bad.append(f"{path}: a PostgreSQL case skipped and nothing allows it: {name.replace(path + ' > ', '')[:300]}")
     ran = sum(c["ok"] + c["failed"] for c in per.values())
     skipped = sum(c["skipped"] for c in per.values())
+    # The summary line is this check's own witness: a reader sees what it enumerated. A shard that
+    # enumerated nothing must END red, not print a line that reads like a clean one.
+    if ran == 0:
+        bad.append(f"NOT RUN: no case of shard {shard}/{shards} ran "
+                   f"({len(files)} files, {reports} reports, {skipped} skipped): this is no result")
     print(f"PG shard {shard}/{shards}: {len(files)} files, {reports} reports, {ran} case(s) ran, "
           f"{sum(c['failed'] for c in per.values())} failed, {skipped} skipped")
     with open(os.path.join(res_dir, f"pg-files-{shard}.tsv"), "w", encoding="utf-8") as out:
@@ -348,6 +353,10 @@ def selftest():
     os.makedirs(os.path.join(d, "res", "logs"))
     if check(os.path.join(d, "tree"), os.path.join(d, "res"), 1, 1) != 1:
         bad.append("a run with no report at all read as a pass")
+    run("a shard that ran no case at all is NOT RUN, not a pass", 1,
+        [("test/session/a.test.ts", "the store on postgres keeps a row", "skipped"),
+         ("test/session/b.test.ts", "the store on postgres keeps a row", "skipped")])
+    run("a report holding no case at all is NOT RUN", 1, [])
     shutil.rmtree(d, ignore_errors=True)
     print(json.dumps({"pg.py selftest": "FAIL" if bad else "PASS", "findings": bad}, indent=2))
     return 1 if bad else 0
