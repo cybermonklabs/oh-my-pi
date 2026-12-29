@@ -19,8 +19,9 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentBusyError, type AgentMessage, type AgentRouteStop } from "@oh-my-pi/pi-agent-core";
+import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionTurnOwner, type TurnOwnership } from "@oh-my-pi/pi-coding-agent/session/turn-ownership";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	attachIrcWakeTurnMonitor,
@@ -73,16 +74,20 @@ interface SessionHarness {
 	emitAssistantText: (text: string) => void;
 	/** End an assistant message carrying `content`, tool calls included. */
 	emitAssistantContent: (content: AssistantMessage["content"]) => void;
-	/** End the agent loop with every assistant message emitted so far. */
-	emitAgentEnd: () => void;
+	/** End an assistant message the caller built: a failed or cut-short turn. */
+	emitAssistantFailure: (message: AssistantMessage) => void;
+	/** End the agent loop with every assistant message emitted so far, with the route stop it ended on. */
+	emitAgentEnd: (stop?: AgentRouteStop) => void;
 	/** Finish a `toolName` call whose result is `text`. */
 	emitToolResult: (toolName: string, text: string) => void;
 	/** Consume a queued parent IRC steer in the running turn, as the agent loop does. */
 	emitParentSteer: (text: string) => void;
 	/** The observer factory installed by {@link attachIrcWakeTurnMonitor}, if any. */
 	wakeObserver: () =>
-		| ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
+		| ((records: AgentMessage[], turn?: TurnOwnership) => ((error?: unknown) => void | Promise<void>) | undefined)
 		| undefined;
+	/** Ownership the fake issues, so a row can open a turn for another run. */
+	turns: SessionTurnOwner;
 }
 
 /**
@@ -98,7 +103,12 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 	const hangingPrompt = Promise.withResolvers<void>();
 	let yieldSeq = 0;
 	let toolSeq = 0;
-	let wakeObserver: ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined) | undefined;
+	let wakeObserver:
+		| ((records: AgentMessage[], turn?: TurnOwnership) => ((error?: unknown) => void | Promise<void>) | undefined)
+		| undefined;
+	// Ownership as the real session issues it, so a row about one run reading another run's turn
+	// exercises the rule rather than a stand-in for it.
+	const turns = new SessionTurnOwner(() => false);
 	const parentSteers = new WeakSet<AgentMessage>();
 	// Teardowns the executor registers, run at dispose as AgentSession runs its own.
 	const disposers: Array<() => void> = [];
@@ -112,7 +122,11 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emit({ type: "message_end", message } as AgentSessionEvent);
 	};
 	const emitAssistantText = (text: string) => emitAssistantContent([{ type: "text", text }]);
-	const emitAgentEnd = () => emit({ type: "agent_end", messages: [...messages] } as AgentSessionEvent);
+	const emitAssistantFailure = (message: AssistantMessage) => {
+		emit({ type: "message_end", message } as AgentSessionEvent);
+	};
+	const emitAgentEnd = (stop?: AgentRouteStop) =>
+		emit({ type: "agent_end", messages: [...messages], ...(stop ? { stop } : {}) } as AgentSessionEvent);
 	const emitToolResult = (toolName: string, text: string) => {
 		toolSeq += 1;
 		emit({
@@ -160,7 +174,11 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 				if (index >= 0) listeners.splice(index, 1);
 			};
 		},
-		prompt: async (text: string) => {
+		prompt: async (text: string, promptOptions?: PromptOptions) => {
+			// The real session binds the prompt's run as the owner of the turn it wins
+			// ({@link AgentSession.bindTurnOwner}); the fake does the same so a run here reads
+			// only its own turns.
+			if (promptOptions?.runToken !== undefined) turns.bind([], promptOptions.runToken);
 			promptEntered.resolve();
 			if (options?.hangPrompt) {
 				await hangingPrompt.promise;
@@ -186,10 +204,20 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 			for (const dispose of disposers.splice(0)) dispose();
 		},
 		setIrcWakeTurnObserver: (
-			observer: ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined) | undefined,
+			observer:
+				| ((
+						records: AgentMessage[],
+						turn?: TurnOwnership,
+				  ) => ((error?: unknown) => void | Promise<void>) | undefined)
+				| undefined,
 		) => {
 			wakeObserver = observer;
 		},
+		liveTurnOwner: () => turns.live(),
+		ownsTurn: (token: object) => turns.owns(token),
+		holdTurnContinuations: (token: object, awaitingTurn?: () => boolean) =>
+			turns.holdContinuations(token, awaitingTurn),
+		bindTurnOwner: (records: AgentMessage[], token?: object) => turns.bind(records, token),
 		trackIrcReply: () => {},
 		holdIrcWakes: () => () => {},
 		subscribeRunState: () => () => {},
@@ -202,10 +230,12 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitTerminalYield,
 		emitAssistantText,
 		emitAssistantContent,
+		emitAssistantFailure,
 		emitAgentEnd,
 		emitToolResult,
 		emitParentSteer,
 		wakeObserver: () => wakeObserver,
+		turns,
 	};
 }
 
@@ -906,8 +936,15 @@ describe("runSubprocess result acceptance", () => {
 		}
 	});
 
-	/** Wake an idle agent from a peer, play `turn`, and return the relay body the peer receives. */
-	async function peerWakeRelay(turn: (harness: SessionHarness) => void): Promise<string | undefined> {
+	/**
+	 * Wake an idle agent from a peer, play `turn`, and return the relay body the peer receives.
+	 * `beforeFinish` runs after the turn and before the observer finishes, where the agent's
+	 * registry state can still change under the relay.
+	 */
+	async function peerWakeRelay(
+		turn: (harness: SessionHarness) => void,
+		options?: { beforeFinish?: () => void | Promise<void>; session?: (harness: SessionHarness) => void },
+	): Promise<string | undefined> {
 		const harness = createHarness();
 		const registry = AgentRegistry.global();
 		registry.register({
@@ -925,6 +962,7 @@ describe("runSubprocess result acceptance", () => {
 			session: harness.session,
 			status: "idle",
 		});
+		options?.session?.(harness);
 		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: baseAgent, storeMaskCwd: "/tmp" });
 		const observer = harness.wakeObserver();
 		if (!observer) throw new Error("wake-turn observer was not registered");
@@ -943,6 +981,7 @@ describe("runSubprocess result acceptance", () => {
 		const relay = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
 		turn(harness);
 		harness.emitAgentEnd();
+		await options?.beforeFinish?.();
 		await finish?.(undefined);
 		return (await relay)?.body;
 	}
@@ -970,7 +1009,70 @@ describe("runSubprocess result acceptance", () => {
 			harness.emitAssistantContent([{ type: "text", text: "Running the tests." }, resolvedCall]);
 		});
 		expect(body).not.toContain("Running the tests.");
-		expect(body).toContain("produced no output");
+		expect(body).toContain("ended with no reply");
+	});
+
+	// Regression (INFRA-9191, found by review): the relay used to advise the waker
+	// to `write agent://<id>` whatever the agent's state. A released agent answers
+	// that with "Unknown agent", and the release can land between the turn's end
+	// and the reply, so the check belongs to the reply, not to the turn.
+	it("tells a peer to dispatch the work again when the woken agent can no longer be reached", async () => {
+		const body = await peerWakeRelay(
+			harness => {
+				harness.emitAssistantContent([
+					{ type: "toolCall", id: "read-2", name: "read", arguments: { path: "src/b.ts" } },
+				]);
+			},
+			{
+				beforeFinish: () => {
+					AgentRegistry.global().unregister(AGENT_ID);
+				},
+			},
+		);
+		expect(body).toContain("ended with no reply");
+		expect(body).toContain("can no longer be reached");
+		expect(body).not.toContain(`write agent://${AGENT_ID}`);
+	});
+
+	it("tells a peer a live woken agent still holds its context", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "read-3", name: "read", arguments: { path: "src/c.ts" } },
+			]);
+		});
+		expect(body).toContain("ended with no reply");
+		expect(body).toContain(`write agent://${AGENT_ID}`);
+	});
+
+	// Regression (INFRA-9191, found by review): a wake turn whose route let no
+	// request out produced nothing for a reason the waker needs. It used to read
+	// as an agent that ran and chose to say nothing, with resume advice attached.
+	it("relays the route's reason when a woken agent's turn could not route", async () => {
+		let routeStop: AgentRouteStop | undefined;
+		const reason = "No admissible route for the wake turn";
+		const body = await peerWakeRelay(
+			harness => {
+				// The run ends where its next request would have gone: the stop
+				// rides on `agent_end`, which is also where the session takes its
+				// own latch from.
+				routeStop = { code: "no_route", reason, retryable: false, route: "anthropic/claude-opus-5-5" };
+				harness.emitAgentEnd(routeStop);
+			},
+			{
+				session: harness => {
+					Object.defineProperty(harness.session, "lastRouteStop", {
+						get: () => routeStop,
+						configurable: true,
+					});
+					Object.defineProperty(harness.session, "routeStopped", {
+						get: () => routeStop !== undefined,
+						configurable: true,
+					});
+				},
+			},
+		);
+		expect(body).toContain(reason);
+		expect(body).not.toContain(`write agent://${AGENT_ID}`);
 	});
 
 	it("marks a parent-owned structured wake that replies without yield", async () => {
@@ -1025,6 +1127,475 @@ describe("runSubprocess result acceptance", () => {
 		} finally {
 			await manager.dispose({ timeoutMs: 1000 });
 		}
+	});
+
+	// Regression (INFRA-9191, found by review): a parent-owned wake whose route
+	// let no request out used to reach the parent as a completed job (unstructured)
+	// or as a failure with no cause (structured). No request was made, so the job
+	// fails and names the route in both modes.
+	it.each([false, true])("fails a parent-owned wake that could not route (structured: %s)", async structured => {
+		const manager = new AsyncJobManager({});
+		const harness = createHarness({ asyncJobManager: manager });
+		AgentRegistry.global().register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Parent",
+			session: harness.session,
+			status: "idle",
+		});
+		let routeStop: AgentRouteStop | undefined;
+		Object.defineProperty(harness.session, "lastRouteStop", { get: () => routeStop, configurable: true });
+		Object.defineProperty(harness.session, "routeStopped", {
+			get: () => routeStop !== undefined,
+			configurable: true,
+		});
+		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: baseAgent, structured, storeMaskCwd: "/tmp" });
+		const observer = harness.wakeObserver();
+		if (!observer) throw new Error("wake-turn observer was not registered");
+		const parent = {
+			cwd: "/tmp",
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: AgentRegistry.global(),
+			asyncJobManager: manager,
+			getAgentId: () => "Parent",
+		} as unknown as ToolSession;
+		const reason = "No admissible route at the review marker";
+
+		try {
+			const finish = observer([
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "report your findings",
+					display: false,
+					details: { id: "msg-route", from: "Parent", message: "report your findings" },
+					attribution: "agent",
+					timestamp: Date.now(),
+				} as unknown as AgentMessage,
+			]);
+			const waiting = new WaitTool(parent).execute("parent-wait-route", {});
+			routeStop = { code: "no_route", reason, retryable: false, route: "anthropic/claude-opus-5-5" };
+			harness.emitAgentEnd(routeStop);
+			await finish?.(undefined);
+
+			const job = (await waiting).details?.jobs?.[0];
+			expect(job?.status).toBe("failed");
+			expect(JSON.stringify(job)).toContain(reason);
+		} finally {
+			await manager.dispose({ timeoutMs: 1000 });
+		}
+	});
+
+	// Regression (INFRA-9191, round-three design): the wake's reason belongs to
+	// the wake. Tree C read the session's route latch, which an explicit steer or
+	// follow-up clears the moment it queues — before the relay and the parent's
+	// job were built from it.
+	it("fails a parent-owned wake whose route stop the session latch no longer holds", async () => {
+		const manager = new AsyncJobManager({});
+		const harness = createHarness({ asyncJobManager: manager });
+		AgentRegistry.global().register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Parent",
+			session: harness.session,
+			status: "idle",
+		});
+		let routeStopped = false;
+		let lastRouteStop: AgentRouteStop | undefined;
+		Object.defineProperty(harness.session, "lastRouteStop", { get: () => lastRouteStop, configurable: true });
+		Object.defineProperty(harness.session, "routeStopped", { get: () => routeStopped, configurable: true });
+		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: baseAgent, storeMaskCwd: "/tmp" });
+		const observer = harness.wakeObserver();
+		if (!observer) throw new Error("wake-turn observer was not registered");
+		const parent = {
+			cwd: "/tmp",
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: AgentRegistry.global(),
+			asyncJobManager: manager,
+			getAgentId: () => "Parent",
+		} as unknown as ToolSession;
+		const reason =
+			"The route is cooling; no request goes to anthropic/claude-opus-5-5 until 2026-12-29T16:00:00.000Z";
+
+		try {
+			const finish = observer([
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "report your findings",
+					display: false,
+					details: { id: "msg-latch", from: "Parent", message: "report your findings" },
+					attribution: "agent",
+					timestamp: Date.now(),
+				} as unknown as AgentMessage,
+			]);
+			const waiting = new WaitTool(parent).execute("parent-wait-latch", {});
+			const stop: AgentRouteStop = {
+				code: "model_cooldown",
+				reason,
+				retryable: true,
+				route: "anthropic/claude-opus-5-5",
+			};
+			lastRouteStop = stop;
+			routeStopped = true;
+			harness.emitAgentEnd(stop);
+			// Input queues while the turn finalizes: the session clears the latch
+			// for the router, and the wake's own reason must survive it.
+			routeStopped = false;
+			await finish?.(undefined);
+
+			const job = (await waiting).details?.jobs?.[0];
+			expect(job?.status).toBe("failed");
+			expect(JSON.stringify(job)).toContain("The route is cooling");
+		} finally {
+			await manager.dispose({ timeoutMs: 1000 });
+		}
+	});
+
+	// Regression (INFRA-9191, round-three review, finding 4): a wake that answered
+	// its waker in prose has delivered its answer. A stop that lands after it ends
+	// the waiting, not the work, and the waker is owed the answer rather than a
+	// cancellation notice.
+	it("relays the answer of a wake turn whose job was cancelled after it answered", async () => {
+		const manager = new AsyncJobManager({});
+		const harness = createHarness({ asyncJobManager: manager });
+		AgentRegistry.global().register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Parent",
+			session: harness.session,
+			status: "idle",
+		});
+		AgentRegistry.global().register({
+			id: "Peer",
+			displayName: "Peer",
+			kind: "sub",
+			session: null,
+			status: "idle",
+		});
+		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: baseAgent, storeMaskCwd: "/tmp" });
+		const observer = harness.wakeObserver();
+		if (!observer) throw new Error("wake-turn observer was not registered");
+
+		try {
+			const finish = observer([
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "status?",
+					display: false,
+					details: { id: "msg-owner-answered", from: "Parent", message: "status?" },
+					attribution: "agent",
+					timestamp: Date.now(),
+				} as unknown as AgentMessage,
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "any news?",
+					display: false,
+					details: { id: "msg-peer-answered", from: "Peer", message: "any news?" },
+					attribution: "agent",
+					timestamp: Date.now(),
+				} as unknown as AgentMessage,
+			]);
+			const relayed = IrcBus.global().wait("Peer", { from: AGENT_ID }, 5000);
+			// The turn answers, and only then is its job cancelled.
+			harness.emitAssistantText("The roster lists eleven experiments.");
+			// The job is cancelled and the turn then fails: neither undoes the
+			// answer the waker was already given.
+			expect(manager.cancel(AGENT_ID)).toBe(true);
+			await finish?.(new Error("the stream failed after the answer"));
+
+			const message = await relayed;
+			expect(message?.body).toContain("eleven experiments");
+			expect(message?.body.toLowerCase()).not.toContain("cancel");
+			expect(message?.body).not.toContain("stream failed");
+		} finally {
+			await manager.dispose({ timeoutMs: 1000 });
+		}
+	});
+
+	// Regression (INFRA-9191, round-two review, finding 3): a cancelled wake job
+	// aborts the turn before it writes anything, so there is no aborted record to
+	// read. The waker must be told the turn was stopped, not that the agent was
+	// asked and said nothing.
+	it("tells a peer waker that a cancelled wake job stopped the turn", async () => {
+		const manager = new AsyncJobManager({});
+		const harness = createHarness({ asyncJobManager: manager });
+		AgentRegistry.global().register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Parent",
+			session: harness.session,
+			status: "idle",
+		});
+		AgentRegistry.global().register({
+			id: "Peer",
+			displayName: "Peer",
+			kind: "sub",
+			session: null,
+			status: "idle",
+		});
+		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: baseAgent, storeMaskCwd: "/tmp" });
+		const observer = harness.wakeObserver();
+		if (!observer) throw new Error("wake-turn observer was not registered");
+
+		try {
+			const finish = observer([
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "status?",
+					display: false,
+					details: { id: "msg-owner-cancel", from: "Parent", message: "status?" },
+					attribution: "agent",
+					timestamp: Date.now(),
+				} as unknown as AgentMessage,
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "any news?",
+					display: false,
+					details: { id: "msg-peer-cancel", from: "Peer", message: "any news?" },
+					attribution: "agent",
+					timestamp: Date.now(),
+				} as unknown as AgentMessage,
+			]);
+			const relayed = IrcBus.global().wait("Peer", { from: AGENT_ID }, 5000);
+			// The parent cancels its wake job: the turn is aborted before it writes
+			// an assistant message of any kind.
+			expect(manager.cancel(AGENT_ID)).toBe(true);
+			await finish?.(undefined);
+
+			const message = await relayed;
+			expect(message).not.toBeNull();
+			expect(message?.body.toLowerCase()).not.toContain("ended with no reply");
+			expect(message?.body.toLowerCase()).toContain("cancel");
+		} finally {
+			await manager.dispose({ timeoutMs: 1000 });
+		}
+	});
+
+	// Regression (INFRA-9191, round-one review of the rebuild, finding 3): a wake
+	// is cancelled by a stop of its own turn, never by an aborted turn an earlier
+	// job left as the session's last assistant message.
+	it("does not report a wake as cancelled for an abort an earlier job left behind", async () => {
+		const manager = new AsyncJobManager({});
+		const harness = createHarness({ asyncJobManager: manager });
+		AgentRegistry.global().register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Parent",
+			session: harness.session,
+			status: "idle",
+		});
+		// The previous job's cancelled turn, still the session's tail.
+		(harness.session as unknown as { state: { messages: AssistantMessage[] } }).state.messages.push({
+			...assistantStopMessage([]),
+			stopReason: "aborted",
+			errorMessage: "Cancelled by caller",
+		} as AssistantMessage);
+		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: baseAgent, storeMaskCwd: "/tmp" });
+		const observer = harness.wakeObserver();
+		if (!observer) throw new Error("wake-turn observer was not registered");
+		const parent = {
+			cwd: "/tmp",
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: AgentRegistry.global(),
+			asyncJobManager: manager,
+			getAgentId: () => "Parent",
+		} as unknown as ToolSession;
+
+		try {
+			const finish = observer([
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "status?",
+					display: false,
+					details: { id: "msg-stale-tail", from: "Parent", message: "status?" },
+					attribution: "agent",
+					timestamp: Date.now(),
+				} as unknown as AgentMessage,
+			]);
+			const waiting = new WaitTool(parent).execute("parent-wait-stale-tail", {});
+			// This wake turn says nothing of its own and is never stopped.
+			harness.emitAgentEnd();
+			await finish?.(undefined);
+
+			const job = (await waiting).details?.jobs?.[0];
+			expect(JSON.stringify(job)).not.toContain("Cancelled by caller");
+			expect(JSON.stringify(job)).toContain(AGENT_ID);
+		} finally {
+			await manager.dispose({ timeoutMs: 1000 });
+		}
+	});
+
+	// Regression (INFRA-9191, round-one review of the rebuild, finding 4): the
+	// partial prose a failed provider stream leaves behind is salvage, not the
+	// answer the waker is told it got.
+	it("relays a failed stream's reason rather than the partial text it left", async () => {
+		const manager = new AsyncJobManager({});
+		const harness = createHarness({ asyncJobManager: manager });
+		AgentRegistry.global().register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Parent",
+			session: harness.session,
+			status: "idle",
+		});
+		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: baseAgent, storeMaskCwd: "/tmp" });
+		const observer = harness.wakeObserver();
+		if (!observer) throw new Error("wake-turn observer was not registered");
+		const parent = {
+			cwd: "/tmp",
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: AgentRegistry.global(),
+			asyncJobManager: manager,
+			getAgentId: () => "Parent",
+		} as unknown as ToolSession;
+
+		try {
+			const finish = observer([
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "what did you find?",
+					display: false,
+					details: { id: "msg-partial", from: "Parent", message: "what did you find?" },
+					attribution: "agent",
+					timestamp: Date.now(),
+				} as unknown as AgentMessage,
+			]);
+			const waiting = new WaitTool(parent).execute("parent-wait-partial", {});
+			const failed = {
+				...assistantStopMessage([{ type: "text", text: "Partial answer: the result is" }]),
+				stopReason: "error",
+				errorMessage: "529 overloaded_error",
+			} as AssistantMessage;
+			(harness.session as unknown as { state: { messages: AssistantMessage[] } }).state.messages.push(failed);
+			harness.emitAssistantFailure(failed);
+			harness.emitAgentEnd();
+			await finish?.(undefined);
+
+			const job = (await waiting).details?.jobs?.[0];
+			expect(job?.status).toBe("failed");
+			expect(JSON.stringify(job)).toContain("529 overloaded_error");
+			expect(job?.resultText ?? "").not.toContain("Partial answer");
+		} finally {
+			await manager.dispose({ timeoutMs: 1000 });
+		}
+	});
+
+	// Regression (INFRA-9191, round-three review finding 5): an answer outranks a
+	// failure. A wake that reported and only then met a blocked route delivered
+	// its report; reporting the route instead told the parent "No answer was
+	// produced" about a turn that produced one.
+	it("delivers an unstructured wake's report even when a later attempt could not route", async () => {
+		const manager = new AsyncJobManager({});
+		const harness = createHarness({ asyncJobManager: manager });
+		AgentRegistry.global().register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Parent",
+			session: harness.session,
+			status: "idle",
+		});
+		let routeStopped = false;
+		let lastRouteStop: AgentRouteStop | undefined;
+		Object.defineProperty(harness.session, "lastRouteStop", { get: () => lastRouteStop, configurable: true });
+		Object.defineProperty(harness.session, "routeStopped", { get: () => routeStopped, configurable: true });
+		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: baseAgent, storeMaskCwd: "/tmp" });
+		const observer = harness.wakeObserver();
+		if (!observer) throw new Error("wake-turn observer was not registered");
+		const parent = {
+			cwd: "/tmp",
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: AgentRegistry.global(),
+			asyncJobManager: manager,
+			getAgentId: () => "Parent",
+		} as unknown as ToolSession;
+
+		try {
+			const finish = observer([
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "what did you find?",
+					display: false,
+					details: { id: "msg-report", from: "Parent", message: "what did you find?" },
+					attribution: "agent",
+					timestamp: Date.now(),
+				} as unknown as AgentMessage,
+			]);
+			const waiting = new WaitTool(parent).execute("parent-wait-report", {});
+			harness.emitAssistantText("The stall scanner reads its roster from the ConfigMaps.");
+			const stop: AgentRouteStop = {
+				code: "model_cooldown",
+				reason: "The route is cooling; no request goes to anthropic/claude-opus-5-5 until 2026-12-29T16:05:00.000Z",
+				retryable: true,
+				route: "anthropic/claude-opus-5-5",
+			};
+			lastRouteStop = stop;
+			routeStopped = true;
+			harness.emitAgentEnd(stop);
+			await finish?.(undefined);
+
+			const job = (await waiting).details?.jobs?.[0];
+			expect(job?.status).toBe("completed");
+			expect(job?.resultText).toContain("reads its roster from the ConfigMaps");
+			expect(JSON.stringify(job)).not.toContain("cooling");
+		} finally {
+			await manager.dispose({ timeoutMs: 1000 });
+		}
+	});
+
+	// Regression (INFRA-9191, found by review): the wait for a busy session is a
+	// window the caller can cancel in. A reminder chosen before it must not be
+	// dispatched after it: the run is over, and the prompt would start a turn
+	// nobody is waiting for.
+	it("stops dispatching a reminder when the caller cancels during the busy wait", async () => {
+		const harness = createHarness();
+		const id = "busy-abort-wake";
+		const controller = new AbortController();
+		let prompts = 0;
+		let busyHookCalls = 0;
+		AgentRegistry.global().register({ id, displayName: id, kind: "sub", session: harness.session, status: "idle" });
+		Object.assign(harness.session, {
+			prompt: async () => {
+				prompts += 1;
+				if (prompts === 2) throw new AgentBusyError();
+				if (prompts === 1) {
+					harness.emitAssistantContent([{ type: "toolCall", id: "tool-1", name: "read", arguments: {} }]);
+				} else {
+					harness.emitAssistantText("retry answered");
+				}
+				return true;
+			},
+			// Called while the follow-up backs off from the busy session.
+			setWorkPoolYieldItems: () => {
+				if (prompts === 2 && ++busyHookCalls === 2) controller.abort("cancelled by caller");
+			},
+		});
+
+		const result = await runSubagentFollowUpTurn({
+			id,
+			agent: baseAgent,
+			message: "give me the table",
+			structured: false,
+			storeMaskCwd: "/tmp",
+			signal: controller.signal,
+		});
+
+		expect(prompts).toBe(2);
+		expect(result.aborted).toBe(true);
 	});
 
 	it.each(["", " \n "])("fails an empty structured owner wake (%p)", async reply => {

@@ -4136,6 +4136,8 @@ type AutoRetryEndEvent struct {
 	ResetAtMs *int64 `json:"resetAtMs,omitempty"`
 	// Persisted retry errors whose presentation changed when the retry settled.
 	RetryErrors []map[string]json.RawMessage `json:"retryErrors"`
+	// Set when the user's stop also ended the turn: recovery wrote the aborted record for it. Supersession and a process exit end a retry with the same words and write nothing.
+	TurnStopped *bool `json:"turnStopped,omitempty"`
 }
 
 func (v *AutoRetryEndEvent) UnmarshalJSON(data []byte) error {
@@ -4152,6 +4154,7 @@ func (v *AutoRetryEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("kind", &out.Kind)
 	d.optional("resetAtMs", &out.ResetAtMs)
 	d.defaulted("retryErrors", &out.RetryErrors, `[]`)
+	d.optional("turnStopped", &out.TurnStopped)
 	if d.err != nil {
 		return d.err
 	}

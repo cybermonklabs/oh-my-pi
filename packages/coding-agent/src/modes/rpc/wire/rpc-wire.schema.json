@@ -4117,6 +4117,10 @@
 					},
 					"description": "Persisted retry errors whose presentation changed when the retry settled.",
 					"default": []
+				},
+				"turnStopped": {
+					"type": "boolean",
+					"description": "Set when the user's stop also ended the turn: recovery wrote the aborted record for it. Supersession and a process exit end a retry with the same words and write nothing."
 				}
 			},
 			"required": [

@@ -144,6 +144,14 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 		  }
 		| undefined;
 	const trackedReplies: Promise<void>[] = [];
+	// The stub delivers what a live session delivers: a turn's end reaches the
+	// wake monitor as the `message_end` that carried it, not only as a message
+	// a later read of the session finds.
+	const listeners: Array<(event: AgentSessionEvent) => void> = [];
+	const emitLastAssistant = () => {
+		for (const listener of [...listeners])
+			listener({ type: "message_end", message: lastAssistant } as AgentSessionEvent);
+	};
 	const session = {
 		...createSessionDefaults(),
 		getAgentId: () => "persisted-restricted",
@@ -151,7 +159,13 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 		setActiveToolsByName: async (names: string[]) => {
 			activeToolNames.push(names);
 		},
-		subscribe: (_listener: (event: AgentSessionEvent) => void) => () => {},
+		subscribe: (listener: (event: AgentSessionEvent) => void) => {
+			listeners.push(listener);
+			return () => {
+				const index = listeners.indexOf(listener);
+				if (index >= 0) listeners.splice(index, 1);
+			};
+		},
 		setIrcWakeTurnObserver: (next: IrcWakeObserver | undefined) => {
 			observer = next;
 		},
@@ -169,6 +183,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 		trackedReplies,
 		setLastAssistantText: text => {
 			lastAssistant = { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" };
+			emitLastAssistant();
 		},
 		setLastAssistantStop: stop => {
 			lastAssistant = {
@@ -179,6 +194,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 				provider: stop.provider,
 				model: stop.model,
 			};
+			emitLastAssistant();
 		},
 	};
 }
@@ -1830,6 +1846,10 @@ describe("persisted subagent revival", () => {
 			if (!reviver) throw new Error("Expected a persisted reviver");
 			await reviver(ref);
 			if (!handle) throw new Error("Expected a revived session");
+			// A real revive leaves the session attached to the ref (`createAgentSession`
+			// does it through `agentId`); the mock above returns a bare handle, so the
+			// ref would stay parked with no session and read as unreachable.
+			registry.attachSession(ref.id, handle.session, sessionFile);
 			return { ref, handle };
 		}
 
@@ -1922,7 +1942,7 @@ describe("persisted subagent revival", () => {
 			IrcBus.resetGlobalForTests();
 		});
 
-		it("relays a no-output notice when the wake turn completes without producing anything", async () => {
+		it("relays a no-reply notice when the wake turn completes without producing anything", async () => {
 			const cwd = makeTempDir("@pi-revive-relay-empty-");
 			const { ref, handle } = await reviveWithWaker(cwd);
 			const observer = handle.observer();
@@ -1938,7 +1958,8 @@ describe("persisted subagent revival", () => {
 			const msg = await reply;
 			expect(msg).not.toBeNull();
 			expect(msg?.replyTo).toBe("irc-42");
-			expect(msg?.body.toLowerCase()).toContain("no output");
+			expect(msg?.body.toLowerCase()).toContain("no reply");
+			expect(msg?.body).toContain(`write agent://${ref.id}`);
 			expect(msg?.body).toContain(`history://${ref.id}`);
 			AgentLifecycleManager.resetGlobalForTests();
 			AgentRegistry.resetGlobalForTests();

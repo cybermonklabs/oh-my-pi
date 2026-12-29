@@ -4217,6 +4217,19 @@ export class SessionTools {
 		if (this.#capturedCall) this.#capturedCall.dispatched = true;
 	}
 
+	/**
+	 * Replies whose request the transport put on the wire. A turn stopped after
+	 * dispatch and one a local gate ended before it both leave an empty reply
+	 * with no usage, and only this says which: the fact is the transport's, not
+	 * something the reply's shape can be read for.
+	 */
+	#dispatchedReplies = new WeakSet<AgentMessage>();
+
+	/** Whether the request that produced this reply reached the provider. */
+	replyWasDispatched(reply: AgentMessage): boolean {
+		return this.#dispatchedReplies.has(reply);
+	}
+
 	/** Read the draft's declarations and base without changing the session until they are accepted. */
 	capturePrimaryModelCall(base: string[], draft: PreparedModelCall): () => void {
 		const promptDigest = systemPromptDigest(base);
@@ -4292,6 +4305,7 @@ export class SessionTools {
 		const call = this.#capturedCall;
 		this.#capturedCall = undefined;
 		if (call === undefined || reply.role !== "assistant") return;
+		if (call.dispatched) this.#dispatchedReplies.add(reply);
 		const hasOutput = reply.content.some(block => block.type !== "text" || block.text.length > 0);
 		if (hasOutput || (call.dispatched && reply.stopReason !== "error")) {
 			this.#replyCalls.set(reply, call.digests);

@@ -5,6 +5,7 @@
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
 import type {
+	MessageReachability,
 	AdoptOptions,
 	AgentLifecycleDisposeOptions,
 	AgentReleaseOptions,
@@ -80,6 +81,7 @@ export type AgentRegistryProtocol = {
 export type AgentLifecycleProtocol = {
 	adopt: RpcMethod<[id: string, opts: AdoptOptions, expected?: AgentRefExpectation], void>;
 	has: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
+	messageReachability: RpcMethod<[id: string], MessageReachability>;
 	reclaimDeadCorpse: RpcMethod<[id: string, expected: AgentRef], boolean>;
 	manages: RpcMethod<[registry: AgentRegistryApi], boolean>;
 	isParking: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;

@@ -90,6 +90,8 @@ function createHost(
 			getSessionId: () => "test-session",
 		} as never,
 		persistedAssistantEntryId: () => undefined,
+		sessionEntryConfirmed: () => false,
+		drainSessionWrites: async () => {},
 		settings,
 		modelRegistry,
 		configWarnings: [],

@@ -21,6 +21,7 @@ import {
 	type AdoptedReviver,
 	type AdoptOptions,
 	type AgentLifecycleApi,
+	type MessageReachability,
 	type AgentLifecycleDisposeOptions,
 	type AgentReleaseOptions,
 	type AgentReviveState,
@@ -332,6 +333,10 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 
 	has(id: string, expected?: AgentRefExpectation): boolean {
 		return this.#remote.callSync("has", id, expected);
+	}
+
+	messageReachability(id: string): MessageReachability {
+		return this.#remote.callSync("messageReachability", id);
 	}
 
 	reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean> {

@@ -10282,6 +10282,35 @@ export class SessionManager {
 		return this.#diskFailure !== undefined;
 	}
 
+	/**
+	 * Settles once the store has taken, or refused, every append it still holds, so a caller that
+	 * must say where an entry is — rather than where it will be — then gets the store's answer from
+	 * {@link isEntryConfirmed}. Waits for appends only, never for a whole rewrite. Never rejects: a
+	 * refusal is kept in the latch.
+	 */
+	async drainAppendConfirmations(): Promise<void> {
+		while (this.#pendingAppendConfirmations.size > 0) {
+			await Promise.allSettled(this.#pendingAppendConfirmations);
+		}
+	}
+
+	/**
+	 * Whether the store has confirmed the entry `entryId` names: the durable frontier — what the
+	 * store accepted, not what this manager handed it — reaches past the entry. The frontier moves
+	 * only on the store's confirmation, never on a write it refused, so an entry behind a refusal
+	 * kept rather than thrown reads as unconfirmed. An entry is in this manager's index before its
+	 * write reaches the store, and can wait behind a whole rewrite in flight, a move or a directory
+	 * load before it is written at all; each reads as unconfirmed until the store has it. A session
+	 * kept only in memory holds every entry it recorded. Reads only, and waits for nothing.
+	 */
+	isEntryConfirmed(entryId: string): boolean {
+		const index = this.#entries.findLastIndex(entry => entry.id === entryId);
+		if (index < 0) return false;
+		if (!this.#persist) return true;
+		const durable = this.#durable;
+		return durable?.generation === this.#entriesGeneration && index < durable.confirmed;
+	}
+
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.dir;
 		return artifactsDirectoryFor(this.#sessionFile);

@@ -77,12 +77,14 @@ import { IrcBus } from "../irc/bus";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
+import subagentFinalMessageReminderTemplate from "../prompts/system/subagent-final-message-reminder.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import taskBudgetNoticeTemplate from "../prompts/tools/task-budget-notice.md" with { type: "text" };
 import {
 	type AdoptedReviver,
 	AgentIdOwnedError,
 	AgentLifecycleManager,
+	type MessageReachability,
 	type AgentReviveState,
 	freeAgentIdForSpawn,
 } from "../registry/agent-lifecycle";
@@ -116,6 +118,7 @@ import {
 } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
+import { RETRY_CANCELLED } from "../session/turn-recovery";
 import { maskStoredData } from "../session/session-entry-mask";
 import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -147,7 +150,7 @@ import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-pro
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
-import { attributeSubagentError } from "./error-attribution";
+import { attributeSubagentError, type FailedAssistantModelInfo } from "./error-attribution";
 import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
@@ -789,6 +792,12 @@ interface FinalizeSubprocessOutputResult {
 	abortedViaYield: boolean;
 	hasYield: boolean;
 	missingYield?: "initial" | "wake";
+	/**
+	 * An unstructured run went idle with no final message, after its reminders.
+	 * The run produced nothing, but the agent is alive and holds its context: the
+	 * parent resumes it with a message rather than reading the run as dead.
+	 */
+	endedEmpty?: boolean;
 	structuredOutput?: StructuredSubagentOutput;
 }
 export const SUBAGENT_WARNING_SCHEMA_OVERRIDDEN =
@@ -835,6 +844,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 	let structuredOutput: StructuredSubagentOutput | undefined;
 	let abortedViaYield = false;
 	let resultMissingYield: "initial" | "wake" | undefined;
+	let endedEmpty: boolean | undefined;
 	const hasYield = Array.isArray(yieldItems) && yieldItems.length > 0;
 	const hadFailureBeforeYield = exitCode !== 0 && stderr.trim().length > 0;
 
@@ -928,10 +938,14 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 		}
 	} else if (args.structured === false) {
 		// The final assistant message is the result verbatim; only an empty one fails.
-		if (exitCode === 0 && !rawOutput.trim()) {
+		// It fails as "ended empty", not as a dead run: the reminders are spent, the
+		// run hands back nothing, and the agent is still live with its context. A
+		// cancelled run is not that: its abort reason is why it produced nothing.
+		if (exitCode === 0 && !rawOutput.trim() && !doneAborted && !signalAborted) {
 			rawOutput = SUBAGENT_WARNING_EMPTY_MESSAGE;
 			stderr = SUBAGENT_WARNING_EMPTY_MESSAGE;
 			exitCode = 1;
+			endedEmpty = true;
 		}
 	} else {
 		const allowFallback = exitCode === 0 && !doneAborted && !signalAborted;
@@ -991,6 +1005,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 		abortedViaYield,
 		hasYield,
 		missingYield: resultMissingYield,
+		endedEmpty,
 		structuredOutput,
 	};
 }
@@ -1323,6 +1338,9 @@ export interface SubagentToolResult {
 
 const MAX_YIELD_TOOL_ERRORS = 6;
 
+/** Thrown when the state a reminder was chosen for changed while the session was waited on. */
+class ReminderSuperseded extends Error {}
+
 /** Inputs for the run monitor driving one subagent assignment. */
 interface RunMonitorArgs {
 	index: number;
@@ -1359,6 +1377,59 @@ interface RunMonitorArgs {
 	completionProbe: boolean;
 	/** Fires each time a terminal `yield` is recorded for this run. */
 	onYieldAccepted?: () => void;
+	/**
+	 * True for a monitor built for one turn of a session another run may share
+	 * (the wake): the turn in flight on the session it attaches to is the turn
+	 * it exists to report on, whoever else is attached. A drive leaves this
+	 * false and reads only the turns it started itself.
+	 */
+	singleTurn?: boolean;
+	/**
+	 * The token the session bound as the owner of the turn this monitor was created for
+	 * ({@link AgentSession.liveTurnOwner}). The monitor reads that turn, and stops reading once
+	 * the session hands ownership to another run. Without it the monitor takes an identity of its
+	 * own, which a session that issues ownership will never name as an owner.
+	 */
+	ownerToken?: object;
+}
+
+/**
+ * What stopped a run, in the order a report prefers. The session records what
+ * happened to each attempt; only the run decides what that means for itself,
+ * because every session-side record outlives or underlives the run: the route
+ * latch clears when input queues, the retained assistant failure clears on the
+ * next `agent_start`, and a reused session still holds the previous job's turns.
+ *
+ * - `provider`: a turn the provider failed, with no later attempt reaching it.
+ * - `route`: the run ended where it would have sent its first request.
+ * - `cancelled`: this run was stopped — its own abort, or a turn of its own
+ *   that ended aborted.
+ * - `dispatch`: a prompt this run meant to send never started a turn.
+ *
+ * An accepted result outranks all of them and is not recorded here; genuine
+ * silence is the absence of all of them.
+ */
+type RunOutcomeKind = "provider" | "route" | "cancelled" | "dispatch";
+
+/**
+ * Which run owns the turn now streaming on a session, and whether that run has a
+ * request of its own outstanding. A drive claims the session when it prompts an
+ * idle one; a wake claims the turn it was created for, unless the run holding
+ * the session is waiting on a request it sent — a restored turn and a prompt's
+ * own turn are the drive's, however the session brackets them.
+ */
+
+const RUN_OUTCOME_RANK: Record<RunOutcomeKind, number> = {
+	provider: 2,
+	route: 2,
+	cancelled: 3,
+	dispatch: 4,
+};
+
+/** The run's terminal reason: what stopped it, and the words that say so. */
+interface RunOutcome {
+	kind: RunOutcomeKind;
+	reason: string;
 }
 
 /**
@@ -1416,6 +1487,39 @@ interface SubagentRunMonitor {
 	 */
 	ownedJobsAbortReason(): unknown;
 	terminalError(): string | undefined;
+	/**
+	 * The run's terminal reason as observed while it ran, highest rank kept: a
+	 * provider error or route stop captured from the event that carried it, a
+	 * cancellation from a turn of this run, a dispatch failure this run recorded.
+	 * Undefined is genuine silence. {@link freezeOutcome} fixes it for reporting.
+	 */
+	outcome(): RunOutcome | undefined;
+	/** Record a prompt this run meant to send that never started a turn. */
+	recordDispatchFailure(reason: string): void;
+	/**
+	 * Take the session's live turn for this run. One session can carry two runs
+	 * at once — a drive waiting at its owned-work barrier, and the wake a
+	 * parent's or peer's message starts — and only the run that started a turn
+	 * may read it as its own answer or its own reason.
+	 */
+	claimTurns(session: AgentSession): void;
+	/**
+	 * Mark a request of this run's as outstanding, or settled. While one is
+	 * outstanding the turn the session is running is this run's, so a wake
+	 * monitor the session wraps that turn with does not take it.
+	 */
+	/** This run's identity for turn ownership; see {@link RunMonitorArgs.ownerToken}. */
+	readonly runToken: object;
+	/**
+	 * Whether this run is waiting on a turn it asked for. The session keeps such a turn with this
+	 * run, so a message that arrives while it runs joins it instead of taking it
+	 * ({@link AgentSession.holdTurnContinuations}).
+	 */
+	markRequestOutstanding(outstanding: boolean): void;
+	/** Record that this run was cancelled, with the words that say why. */
+	recordCancellation(reason: string): void;
+	/** Stop taking evidence: the run is over, and later events belong to another. */
+	freezeOutcome(): RunOutcome | undefined;
 	/** True when the abort carries a precise external reason (signal / wall-clock / budget). */
 	hasExplicitAbortReason(): boolean;
 	/** Whether the (attempted) abort counts as a cancelled run rather than an internal failure. */
@@ -1441,6 +1545,12 @@ interface SubagentRunMonitor {
 	lastReportTurnText(): string | undefined;
 	/** Whether any assistant message ended while this monitor was attached. */
 	sawAssistantMessage(): boolean;
+	/**
+	 * True when {@link lastReportTurnText} came from a turn that ended on its
+	 * own terms. A provider error or an abort can leave partial prose behind:
+	 * that text is salvage for a report, never the run's accepted answer.
+	 */
+	lastReportTurnAccepted(): boolean;
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
 	rawOutput(): string;
 	scheduleProgress(flush?: boolean): void;
@@ -1458,6 +1568,7 @@ function isAsyncResultInjection(message: AgentMessage | undefined): boolean {
 }
 
 function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
+	const ownsEveryTurn = args.singleTurn === true;
 	const {
 		index,
 		id,
@@ -1543,6 +1654,85 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let budgetStopRequested = false;
 	let budgetStopAbortPromise: Promise<void> | undefined;
 	let terminalError: string | undefined;
+	// This run's terminal reason, taken from the events that carried it while the
+	// run owned the session. Frozen before cleanup, so a turn that belongs to the
+	// next run cannot rewrite what this one reports.
+	let runOutcome: RunOutcome | undefined;
+	let outcomeFrozen = false;
+	const recordOutcome = (kind: RunOutcomeKind, reason: string | undefined): void => {
+		if (outcomeFrozen) return;
+		const text = reason?.trim();
+		if (!text) return;
+		// A lower rank wins outright; at equal rank the later record wins, because
+		// it is the same severity said again by a more recent attempt (a second
+		// 429, a route stop after one). Only a higher rank is ignored.
+		if (runOutcome && RUN_OUTCOME_RANK[runOutcome.kind] < RUN_OUTCOME_RANK[kind]) return;
+		runOutcome = { kind, reason: text };
+	};
+	/**
+	 * An attempt reached the provider, so no earlier provider error or route stop
+	 * is this run's outcome any more — including when that attempt then ended
+	 * aborted, because the route it would have described is demonstrably open. A
+	 * cancellation and a dispatch failure stand: a stop is this run's own decision,
+	 * and a prompt that never started a turn is no claim about the route.
+	 */
+	const noteProviderReached = (): void => {
+		if (outcomeFrozen) return;
+		if (runOutcome && (runOutcome.kind === "provider" || runOutcome.kind === "route")) runOutcome = undefined;
+	};
+	// This run's identity for turn ownership. A monitor the session created for a
+	// turn it was admitting is given that turn's owner, so the two agree on which
+	// run the turn belongs to ({@link RunMonitorArgs.ownerToken}).
+	const runToken = args.ownerToken ?? {};
+	let ownedSession: AgentSession | undefined;
+	// Released when this run stops reading the session: see {@link
+	// AgentSession.holdTurnContinuations}.
+	let releaseContinuations: (() => void) | undefined;
+	/**
+	 * Takes the session's turns for this run: the turn in flight and every
+	 * continuation of it — a background job this run owns, an automatic retry,
+	 * a restored turn — until another run's input starts a turn of its own. A
+	 * turn already in flight that another run owns stays theirs: this run holds
+	 * the continuations and takes the next turn it asks for.
+	 */
+	const claimTurns = (session: AgentSession): void => {
+		ownedSession = session;
+		if (ownsEveryTurn) return;
+		releaseContinuations?.();
+		releaseContinuations = session.holdTurnContinuations?.(runToken, () => awaitsOwnTurn());
+		if (session.isStreaming && !ownsLiveTurn(session)) return;
+		session.bindTurnOwner?.([], runToken);
+	};
+	// Whether this run is waiting on a turn it asked for: a prompt it sent, a turn it asked the
+	// session to restore. `restoreInterruptedTurn` returns once it has scheduled the turn, and a
+	// prompt can be admitted after the session looked busy, so the window closes on that turn's end,
+	// not on the call's return. A message that arrives inside it joins that turn.
+	let awaitingOwnTurn = false;
+	const awaitsOwnTurn = (): boolean => awaitingOwnTurn || retryOutstanding;
+	/**
+	 * Whether the turn these events belong to is this run's: the session's one
+	 * ownership check ({@link AgentSession.ownsTurn}), which every place this run
+	 * claims, records, salvages or is handed a turn goes through. A session that
+	 * names no owner — an interactive one, or a test double — reads as this
+	 * run's, as it did before ownership existed.
+	 */
+	const ownsLiveTurn = (session: AgentSession | undefined = ownedSession): boolean =>
+		session?.ownsTurn?.(runToken) ?? true;
+	// True between `auto_retry_start` and `auto_retry_end`: the failed turn's
+	// error is still awaiting recovery, so it is not yet the run's outcome.
+	let retryOutstanding = false;
+	const recordCancellation = (reason: string | undefined): void => {
+		if (outcomeFrozen) return;
+		// The first stop is the run's reason; the records that follow it are its
+		// consequences. A stop that lands mid-retry aborts the request and then
+		// closes the retry saga, and the words the operator saw are the first.
+		if (runOutcome?.kind === "cancelled") return;
+		// A stop while a retry is outstanding ends a run whose provider error had
+		// not yet become terminal: the stop is the reason, not the error it was
+		// still recovering from.
+		if (retryOutstanding && runOutcome?.kind === "provider") runOutcome = undefined;
+		recordOutcome("cancelled", reason);
+	};
 	let consecutiveYieldToolErrors = 0;
 	let lastAssistantSalvageText: string | undefined;
 	// The latest prose that can describe completed work. Locally runnable work
@@ -1550,6 +1740,25 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// following the last such call qualifies. A text-less yield turn may still
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
+	// Whether the turn that left {@link lastReportTurnText} ended on its own
+	// terms. Partial prose from a failed or cut-short turn is salvage for a
+	// report; it is not the run's answer, and never settles the ladder.
+	let lastReportTurnClean = false;
+	// Whether the report this run accepted was written after its caller had already stopped it. A
+	// run stopped before it answered has not answered: the text that follows is the replacement a
+	// cancelled turn wrote, not the answer the caller waited for. The monitor's own stops — a soft
+	// budget, a forced final yield — are this run asking for the answer, not giving up on it.
+	let lastReportFollowedStop = false;
+	const setLastReportTurn = (text: string | undefined, endedCleanly: boolean): void => {
+		// An answer already given stands until work makes it stale (`undefined`
+		// here) or a later turn ends cleanly with prose of its own. The half
+		// sentence a stop cut off is salvage: it does not unseat the report the
+		// run finished writing.
+		if (lastReportTurnClean && !endedCleanly && text !== undefined) return;
+		lastReportTurnText = text;
+		lastReportTurnClean = text !== undefined && endedCleanly;
+		if (lastReportTurnClean) lastReportFollowedStop = signal?.aborted === true;
+	};
 	let sawAssistantMessage = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 	/**
@@ -2102,7 +2311,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				const eventRecord: unknown = event;
 				const eventArgs = isRecord(eventRecord) && isRecord(eventRecord.args) ? eventRecord.args : {};
 				let endsRun = false;
-				if (handler) {
+				if (handler && ownsLiveTurn()) {
 					// Extract data using handler
 					if (handler.extractData) {
 						const data = handler.extractData({
@@ -2152,7 +2361,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						}
 					}
 				}
-				if (event.toolName === "yield") {
+				if (event.toolName === "yield" && ownsLiveTurn()) {
 					if (event.isError && !abortSent) {
 						consecutiveYieldToolErrors++;
 						let yieldErrorText = "";
@@ -2238,48 +2447,103 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				const role = event.message?.role;
 				if (role === "assistant") {
 					assistantStreaming = false;
-					sawAssistantMessage = true;
-					progress.requests += 1;
-					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
-					const messageContent = getMessageContent(event.message) || eventContent;
-					if (messageContent && Array.isArray(messageContent)) {
-						const turnText: string[] = [];
-						let startedMoreWork = false;
-						let completedServerWork = false;
-						for (const block of messageContent) {
-							if (!isRecord(block)) continue;
-							if (block.type === "text" && typeof block.text === "string") {
-								outputChunks.push(block.text);
-								if (block.text) turnText.push(block.text);
-								continue;
-							}
-							if (block.type !== "toolCall" || typeof block.name !== "string") continue;
-							if (block.name === "yield") {
-								if (!yieldCalled) {
-									yieldCallPending = true;
-									flushProgress = true;
-								}
-								continue;
-							}
-							if (isCursorExecResolved(block)) completedServerWork = true;
-							else startedMoreWork = true;
-							turnText.length = 0;
+					// A turn another run of this session started is that run's, not this
+					// one's: its answer is not this run's answer, and its failure is not
+					// this run's reason ({@link AgentSession.liveTurnOwner}).
+					if (ownsLiveTurn()) {
+						sawAssistantMessage = true;
+						progress.requests += 1;
+						// The turn as the provider ended it, read here because this is the
+						// only place it is certain to be seen: the retry machinery takes a
+						// failed turn out of the live context before its retry runs, so a
+						// later read of the session finds the turn before it instead.
+						const endedMessage = event.message;
+						const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
+						const messageContent = getMessageContent(event.message) || eventContent;
+						// Whether this attempt got as far as the provider: it said something,
+						// or it was billed for something. An attempt that reached the provider
+						// leaves every earlier attempt's reason behind, however it then ended —
+						// the run went on past it.
+						// The pre-model gate ends a turn that never left the box with one
+						// empty text block and no usage, so a block alone is no evidence:
+						// text with something in it, a tool call, or billed tokens are —
+						// or the transport's own mark, which is the only thing that tells
+						// a request stopped after it was sent from one that never went.
+						const reachedProvider =
+							ownedSession?.replyWasDispatched?.(event.message as AgentMessage) === true ||
+							(Array.isArray(messageContent) &&
+								messageContent.some(block =>
+									isRecord(block) && block.type === "text"
+										? typeof block.text === "string" && block.text.trim().length > 0
+										: true,
+								)) ||
+							getUsageTokens(
+								getMessageUsage(event.message) ||
+									(isRecord(event) && "usage" in event ? event.usage : undefined),
+							) > 0;
+						const endedCleanly =
+							!isRecord(endedMessage) ||
+							(endedMessage.stopReason !== "error" && endedMessage.stopReason !== "aborted");
+						if (isRecord(endedMessage) && endedMessage.stopReason === "error") {
+							recordOutcome(
+								"provider",
+								attributeSubagentError(
+									errorDisplayText(endedMessage as Parameters<typeof errorDisplayText>[0]),
+									endedMessage as FailedAssistantModelInfo,
+								),
+							);
+						} else if (isRecord(endedMessage) && endedMessage.stopReason === "aborted") {
+							// A cancelled turn of this run. Only turns this monitor saw count,
+							// so a turn an earlier job left on a reused session is never read
+							// as this run's decision.
+							const abortText =
+								typeof endedMessage.errorMessage === "string" ? endedMessage.errorMessage : undefined;
+							if (reachedProvider) noteProviderReached();
+							recordCancellation(abortText ?? resolveAbortReasonText());
+						} else {
+							// A turn that ended any other way reached the provider, which
+							// retires an earlier failure or route stop as this run's reason.
+							noteProviderReached();
 						}
-						// Locally runnable calls make all prose in or before this turn
-						// mid-work narration. Cursor exec-resolved calls already ran, so
-						// text after the last one is a report; without such text, prior
-						// prose predates that work and is invalidated.
-						const text = turnText.join("\n");
-						if (startedMoreWork) lastReportTurnText = undefined;
-						else if (text.trim()) lastReportTurnText = text;
-						else if (completedServerWork) lastReportTurnText = undefined;
+						if (messageContent && Array.isArray(messageContent)) {
+							const turnText: string[] = [];
+							let startedMoreWork = false;
+							let completedServerWork = false;
+							for (const block of messageContent) {
+								if (!isRecord(block)) continue;
+								if (block.type === "text" && typeof block.text === "string") {
+									outputChunks.push(block.text);
+									if (block.text) turnText.push(block.text);
+									continue;
+								}
+								if (block.type !== "toolCall" || typeof block.name !== "string") continue;
+								if (block.name === "yield") {
+									if (!yieldCalled) {
+										yieldCallPending = true;
+										flushProgress = true;
+									}
+									continue;
+								}
+								if (isCursorExecResolved(block)) completedServerWork = true;
+								else startedMoreWork = true;
+								turnText.length = 0;
+							}
+							// Locally runnable calls make all prose in or before this turn
+							// mid-work narration. Cursor exec-resolved calls already ran, so
+							// text after the last one is a report; without such text, prior
+							// prose predates that work and is invalidated.
+							const text = turnText.join("\n");
+							if (startedMoreWork) setLastReportTurn(undefined, endedCleanly);
+							else if (text.trim()) setLastReportTurn(text, endedCleanly);
+							else if (completedServerWork) setLastReportTurn(undefined, endedCleanly);
+						}
+						// A yield awaiting validation suppresses the budget check for
+						// its own turn (#5006). Defer it rather than drop it: every
+						// yield turn latches the pending flag, so dropping the check
+						// lets a run of yield-only turns never account for a request.
+						if (yieldCallPending) budgetCheckDeferred = true;
+						else evaluateSoftRequestBudget();
 					}
-					// A yield awaiting validation suppresses the budget check for
-					// its own turn (#5006). Defer it rather than drop it: every
-					// yield turn latches the pending flag, so dropping the check
-					// lets a run of yield-only turns never account for a request.
-					if (yieldCallPending) budgetCheckDeferred = true;
-					else evaluateSoftRequestBudget();
 				}
 				// Extract and accumulate usage (prefer message.usage, fallback to event.usage)
 				const eventUsage = isRecord(event) && "usage" in event ? event.usage : undefined;
@@ -2319,9 +2583,24 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				break;
 			}
 
+			case "agent_start":
+				// A session that names no owner is one nobody claimed — a test double, or a
+				// session this run drives alone. The claim is taken as the turn starts rather
+				// than as the prompt is sent, because a session can report itself busy when a
+				// prompt goes in and admit that prompt a moment later. A session that does name
+				// an owner decided this turn already, and a prompt that lost the race to it
+				// takes nothing.
+				if (!ownsEveryTurn && ownedSession !== undefined && ownedSession.liveTurnOwner?.() === undefined) {
+					claimTurns(ownedSession);
+				}
+				break;
+
 			case "agent_end":
-				// Extract final content from assistant messages only (not user prompts)
-				if (event.messages && Array.isArray(event.messages)) {
+				// Extract final content from assistant messages only (not user prompts), and only
+				// from a turn this run owns: another run's answer is not this run's result, and a
+				// structured run would otherwise fall back on a payload that happens to fit its
+				// schema.
+				if (ownsLiveTurn() && event.messages && Array.isArray(event.messages)) {
 					for (const msg of event.messages) {
 						if ((msg as { role?: string })?.role !== "assistant") continue;
 						const messageContent = getMessageContent(msg);
@@ -2333,6 +2612,16 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							}
 						}
 					}
+				}
+				// A run its route hook ended where the first request would have gone:
+				// the stop names the route and its deadline. Taken from the event, so
+				// it stays this run's even after queued input clears the session latch.
+				if (ownsLiveTurn()) {
+					const stop = isRecord(event) && "stop" in event ? event.stop : undefined;
+					if (isRecord(stop) && typeof stop.reason === "string") recordOutcome("route", stop.reason);
+					// The turn this run waited for has ended. A message that arrives after it
+					// starts a turn of its own, a wake included.
+					awaitingOwnTurn = false;
 				}
 				flushProgress = true;
 				break;
@@ -2351,6 +2640,13 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const attach = (session: AgentSession): (() => void) => {
+		ownedSession = session;
+		// A single-turn monitor reports the turn the session created it for, and the
+		// session already named that turn's owner ({@link RunMonitorArgs.ownerToken}):
+		// it takes nothing here, so a turn that continues another run's work stays
+		// that run's. A drive takes an idle session's next turn; one already
+		// streaming carries a turn this run did not start.
+		if (!ownsEveryTurn && !session.isStreaming) claimTurns(session);
 		// The session owns attribution: it knows which model produced its output
 		// and withholds an armed-but-unproven fallback. Re-deriving that here from
 		// the event stream got it wrong twice over — the stream also carries
@@ -2386,6 +2682,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			publishAdvisorState(session);
 			publishServingModel();
 			if (event.type === "auto_retry_start") {
+				retryOutstanding = true;
 				progress.retryState = {
 					attempt: event.attempt,
 					maxAttempts: event.maxAttempts,
@@ -2398,6 +2695,23 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				return;
 			}
 			if (event.type === "auto_retry_end") {
+				// A retry whose wait was stopped ends the turn with a record of its
+				// own and emits no aborted `message_end`: without this the run would
+				// report the provider error the retry was still recovering from as
+				// what ended it. Recovery marks the end that wrote that record, which
+				// the same end under supersession or a process exit does not carry —
+				// and the session's tail cannot be read for it, because a reused
+				// session can already hold an earlier job's stopped turn.
+				if (
+					!event.success &&
+					event.finalError === RETRY_CANCELLED &&
+					isRecord(event) &&
+					event.turnStopped === true &&
+					ownsLiveTurn()
+				) {
+					recordCancellation(RETRY_CANCELLED);
+				}
+				retryOutstanding = false;
 				const attempt = progress.retryState?.attempt ?? event.attempt;
 				progress.retryState = undefined;
 				if (!event.success) {
@@ -2432,7 +2746,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const captureSalvage = (session: AgentSession): void => {
 		// Best-effort salvage: capture the last assistant text so
 		// cancelled/aborted children can surface "last activity" instead of
-		// "(no output)".
+		// "(no output)". Only this run's own turn is its activity.
+		if (!ownsLiveTurn(session)) return;
 		try {
 			const lastContent = session.getLastAssistantMessage()?.content;
 			if (Array.isArray(lastContent)) {
@@ -2461,6 +2776,13 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		yieldAcceptedAt: () => yieldAcceptedAt,
 		runtimeLimitExceeded: () => runtimeLimitExceeded,
 		terminalError: () => terminalError,
+		outcome: () => runOutcome,
+		recordDispatchFailure: (reason: string) => recordOutcome("dispatch", reason),
+		recordCancellation: (reason: string) => recordCancellation(reason),
+		freezeOutcome: () => {
+			outcomeFrozen = true;
+			return runOutcome;
+		},
 		hasExplicitAbortReason: () =>
 			abortReason === "signal" ||
 			abortReason === "shutdown" ||
@@ -2538,6 +2860,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		captureSalvage,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: () => lastReportTurnText,
+		lastReportTurnAccepted: () => lastReportTurnClean && !lastReportFollowedStop,
+		claimTurns,
+		runToken,
+		markRequestOutstanding: (outstanding: boolean) => {
+			awaitingOwnTurn = outstanding;
+		},
 		sawAssistantMessage: () => sawAssistantMessage,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
@@ -2574,6 +2902,13 @@ function resultDelivered(outcome: DriveOutcome, monitor: SubagentRunMonitor, str
 }
 
 const MAX_YIELD_RETRIES = 3;
+/**
+ * Reminders an unstructured run gets when it goes idle with no final message.
+ * Lower than {@link MAX_YIELD_RETRIES}: a run with no `yield` tool answers in
+ * one turn, so a second silent turn is already the signal to stop asking and
+ * report the empty end to the parent.
+ */
+const MAX_EMPTY_FINAL_RETRIES = 2;
 const MAX_PROMPT_DISPATCH_ATTEMPTS = 4;
 const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
 
@@ -2591,9 +2926,11 @@ function endsRun(err: unknown): boolean {
  * remind the agent to `yield` (up to {@link MAX_YIELD_RETRIES} times), then
  * classify the terminal assistant state. A soft-budget stop short-circuits the
  * reminder ladder into a single forced final yield so partial findings still
- * come back as a real report. Without a `yield` tool (`structured: false`) an
- * idle turn already ended on the final message, so only a budget stop prompts
- * again: one tool-less wrap-up turn.
+ * come back as a real report. Without a `yield` tool (`structured: false`) the
+ * final message is the result, so an idle turn that produced neither a reply nor
+ * a tool call is unanswered too, and gets up to {@link MAX_EMPTY_FINAL_RETRIES}
+ * reminders; a rate-limited turn the session's retry dropped lands exactly
+ * there, with no terminal error left to classify.
  */
 async function driveSessionToResult(
 	session: AgentSession,
@@ -2618,6 +2955,11 @@ async function driveSessionToResult(
 ): Promise<DriveOutcome> {
 	const { solutionSpace, onPromptBusy, restore, restoreSkipped } = options;
 	const structured = options.structured !== false;
+	// What this mode accepts as the run's answer: an accepted `yield` for a
+	// structured run, a final message turn that ended on its own terms for an
+	// unstructured one. Read before any terminal reason, on every path that
+	// settles the run — an answer the run gave is not undone by what came after.
+	const accepted = (): boolean => (structured ? monitor.yieldCalled() : monitor.lastReportTurnAccepted());
 	const abortSignal = monitor.abortSignal;
 	let exitCode = 0;
 	let error: string | undefined;
@@ -2667,15 +3009,32 @@ async function driveSessionToResult(
 		text: string,
 		promptOptions: PromptOptions,
 		label: string,
-		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
+		{ forceFinalYield = false, stillApplies }: { forceFinalYield?: boolean; stillApplies?: () => boolean } = {},
 	): Promise<void> => {
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
+			// The turn this prompt starts is this run's — but only when there is one
+			// to start. A prompt into a streaming session loses the race
+			// (`AgentBusyError`), and taking the turn from the run that won it would
+			// make that run's answer read as this one's.
+			if (!session.isStreaming) monitor.claimTurns(session);
 			if (forceFinalYield) monitor.markFinalYieldForced(true);
+			monitor.markRequestOutstanding(true);
 			try {
-				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
+				await awaitAbortable(
+					session.prompt(text, {
+						...promptOptions,
+						runCommands: false,
+						throwOnDrop: true,
+						// The session binds this run as the owner of the turn the prompt wins, so
+						// a wake that joins the turn reports it without taking it.
+						runToken: monitor.runToken,
+					}),
+				);
 				return;
 			} catch (err) {
 				if (!(err instanceof PromptDroppedError)) throw err;
+			} finally {
+				monitor.markRequestOutstanding(false);
 			}
 			const refusal = costCapRefusal();
 			if (refusal) throw new CostCapError(refusal);
@@ -2694,13 +3053,20 @@ async function driveSessionToResult(
 				throw err;
 			}
 			await untilAborted(abortSignal, () => Bun.sleep(250 * 2 ** (attempt - 1)));
+			// The idle wait and the backoff are a window as wide as the busy wait's:
+			// the run can be answered, acquire a reason of its own, or be given owner
+			// work while a dropped prompt is retried. A reminder chosen before that
+			// must not be sent after it.
+			if (stillApplies && !stillApplies()) throw new ReminderSuperseded();
 		}
 	};
 
-	// A run whose route hook let no request go out leaves its stop here; one recorded before this drive is not its.
-	const routeStopAtStart = session.lastRouteStop;
-
 	try {
+		// `restoreInterruptedTurn` returns once it has scheduled the restored turn, not when it ends.
+		// The claim below holds this run as the owner of that turn, a continuation of the session's own
+		// ({@link AgentSession.holdTurnContinuations}), so a wake whose message joins it reads it without
+		// taking it.
+		monitor.markRequestOutstanding(true);
 		try {
 			// An IRC wake may own the session when this turn dispatches. Its prompt
 			// wins the race and this prompt throws AgentBusyError; back off through
@@ -2709,8 +3075,10 @@ async function driveSessionToResult(
 			let promptAttempts = 0;
 			for (;;) {
 				try {
-					if (restore) await awaitAbortable(session.restoreInterruptedTurn(restoreSkipped));
-					else await dispatchPrompt(task, { attribution: "agent", solutionSpace }, "initial prompt");
+					if (restore) {
+						monitor.claimTurns(session);
+						await awaitAbortable(session.restoreInterruptedTurn(restoreSkipped));
+					} else await dispatchPrompt(task, { attribution: "agent", solutionSpace }, "initial prompt");
 					break;
 				} catch (error) {
 					promptAttempts++;
@@ -2728,62 +3096,189 @@ async function driveSessionToResult(
 			// failures keep the old path.
 			const recoverableStop = monitor.budgetStopRequested() || monitor.yieldTurnStopRequested();
 			if (!recoverableStop || abortSignal.aborted || endsRun(err)) throw err;
+		} finally {
+			monitor.markRequestOutstanding(false);
 		}
 
 		// The forced final turn must answer through `yield`, or with no tools at all.
 		const reminderToolChoice = structured ? buildNamedToolChoice("yield", session.model) : "none";
 
+		// What counts as answered: an accepted `yield`, or for an unstructured run
+		// the final message that IS its result. `lastReportTurnText` is set only by
+		// a turn of THIS drive that ended in text and started no further work, so a
+		// turn that ended with neither a reply nor a tool call reads unanswered —
+		// including one whose failed reply the session's retry removed.
+		const answered = accepted;
+		// Reminders this run has spent asking for a final message. The async
+		// quiescence barrier re-enters the ladder after every settled owner job,
+		// so the budget belongs to the whole drive: a per-entry counter would nudge
+		// a run that keeps delivering jobs without end.
+		let emptyFinalRetries = 0;
+		// Set when the unstructured arm must stop for a reason of its own — a
+		// cancelled turn, a provider error, a route that let no request out. The
+		// reason itself belongs to the monitor, which took it from the event that
+		// carried it; this flag only remembers that the ladder is done asking.
+		let emptyFinalLadderClosed = false;
+		/**
+		 * Whether this run has a reason that another prompt would ask past: a
+		 * provider error, a blocked route, a cancellation. A failed dispatch is
+		 * NOT one of them — nothing was asked, so the allowance still stands and
+		 * the next attempt may be the one that lands.
+		 */
+		const runHasReason = (): boolean => {
+			const kind = monitor.outcome()?.kind;
+			return kind !== undefined && kind !== "dispatch";
+		};
+		/**
+		 * Whether the ordinary reminder the ladder chose still applies. Read when
+		 * it is chosen and again after every wait: the window a busy session or a
+		 * dropped prompt opens is long enough for the run to be answered, to
+		 * acquire a reason of its own, to be given owner work, or to cross its
+		 * budget. Only the budget wrap-up is exempt — it answers to the stop alone,
+		 * its own rule — and an ordinary structured reminder is checked like any
+		 * other.
+		 */
+		const reminderStillApplies = (budgetWrapUp: boolean): boolean =>
+			budgetWrapUp ||
+			(!monitor.budgetStopRequested() && !answered() && !runHasReason() && !session.hasPendingAsyncWork());
+
+		// An IRC wake or a peer prompt can own the session when a reminder
+		// dispatches: its prompt wins the race and this one throws AgentBusyError.
+		// Back off through the caller hook, as the initial prompt does, so a
+		// reminder is not counted as spent when nothing went out.
+		const dispatchReminder = async (
+			text: string,
+			promptOptions: PromptOptions,
+			label: string,
+			forceFinalYield: boolean,
+			stillApplies: () => boolean,
+		): Promise<void> => {
+			for (let attempt = 1; ; attempt++) {
+				try {
+					await dispatchPrompt(text, promptOptions, label, { forceFinalYield, stillApplies });
+					return;
+				} catch (err) {
+					if (!(err instanceof AgentBusyError) || attempt >= MAX_PROMPT_DISPATCH_ATTEMPTS) throw err;
+					if (onPromptBusy) await onPromptBusy();
+					else await awaitAbortable(session.waitForIdle());
+					// The wait is a window: the caller can cancel the run, and the turn
+					// that held the session can cross the budget. Neither may be
+					// answered with the reminder chosen before it.
+					checkAbort();
+					if (!stillApplies()) throw new ReminderSuperseded();
+				}
+			}
+		};
+
 		const runYieldLadder = async (): Promise<void> => {
 			let retryCount = 0;
 			let retriesForced = false;
-			while (!monitor.yieldCalled() && retryCount < MAX_YIELD_RETRIES && !abortSignal.aborted) {
+			while (!abortSignal.aborted) {
+				const budgetStop = monitor.budgetStopRequested();
+				// A forced wrap-up turn: the yield ladder's own shape, and the one
+				// an unstructured run takes only under a budget stop. The parent
+				// asked for the result now, so it is owed whatever the run has
+				// produced so far and never reads `answered()`.
+				const forcedWrapUp = structured || budgetStop;
+				if (forcedWrapUp) {
+					if (monitor.yieldCalled() || retryCount >= MAX_YIELD_RETRIES) break;
+				} else if (emptyFinalLadderClosed || answered() || emptyFinalRetries >= MAX_EMPTY_FINAL_RETRIES) {
+					break;
+				}
 				// A budget stop collapses the reminder ladder to a single forced
 				// final yield: wait for the stop's session abort to settle, then
 				// prompt once with the wrap-up reminder + named tool choice.
-				const budgetStop = monitor.budgetStopRequested();
-				if (!structured && !budgetStop) break;
 				if (budgetStop) {
 					retryCount = MAX_YIELD_RETRIES - 1;
 					await monitor.waitForBudgetStop();
 					if (monitor.yieldCalled() || abortSignal.aborted) break;
 				}
-				// Skip reminders when the model returned a terminal error (e.g.
-				// rate-limit cap hit, auth failure). Re-prompting would just
-				// hit the same wall, multiplying the failure noise without
-				// any chance of producing a yield.
-				const lastBeforeReminder = session.getLastAssistantMessage();
-				if (lastBeforeReminder?.stopReason === "error") break;
+				// Skip reminders when this run hit a wall another prompt would walk
+				// back into: a provider error (a rate-limit cap, an auth failure) or
+				// a route that let no request out. Read from the monitor, which took
+				// it from the event that carried it: the session's last assistant
+				// message can be a previous job's failure on a reused session, and
+				// that is no reason to deny this run its reminders. A cancellation is
+				// not read here — a budget stop's own abort is one, and the forced
+				// wrap-up below is exactly what it needs.
+				const ownKind = monitor.outcome()?.kind;
+				if (ownKind === "provider" || ownKind === "route") break;
+				// Only the budget wrap-up asks past a reason of the run's own: the
+				// parent asked for the result now. A structured run the caller
+				// stopped is as done asking as an unstructured one.
+				if (!budgetStop) {
+					// A run with a reason of its own is not a silent one: a cancelled
+					// turn is a decision, a provider error and a route stop are failures
+					// that another prompt would walk back into. The monitor holds the
+					// reason for the rest of the drive, and clears it itself when a later
+					// attempt of this run reaches the provider.
+					if (monitor.abortKind() !== undefined) {
+						emptyFinalLadderClosed = true;
+						monitor.recordCancellation(monitor.resolveAbortReasonText());
+						break;
+					}
+					if (runHasReason()) break;
+				}
 				// A turn waiting on owner work is a scheduling pause. The outer
 				// barrier settles that work before a reminder counts against it.
 				if (!budgetStop && session.hasPendingAsyncWork()) break;
+				const attempt = forcedWrapUp ? retryCount + 1 : emptyFinalRetries + 1;
+				// Last chance: the next accepted yield ends the run, incremental
+				// or not, so the pinned model cannot answer the pin forever.
+				// Armed for this prompt's turn only — the quiescence barrier's
+				// later notice turn may legitimately submit more sections.
+				retriesForced = forcedWrapUp && attempt >= MAX_YIELD_RETRIES;
+				// An unstructured run that said nothing is asked for its final
+				// message, with its tools: its next step may be the tool call the
+				// silent turn never made. A budget stop's wrap-up is unchanged.
+				const reminder = forcedWrapUp
+					? prompt.render(submitReminderTemplate, {
+							retryCount: attempt,
+							maxRetries: MAX_YIELD_RETRIES,
+							budgetStop,
+							structured,
+						})
+					: prompt.render(subagentFinalMessageReminderTemplate, {
+							retryCount: attempt,
+							maxRetries: MAX_EMPTY_FINAL_RETRIES,
+						});
 				try {
-					retryCount++;
-					const reminder = prompt.render(submitReminderTemplate, {
-						retryCount,
-						maxRetries: MAX_YIELD_RETRIES,
-						budgetStop,
-						structured,
-					});
-
-					const isFinalRetry = retryCount >= MAX_YIELD_RETRIES;
-					// Last chance: the next accepted yield ends the run, incremental
-					// or not, so the pinned model cannot answer the pin forever.
-					// Armed for this prompt's turn only — the quiescence barrier's
-					// later notice turn may legitimately submit more sections.
-					retriesForced = isFinalRetry;
-					await dispatchPrompt(
+					await dispatchReminder(
 						reminder,
 						{
 							attribution: "agent",
 							synthetic: true,
-							...(isFinalRetry && reminderToolChoice ? { toolChoice: reminderToolChoice } : {}),
+							...(retriesForced && reminderToolChoice ? { toolChoice: reminderToolChoice } : {}),
 						},
-						"yield reminder",
-						{ forceFinalYield: isFinalRetry },
+						forcedWrapUp ? "yield reminder" : "final message reminder",
+						retriesForced,
+						// The same eligibility the ladder chose this reminder on: a report
+						// that landed during the wait, a reason the run acquired, owner
+						// work that became pending, or a budget stop that turns this into
+						// the forced wrap-up, each means this reminder is not the one to
+						// send now. Only the budget wrap-up keeps its own rule; an
+						// ordinary structured reminder is checked like any other.
+						() => reminderStillApplies(budgetStop),
 					);
+					// Counted once it is the session's: a dispatch that never landed
+					// has asked the agent nothing.
+					if (forcedWrapUp) retryCount = attempt;
+					else emptyFinalRetries = attempt;
 					await awaitAbortable(session.waitForIdle());
 				} catch (err) {
 					if (endsRun(err)) throw err;
+					// The state this reminder was chosen for changed while the session
+					// was busy: nothing went out, so nothing is spent — choose again.
+					if (err instanceof ReminderSuperseded) continue;
+					if (err instanceof AgentBusyError) {
+						// Another turn kept the session: no reminder went out, so the
+						// run must not report a silent agent. Keep the reason and stop.
+						monitor.recordDispatchFailure(
+							`The run could not be asked for a final message: another turn held the session (${err.message})`,
+						);
+						emptyFinalLadderClosed = true;
+						break;
+					}
 					if (abortSignal.aborted || err instanceof ToolAbortError) {
 						// Benign control-flow exit — user cancel (^C) or compaction aborting
 						// pending operations both surface here as ToolAbortError. The outer
@@ -2794,7 +3289,17 @@ async function driveSessionToResult(
 						logger.error("Subagent prompt failed", {
 							error: err instanceof Error ? err.message : String(err),
 						});
+						// The reminder never started a turn — a missing model, a refused
+						// credential, a dispatch that kept dropping. The run was not asked,
+						// so this is its reason unless a later attempt answers.
+						monitor.recordDispatchFailure(
+							`The run could not be asked for a final message: ${err instanceof Error ? err.message : String(err)}`,
+						);
 					}
+					// A dispatch that failed for any other reason is spent: the same
+					// failure repeats, and an uncounted attempt would loop here.
+					if (forcedWrapUp) retryCount = attempt;
+					else emptyFinalRetries = attempt;
 				} finally {
 					if (retriesForced) {
 						retriesForced = false;
@@ -2832,10 +3337,15 @@ async function driveSessionToResult(
 		while (!abortSignal.aborted) {
 			if (!monitor.yieldCalled()) {
 				await runYieldLadder();
+				// A run with a terminal failure of its own does not go round the
+				// barrier again. Read from the monitor: the session's last assistant
+				// message can be an earlier job's failure on a reused session, and
+				// leaving owner work unsettled on the strength of it ends this run
+				// before its own jobs have landed.
 				if (
 					!monitor.yieldCalled() &&
 					(monitor.budgetStopRequested() ||
-						session.getLastAssistantMessage()?.stopReason === "error" ||
+						monitor.outcome()?.kind === "provider" ||
 						!session.hasPendingAsyncWork())
 				)
 					break;
@@ -2886,32 +3396,53 @@ async function driveSessionToResult(
 		}
 
 		const lastAssistant = session.getLastAssistantMessage();
-		if (lastAssistant) {
-			if (lastAssistant.stopReason === "aborted") {
-				if (!monitor.yieldCalled() || monitor.runtimeLimitExceeded()) {
-					aborted = monitor.isAbortedRun();
-					if (aborted) {
-						// A real caller signal or the wall-clock timer carries a precise
-						// reason (signal.reason / "runtime limit exceeded"). An internal
-						// turn abort does NOT — prefer the assistant message's own
-						// errorMessage ("Request was aborted" or a specific stream error)
-						// over the misleading "Cancelled by caller".
-						abortReasonText ??= monitor.hasExplicitAbortReason()
-							? monitor.resolveAbortReasonText()
+		// A session this run borrowed still holds the turns of the job before it,
+		// so the last assistant message alone cannot say how THIS run ended. It is
+		// read for its words only where this run's own evidence agrees: an abort
+		// this run requested or a cancelled turn of its own, and the provider
+		// failure the monitor took from the event that carried it.
+		// Frozen here, once, before anything is reported: every line below reads the
+		// same answer, and a turn that belongs to the next run cannot rewrite it.
+		const outcome = monitor.freezeOutcome();
+		// The mode's acceptance rule is read before any terminal reason: an
+		// accepted result is this run's answer, and what happened after it is not
+		// this run's reason for having none. An unstructured run's answer is a
+		// report turn of THIS drive that ended on its own terms — partial prose
+		// from a failed or cut-short turn is salvage for the report, not a reply.
+		const delivered = accepted();
+		const runWasCancelled = monitor.abortKind() !== undefined || outcome?.kind === "cancelled";
+		if (lastAssistant?.stopReason === "aborted" && runWasCancelled) {
+			// An accepted result stands: a run that answered and was then stopped
+			// (a wrap-up turn the budget cut off) delivered what it was asked for.
+			// The wall-clock limit is the exception — it ends the run whatever it
+			// had produced, and says so.
+			if (!delivered || monitor.runtimeLimitExceeded()) {
+				aborted = monitor.isAbortedRun();
+				if (aborted) {
+					// A real caller signal or the wall-clock timer carries a precise
+					// reason (signal.reason / "runtime limit exceeded"). An internal
+					// turn abort does NOT — prefer the assistant message's own
+					// errorMessage ("Request was aborted" or a specific stream error)
+					// over the misleading "Cancelled by caller".
+					// This run's own cancellation says it in its own words; the session's
+					// tail is read only when the run recorded none, and can be a turn an
+					// earlier job left behind.
+					abortReasonText ??= monitor.hasExplicitAbortReason()
+						? monitor.resolveAbortReasonText()
+						: outcome?.kind === "cancelled"
+							? outcome.reason
 							: lastAssistant.errorMessage?.trim() || monitor.resolveAbortReasonText();
-					}
-					exitCode = 1;
 				}
-			} else if (lastAssistant.stopReason === "error") {
 				exitCode = 1;
-				error ??= attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant);
 			}
+		} else if (!delivered && outcome?.kind === "provider") {
+			exitCode = 1;
+			error ??= outcome.reason;
 		}
 
 		// A budget-stopped run that still produced no result (no yield, or no
 		// clean final message) is a budget abort: surface the precise reason
 		// instead of a generic missing-result failure.
-		const delivered = structured ? monitor.yieldCalled() : lastAssistant?.stopReason === "stop";
 		if (!delivered && monitor.budgetStopRequested() && !aborted) {
 			aborted = true;
 			abortReasonText ??= monitor.resolveAbortReasonText();
@@ -2926,12 +3457,22 @@ async function driveSessionToResult(
 			error ??= refusal.message;
 		}
 
-		// No route could serve the run (every route cooling past the wait bound, or none that holds the context):
-		// the stop names the route, its cause and its deadline, which is why the run produced no result.
-		const routeStop = session.lastRouteStop;
-		if (!delivered && routeStop !== undefined && routeStop !== routeStopAtStart && !aborted) {
+		// What this run hit, in rank order and in its own words: a provider error
+		// or a route that let no request out, the cancellation of this run, or a
+		// reminder that never started a turn. Frozen here, before the cleanup
+		// below can let another run's events write to it. An accepted result
+		// outranks all of them, which is what `delivered` says.
+		if (!delivered && outcome !== undefined && !aborted) {
 			exitCode = 1;
-			error ??= routeStop.reason;
+			if (outcome.kind === "cancelled") {
+				// The run was cancelled and the ladder stopped there; the drive's
+				// later work (an owner job's follow-up turn) can have replaced the
+				// aborted message the check above reads.
+				aborted = true;
+				abortReasonText ??= outcome.reason;
+			} else {
+				error ??= outcome.reason;
+			}
 		}
 
 		// A recorded yield that async-result deliveries superseded and the
@@ -2946,7 +3487,7 @@ async function driveSessionToResult(
 				"Background job results arrived after the subagent's last yield; it did not submit a refreshed yield covering them.";
 		}
 	} catch (err) {
-		if (abortSignal.aborted && monitor.yieldCalled() && !monitor.runtimeLimitExceeded()) {
+		if (abortSignal.aborted && accepted() && !monitor.runtimeLimitExceeded()) {
 			exitCode = 0;
 		} else {
 			exitCode = 1;
@@ -2962,11 +3503,23 @@ async function driveSessionToResult(
 		}
 	} finally {
 		error ??= monitor.terminalError();
-		if (abortSignal.aborted && (!monitor.yieldCalled() || monitor.runtimeLimitExceeded())) {
-			aborted = monitor.isAbortedRun();
+		// A stop that lands on a run its provider or its route had already ended
+		// does not rename what ended it. The parent needs the text of the failure
+		// — the 401, the 429, the route and its deadline — and not the word
+		// "cancelled", which says only that somebody noticed. The wall-clock
+		// limit still overrides, and an accepted answer still outranks both.
+		const failure = monitor.outcome();
+		const failureStands =
+			!monitor.runtimeLimitExceeded() && !accepted() && (failure?.kind === "provider" || failure?.kind === "route");
+		if (abortSignal.aborted && (!accepted() || monitor.runtimeLimitExceeded())) {
+			aborted = !failureStands && monitor.isAbortedRun();
 			if (aborted) {
 				abortReasonText ??= monitor.resolveAbortReasonText();
 			}
+			if (exitCode === 0) exitCode = 1;
+		}
+		if (failureStands && failure !== undefined) {
+			error ??= failure.reason;
 			if (exitCode === 0) exitCode = 1;
 		}
 	}
@@ -3072,7 +3625,13 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	// output, or the caller's final report turn); a message-result run is
 	// exactly its final report turn, never the narration of earlier turns.
 	const structured = args.structured !== false;
-	let rawOutput = args.rawOutput ?? (structured ? monitor.rawOutput() : (monitor.lastReportTurnText() ?? ""));
+	// An unstructured run's result is the report turn it completed. Prose from a
+	// turn that failed or was cut short goes on as salvage (`lastAssistantText`)
+	// and must not be published as the answer: a run that never finished a report
+	// ended empty, and is reported that way.
+	let rawOutput =
+		args.rawOutput ??
+		(structured ? monitor.rawOutput() : monitor.lastReportTurnAccepted() ? (monitor.lastReportTurnText() ?? "") : "");
 	const yieldItems = progress.extractedToolData?.yield as YieldItem[] | undefined;
 	// Breadcrumb the synchronous yield-payload shaping (O(rawOutput)) so a block
 	// here is attributed to this subagent rather than logged as "unknown".
@@ -3210,8 +3769,33 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	if (runtimeLimitExceeded && exitCode === 0) {
 		exitCode = 1;
 	}
+	// A caller's stop makes an aborted run only of one that had no answer its
+	// mode accepts: a structured run's terminal `yield` — an incremental section
+	// is progress, not the answer — or an unstructured run's final message turn.
+	// The run that answered and was then stopped delivered what it was asked for;
+	// the wall-clock limit above still overrides that. `yieldCalled()` is set only
+	// as a yield item is recorded, so it implies `hasYield`.
+	// A follow-up turn answers the same way a drive does, and by the same proof: a report turn of
+	// this run that ended in text and started no further work. A turn whose signal was stopped
+	// before it began has none, whatever text the session holds.
+	const answeredForMode = structured ? monitor.yieldCalled() : monitor.lastReportTurnAccepted();
+	// The same rank as the drive uses: a provider failure or a route stop this
+	// run ended on is not renamed by a stop that arrived after it, because the
+	// failure is what the parent must read. The wall-clock limit still wins.
+	const terminalFailure = monitor.outcome();
+	const failureOutranksStop =
+		!runtimeLimitExceeded &&
+		!answeredForMode &&
+		(terminalFailure?.kind === "provider" || terminalFailure?.kind === "route");
+	// A run that answered was not cancelled, whichever path saw the stop: the drive's own outcome
+	// carries a stop that arrived while the answer was already accepted just as the caller's
+	// signal does. The wall-clock limit and a yield-driven abort still override.
+	const stopFollowedTheAnswer = answeredForMode && !runtimeLimitExceeded;
 	const wasAborted =
-		runtimeLimitExceeded || Boolean(done.aborted) || abortedViaYield || (!hasYield && Boolean(signal?.aborted));
+		runtimeLimitExceeded ||
+		(Boolean(done.aborted) && !failureOutranksStop && !stopFollowedTheAnswer) ||
+		abortedViaYield ||
+		(!answeredForMode && !failureOutranksStop && Boolean(signal?.aborted));
 	const finalAbortReason = wasAborted
 		? runtimeLimitExceeded
 			? monitor.resolveAbortReasonText()
@@ -3265,6 +3849,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		stderr,
 		truncated: Boolean(truncated),
 		...(finalized.missingYield ? { missingYield: finalized.missingYield } : {}),
+		...(finalized.endedEmpty ? { endedEmpty: true } : {}),
 		...(finalized.structuredOutput ? { structuredOutput: finalized.structuredOutput } : {}),
 		durationMs: Date.now() - args.startTime,
 		tokens: progress.tokens,
@@ -3383,6 +3968,10 @@ async function relayWakeTurnOutput(args: {
 	/** Waker already receiving this turn's outcome as an async job delivery. */
 	jobOwnerId: string | undefined;
 	deferReply: (reply: Promise<void>) => void;
+	/** Peer-visible reason a route served no request during the turn, when one did. */
+	routeStop?: string;
+	/** What a message to the agent would reach; read when each reply is built. */
+	reachability?: () => MessageReachability;
 }): Promise<void> {
 	const bus = IrcBus.global();
 	const sources = wakeSources(args.records, args.id);
@@ -3456,6 +4045,10 @@ export function buildWakeRelayBody(args: {
 	finalizeError: unknown;
 	alreadyMessaged: boolean;
 	messagePending?: boolean;
+	/** Peer-visible reason a route served no request during the turn, when one did. */
+	routeStop?: string;
+	/** What a message to the agent would reach; read when the reply is built. Defaults to `live`. */
+	reachability?: () => MessageReachability;
 }): string {
 	const transcript = `See history://${args.id} for details.`;
 	// Computed once, above the completed/failed split: a turn that yielded an
@@ -3496,7 +4089,27 @@ export function buildWakeRelayBody(args: {
 	if (args.alreadyMessaged) {
 		return `Wake turn completed; ${args.id} sent a message during this turn. ${transcript}`;
 	}
-	return `Wake turn produced no output. ${transcript}`;
+	if (args.routeStop?.trim()) {
+		// No request left the box: the waker needs the route's own reason, with
+		// its deadline, not a report that the agent chose to say nothing.
+		return `Wake turn produced no answer: ${args.routeStop.trim()} ${transcript}`;
+	}
+	// A turn that ran and said nothing: the agent is idle, not gone. Name the
+	// resume path, so a waker messages it instead of writing the agent off —
+	// unless it has been released, where that message would not arrive.
+	// Decided when the reply is built, not when the turn ended: an agent can be
+	// released in between, and advice to resume a released agent answers the
+	// waker with "Unknown agent". A cold park is the third answer, not a "no":
+	// only an async probe can say whether it revives, so the waker is told what
+	// is certain — the transcript — and both doors are left open.
+	const reach = args.reachability?.() ?? "live";
+	const resume =
+		reach === "unreachable"
+			? `${args.id} can no longer be reached, so the work must be dispatched again.`
+			: reach === "unknown"
+				? `${args.id} is parked; \`write agent://${args.id}\` revives it from its transcript if it still can, and the work can be dispatched again if it cannot.`
+				: `${args.id} still holds its context; message it via \`write agent://${args.id}\` to resume.`;
+	return `Wake turn ended with no reply. ${resume} ${transcript}`;
 }
 
 /** Extracts display text from an IRC/aside record's content, shared by the custom-role and
@@ -3530,7 +4143,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
-	session.setIrcWakeTurnObserver(records => {
+	session.setIrcWakeTurnObserver((records, turn) => {
 		// Autonomous IRC wake turns reuse the session's YieldTool just like
 		// runSubagentFollowUpTurn; clear the prior run's incremental-section flag
 		// and retry counters so this wake turn's guards see only its own state.
@@ -3629,6 +4242,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onProgress: progress => reportJobProgress?.(progress),
 			onToolResult: result => appendToolResult(tools, result),
 			onYieldAccepted: registerWakeJob,
+			// One turn, on a session a drive may also hold: the turn in flight here
+			// is the one this monitor was created for.
+			singleTurn: true,
+			// The session named this turn's owner as it admitted it: a turn that only
+			// continues work a live run owns stays that run's, and this monitor
+			// reports it without taking it ({@link AgentSession.bindTurnOwner}).
+			ownerToken: turn?.owner,
 		});
 
 		const startedPayload = {
@@ -3675,21 +4295,54 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			AgentRegistry.global().markRunEnded(id, session);
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
-			const lastAssistant = session.getLastAssistantMessage();
+			// Read when the reply is built, not here: an agent can be released
+			// between this point and the delivery, and advice to message a
+			// released agent answers the waker with "Unknown agent".
+			const wakeReachability = () => AgentLifecycleManager.global().messageReachability(id);
 			const yielded = turnMonitor.yieldCalled();
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = turnMonitor.abortKind() === "budget";
-			const aborted =
-				runtimeLimitExceeded || budgetExceeded || (lastAssistant?.stopReason === "aborted" && !yielded);
 			// Two error lanes. `error` carries full diagnostics (a thrown turn
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected
 			// into another agent's model context is noise, not signal.
+			//
+			// What stopped the turn comes from the monitor, which took it from the
+			// event that carried it while this turn ran: a provider error, or a
+			// route that let no request out, which neither the parent's job nor a
+			// peer may read as a completion that merely said nothing. An answer
+			// outranks both — a turn that reported and only then met a blocked
+			// route delivered its report, and a cancellation is reported as an
+			// abort below, not as a failure.
+			// A cancelled wake job aborts the session, and a turn cut off before it
+			// wrote anything leaves no aborted record to read. The run's own abort
+			// says it: recorded before the freeze, so the waker is told the turn was
+			// stopped rather than that the agent answered nothing.
+			if (turnMonitor.abortKind() !== undefined) {
+				turnMonitor.recordCancellation(turnMonitor.resolveAbortReasonText());
+			}
+			const wakeOutcome = turnMonitor.freezeOutcome();
+			// The mode's acceptance rule, read before any terminal reason. A wake
+			// answers its waker in prose, so a report turn that ended on its own terms
+			// is an answer — but the partial prose a failed stream leaves behind is
+			// not, and neither is prose for a wake whose schema demands a structured
+			// payload the turn never yielded.
+			const wakeSchemaRequired = options.outputSchema !== undefined && options.outputSchemaMode === "strict";
+			const wakeAnswered = yielded || (!wakeSchemaRequired && turnMonitor.lastReportTurnAccepted());
+			// A cancellation of THIS turn, in its own words. The session's last
+			// assistant message can be a turn an earlier job left on this session,
+			// which never cancelled this one.
+			const wakeCancelled = !wakeAnswered && wakeOutcome?.kind === "cancelled" ? wakeOutcome.reason : undefined;
+			const aborted = runtimeLimitExceeded || budgetExceeded || wakeCancelled !== undefined;
 			const providerError =
-				lastAssistant?.stopReason === "error"
-					? attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant)
-					: undefined;
-			const thrown = providerError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
+				wakeAnswered || wakeOutcome === undefined || wakeOutcome.kind === "cancelled"
+					? undefined
+					: wakeOutcome.reason;
+			// The relay says "no request left the box" in its own words, so it is
+			// given the route stop only when that is what stopped this turn.
+			const wakeRouteStop =
+				providerError !== undefined && wakeOutcome?.kind === "route" ? wakeOutcome.reason : undefined;
+			const thrown = providerError === undefined && turnError !== undefined && !wakeAnswered ? turnError : undefined;
 			const error =
 				providerError ??
 				(thrown instanceof Error
@@ -3720,7 +4373,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// The parent owns this turn when its message woke the agent or its
 			// queued steer entered the turn a peer started.
 			const parentStructuredWake = (ownerWoken || ownerPrompted) && options.structured !== false;
-			const abortReason = aborted ? turnMonitor.resolveAbortReasonText() : undefined;
+			const abortReason = aborted
+				? ((!runtimeLimitExceeded && !budgetExceeded ? wakeCancelled : undefined) ??
+					turnMonitor.resolveAbortReasonText())
+				: undefined;
 			let result: SingleResult | undefined;
 			let finalizeError: unknown;
 			try {
@@ -3816,6 +4472,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						abortReason,
 						alreadyMessaged: IrcBus.global().sentSince(id, wakeJob.ownerId, turnStartTime),
 						messagePending: IrcBus.global().pendingReplyDeliveries(id, wakeJob.ownerId, turnStartTime).length > 0,
+						routeStop: wakeRouteStop,
+						reachability: wakeReachability,
 					});
 					if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
 					else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
@@ -3837,6 +4495,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						abortReason,
 						finalizeError,
 						jobOwnerId: wakeJob?.ownerId,
+						routeStop: wakeRouteStop,
+						reachability: wakeReachability,
 						deferReply: reply => {
 							deferredReplies.push(reply);
 						},
@@ -5430,11 +6090,24 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				error ??= `Task aborted. Cleanup did not finish within ${cleanupGraceMs} ms. ${cleanupChangeStatus}`;
 			};
 			if (abortSignal.aborted) {
-				aborted = monitor.isAbortedRun();
+				// A stop that lands on a run which already produced the answer its
+				// mode accepts ends the waiting, not the work: the parent is owed
+				// that answer, and the wall-clock limit still overrides below.
+				const answeredForMode = structured ? monitor.yieldCalled() : monitor.lastReportTurnAccepted();
+				// The same rank the drive settles on: a provider failure or a route stop this run
+				// ended on is not renamed by a stop that arrived after it. The run keeps the
+				// failure as its reason, and its kept-alive agent stays reachable rather than
+				// being torn down as a cancelled one.
+				const failure = monitor.outcome();
+				const failureStands =
+					!monitor.runtimeLimitExceeded() &&
+					!answeredForMode &&
+					(failure?.kind === "provider" || failure?.kind === "route");
+				aborted = !answeredForMode && !failureStands && monitor.isAbortedRun();
 				if (aborted) {
 					abortReasonText ??= monitor.resolveAbortReasonText();
 				}
-				if (exitCode === 0) exitCode = 1;
+				if (exitCode === 0 && !answeredForMode) exitCode = 1;
 			}
 			sessionAbortController.abort();
 			const activeSessionAbort = monitor.waitForActiveSessionAbort();

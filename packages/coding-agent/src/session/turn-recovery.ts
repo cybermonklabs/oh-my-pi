@@ -574,6 +574,20 @@ export interface TurnRecoveryHost {
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
+	/**
+	 * Whether the session store has confirmed the entry `entryId` names: what the store accepted,
+	 * not what the session handed it, and with no write failure kept rather than thrown. An entry
+	 * is in the session's index before its write reaches the store, and can wait behind a whole
+	 * rewrite in flight before it is written at all, so only this answers whether a reader of the
+	 * store finds it.
+	 */
+	sessionEntryConfirmed(entryId: string): boolean;
+	/**
+	 * Settles once the store has answered every append it still holds, so a confirmation already
+	 * on its way reaches {@link sessionEntryConfirmed}. Waits for nothing else — a whole rewrite in
+	 * flight is not awaited, and an entry behind it reads as unconfirmed. Never rejects.
+	 */
+	drainSessionWrites(): Promise<void>;
 	/** Edit mode resolved for the active model and settings, captured before a fallback swap. */
 	resolveActiveEditMode(): EditModeSetting;
 	/**
@@ -4810,8 +4824,24 @@ export class TurnRecovery {
 		const attempt = this.#retryAttempt;
 		this.#retryAbortController = undefined;
 		const saga = this.#takeRetrySaga();
+		// Whether this end is the one that also ended the turn. Subscribers cannot
+		// tell a stop from supersession by the words or the session tail, so the
+		// end that wrote the record says so itself.
+		let turnStopped = false;
 		try {
-			if (stopped) await this.#recordStoppedTurn(failed);
+			if (stopped) {
+				const record = await this.#recordStoppedTurn(failed);
+				// The store can keep a write failure instead of throwing it, so a call that
+				// returned is no proof — and the session's index holds the record before the store
+				// has taken it, so the index is no proof either. The appends still in flight are
+				// let land, and the mark is then taken from what the store confirmed: a reader told
+				// `turnStopped` must find that record where the event says it is. A record still
+				// waiting behind a whole rewrite in flight is not marked; waiting for that rewrite
+				// here would hold the stop behind the session's own disk queue.
+				await this.#host.drainSessionWrites();
+				const entryId = this.#host.persistedAssistantEntryId(record);
+				turnStopped = entryId !== undefined && this.#host.sessionEntryConfirmed(entryId);
+			}
 		} finally {
 			try {
 				await this.#host.emitSessionEvent({
@@ -4819,6 +4849,7 @@ export class TurnRecovery {
 					success: false,
 					attempt,
 					finalError: RETRY_CANCELLED,
+					...(turnStopped ? { turnStopped: true } : {}),
 				});
 			} finally {
 				saga.release();
@@ -4834,9 +4865,11 @@ export class TurnRecovery {
 	 * it for `omp --restore` to send again. The attempt is persisted first, so the record
 	 * follows it in the session file.
 	 */
-	async #recordStoppedTurn(failed: AssistantMessage): Promise<void> {
+	async #recordStoppedTurn(failed: AssistantMessage): Promise<AssistantMessage> {
 		await this.persistTerminalEmptyErrorTurn(failed);
-		this.#host.appendSessionMessage(createTurnAbortRecord(failed, RETRY_CANCELLED, Date.now()));
+		const record = createTurnAbortRecord(failed, RETRY_CANCELLED, Date.now());
+		this.#host.appendSessionMessage(record);
+		return record;
 	}
 
 	/**

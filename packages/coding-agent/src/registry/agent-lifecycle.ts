@@ -296,6 +296,13 @@ export interface AgentLifecycleDisposeOptions {
 }
 
 /** Public surface of the process-global agent lifecycle, implemented locally on main and by a proxy in workers. */
+/**
+ * What a message addressed to an agent would reach: a live session, a parked ref
+ * with a reviver, a cold parked ref whose revival only an async probe can decide,
+ * or nothing at all.
+ */
+export type MessageReachability = "live" | "revivable" | "unknown" | "unreachable";
+
 export interface AgentLifecycleApi {
 	/** Install the factory used to cold-revive `parked` refs restored from disk. */
 	setPersistedSubagentReviverFactory(factory: PersistedSubagentReviverFactory, idleTtlMs: () => number): void;
@@ -303,6 +310,8 @@ export interface AgentLifecycleApi {
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void;
 	/** True if the id is adopted (and still bound to `expected` when given). */
 	has(id: string, expected?: AgentRefExpectation): boolean;
+	/** What a message to the agent would reach now; see {@link AgentLifecycleManager.messageReachability}. */
+	messageReachability(id: string): MessageReachability;
 	/** Reclaim a provably-dead parked corpse so a fresh spawn can reuse its id. */
 	reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean>;
 	/** True when this lifecycle owns `registry` (identity comparison). */
@@ -505,6 +514,35 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		return Boolean(
 			adopted && (expected === undefined || adopted.ref === expected || adopted.ref.session === expected),
 		);
+	}
+
+	/**
+	 * What a message addressed to `id` would reach now:
+	 *
+	 * - `live`: the ref holds a session, so the message starts a turn.
+	 * - `revivable`: parked with a reviver {@link ensureLive} can bring back.
+	 * - `unknown`: a ref whose turns have stopped — parked, or stopped by a kill —
+	 *   that still has a transcript and a persisted reviver factory nobody has
+	 *   consulted. Only the factory can say whether the cold ref revives, and it is
+	 *   async ({@link reclaimDeadCorpse} awaits it), so a caller on this synchronous
+	 *   path is told the question is open rather than given a "no" that an
+	 *   `ensureLive` would contradict. A killed agent's work is recoverable this
+	 *   way: answering "gone" sends its waker to redo work a message would resume.
+	 * - `unreachable`: no ref, a release in flight, or a stopped ref with nothing
+	 *   on disk to rebuild it from and no reviver left.
+	 */
+	messageReachability(id: string): MessageReachability {
+		const ref = this.#registry.get(id);
+		// A release tears the ref down: its transcript is going, so the answer is
+		// no even while the id is still in the registry.
+		if (!ref || this.#releasing.has(ref)) return "unreachable";
+		if (ref.session && ref.status !== "aborted") return "live";
+		const adopted = this.#adopted.get(id);
+		if (adopted !== undefined && adopted.ref === ref && adopted.reviver !== undefined) return "revivable";
+		// The same precondition `ensureLive` cold-revives under: a stopped ref with
+		// a transcript and a factory to rebuild a reviver from it.
+		const stopped = ref.status === "parked" || ref.status === "aborted";
+		return stopped && ref.sessionFile && this.#persistedReviverFactory ? "unknown" : "unreachable";
 	}
 
 	/**

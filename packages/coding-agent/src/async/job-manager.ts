@@ -361,6 +361,11 @@ export interface AsyncJobManagerApi {
 	onJobSettled(listener: () => void): () => void;
 	/** Calls `listener` after an owned delivery attempt leaves the pending-delivery bookkeeping. */
 	onDeliverySettled(listener: () => void): () => void;
+	/**
+	 * Calls `listener` with each job as it registers, before its body runs; returns the
+	 * unsubscribe. A session uses it to remember which run's turn started each of its jobs.
+	 */
+	onJobRegistered?(listener: (job: AsyncJob) => void): () => void;
 	/** Start tracking `run` as a job; returns its id. */
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string;
 	/** Deliver an already-completed result without consuming a running-job slot. */
@@ -467,6 +472,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	widgets: JobWidgetRegistry | undefined;
 	readonly #settleListeners = new Set<() => void>();
 	readonly #deliverySettleListeners = new Set<() => void>();
+	readonly #registerListeners = new Set<(job: AsyncJob) => void>();
 
 	/**
 	 * Calls `listener` whenever a job settles (completed, failed or cancelled), so
@@ -485,6 +491,26 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return () => {
 			this.#deliverySettleListeners.delete(listener);
 		};
+	}
+
+	onJobRegistered(listener: (job: AsyncJob) => void): () => void {
+		this.#registerListeners.add(listener);
+		return () => {
+			this.#registerListeners.delete(listener);
+		};
+	}
+
+	#notifyRegistered(job: AsyncJob): void {
+		for (const listener of this.#registerListeners) {
+			try {
+				listener(job);
+			} catch (error) {
+				logger.warn("Async job register listener failed", {
+					jobId: job.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	#filterJobs(jobs: Iterable<AsyncJob>, filter?: AsyncJobFilter): AsyncJob[] {
@@ -586,6 +612,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			}
 			this.#messageOwners.set(job, owners);
 		}
+		this.#notifyRegistered(job);
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
 			job.progressText = text;
@@ -684,6 +711,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			agentOutputPublished: result.agentOutputPublished,
 		};
 		this.#jobs.set(id, job);
+		this.#notifyRegistered(job);
 		this.#recordAgentReply(job);
 		if (result.silent) this.#suppressedDeliveries.add(id);
 		else this.#enqueueDelivery(id, result.text);

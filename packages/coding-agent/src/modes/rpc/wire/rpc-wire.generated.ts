@@ -961,6 +961,8 @@ export interface AutoRetryEndEvent {
 	resetAtMs?: number;
 	/** Persisted retry errors whose presentation changed when the retry settled. */
 	retryErrors?: Record<string, unknown>[];
+	/** Set when the user's stop also ended the turn: recovery wrote the aborted record for it. Supersession and a process exit end a retry with the same words and write nothing. */
+	turnStopped?: boolean;
 }
 
 /** A prompt-cache refresh was handed to the provider. */

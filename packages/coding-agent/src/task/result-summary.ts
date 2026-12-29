@@ -7,7 +7,7 @@
  */
 import { escapeXmlAttribute, prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
-import { AgentRegistry, isResumable } from "../registry/agent-registry";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
 import { escapeHarnessTags } from "../session/harness-tags";
 import { formatBytes, formatDuration } from "@oh-my-pi/pi-tui/render/render-utils";
@@ -59,7 +59,11 @@ export function formatTaskResultSummary(
 			? "merge failed"
 			: result.exitCode === 0
 				? "completed"
-				: `failed (exit ${result.exitCode})`;
+				: result.endedEmpty
+					? // The run handed back nothing, but the agent is not dead: a
+						// parent that reads "failed" re-dispatches work a message resumes.
+						"no final message"
+					: `failed (exit ${result.exitCode})`;
 	const output = formatResultOutputFallback(result);
 	// The preview prefers `output` over `stderr`, so a run that failed after
 	// streaming prose (provider stream error, missing yield) would otherwise
@@ -92,7 +96,18 @@ export function formatTaskResultSummary(
 	// normally — it is still the same resumable, kept-alive agent. Isolated
 	// runs are parked without a reviver (their worktree is gone), so they must
 	// not read as resumable.
-	const resumable = !result.isolated && isResumable(AgentRegistry.global().get(result.id));
+	//
+	// What a message would reach is the lifecycle's answer, not the registry's
+	// status: a release in flight tears the ref down while its row still reads
+	// `idle`, and `ensureLive` then refuses the very address this line names.
+	// A parked agent with a transcript is `unknown` — it may revive — so the
+	// parent is told both doors instead of one promise.
+	const reachability = AgentLifecycleManager.global().messageReachability(result.id);
+	// Whether a message would reach the agent is the whole question, and the lifecycle answers
+	// exactly it: a child that already started another turn reads `running` in the registry, and
+	// the resume address works throughout — the bus injects into the turn in flight.
+	const resumable = !result.isolated && reachability !== "unreachable";
+	const resumeUncertain = resumable && reachability === "unknown";
 	const budgetCrossed = result.budgetCrossed === true;
 	// A fallback answered for the requested model: name what served, so the
 	// parent never reads a substituted run as the model it dispatched. The
@@ -119,7 +134,9 @@ export function formatTaskResultSummary(
 			error: error === undefined ? undefined : escapeHarnessTags(error),
 			retryFailure,
 			resumable,
+			resumeUncertain,
 			budgetCrossed,
+			endedEmpty: result.endedEmpty === true,
 			budgetRequests: result.requests,
 			budgetLimit: result.softRequestBudget,
 			preview: escapeHarnessTags(truncated ? previewHead(output) : output),
