@@ -738,11 +738,16 @@ mod tests {
 	#[test]
 	fn remove_bind_lock_fails_and_reports_no_removal_when_the_sidecar_stays() {
 		// Root unlinks in a directory it cannot write, so only another user can
-		// make the unlink fail.
-		if euid() == 0 {
-			eprintln!("UNKNOWN: as root the unlink of the sidecar does not fail; not checked");
-			return;
-		}
+		// make the unlink fail. A row that checks nothing must not read PASS: it
+		// ends with a panic whose first line is the UNKNOWN marker, which the
+		// report's classifier (.github/platform-checks/pc.py) reads as a row that
+		// could not check what it is for, so the leg reads UNKNOWN and never PASS.
+		// Printing the marker and returning left the leg reading PASS: nextest
+		// keeps no passing test's output in its report.
+		assert!(
+			euid() != 0,
+			"UNKNOWN: as root the unlink of the sidecar does not fail; this row checked nothing"
+		);
 		let dir = scratch("remove-stays");
 		let socket = dir.join("s.sock");
 		let lock = bind_lock_path(&socket);

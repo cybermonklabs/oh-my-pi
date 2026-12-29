@@ -31,6 +31,9 @@ and JUnit report instead of libtest's text. Per tree, platform and user, over ev
            list, a repeat with no JUnit report (build failed, crash, job ended), a selected
            test missing from a report or unable to start, a reported test the list did not
            select
+  UNKNOWN  a row that checked nothing said so: it ended with a panic whose payload line is
+           `UNKNOWN: <why>`, or (with keep_success_output) passed and printed that line. Such a
+           row never reads PASS, and never FAIL either: it names what was not checked
   FLAKY    every selected test passed in every repeat, some only on a nextest retry
   PASS     every selected test passed on its first try in every repeat, at least one ran;
            #[ignore] tests are counted apart, never as a pass or a failure
@@ -60,6 +63,12 @@ MAX_LEGS = 200
 # `test timeout`; a test failed for leaked handles is an <error> of this type.
 TIMEOUT_TYPE = "test timeout"
 LEAK_FAIL = "leaked handles so was marked failed"
+# A row that cannot check what it is for says so and does not pass: it ends with a panic whose
+# payload line is `UNKNOWN: <why>` (crates/pi-natives/src/ipc/unix.rs as root). Read from the
+# <failure> text, which holds the panic payload, and from a passing case's own output, which the
+# report holds only with keep_success_output. Never from a failing case's output: a real failure
+# that printed the marker earlier is a failure.
+UNCHECKED_MARK = re.compile(r"^UNKNOWN:", re.M)
 
 
 def die(msg):
@@ -177,8 +186,9 @@ def junit_runs(path):
     """{sub-run index: {(binary id, test name): status}} for one JUnit report.
 
     A stress run names each suite `<binary id>@stress-<N>` (N from 0); a plain run is sub-run 0.
-    Status: PASS, FLAKY, FAIL, TIMEOUT, ERROR (could not start) or SKIPPED. Only nextest's
-    `type` attribute decides TIMEOUT; the message (a panic line naming the test) never does.
+    Status: PASS, FLAKY, FAIL, TIMEOUT, ERROR (could not start), SKIPPED, or UNCHECKED (the row
+    says it could not check what it is for, see UNCHECKED_MARK). Only nextest's `type` attribute
+    decides TIMEOUT; the message (a panic line naming the test) never does.
     """
     runs = defaultdict(dict)
     for suite in ET.parse(path).getroot().iter("testsuite"):
@@ -188,19 +198,23 @@ def junit_runs(path):
             binary = case.get("classname") or STRESS.sub("", suite.get("name", ""))
             key = (binary, case.get("name", ""))
             types = {child.tag: [] for child in case}
+            texts = defaultdict(list)
             for child in case:
                 types[child.tag].append(child.get("type") or "")
+                texts[child.tag].append(child.text or "")
             timed_out = TIMEOUT_TYPE in types.get("failure", []) + types.get("rerunFailure", [])
+            failed_unchecked = any(UNCHECKED_MARK.search(t) for t in texts["failure"])
+            said_unchecked = any(UNCHECKED_MARK.search(t) for t in texts["system-out"] + texts["system-err"])
             if "skipped" in types:
                 status = "SKIPPED"
             elif "error" in types:
                 status = "FAIL" if any(LEAK_FAIL in t for t in types["error"]) else "ERROR"
             elif "failure" in types:
-                status = "TIMEOUT" if timed_out else "FAIL"
+                status = "TIMEOUT" if timed_out else "UNCHECKED" if failed_unchecked else "FAIL"
             elif "flakyFailure" in types or "flakyError" in types:
                 status = "FLAKY"
             else:
-                status = "PASS"
+                status = "UNCHECKED" if said_unchecked else "PASS"
             runs[index][key] = status
     return dict(runs)
 
@@ -230,7 +244,8 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
     n_ign = len(ignored)
     if not runnable:
         return f"UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored={n_ign}", {}
-    rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "MISSING": 0} for key in runnable}
+    rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "UNCHECKED": 0, "MISSING": 0}
+            for key in runnable}
     no_report, extra = [], set()
     for i in range(1, repeat + 1):
         got = reports.get(i)
@@ -250,6 +265,8 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
             v = "TIMEOUT"
         elif c["FAIL"]:
             v = "FAIL"
+        elif c["UNCHECKED"]:
+            v = "UNCHECKED"
         elif c["ERROR"] or c["MISSING"]:
             v = "UNKNOWN"
         elif c["FLAKY"]:
@@ -281,6 +298,8 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
         return f"UNKNOWN (the reports hold {len(extra)} tests the list did not select) {tail}", tests
     if counts["UNKNOWN"]:
         return f"UNKNOWN ({counts['UNKNOWN']} tests missing from a report or not started: {named('UNKNOWN')}) {tail}", tests
+    if counts["UNCHECKED"]:
+        return f"UNKNOWN ({counts['UNCHECKED']} checked nothing and said so: {named('UNCHECKED')}) {tail}", tests
     if counts["FLAKY"]:
         return f"FLAKY ({counts['FLAKY']} passed only on a retry: {named('FLAKY')}) {tail}", tests
     return f"PASS ({len(runnable)} passed in {repeat} of {repeat} repeats) {tail}", tests
@@ -296,7 +315,8 @@ def brief(path):
     for statuses in runs.values():
         for v in statuses.values():
             c[v] += 1
-    parts = [f"{k.lower()} {c[k]}" for k in ("PASS", "FLAKY", "FAIL", "TIMEOUT", "ERROR", "SKIPPED") if c[k]]
+    parts = [f"{k.lower()} {c[k]}"
+             for k in ("PASS", "FLAKY", "FAIL", "TIMEOUT", "ERROR", "UNCHECKED", "SKIPPED") if c[k]]
     print(f"{len(runs)} sub-run(s): " + (", ".join(parts) or "no tests"))
 
 
@@ -690,7 +710,11 @@ def scan(paths):
 
 def _junit(runs):
     """A JUnit report shaped like nextest's. runs: one list of (binary, name, kind) per sub-run;
-    kind pass|fail|timeout|flaky|error|leak|skip. More than one sub-run names suites @stress-N."""
+    kind pass|fail|timeout|flaky|error|leak|skip|unchecked|said-unchecked|noisy-fail. More than
+    one sub-run names suites @stress-N. `unchecked` is a row that ended with the UNKNOWN marker
+    as its panic payload, `said-unchecked` one that printed it and passed (the report holds a
+    passing row's output only with keep_success_output), and `noisy-fail` a real failure whose
+    own output held the marker from an earlier line."""
     root = ET.Element("testsuites")
     for index, cases in enumerate(runs):
         suites = {}
@@ -713,6 +737,16 @@ def _junit(runs):
                 ET.SubElement(case, "error", type="test exited with code 0, but " + LEAK_FAIL)
             elif kind == "skip":
                 ET.SubElement(case, "skipped", message="Skipped: test ignored")
+            elif kind == "unchecked":
+                mark = "UNKNOWN: this row checked nothing"
+                ET.SubElement(case, "failure", type="test failure with exit code 101",
+                              message=panic).text = f"{panic}:\n{mark}\nstack backtrace:\n"
+            elif kind == "said-unchecked":
+                ET.SubElement(case, "system-err").text = "UNKNOWN: this row checked nothing\n"
+            elif kind == "noisy-fail":
+                ET.SubElement(case, "failure", type="test failure with exit code 101",
+                              message=panic).text = f"{panic}:\nassertion failed\n"
+                ET.SubElement(case, "system-err").text = "UNKNOWN: an earlier part was not checked\n"
     return ET.tostring(root)
 
 
@@ -773,6 +807,23 @@ def classifier_selftest():
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "error")]), 1)))
         rows.append(("a test nextest failed for leaked handles", "FAIL (1 failed: pi-shell a::y)",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "leak")]), 1)))
+        # A row that cannot check what it is for says so, and never reads PASS or FAIL.
+        marked = classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked")]), 1)
+        rows.append(("a row that panicked with the UNKNOWN marker",
+                     "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0", marked))
+        rows.append(("a row that printed the marker and passed (keep_success_output)",
+                     "UNKNOWN (1 checked nothing and said so: pi-shell a::y)",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "said-unchecked")]), 1)))
+        unchecked = marked[1][("pi-shell", "a::y")]
+        rows.append(("  the row that checked nothing is neither a pass nor a failure", "UNCHECKED 0/1",
+                     (f"{unchecked['verdict']} {unchecked['passed']}/{unchecked['of']}", None)))
+        # Control: a real failure whose output holds the marker from an earlier line is a failure.
+        rows.append(("a failure whose own output holds the marker", "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "noisy-fail")]), 1)))
+        # Control: a marked row in one repeat and a failure in another is a failure.
+        rows.append(("a row marked in one repeat and failed in another", "FAIL (1 failed: pi-shell a::y)",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked")],
+                                             [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")]), 2)))
         rows.append(("a test the list did not select in the report", "UNKNOWN (the reports hold 1 tests",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass"), ("pi-shell", "c::z", "pass")]), 1)))
         rows.append(("ignored tests outside the filter in the report are not counted", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
