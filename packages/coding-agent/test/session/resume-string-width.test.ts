@@ -3,27 +3,24 @@
  * non-ASCII text. When the content of a `Bun.JSONL.parseChunk` input that remains after its leading byte-order mark is
  * non-ASCII, parseChunk decodes the input as UTF-16 and can widen the timestamps of nearby ASCII-only lines to 64 B in
  * place of 40, for as long as the session holds the entry. The stream parse a resume runs gives, for each input, the
- * values, errors and offsets of one parseChunk call over it; these fixtures also compare the streamed entries and
- * reducer states with those of whole-text loads.
+ * values, errors and offsets of one parseChunk call over it; these fixtures also compare the streamed entries, the
+ * usage and the context with those of whole-text loads.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
-import { coreReducers } from "@oh-my-pi/pi-coding-agent/session/core-reducers";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { storedSessionLine } from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { stringifyDeepJson, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 afterEach(() => vi.restoreAllMocks());
 
 const KiB = 1024;
 const MiB = 1024 * KiB;
 const STARTED = Date.parse("2026-12-01T08:00:00.000Z");
-const NOW = STARTED + 24 * 3_600_000;
 const TIMEOUT = 60_000;
 const FILLER = "lorem ipsum dolor sit amet ".repeat(16);
 const NARROW_TIMESTAMP_BYTES = estimateShallowMemoryUsageOf(new Date(STARTED).toISOString());
@@ -101,8 +98,8 @@ function turnEntry(index: number, text: string): object {
 
 /**
  * A session of {@link WIDTH_ENTRIES} entries in one chain, each with its own timestamp, of which those `fixture.wide`
- * picks hold U+00B7. Turns are followed by a prompt and a compaction that keeps the context from that prompt on,
- * written without a resume record, so the resume reads the session whole and the turns before the cut go cold.
+ * picks hold U+00B7. Turns are followed by a prompt and a compaction that keeps the context from that prompt on, so
+ * the turns before the cut go cold in a resume.
  */
 function widthSession(cwd: string, fixture: WidthFixture): WidthSession {
 	const header = {
@@ -442,25 +439,11 @@ function parityTranscript(cwd: string): { text: string; entries: number } {
 	return { text: transcript.lines.join(""), entries: transcript.entries };
 }
 
-/** Each core reducer's state as `manager` reads it at {@link NOW}, serialized. */
-function reducerAnswers(manager: SessionManager): Record<string, unknown> {
-	for (const reducer of coreReducers()) {
-		vi.spyOn(reducer, "read").mockImplementation(state => stringifyDeepJson(state));
-	}
-	try {
-		return Object.fromEntries(
-			coreReducers().map(reducer => [reducer.id, manager.readReducer(reducer, undefined as never, NOW)]),
-		);
-	} finally {
-		vi.restoreAllMocks();
-	}
-}
-
 describe("a resume that parses each input in runs of lines", () => {
 	// The whole-text parse never splits an input, and a file under 8 MiB or a storage without chunked reads loads
 	// through it; the stream parse must read what it reads.
 	it(
-		"reads the entries, malformed records and line ranges of the whole-text parse",
+		"reads the entries and malformed records of the whole-text parse",
 		async () => {
 			using dir = TempDir.createSync("@omp-string-width-");
 			const file = dir.join("session.jsonl");
@@ -472,15 +455,12 @@ describe("a resume that parses each input in runs of lines", () => {
 			expect(streamed.malformedRecords).toBe(3);
 			expect(streamed.malformedRecords).toBe(whole.malformedRecords);
 			expect(streamed.entries).toEqual(whole.entries);
-			expect(streamed.entries.map(entry => storedSessionLine(entry))).toEqual(
-				whole.entries.map(entry => storedSessionLine(entry)),
-			);
 		},
 		TIMEOUT,
 	);
 
 	it(
-		"resumes to the entries and reducer answers of a resume that parses the whole text",
+		"resumes to the entries, usage and context of a resume that parses the whole text",
 		async () => {
 			using dir = TempDir.createSync("@omp-string-width-");
 			const file = dir.join("session.jsonl");
@@ -494,7 +474,8 @@ describe("a resume that parses each input in runs of lines", () => {
 			try {
 				expect(streamed.getEntries()).toHaveLength(entries);
 				expect(streamed.getEntries()).toEqual(whole.getEntries());
-				expect(reducerAnswers(streamed)).toEqual(reducerAnswers(whole));
+				expect(streamed.getUsageStatistics()).toEqual(whole.getUsageStatistics());
+				expect(streamed.buildSessionContext()).toEqual(whole.buildSessionContext());
 			} finally {
 				await streamed.close();
 				await whole.close();

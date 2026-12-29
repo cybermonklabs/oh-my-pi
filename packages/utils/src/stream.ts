@@ -1,7 +1,6 @@
 const trailingEvents = new WeakSet<ServerSentEvent>();
 
 import { abortableSource } from "./abortable";
-import { visitJsonlValueRanges } from "./json";
 import { parseStreamingJson } from "./json-parse";
 import { isWhitespace } from "./json-lexer";
 
@@ -601,12 +600,6 @@ export async function* readSseEvents(
 	}
 }
 
-export interface ParseJsonlOptions<T> {
-	onMalformedRecord?: () => void;
-	/** Called before returning each parsed value, with its exact UTF-16 token range in the original string. */
-	onRecord?: (value: T, start: number, end: number) => void;
-}
-
 /**
  * Parse a complete JSONL string, skipping malformed lines instead of throwing.
  *
@@ -619,7 +612,7 @@ export interface ParseJsonlOptions<T> {
  * const entries = parseJsonlLenient<MyType>(fileContents);
  * ```
  */
-export function parseJsonlLenient<T>(buffer: string, options: ParseJsonlOptions<T> = {}): T[] {
+export function parseJsonlLenient<T>(buffer: string, options: { onMalformedRecord?: () => void } = {}): T[] {
 	let entries: T[] | undefined;
 	let cursor = 0;
 	const len = buffer.length;
@@ -628,7 +621,6 @@ export function parseJsonlLenient<T>(buffer: string, options: ParseJsonlOptions<
 		const { values, error, read, done } = Bun.JSONL.parseChunk(buffer, cursor);
 		if (values.length > 0) {
 			const ext = values as T[];
-			if (options.onRecord) visitJsonlValueRanges(buffer, ext, cursor, options.onRecord);
 			if (!entries) {
 				entries = ext;
 			} else {

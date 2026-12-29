@@ -89,8 +89,7 @@ import {
 	type RouteFailure,
 	type RouteRequest,
 } from "./model-router";
-import { newestThinkingLevelReducer } from "./open-facts";
-import { demotedReasoningRefusalsReducer } from "./provider-refusal";
+import { demotedReasoningRefusals } from "./provider-refusal";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	getLeftOutTurns,
@@ -142,13 +141,11 @@ import {
 	SELECTOR_FALLBACK_SERVED_ENTRY_TYPE,
 	type SessionEntry,
 } from "./session-entries";
-import { SessionHistoryNotLoadedError } from "./session-history-error";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import {
 	type LastMessage,
-	lastMessageOf,
-	lastMessageReducer,
+	storedLastMessage,
 	sameMessageContent,
 	sessionMessagePersistenceKey,
 } from "./turn-persistence";
@@ -811,50 +808,17 @@ function branchAssistantEntry(
 	return byKey;
 }
 
-/**
- * The {@link LastMessage} of the stored branch. Of a session read from its newest compaction on whose older entries
- * are not read, the resume record's fold gives it (`core.last-message`): a compaction appended while the turn runs can
- * put its cut past every message (the cut may be any entry, and `SessionManager.appendCompaction` is public), and a
- * read of the history here would race the turn going on, since the continue reminder is recorded unawaited.
- */
-function storedLastMessage(sessionManager: SessionManager): LastMessage | undefined {
-	if (sessionManager.isHistoryLoaded?.() === false) return sessionManager.readReducer(lastMessageReducer);
-	const branch = sessionManager.getBranchView();
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const last = lastMessageOf(branch[index]!);
-		if (last) return last;
-	}
-	return undefined;
+export function newestThinkingLevel(
+	branch: readonly SessionEntry[],
+): { thinkingLevel?: string; configured?: string } | undefined {
+	const newest = branch.findLast(entry => entry.type === "thinking_level_change");
+	if (newest?.type !== "thinking_level_change") return undefined;
+	return { thinkingLevel: newest.thinkingLevel ?? undefined, configured: newest.configured ?? undefined };
 }
 
 /** Whether `last` is the assistant entry `entryId` names or one whose message has `persistenceKey`. */
 function endsOnTurn(last: LastMessage | undefined, entryId: string | undefined, persistenceKey: string): boolean {
 	return last?.assistantKey !== undefined && (last.entryId === entryId || last.assistantKey === persistenceKey);
-}
-
-/**
- * The stored branch a recovery of the turn running now searches from the leaf back for an entry
- * ({@link branchAssistantEntry}, a newest match by persistence key), so that the search gives the answer the whole
- * branch gives. That is the whole branch; of a session read from its newest compaction on whose older entries are not
- * read, it is the branch from the newest compaction's cut on (`SessionManager.getBranchFromCut`) when that part holds
- * what `holds` looks for: the search then stops inside it. The turn running now is usually written after that cut, but
- * a compaction appended while it runs can put its cut past the turn's entries. When the newest part does not hold the
- * entry, the history is read first and the whole branch is searched: each caller awaits this before the turn goes on.
- *
- * It is a copy of the branch as it stood at the call, to the leaf of that moment. The manager's views grow when an
- * entry is appended, and the caller searches only after its await, so an entry appended meanwhile (a later reply equal
- * to the one the recovery looks for) must not be in what it searches.
- */
-async function storedBranchFor(
-	sessionManager: SessionManager,
-	holds: (newest: readonly SessionEntry[]) => boolean,
-): Promise<readonly SessionEntry[]> {
-	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView().slice();
-	const newest = sessionManager.getBranchFromCut();
-	if (holds(newest)) return newest.slice();
-	const leafId = sessionManager.getLeafId();
-	await sessionManager.loadHistory();
-	return leafId === null ? [] : sessionManager.getBranch(leafId);
 }
 
 /** How a retry saga's pending error entries are annotated when it closes. */
@@ -1395,7 +1359,7 @@ export class TurnRecovery {
 		const sessionId = sessionManager.getSessionId();
 		if (this.#demotedReasoningRestoredFor !== sessionId) {
 			this.#demotedReasoningRestoredFor = sessionId;
-			const refusedModels = sessionManager.readReducer(demotedReasoningRefusalsReducer);
+			const refusedModels = demotedReasoningRefusals(sessionManager.getBranchView());
 			if (refusedModels.size > 0) {
 				this.#demotedReasoningOmittedFor = sessionId;
 				this.#demotedReasoningRefusedModels = refusedModels;
@@ -1751,7 +1715,7 @@ export class TurnRecovery {
 		if (persistenceKey === undefined) return;
 		const sessionManager = this.#host.sessionManager;
 		const entryId = this.#host.persistedAssistantEntryId(turn);
-		if (!endsOnTurn(storedLastMessage(sessionManager), entryId, persistenceKey)) return;
+		if (!endsOnTurn(storedLastMessage(sessionManager.getBranchView()), entryId, persistenceKey)) return;
 		sessionManager.appendCustomMessageEntry(
 			reminder.customType,
 			reminder.content,
@@ -1765,9 +1729,6 @@ export class TurnRecovery {
 	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
 	async dropPersistedAssistantTurn(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
-		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
-		// read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		this.discardAssistantTurn(message);
 	}
 
@@ -1778,9 +1739,6 @@ export class TurnRecovery {
 	 */
 	async dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
-		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
-		// read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const dropped = this.#takeOutAssistantTurn(message);
 		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
 	}
@@ -2173,9 +2131,7 @@ export class TurnRecovery {
 			entry.message.role === "assistant" &&
 			sessionMessagePersistenceKey(entry.message) === persistenceKey &&
 			(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message));
-		// The failed turn was written by this run, in the branch's newest part unless a compaction appended since put the
-		// cut past it.
-		const branch = await storedBranchFor(this.#host.sessionManager, newest => newest.some(isFailedTurnEntry));
+		const branch = this.#host.sessionManager.getBranchView();
 		const branchEntry = branch.findLast(isFailedTurnEntry);
 		if (!branchEntry) return;
 		if (this.#pendingRetryErrors.some(error => error.entryId === branchEntry.id)) return;
@@ -2201,11 +2157,7 @@ export class TurnRecovery {
 		completion: RetryErrorCompletion,
 	): Promise<RetryErrorUpdate[]> {
 		const stamps = completion.status === "recovered" ? await this.#continuedStamps() : [];
-		// Each pending entry was found when its turn failed. A compaction this saga appended since can leave it before
-		// the newest cut: the whole branch is read for it then, as a full open reads it.
-		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
-			pendingRetryErrors.every(pending => branchAssistantEntry(newest, pending.entryId, pending.persistenceKey)),
-		);
+		const branch = this.#host.sessionManager.getBranchView();
 		const retryErrors: RetryErrorUpdate[] = [];
 		for (const pending of pendingRetryErrors) {
 			const target = branchAssistantEntry(branch, pending.entryId, pending.persistenceKey);
@@ -2286,11 +2238,7 @@ export class TurnRecovery {
 		}
 		const targetOf = (branch: readonly SessionEntry[], { turn, persistenceKey }: (typeof held)[number]) =>
 			branchAssistantEntry(branch, this.#host.persistedAssistantEntryId(turn), persistenceKey);
-		// A held turn's entry, if written, is in the branch's newest part unless a compaction appended since put the cut
-		// past it while the live context kept the turn.
-		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
-			held.every(turn => targetOf(newest, turn)),
-		);
+		const branch = this.#host.sessionManager.getBranchView();
 		const stamps: RecoveryStamp[] = [];
 		for (const turn of held) {
 			const target = targetOf(branch, turn);
@@ -2591,9 +2539,6 @@ export class TurnRecovery {
 		assistantMessage: AssistantMessage,
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
-		// The compactions and the turn's entry are read on the whole stored branch: the entries before the newest
-		// compaction's cut are read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		await this.#host.waitForSessionMessagePersistence(assistantMessage);
 		const droppedEntryId = this.#discardAssistantTurn(assistantMessage);
@@ -2638,9 +2583,7 @@ export class TurnRecovery {
 					entry.message.role === "assistant" &&
 					this.#isSameAssistantMessage(entry.message, assistantMessage),
 			);
-		// The empty reply and the prompt before it were written by this run, as the branch's newest entries unless a
-		// compaction appended since put the cut past them.
-		const branch = await storedBranchFor(this.#host.sessionManager, newest => replyIndex(newest) > 0);
+		const branch = this.#host.sessionManager.getBranchView();
 		const branchIndex = replyIndex(branch);
 		const branchEntry = branchIndex >= 0 ? branch[branchIndex] : undefined;
 		// A branch entry's parent is the entry before it on the branch.
@@ -2660,20 +2603,9 @@ export class TurnRecovery {
 		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
 	}
 
-	/**
-	 * Move the persisted leaf to the parent of `branch[cutIndex]`, dropping that entry and the rest of the
-	 * branch, then re-append the rows kept out of context that trailed it: they belong to the transcript,
-	 * not to the discarded turn, and active context keeps them too. `branch` is the caller's copy from before
-	 * its await: a row that landed since follows the copy's last entry on the branch as it stands now, and a
-	 * branch the leaf moved to since, without that entry, gives none.
-	 */
 	#cutBranchBefore(branch: readonly SessionEntry[], cutIndex: number): void {
 		const { parentId } = branch[cutIndex]!;
-		const lastId = branch.at(-1)!.id;
-		const current = this.#host.sessionManager.getLoadedBranch();
-		const lastIndex = current.findLastIndex(entry => entry.id === lastId);
-		const landed = lastIndex < 0 ? [] : current.slice(lastIndex + 1);
-		const kept = [...branch.slice(cutIndex + 1), ...landed].filter(
+		const kept = branch.slice(cutIndex + 1).filter(
 			(entry): entry is CustomMessageEntry => entry.type === "custom_message" && entry.excludeFromContext === true,
 		);
 		this.#host.withBashBranchTransition(() => {
@@ -3620,17 +3552,6 @@ export class TurnRecovery {
 			// The requested model is asked first whatever its occupancy: a context over its window compacts for it.
 			excludes: candidate =>
 				turnExcludes(candidate.model) || (candidate.requested !== true && unfit(candidate.model)),
-			// Of a session read from its newest compaction on, a candidate that cannot replay that compaction counts the
-			// context it reads from an older one (`contextFitsModel`), so its fit meets the fence when the walk reaches
-			// it: the history is read then, and that candidate's test runs again.
-			recoverExcludes: async error => {
-				const sessionManager = this.#host.sessionManager;
-				if (!(error instanceof SessionHistoryNotLoadedError) || sessionManager.isHistoryLoaded?.() !== false) {
-					return false;
-				}
-				await sessionManager.loadHistory(error.message);
-				return true;
-			},
 			// The usage check of a candidate: a spent plan passes over until its reset time; a plan at its reserve,
 			// or held by a short account-policy block, serves only when no candidate after it can (`"reserve"`),
 			// unless a person confirms reserve spending before the call.
@@ -3859,16 +3780,11 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Repeats the session's thinking level right after a recorded move. A restore reads a thinking entry that directly
-	 * follows a flagged move as the fallback's own level, which an older build's fallback recorded there, and restores
-	 * the newest level no fallback set (`buildSessionContext`). A transcript carries no other sign of who wrote that
-	 * slot, and the router sets a fallback's effort on the agent alone, so without this entry the change a person makes
-	 * next, with nothing between, would be read as the fallback's and dropped. The entry repeats the newest thinking
-	 * entry, so reading it as a fallback's changes nothing; a branch with none has nothing a restore would undo. That
-	 * entry can lie before the newest compaction's cut: a resume record keeps its levels (`core.newest-thinking-level`).
+	 * A thinking entry directly after a flagged move looks fallback-owned during restore. Repeating the person's
+	 * latest level prevents their next change from occupying that slot and being discarded.
 	 */
 	#repeatThinkingAfterMove(): void {
-		const newest = this.#host.sessionManager.readReducer(newestThinkingLevelReducer);
+		const newest = newestThinkingLevel(this.#host.sessionManager.getBranchView());
 		if (newest) this.#host.sessionManager.appendThinkingLevelChange(newest.thinkingLevel, newest.configured);
 	}
 
@@ -3985,9 +3901,6 @@ export class TurnRecovery {
 		for (const entry of writtenIndex < 0 ? [message] : written.slice(writtenIndex)) {
 			await this.#host.waitForSessionMessagePersistence(entry);
 		}
-		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
-		// read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		// Read after the waits, so a message appended meanwhile stays.
 		const messages = this.#host.agent.state.messages;
 		const index = messages.findLastIndex(isReply);
@@ -5532,8 +5445,8 @@ export class TurnRecovery {
 			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
 		}
 
-		// The drop's mark goes before the retried run's entries, as in a session read whole: after a partial resume
-		// the mark first reads the entries before the newest compaction's cut, which can take longer than the wait.
+		// The drop's mark goes before the retried run's entries; it waits for the failed turn to be stored, which can
+		// outlast the backoff.
 		if (droppedTurnRecorded) await droppedTurnRecorded;
 
 		// The identity-keyed removal above can miss when a context rebuild
@@ -5841,9 +5754,6 @@ export class TurnRecovery {
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
 	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
-		// Retry finds the failed turn's entry and its marks on the whole stored branch: the entries before the newest
-		// compaction's cut are read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
 		const replayTools = options?.replayTools !== false;
@@ -5960,9 +5870,6 @@ export class TurnRecovery {
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
-		// The turn's entry and its marks are found on the whole stored branch: the entries before the newest
-		// compaction's cut are read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		this.#appendRetryReplacedEntry(message, options);
 	}
 

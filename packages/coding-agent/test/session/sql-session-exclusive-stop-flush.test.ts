@@ -168,6 +168,26 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				untouched: true,
 			});
 		}, 30_000);
+
+		it("rejects the flushSyncThenConfirm that waits on the write whose refusal stops the session", async () => {
+			using _exclusive = exclusive();
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
+			const storage = await db.open({ lease: STILL });
+			using hold = holdClaimRelease(storage);
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			const manager = await resume(storage, file);
+			const older = await db.open({ claims: false });
+			await older.writeText(file, transcript("01a1f700-0000-7000-8000-0000000000d5", "another session"));
+			await older.drain();
+
+			manager.appendMessage(userTurn("refused by the size check"));
+			const confirmed = await outcome(Promise.try(() => manager.flushSyncThenConfirm()));
+			await until(() => hold.reached, 10_000, { what: "the stop to reach its release of the store's claims" });
+			expect(confirmed).toMatch(/OMP_SESSION_EXCLUSIVE=1|stops \(replaced\)/);
+			await outcome(manager.close());
+		}, 30_000);
 	});
 }
 

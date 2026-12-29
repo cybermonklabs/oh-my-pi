@@ -2,7 +2,6 @@
  * Interactive mode for the coding agent.
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
  */
-import { sessionFactsReducer } from "../session/open-facts";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -122,7 +121,6 @@ import {
 import {
 	type AgentSessionHandle,
 	type AgentViewSession,
-	type AgentViewSessionManager,
 	isAgentViewSession,
 	isLocalAgentSession,
 } from "../session/agent-session-handle";
@@ -705,14 +703,13 @@ function readPersistedToolNames(value: unknown): string[] | undefined {
 }
 
 export function shouldEnterPlanModeOnStartup(
-	sessionManager: Pick<SessionManager, "buildSessionContext" | "readReducer">,
+	sessionManager: Pick<SessionManager, "buildSessionContext" | "getEntriesView">,
 	sessionSettings: Settings,
 ): boolean {
 	const hasConversationContext = sessionManager.buildSessionContext().messages.length > 0;
-	const hasExplicitMode = sessionManager.readReducer(sessionFactsReducer).explicitMode;
 	return (
 		!hasConversationContext &&
-		!hasExplicitMode &&
+		!sessionManager.getEntriesView().some(entry => entry.type === "mode_change") &&
 		cfgPlanDefaultOnStartup.get(sessionSettings) &&
 		cfgPlanEnabled.get(sessionSettings)
 	);
@@ -2398,11 +2395,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 		);
 
-		// The todo HUD's stored choice and the composer prediction below read the branch, and the transcript replay
-		// that follows init reads it whole: a session a resume read from its newest compaction on reads its older
-		// entries first, or each of those reads meets the fence at the cut.
-		if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
-
 		await logger.time("InteractiveMode.init:todos", () => this.#loadTodoList());
 
 		this.#syncFrameSettings();
@@ -4010,14 +4002,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(): void {
-		// Older entries must be loaded before the replay reads the branch.
-		const manager = this.viewSession.sessionManager;
-		if (manager.isHistoryLoaded?.() === false) {
-			void this.#afterSessionHistory(manager, () => {
-				if (this.viewSession.sessionManager === manager) this.rebuildChatFromMessages();
-			});
-			return;
-		}
 		this.#rebuildChatFromMessages();
 	}
 
@@ -7025,13 +7009,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Both the off-screen blocks and their maps belong to the superseded replay.
 		this.#uiHelpers.supersedeReplays();
 		this.shell.transcript.abort();
-		const manager = this.viewSession.sessionManager;
-		if (manager.isHistoryLoaded?.() === false) {
-			void this.#afterSessionHistory(manager, () => {
-				if (this.viewSession.sessionManager === manager) this.replaceResetDisplay();
-			});
-			return;
-		}
 		this.#presenter.withResetExecRuns(live => {
 			this.clearTransientSessionUi();
 			this.#rebuildChatFromMessages(live);
@@ -7662,41 +7639,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showUserMessageSelector(startAt?: string): Promise<void> {
-		return this.#afterSessionHistory(this.sessionManager, () =>
-			this.#selectorController.showUserMessageSelector(startAt),
-		);
+		return this.#selectorController.showUserMessageSelector(startAt);
 	}
 
 	showCopySelector(): Promise<void> {
-		// The picker lists the session on screen: a focused subagent's, else the main one.
-		const manager = this.viewSession.sessionManager;
-		return this.#afterSessionHistory(manager, async () => {
-			if (this.viewSession.sessionManager === manager) await this.#selectorController.showCopySelector();
-		});
+		return this.#selectorController.showCopySelector();
 	}
 
 	showTreeSelector(): Promise<void> {
-		return this.#afterSessionHistory(this.sessionManager, () => this.#selectorController.showTreeSelector());
-	}
-
-	/**
-	 * Run `then` once `manager`'s session holds the entries before its newest compaction's cut, for a view that
-	 * lists them (the tree, rewind and copy selectors, the full inline history): at once when it holds them, after
-	 * `loadHistory` when a resume read it from that compaction on. A failed read is shown, and `then` does not run.
-	 */
-	async #afterSessionHistory(
-		manager: Pick<AgentViewSessionManager, "isHistoryLoaded" | "loadHistory">,
-		then: () => void | Promise<void>,
-	): Promise<void> {
-		if (manager.loadHistory && manager.isHistoryLoaded?.() === false) {
-			try {
-				await manager.loadHistory();
-			} catch (error) {
-				this.showError(`Failed to read the session's older entries: ${errorMessage(error)}`);
-				return;
-			}
-		}
-		await then();
+		return this.#selectorController.showTreeSelector();
 	}
 
 	showThinkingSelector(): void {

@@ -11,10 +11,7 @@
  * under the same document id, which the bank replaces, and no message lands in two documents.
  */
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
-import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
-import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, type TempDir } from "@oh-my-pi/pi-utils";
@@ -1593,34 +1590,26 @@ async function stopWithSecretAcrossCut(mode: "last-turn" | "append"): Promise<Se
 	};
 }
 
-describe("Hindsight remaining-retain windows after a partial resume", () => {
+describe("Hindsight remaining retain in a resumed process", () => {
 	beforeEach(startClock);
-	afterEach(() => {
-		resetSettingsForTest();
-		stopClock();
-	});
+	afterEach(stopClock);
 
-	async function resume(mode: "last-turn" | "append" | "full-session", unknownStart: boolean): Promise<Process> {
+	const RESUMED = ["old one", "old two", "old three", "old four", "old five", "old six"];
+	const ADDED = ["new one", "new two", "new three", "new four", "new five"];
+	const texts = (turns: readonly string[]) => turns.flatMap(turn);
+
+	/**
+	 * A process that retains every three turns with one overlap turn, over a session an earlier process compacted and
+	 * left with {@link RESUMED} unretained.
+	 */
+	async function resume(mode: "last-turn" | "append" | "full-session"): Promise<Process> {
 		const dir = tempDir();
-		resetSettingsForTest();
-		await Settings.init({
-			agentDir: dir.path(),
-			inMemory: true,
-			overrides: {
-				"memory.backend": "hindsight",
-				"hindsight.retainMode": mode,
-				"hindsight.retainEveryNTurns": 3,
-				"hindsight.retainOverlapTurns": 1,
-			},
-		});
 		const config =
 			mode === "append"
 				? appendConfig({ "hindsight.retainEveryNTurns": 3, "hindsight.retainOverlapTurns": 1 })
 				: makeConfig({ retainMode: mode, retainEveryNTurns: 3, retainOverlapTurns: 1 });
 		const writer = new Process(newSession(dir), new FakeBank(), { ...config, autoRetain: false });
-		writer.userTurn("older padding one ".repeat(24_000));
-		writer.userTurn("older padding two ".repeat(24_000));
-		for (const number of ["one", "two", "three", "four", "five", "six"]) writer.userTurn(`question old ${number}`);
+		for (const number of RESUMED) writer.userTurn(`question ${number}`);
 		writer.sessionManager.appendCompaction(
 			"earlier conversation",
 			undefined,
@@ -1629,127 +1618,50 @@ describe("Hindsight remaining-retain windows after a partial resume", () => {
 		);
 		const file = sessionFileOf(writer.sessionManager);
 		await writer.exit();
-		const manager = await reopen(dir, file);
-		expect(manager.isHistoryLoaded()).toBe(false);
-		if (unknownStart) setSystemTime(new Date(T0 - 60_000));
-		const process = new Process(manager, new FakeBank(), config);
-		if (!unknownStart) setSystemTime(new Date(T0 - 60_000));
-		expect(() => manager.readReducer(memoryTranscriptReducer, {})).toThrow(SessionHistoryNotLoadedError);
-		return process;
+		return new Process(await reopen(dir, file), new FakeBank(), config);
 	}
 
-	for (const mode of ["last-turn", "append"] as const) {
-		it(`${mode}: a remaining retain keeps every turn above cadence after failed automatic reads`, async () => {
-			const process = await resume(mode, false);
-			const manager = process.sessionManager;
-			const storage = manager.getStorage();
-			const reads = vi.spyOn(storage, "readChunks").mockImplementation(() => {
-				throw new Error("older transcript temporarily unavailable");
-			});
-			try {
-				for (const number of ["one", "two", "three", "four", "five"]) {
-					process.userTurn(`question new ${number}`);
-					await process.endTurn();
-				}
-				expect(process.state.lastRetainedTurn).toBe(0);
-				expect(process.bank.sent()).toEqual([]);
-				reads.mockRestore();
+	it.each([
+		{ mode: "last-turn", first: ["old six", ...ADDED], second: ["new five", "after success"] },
+		{ mode: "append", first: ADDED, second: ["after success"] },
+		{ mode: "full-session", first: [...RESUMED, ...ADDED], second: [...RESUMED, ...ADDED, "after success"] },
+	] as const)(
+		"$mode: waits for a turn this process adds, then sends every one it added, past the cadence too, once",
+		async ({ mode, first, second }) => {
+			const omp = await resume(mode);
+			await omp.state.retainRemainingTurns();
+			expect(omp.bank.sent()).toEqual([]);
 
-				await process.state.retainRemainingTurns();
-				const expected = [
-					...(mode === "last-turn" ? turn("old six") : []),
-					...turn("new one"),
-					...turn("new two"),
-					...turn("new three"),
-					...turn("new four"),
-					...turn("new five"),
-				];
-				expect(process.bank.sent()).toEqual([expected]);
-				expect(process.state.lastRetainedTurn).toBe(13);
-				await process.state.retainRemainingTurns();
-				expect(process.bank.sent()).toEqual([expected]);
+			for (const number of ADDED) omp.userTurn(`question ${number}`);
+			await omp.state.retainRemainingTurns();
+			expect(omp.bank.sent()).toEqual([texts(first)]);
+			expect(omp.state.lastRetainedTurn).toBe(RESUMED.length + ADDED.length);
+			await omp.state.retainRemainingTurns();
+			expect(omp.bank.sent()).toEqual([texts(first)]);
 
-				process.userTurn("question after success");
-				await process.state.retainRemainingTurns();
-				expect(process.bank.sent()).toEqual([
-					expected,
-					[...(mode === "last-turn" ? turn("new five") : []), ...turn("after success")],
-				]);
-				expect(manager.isHistoryLoaded()).toBe(false);
-			} finally {
-				reads.mockRestore();
-				await process.exit();
-			}
-		});
+			omp.userTurn("question after success");
+			await omp.state.retainRemainingTurns();
+			expect(omp.bank.sent()).toEqual([texts(first), texts(second)]);
+			await omp.exit();
+		},
+	);
 
-		it(`${mode}: an unknown tracking-start count excludes resumed turns below cadence`, async () => {
-			const process = await resume(mode, true);
-			try {
-				await process.state.retainRemainingTurns();
-				expect(process.bank.sent()).toEqual([]);
-
-				process.userTurn("question new one");
-				await process.state.retainRemainingTurns();
-				const expected = [...(mode === "last-turn" ? turn("old six") : []), ...turn("new one")];
-				expect(process.bank.sent()).toEqual([expected]);
-				await process.state.retainRemainingTurns();
-				expect(process.bank.sent()).toEqual([expected]);
-				expect(process.sessionManager.isHistoryLoaded()).toBe(false);
-			} finally {
-				await process.exit();
-			}
-		});
-
-		it(`${mode}: a restored partial-resume boundary still excludes the turns present at reset`, async () => {
-			const process = await resume(mode, true);
-			try {
-				const tracking = process.state.conversationTracking();
-				process.userTurn("question new one");
-				process.state.resetConversationTracking();
-				process.state.restoreConversationTracking(tracking);
-				setSystemTime(new Date(T0));
-				const chunks = vi.spyOn(process.sessionManager.getStorage(), "readChunks");
-
-				await process.state.retainRemainingTurns();
-				expect(process.bank.sent()).toEqual([
-					[...(mode === "last-turn" ? turn("old six") : []), ...turn("new one")],
-				]);
-				expect(chunks).not.toHaveBeenCalled();
-				expect(process.sessionManager.isHistoryLoaded()).toBe(false);
-			} finally {
-				await process.exit();
-			}
-		});
-	}
-
-	it("full-session: an unknown tracking-start count waits for a new turn before replacing the whole transcript", async () => {
-		const process = await resume("full-session", true);
-		try {
-			await process.state.retainRemainingTurns();
-			expect(process.bank.sent()).toEqual([]);
-			process.userTurn("question new one");
-			await process.state.retainRemainingTurns();
-			const expected = [
-				"older padding one ".repeat(24_000).trimEnd(),
-				`reply to ${"older padding one ".repeat(24_000).trimEnd()}`,
-				"older padding two ".repeat(24_000).trimEnd(),
-				`reply to ${"older padding two ".repeat(24_000).trimEnd()}`,
-				...turn("old one"),
-				...turn("old two"),
-				...turn("old three"),
-				...turn("old four"),
-				...turn("old five"),
-				...turn("old six"),
-				...turn("new one"),
-			];
-			expect(process.bank.sent()).toEqual([expected]);
-			await process.state.retainRemainingTurns();
-			expect(process.bank.sent()).toEqual([expected]);
-			expect(process.sessionManager.isHistoryLoaded()).toBe(false);
-		} finally {
-			await process.exit();
-		}
-	});
+	it.each([
+		{ mode: "last-turn", sent: ["old six", "new one"] },
+		{ mode: "append", sent: ["new one"] },
+	] as const)(
+		"$mode: tracking put back after a reset still leaves out the turns the process resumed with",
+		async ({ mode, sent }) => {
+			const omp = await resume(mode);
+			const tracking = omp.state.conversationTracking();
+			omp.userTurn("question new one");
+			omp.state.resetConversationTracking();
+			omp.state.restoreConversationTracking(tracking);
+			await omp.state.retainRemainingTurns();
+			expect(omp.bank.sent()).toEqual([texts(sent)]);
+			await omp.exit();
+		},
+	);
 });
 
 describe("Hindsight last-turn retain position", () => {

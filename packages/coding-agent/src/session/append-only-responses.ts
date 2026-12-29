@@ -61,7 +61,7 @@ export class AppendOnlyResponses {
 
 	/** Updates the positions in `#records` for this epoch and returns the current view they index. */
 	#scanRecords(epoch: string): readonly SessionEntry[] {
-		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
+		const branch = this.session.getBranchView();
 		if (this.#branch?.deref() !== branch || this.#epoch !== epoch) {
 			this.#branch = new WeakRef(branch);
 			this.#epoch = epoch;

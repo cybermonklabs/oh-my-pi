@@ -358,19 +358,6 @@ function isAccessorFrom(target: object, key: string, accessors: ReadonlyMap<stri
 }
 
 /**
- * Whether `entry.message` gives one object for as long as the entry lives, whole or cold: the message a cold entry
- * keeps as its shell or as a value small enough to stay, or a whole entry's message, which becomes that shell when the
- * entry goes cold. A message that is no extensible object gets no shell: a cold entry reads it back whole from its
- * record on every read, and the object a reader took before the entry went cold keeps the whole body.
- */
-export function keepsMessageObject(entry: object): boolean {
-	if (isAccessorFrom(entry, "message", entryFieldAccessors)) return false;
-	if (isColdEntry(entry)) return true;
-	const message: unknown = Reflect.get(entry, "message");
-	return typeof message === "object" && message !== null && !Array.isArray(message) && Object.isExtensible(message);
-}
-
-/**
  * Fields of `holder` a cold entry reads back from the store, in key order:
  * every one not in `inMemory` that is too large to keep, and every one not in
  * `whileSmall` whatever its size (with `whileSmall` undefined, any field stays

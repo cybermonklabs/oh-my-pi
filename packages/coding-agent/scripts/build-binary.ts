@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
 
-import type { BunPlugin } from "bun";
 import * as path from "node:path";
 import { type CodingAgentCompileOptions, compileCodingAgent, releaseBuildVersion } from "./compile-binary";
 
@@ -76,7 +75,7 @@ export function localCompileOptions(
 	};
 }
 
-export async function buildBinary(plugins: readonly BunPlugin[] = []): Promise<void> {
+async function buildBinary(): Promise<void> {
 	const options = localCompileOptions();
 	// Generate inside the try so the finally always restores the empty checked-in
 	// placeholders (stats client archive, docs index) even on failure.
@@ -85,7 +84,7 @@ export async function buildBinary(plugins: readonly BunPlugin[] = []): Promise<v
 		// Embed metadata for the same content-addressed viewer used by source exports.
 		// Generate here too for clean checkouts that skipped install hooks.
 		await runCommand(["bun", "--cwd=../collab-web", "run", "gen:export-viewer"]);
-		await compileCodingAgent({ ...options, plugins });
+		await compileCodingAgent(options);
 
 		if (options.skipBuiltinCodesign) {
 			await runCommand([

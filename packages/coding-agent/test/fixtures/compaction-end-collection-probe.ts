@@ -1,9 +1,8 @@
 /**
  * Child process for test/session/compaction-end-collection.test.ts. Writes a long session file: message entries with
- * large bodies, then an old compaction written without a resume record, which keeps the last entries, and a few turns
- * after it. Opening the file turns every entry before the old compaction's kept start cold. A real `AgentSession`
- * (`createAgentSession` with a mock model) runs `session.compact()` on it: with no record to start from, the new
- * compaction's resume record copies every entry of the file, reading the cold ones back from the store.
+ * large bodies, then an old compaction, which keeps the last entries, and a few turns after it. Opening the file
+ * turns every entry before the old compaction's kept start cold. A real `AgentSession` (`createAgentSession` with a
+ * mock model) runs `session.compact()` on it.
  *
  * It reads the process's memory (`process.memoryUsage()`, which starts no collection) when the
  * `manual_compaction_end` event is delivered, and every 100 ms for 10 s after `compact()` returns, and the live
@@ -178,8 +177,6 @@ for (let round = 0; round < 2; round++) {
 	Bun.gc(true);
 }
 const live = memory();
-const compaction = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
-const recorded = compaction !== undefined && Object.hasOwn(compaction, "resume");
 
 await session.dispose();
 authStorage.close();
@@ -189,7 +186,6 @@ process.stdout.write(
 		entries: ENTRIES,
 		fileBytes,
 		coldEntries,
-		recorded,
 		atEnd,
 		endToReturnMs: Math.round(returned - endedAt),
 		samples,

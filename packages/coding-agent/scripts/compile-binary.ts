@@ -1,5 +1,4 @@
 import * as path from "node:path";
-import type { BunPlugin } from "bun";
 // Deep import: the pi-utils barrel loads the host native addon, which is
 // absent on cross-compiling release runners.
 import { APP_NAME, USER_AGENT, VERSION } from "@oh-my-pi/pi-utils/dirs";
@@ -57,8 +56,6 @@ export interface CodingAgentCompileOptions {
 	readonly minifyIdentifiers?: boolean;
 	/** Disable Bun's built-in Darwin signing before the caller re-signs. */
 	readonly skipBuiltinCodesign?: boolean;
-	/** Additional source-backed instrumentation for dedicated test builds; release builds pass none. */
-	readonly plugins?: readonly BunPlugin[];
 	/**
 	 * The version the binary names itself by (`omp --version`, utils' BUILD_VERSION), e.g. a fork's
 	 * release tag. Compiled in as `process.env.PI_BUILD_VERSION`, empty when omitted, so the
@@ -117,7 +114,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				identifiers: options.minifyIdentifiers ?? false,
 				keepNames: true,
 			},
-			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin(), ...(options.plugins ?? [])],
+			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin()],
 			compile: {
 				// Bun's process-wide fetch User-Agent default. Any explicit
 				// provider fingerprint (Anthropic/Codex OAuth) still wins.

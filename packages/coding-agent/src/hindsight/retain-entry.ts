@@ -5,7 +5,7 @@
  * id of the last session entry it sent. The next retain sends from the entry after that one,
  * so a session resumed in a new process does not send again what an earlier process sent,
  * and a turn that no user message started (a custom message such as a notification) is not
- * skipped. Entries are read in the session file's order (`getEntries()`), as the transcript
+ * skipped. Entries are read in the session file's order (`retentionEntries()`), as the transcript
  * is extracted, so the marker is found across a `/clear` reset boundary and in a copy of the
  * file that keeps entry ids (a fork). The `last-turn` marker (`hindsight_retain`) and the
  * append mode's marker (`hindsight_append`, `append-entry.ts`) share one position per scope:

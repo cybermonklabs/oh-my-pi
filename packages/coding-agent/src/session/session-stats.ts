@@ -31,7 +31,8 @@ import {
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { usageReducer } from "./session-usage";
+import { getLatestCompactionEntry } from "./session-context";
+import { isUsageWindowBoundary } from "./session-usage";
 
 /** Non-message accounting recorded with a provider prompt. */
 interface NonMessageSnapshot {
@@ -62,6 +63,67 @@ export interface SessionStatsTrackerHost {
 	sessionManager: SessionManager;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;
+}
+
+export function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage: Usage) => void): void {
+	const latestCompaction = getLatestCompactionEntry(branch);
+	const compactionIndex = latestCompaction ? branch.lastIndexOf(latestCompaction) : -1;
+	let resetIndex = -1;
+	for (let index = branch.length - 1; index > compactionIndex; index--) {
+		if (branch[index]!.type === "reset_boundary") {
+			resetIndex = index;
+			break;
+		}
+	}
+	let startIndex = 0;
+	if (resetIndex > compactionIndex) {
+		startIndex = resetIndex + 1;
+	} else if (latestCompaction) {
+		// From the end: a compaction keeps the entries just before it.
+		const firstKeptIndex = branch.findLastIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
+		startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
+		while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1]!)) startIndex--;
+	}
+	for (let index = startIndex; index < branch.length; index++) {
+		const entry = branch[index]!;
+		if (entry.type === "model_usage") visit(entry.usage);
+	}
+}
+
+/** The usages {@link forEachActiveModelUsage} visits on one branch view, as far as it was read. */
+interface ActiveUsageScan {
+	/** {@link SessionManager.editRevision} at the scan: an entry edited in place since is read again. */
+	readonly editRevision: number;
+	scanned: number;
+	readonly usages: Usage[];
+}
+
+const activeUsageScans = new WeakMap<readonly SessionEntry[], ActiveUsageScan>();
+
+/**
+ * The usages {@link forEachActiveModelUsage} visits on `session`'s branch, in its order. Every turn asks, so a later
+ * call reads only the entries added since, and those of the new window once a compaction or a `/clear` moved it.
+ */
+export function activeModelUsages(session: Pick<SessionManager, "getBranchView" | "editRevision">): readonly Usage[] {
+	const branch = session.getBranchView();
+	const { editRevision } = session;
+	let scan = activeUsageScans.get(branch);
+	if (!scan || scan.editRevision !== editRevision) {
+		scan = { editRevision, scanned: 0, usages: [] };
+		activeUsageScans.set(branch, scan);
+	}
+	const { usages } = scan;
+	for (; scan.scanned < branch.length; scan.scanned++) {
+		const entry = branch[scan.scanned]!;
+		if (entry.type === "model_usage") usages.push(entry.usage);
+		else if (entry.type === "compaction" || entry.type === "reset_boundary") {
+			usages.length = 0;
+			forEachActiveModelUsage(branch, usage => usages.push(usage));
+			scan.scanned = branch.length;
+			break;
+		}
+	}
+	return usages;
 }
 
 /** The request whose replay of the provider anchor's answer is counted. */
@@ -439,7 +501,7 @@ export class SessionStatsTracker {
 				if (usage) addUsage(usage);
 			}
 		}
-		for (const usage of this.#host.sessionManager.readReducer(usageReducer).activeModelUsage) addUsage(usage);
+		for (const usage of activeModelUsages(this.#host.sessionManager)) addUsage(usage);
 		return tokens;
 	}
 
@@ -510,7 +572,7 @@ export class SessionStatsTracker {
 				}
 			}
 		}
-		for (const usage of this.#host.sessionManager.readReducer(usageReducer).activeModelUsage) addUsage(usage);
+		for (const usage of activeModelUsages(this.#host.sessionManager)) addUsage(usage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
 			sessionId: this.#host.sessionManager.getSessionId(),

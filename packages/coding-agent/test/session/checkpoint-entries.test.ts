@@ -1,18 +1,17 @@
 /**
- * `core.branch-facts` over the entries of a long recorded session: what its step makes of each `bash` result, and
- * the checkpoint it restores from the tool commands a `bash` run dispatched.
+ * The checkpoint a session restores from the tool commands its `bash` runs dispatched, over the entries of a long
+ * recorded session.
  */
 import { describe, expect, it } from "bun:test";
 import { heapStats } from "bun:jsc";
 import * as path from "node:path";
+import { readCheckpointState } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type SemanticToolResult, semanticToolResult } from "@oh-my-pi/pi-coding-agent/session/checkpoint-entries";
-import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { migrateSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-migrations";
 import { toolCommandDispatches } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 
-const ON_PATH = { onPath: true };
 const STARTED_AT = "2026-12-01T00:00:00.000Z";
 
 /** The 1,019 entries of a long recorded session: 192 `bash` results, none of which dispatched a tool command. */
@@ -111,23 +110,25 @@ const DISPATCH_CASES: [name: string, toolName: string | undefined, result: unkno
 	["a result without a tool name", undefined, { details: { toolCommands: [checkpointRun(0, "c")] } }],
 ];
 
-describe("core.branch-facts over a long session", () => {
-	it("steps every bash result that dispatched no tool command without making an array", async () => {
+describe("the checkpoint of a long session", () => {
+	it("is looked for in every bash result that dispatched no tool command without making an array", async () => {
 		const entries = await largeSessionEntries();
 		const bashResults = entries.filter(isBashResult).length;
 		expect(entries.length).toBeGreaterThanOrEqual(1_000);
 		expect(bashResults).toBeGreaterThan(100);
-		const state = branchFactsReducer.init();
+		let checkpoint: unknown;
 		const arrays = arraysMadeBy(() => {
-			for (const entry of entries) branchFactsReducer.step(state, entry, ON_PATH);
+			checkpoint = readCheckpointState(entries);
 		});
+		// None is found, so the search went through every entry.
+		expect(checkpoint).toEqual({ completed: undefined });
 		expect(
 			arrays,
 			`${arrays} arrays over ${entries.length} entries, ${bashResults} of them bash results`,
 		).toBeLessThan(bashResults / 4);
 	});
 
-	it("reads the checkpoint or rewind each tool result names as the newest committed command of its run", async () => {
+	it("is the newest committed checkpoint or rewind command of a run, for each tool result", async () => {
 		for (const [name, toolName, result] of DISPATCH_CASES) {
 			expect(semanticToolResult(toolName, result), name).toEqual(referenceSemanticToolResult(toolName, result));
 		}
@@ -140,7 +141,7 @@ describe("core.branch-facts over a long session", () => {
 		}
 	});
 
-	it("restores the newest checkpoint a bash run committed among the entries of a long session", async () => {
+	it("is the newest one a bash run committed, past failed runs, help and a run that ended in a rewind", async () => {
 		const entries = await largeSessionEntries();
 		const startedOn = (day: number) => ({ startedAt: `2026-12-0${day}T00:00:00.000Z` });
 		const runs = [
@@ -155,16 +156,13 @@ describe("core.branch-facts over a long session", () => {
 		for (let n = runs.length - 1; n >= 0; n--) {
 			mixed.splice(Math.floor(((n + 1) * entries.length) / (runs.length + 1)), 0, runs[n]!);
 		}
-		const state = branchFactsReducer.init();
-		for (const entry of mixed) branchFactsReducer.step(state, entry, ON_PATH);
 		const kept = mixed.findIndex(entry => entry.id === "checkpoint-kept");
-		expect(state.checkpoint).toEqual({
+		expect(readCheckpointState(mixed)).toEqual({
 			pending: {
 				entryId: "checkpoint-kept",
 				startedAt: STARTED_AT,
 				messageCount: mixed.slice(0, kept + 1).filter(entry => entry.type === "message").length,
 			},
 		});
-		expect(state.messages).toBe(mixed.filter(entry => entry.type === "message").length);
 	});
 });

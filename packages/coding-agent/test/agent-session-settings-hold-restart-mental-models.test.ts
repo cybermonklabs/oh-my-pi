@@ -4,8 +4,8 @@
  * resumed process installs its Hindsight state after its own startup build and loads the bank's mental models in the
  * background; the load rebuilds the system prompt when it finishes. That rebuild renders the startup build with the
  * mental models the stored prompt carries already: it must not send the held change in place of the stored prompt.
- * Partial and full opens must also match hook-visible prompts, contexts and provider requests when the load finishes
- * before prompt restoration, with warm or expired cache entries.
+ * The same holds of a stored prompt that lies before a compaction, until the held change is due; once the cache entry
+ * has lapsed, the resumed process sends its own build.
  */
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -14,10 +14,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionContext, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { systemPromptDigest } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { promptRecordsReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage, noticeDeadline, RELOAD_CALLS, reloadOverlay } from "./helpers/agent-session-setup";
 import {
@@ -32,14 +30,7 @@ import {
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
 import { asGlobalFetch } from "./helpers/fetch-mock";
-import {
-	assistant,
-	deterministic,
-	FIXED_NOW,
-	REOPEN_IDS,
-	user,
-	withoutResumeRecords,
-} from "./session/resume-tail-fixture";
+import { assistant, deterministic, FIXED_NOW, REOPEN_IDS, user } from "./session/resume-tail-fixture";
 
 /** The Hindsight server the settings name; the `fetch` spy answers it, so no request leaves the process. */
 const HINDSIGHT_URL = "http://127.0.0.1:1";
@@ -214,20 +205,16 @@ describe("a held settings change across a restart, under Hindsight with mental m
 			// `create` seeds only the id; a new session seeds the header's cache key. `drop` keeps it lazy, as `create`
 			// is, and leaves no session behind: the one created above was never written.
 			await manager.newSession({ providerPromptCacheKey: "held-rebuild-parent-prefix", drop: true });
-			let stored: { digest: string; blocks: string[] } | undefined;
+			let stored: string[] | undefined;
 			const live = await runProcess(
 				dir,
 				overlayWith("default"),
 				undefined,
 				async (session, settings, overlay) => {
 					await session.prompt("first");
-					stored = { digest: systemPromptDigest(session.baseSystemPrompt), blocks: [...session.baseSystemPrompt] };
-					// Exceed the actual partial-open threshold, leaving S outside the kept context.
-					const body = "x".repeat(4096);
-					for (let index = 0; index < 160; index++) {
-						manager.appendMessage(user(`old question ${index} ${body}`));
-						manager.appendMessage(assistant(`old answer ${index} ${body}`, "anthropic"));
-					}
+					stored = [...session.baseSystemPrompt];
+					manager.appendMessage(user("old question"));
+					manager.appendMessage(assistant("old answer", "anthropic"));
 					const keep = manager.appendMessage(user("keep this request"));
 					manager.appendCompaction("summary of the earlier turns", undefined, keep, 1000);
 					session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -252,9 +239,8 @@ describe("a held settings change across a restart, under Hindsight with mental m
 			const deadline = noticeDeadline(textOf(held.messages));
 			expect(deadline).toBe(FIXED_NOW + 5 * 60_000);
 			return {
-				...stored,
+				blocks: stored,
 				file: live.sessionFile,
-				bytes: await Bun.file(live.sessionFile).bytes(),
 				warm: held,
 				deadline,
 				cacheKey: manager.getHeader()?.providerPromptCacheKey,
@@ -264,116 +250,83 @@ describe("a held settings change across a restart, under Hindsight with mental m
 		}
 	}
 
-	for (const cache of ["warm", "expired"] as const) {
-		it(`matches full-open hooks and cached requests after a pre-apply mental-model load (${cache} cache)`, async () => {
-			using dir = TempDir.createSync(`@pi-settings-hold-partial-mental-models-${cache}-`);
+	it.each(["warm", "expired"] as const)(
+		"starts from the stored prompt before a compaction only while its cache entry is live (%s cache)",
+		async cache => {
+			using dir = TempDir.createSync(`@pi-settings-hold-compacted-mental-models-${cache}-`);
 			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 			const seed = await seedCompactedHeldPrompt(dir);
-			const outcomes: { starts: PromptObservations["starts"]; contexts: string[]; requests: string[] }[] = [];
-			for (const full of [true, false]) {
-				const reset = deterministic(REOPEN_IDS);
-				try {
-					if (cache === "expired") setSystemTime(new Date(FIXED_NOW + 60 * 60_000 + 1));
-					await Bun.write(seed.file, full ? withoutResumeRecords(seed.bytes) : seed.bytes);
-					const storage = new FileSessionStorage();
-					const manager = await SessionManager.open(seed.file, dir.path(), storage, { suppressBreadcrumb: true });
-					expect(manager.isHistoryLoaded()).toBe(full);
-					const line = manager.readReducer(promptRecordsReducer, { record: seed.digest }).storedPromptRecord?.line;
-					if (!line) throw new Error("Expected S's pre-cut physical prompt range");
-					const ranges = vi.spyOn(storage, "readBytesRange");
-					const chunks = vi.spyOn(storage, "readChunks");
-					const whole = vi.spyOn(storage, "readText");
-					const loads = vi.spyOn(manager, "loadHistory");
-					const expectedRanges = !full && cache === "warm" ? [line] : [];
-					let initialBase: string[] | undefined;
-					const observations: PromptObservations = { starts: [], contexts: [], cacheKey: () => undefined };
-					const resumed = await runProcess(
-						dir,
-						overlayWith("pragmatic"),
-						seed.file,
-						async session => {
-							const constructedBase = initialBase;
-							if (!constructedBase)
-								throw new Error("Expected the constructed prompt before the mental-model load");
-							const state = session.getHindsightSessionState();
-							if (!state) throw new Error("Expected the real Hindsight backend");
-							// LoadedAt is published after the load's awaited refresh, not merely after the bank replies.
-							expect(state.mentalModelsLoadedAt).toBe(Date.now());
-							expect(state.mentalModelsSnippet).toContain(MENTAL_MODEL);
-							expect(ranges).not.toHaveBeenCalled();
-							expect(chunks).not.toHaveBeenCalled();
-							expect(whole).not.toHaveBeenCalled();
-							expect(loads).not.toHaveBeenCalled();
-							if (cache === "warm") expect(session.baseSystemPrompt).toEqual(constructedBase);
-							await session.prompt("first resumed request");
-							expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual(expectedRanges);
-							if (cache === "warm") {
-								expect(session.baseSystemPrompt).toEqual(seed.blocks);
-								expect(session.agent.promptCacheKey).toBe(seed.cacheKey);
-								setSystemTime(new Date(seed.deadline - 1));
-								await session.prompt("just before the original hold deadline");
-								expect(session.baseSystemPrompt).toEqual(seed.blocks);
-								setSystemTime(new Date(seed.deadline));
-								await session.prompt("at the original hold deadline");
-							}
-							expect(session.baseSystemPrompt).not.toEqual(seed.blocks);
-							expect(session.baseSystemPrompt.join("\n")).toContain(MENTAL_MODEL);
-							expect(session.agent.promptCacheKey).toBeUndefined();
-							await session.applyPendingPrompt("stored prompt later boundary");
-							expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual(expectedRanges);
-							expect(chunks).not.toHaveBeenCalled();
-							expect(whole).not.toHaveBeenCalled();
-							expect(loads).not.toHaveBeenCalled();
-							expect(manager.isHistoryLoaded()).toBe(full);
+			const reset = deterministic(REOPEN_IDS);
+			try {
+				if (cache === "expired") setSystemTime(new Date(FIXED_NOW + 60 * 60_000 + 1));
+				const manager = await SessionManager.open(seed.file, dir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				let initialBase: string[] | undefined;
+				const observations: PromptObservations = { starts: [], contexts: [], cacheKey: () => undefined };
+				const resumed = await runProcess(
+					dir,
+					overlayWith("pragmatic"),
+					seed.file,
+					async session => {
+						if (!initialBase) throw new Error("Expected the constructed prompt before the mental-model load");
+						const state = session.getHindsightSessionState();
+						if (!state) throw new Error("Expected the real Hindsight backend");
+						// LoadedAt is published after the load's awaited refresh, not merely after the bank replies.
+						expect(state.mentalModelsLoadedAt).toBe(Date.now());
+						expect(state.mentalModelsSnippet).toContain(MENTAL_MODEL);
+						if (cache === "warm") expect(session.baseSystemPrompt).toEqual(initialBase);
+						await session.prompt("first resumed request");
+						if (cache === "warm") {
+							expect(session.baseSystemPrompt).toEqual(seed.blocks);
+							expect(session.agent.promptCacheKey).toBe(seed.cacheKey);
+							setSystemTime(new Date(seed.deadline - 1));
+							await session.prompt("just before the original hold deadline");
+							expect(session.baseSystemPrompt).toEqual(seed.blocks);
+							setSystemTime(new Date(seed.deadline));
+							await session.prompt("at the original hold deadline");
+						}
+						expect(session.baseSystemPrompt).not.toEqual(seed.blocks);
+						expect(session.baseSystemPrompt.join("\n")).toContain(MENTAL_MODEL);
+						expect(session.agent.promptCacheKey).toBeUndefined();
+					},
+					{
+						sessionManager: manager,
+						extensions: [observePrompts],
+						providerPromptCacheKey: seed.cacheKey,
+						providerPromptCacheKeySource: "fork",
+					},
+					{
+						// A fixed clock must not make a new reply equal an older reply with the same text and time.
+						replyBase: 1000,
+						constructed: session => {
+							initialBase = [...session.baseSystemPrompt];
+							if (cache === "warm") expect(initialBase).toEqual(seed.blocks);
+							else expect(initialBase.join("\n")).not.toContain(MENTAL_MODEL);
+							const hookManager = session.extensionRunner?.createContext().sessionManager;
+							if (!hookManager) throw new Error("Expected the real prompt observer extension");
+							observations.cacheKey = () => session.agent.promptCacheKey;
+							promptObservers.set(hookManager, observations);
 						},
-						{
-							sessionManager: manager,
-							extensions: [observePrompts],
-							providerPromptCacheKey: seed.cacheKey,
-							providerPromptCacheKeySource: "fork",
-						},
-						{
-							// A fixed clock must not make a new reply equal a pre-cut reply with the same text and time.
-							replyBase: 1000,
-							constructed: session => {
-								initialBase = [...session.baseSystemPrompt];
-								if (full && cache === "warm") expect(initialBase).toEqual(seed.blocks);
-								else expect(initialBase.join("\n")).not.toContain(MENTAL_MODEL);
-								const hookManager = session.extensionRunner?.createContext().sessionManager;
-								if (!hookManager) throw new Error("Expected the real prompt observer extension");
-								observations.cacheKey = () => session.agent.promptCacheKey;
-								promptObservers.set(hookManager, observations);
-								expect(ranges).not.toHaveBeenCalled();
-								expect(chunks).not.toHaveBeenCalled();
-								expect(whole).not.toHaveBeenCalled();
-								expect(loads).not.toHaveBeenCalled();
-							},
-						},
-					);
-					const first = resumed.requests[0];
-					if (!first) throw new Error("Expected the first resumed provider request");
-					if (cache === "warm") {
-						expect(continuesCachedPrompt(seed.warm, first), firstPromptDifference(seed.warm, first)).toBe(true);
-						expect(observations.starts[0]?.prompt).toEqual(seed.blocks);
-						expect(observations.starts[0]?.cacheKey).toBe(seed.cacheKey);
-					} else {
-						expect(continuesCachedPrompt(seed.warm, first)).toBe(false);
-						expect(withoutCacheControl(first.system)).not.toBe(withoutCacheControl(seed.warm.system));
-						expect(observations.starts[0]?.cacheKey).toBeUndefined();
-					}
-					expect(observations.starts).toHaveLength(cache === "warm" ? 3 : 1);
-					expect(observations.contexts).toHaveLength(resumed.requests.length);
-					outcomes.push({
-						starts: observations.starts,
-						contexts: observations.contexts,
-						requests: resumed.requests.map(request => withoutCacheControl(request)),
-					});
-				} finally {
-					reset();
+					},
+				);
+				const first = resumed.requests[0];
+				if (!first) throw new Error("Expected the first resumed provider request");
+				if (cache === "warm") {
+					expect(continuesCachedPrompt(seed.warm, first), firstPromptDifference(seed.warm, first)).toBe(true);
+					expect(observations.starts[0]?.prompt).toEqual(seed.blocks);
+					expect(observations.starts[0]?.cacheKey).toBe(seed.cacheKey);
+				} else {
+					expect(continuesCachedPrompt(seed.warm, first)).toBe(false);
+					expect(withoutCacheControl(first.system)).not.toBe(withoutCacheControl(seed.warm.system));
+					expect(observations.starts[0]?.cacheKey).toBeUndefined();
 				}
+				expect(observations.starts).toHaveLength(cache === "warm" ? 3 : 1);
+				expect(observations.contexts).toHaveLength(resumed.requests.length);
+			} finally {
+				reset();
 			}
-			// Complete hook-visible prompts/contexts and complete first-and-later wire requests, not selected snippets.
-			expect(outcomes[1]).toEqual(outcomes[0]);
-		}, 120_000);
-	}
+		},
+		120_000,
+	);
 });

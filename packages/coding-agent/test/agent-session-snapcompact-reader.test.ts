@@ -391,10 +391,10 @@ describe("snapcompact archive read by another model", () => {
 				sessionManager.appendMessage(gptReply([{ type: "text", text: `answer ${turn}` }]));
 			}
 			const { session } = startSession(sessionManager, gpt);
-			const branch = sessionManager.getLoadedBranch();
+			const branch = sessionManager.getBranchView();
 			const visits = countArchiveLookupVisits(branch);
 			expect(await textRead(session, liveSummary(session))).toContain("ARCHIVED-MARKER");
-			expect(sessionManager.getLoadedBranch()).toBe(branch);
+			expect(sessionManager.getBranchView()).toBe(branch);
 			return visits();
 		};
 
@@ -434,7 +434,7 @@ describe("snapcompact archive read by another model", () => {
 		sessionManager.branch(keptId);
 		sessionManager.appendMessage({ role: "user", content: "Another direction.", timestamp: Date.now() });
 
-		expect(sessionManager.getLoadedBranch().some(entry => entry.type === "compaction")).toBe(false);
+		expect(sessionManager.getBranchView().some(entry => entry.type === "compaction")).toBe(false);
 		expect(await textRead(session, summary)).not.toContain("LEFT-MARKER");
 	});
 
@@ -465,7 +465,7 @@ describe("snapcompact archive read by another model", () => {
 		);
 
 		const matching = sessionManager
-			.getLoadedBranch()
+			.getBranchView()
 			.findLast(
 				entry =>
 					entry.type === "compaction" &&
@@ -1024,14 +1024,10 @@ describe("snapcompact archive read by another model", () => {
 		},
 	);
 
-	// A large session resumes read from its newest compaction on: the entries before the cut stay unread, and a
-	// path walk that reaches them throws. Side requests must decide the same way there, without reading them. Beside
-	// a snapcompact archive the context also keeps the user prompts from before its kept entries, which the resume
-	// record does not hold, so the first context build of that session reads the older history, as a resume's does.
-	it("gives side requests to Claude no reasoning after a resume read from the newest compaction on, reading no history and deciding once", async () => {
-		const tempDir = TempDir.createSync("@omp-partial-side-requests-");
+	it("gives side requests to Claude no reasoning after a compacted session resumes, deciding once", async () => {
+		const tempDir = TempDir.createSync("@omp-resumed-side-requests-");
 		onTestFinished(() => tempDir.removeSync());
-		const cwd = path.join(tempDir.absolute(), "partial-side-requests");
+		const cwd = path.join(tempDir.absolute(), "resumed-side-requests");
 		const sessionDir = path.join(cwd, "sessions");
 		/** Stores a session whose older turns fill most of its file, then `seed`'s compaction, and resumes it alone. */
 		async function resume(seed: (manager: SessionManager) => Promise<unknown>): Promise<SessionManager> {
@@ -1046,13 +1042,11 @@ describe("snapcompact archive read by another model", () => {
 			const sessionFile = manager.getSessionFile()!;
 			await manager.close();
 			const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
-			expect(resumed.isHistoryLoaded()).toBe(false);
 			return resumed;
 		}
 
 		const archived = await resume(manager => seedArchive(manager, EXTENSION_SUMMARY));
-		await archived.withHistory(() => archived.buildSessionContext());
-		expect(archived.isHistoryLoaded()).toBe(true);
+		archived.buildSessionContext();
 		const { session } = startSession(archived, gpt);
 		const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
 		const scansAtCall: number[] = [];
@@ -1068,7 +1062,7 @@ describe("snapcompact archive read by another model", () => {
 		expect(scansAtCall[0]).toBeGreaterThan(0);
 		expect(scansAtCall.slice(1)).toEqual([scansAtCall[0]!, scansAtCall[0]!]);
 		// The frames sent are the no-reasoning variant's.
-		const compaction = archived.getLoadedBranch().findLast(entry => entry.type === "compaction");
+		const compaction = archived.getBranchView().findLast(entry => entry.type === "compaction");
 		if (compaction?.type !== "compaction") throw new Error("Expected the resumed compaction entry");
 		const variant = snapcompact.getPreservedArchive(compaction.preserveData)?.withoutThinking;
 		if (!variant) throw new Error("Expected the archive's no-reasoning variant");
@@ -1083,14 +1077,11 @@ describe("snapcompact archive read by another model", () => {
 			manager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
 		});
 		const plainSession = startSession(plain, gpt).session;
-		// The branch as far back as the manager holds it: the whole branch once the history is loaded. The lookup reads
-		// only its compactions, and decides once while the branch stays as it is.
-		const lookupVisits = countArchiveLookupVisits(plain.getLoadedBranch());
+		const lookupVisits = countArchiveLookupVisits(plain.getBranchView());
 		for (let call = 0; call < 3; call++) {
 			const sent = requestContent(await plainSession.convertMessagesToLlm(plainSession.messages, undefined, claude));
 			expect(sent.text).toContain(EXTENSION_FACT);
 		}
 		expect(lookupVisits()).toBe(1);
-		expect(plain.isHistoryLoaded()).toBe(false);
 	});
 });

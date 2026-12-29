@@ -85,7 +85,7 @@ const withoutIndexes = await settledBytes();
 
 process.stdout.write(
 	`${JSON.stringify({
-		entries: manager.getLoadedBranch().length,
+		entries: manager.getBranchView().length,
 		withCopy,
 		copyGone,
 		withoutCopy,

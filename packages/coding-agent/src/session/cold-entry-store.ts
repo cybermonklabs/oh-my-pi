@@ -48,10 +48,10 @@ const COLLECT_AFTER_RECORD_BYTES = 16 * 1024 * 1024;
  * A full collection waits until the records read since the last one reach the heap in use after it, divided by this,
  * and at least {@link COLLECT_AFTER_RECORD_BYTES}; the paced collections between are eden collections. A full
  * collection marks the whole live heap: with 1.3 GiB live it took about 330 ms, an eden one 8-16 ms. At one full
- * collection per 16 MiB, a resume-record build that read 3.9 GB of records in a session holding about 3 GiB spent more
- * than half of a 127 s block in them. Measured on the 344 MiB transcript above: eden collections alone peaked at about
- * 830 MiB, this pacing at about 610 MiB, as full ones did; with 1.3 GiB live besides, the load and loop took about 4 s
- * this way against 18 s with a full collection every 16 MiB.
+ * collection per 16 MiB, a pass that read 3.9 GB of records in a session holding about 3 GiB spent more than half of a
+ * 127 s block in them. Measured on the 344 MiB transcript above: eden collections alone peaked at about 830 MiB, this
+ * pacing at about 610 MiB, as full ones did; with 1.3 GiB live besides, the load and loop took about 4 s this way
+ * against 18 s with a full collection every 16 MiB.
  */
 const FULL_COLLECTION_HEAP_DIVISOR = 4;
 /** Record bytes counted since the last collection the pacing ran, across stores. */

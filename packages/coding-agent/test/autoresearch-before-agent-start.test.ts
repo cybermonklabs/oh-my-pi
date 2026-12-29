@@ -10,7 +10,6 @@ import type {
 	SessionStartEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { fullReadSessionReducer, type SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -52,10 +51,6 @@ async function startedHandler(cwd: string) {
 					data: { mode: "on", goal: "speed up the thing" },
 				},
 			],
-			readReducer<State, Answer>(reducer: SessionReducer<State, Answer>): Answer {
-				const entries = this.getBranch();
-				return fullReadSessionReducer(reducer, entries, entries, Date.now(), undefined);
-			},
 		},
 	} as unknown as ExtensionContext;
 	const sessionStart = handlers.session_start as ExtensionHandler<SessionStartEvent> | undefined;

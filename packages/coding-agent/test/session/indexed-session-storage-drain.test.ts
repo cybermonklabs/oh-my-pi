@@ -5,9 +5,11 @@
  * session to that). Once a later write lands the store accepts writes, and the failure is reported only to
  * its own path's drain: a subagent's failed append on a store its parent shares does not fail the parent's
  * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
- * path and a session manager's close wait for.
+ * path and a session manager's close wait for. Last, what `SessionManager.flushSyncThenConfirm()` promises a host that
+ * must know its entries are stored before it goes on.
  */
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	IndexedSessionStorage,
@@ -16,7 +18,7 @@ import {
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
 /**
@@ -658,5 +660,87 @@ describe("SessionManager.close and the sessions its manager had", () => {
 
 		await expect(manager.close()).resolves.toBeUndefined();
 		await expect(storage.drain(file)).rejects.toThrow(`the store refused a write to ${file}`);
+	});
+});
+
+describe("SessionManager.flushSyncThenConfirm", () => {
+	/** A session on an indexed store, its first turn stored. */
+	async function storedSession() {
+		const { backend, storage } = await indexedStore();
+		const session = SessionManager.create("/cwd", "/sessions/main", storage);
+		session.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+		session.appendMessage(assistant("the first answer"));
+		await session.flush();
+		const file = session.getSessionFile() as string;
+		return { backend, session, stored: () => backend.files.get(file) ?? "", file };
+	}
+
+	it("settles only once a store that queues its writes holds every entry", async () => {
+		const { backend, session, stored, file } = await storedSession();
+		const hold = backend.hold(file);
+		session.appendMessage(assistant("the second answer"));
+		let settled = false;
+		const confirmed = session.flushSyncThenConfirm()?.then(() => {
+			settled = true;
+		});
+		for (let turn = 0; turn < 20; turn++) await nextTurn();
+		expect({ settled, stored: stored().includes("the second answer") }).toEqual({ settled: false, stored: false });
+
+		hold.release();
+		await confirmed;
+		expect({ settled, stored: stored().includes("the second answer") }).toEqual({ settled: true, stored: true });
+		await session.close();
+	});
+
+	it("rejects while the store lacks an entry, and settles once a later call stored it", async () => {
+		const { backend, session, stored, file } = await storedSession();
+		backend.failing = file;
+		session.appendMessage(assistant("the refused answer"));
+		await expect(Promise.try(() => session.flushSyncThenConfirm())).rejects.toThrow("the store refused a write");
+		expect(stored()).not.toContain("the refused answer");
+
+		backend.failing = undefined;
+		await session.flushSyncThenConfirm();
+		expect(stored()).toContain("the refused answer");
+		await session.close();
+	});
+
+	it("on a local file has written every entry when it returns, and gives back undefined", async () => {
+		using dir = TempDir.createSync("@omp-flush-confirm-");
+		const session = SessionManager.create(dir.path(), dir.join("sessions"));
+		session.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+		session.appendMessage(assistant("the answer"));
+		const confirmed = session.flushSyncThenConfirm();
+		const stored = fs.readFileSync(session.getSessionFile() as string, "utf8");
+		expect({ confirmed, question: stored.includes("the question"), answer: stored.includes("the answer") }).toEqual({
+			confirmed: undefined,
+			question: true,
+			answer: true,
+		});
+		await session.close();
+	});
+
+	it("waits, also on a local file, for a copy that reads what its host wrote before it appends", async () => {
+		using dir = TempDir.createSync("@omp-flush-confirm-");
+		const host = SessionManager.create(dir.path(), dir.join("sessions"));
+		host.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+		const answer = assistant("the answer");
+		host.appendMessage(answer);
+		await host.flush();
+		const copy = host.cloneCurrentSession();
+		answer.content = [{ type: "text", text: "the answer, edited by the host" }];
+		await host.rewriteEntries();
+		copy.appendMessage(assistant("the copy's late output"));
+		await copy.flushSyncThenConfirm();
+		const stored = fs.readFileSync(host.getSessionFile() as string, "utf8");
+		expect({
+			host: stored.includes("edited by the host"),
+			copy: stored.includes("the copy's late output"),
+		}).toEqual({
+			host: true,
+			copy: true,
+		});
+		await copy.close();
+		await host.close();
 	});
 });

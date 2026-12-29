@@ -731,7 +731,7 @@ describe("a compaction summary's archive, found by its entry", () => {
 		sessionManager: SessionManager,
 		keptId: string,
 	): { branch: WeakRef<object>; first: WeakRef<object>; keptBody: WeakRef<object> } {
-		const branch = sessionManager.getLoadedBranch();
+		const branch = sessionManager.getBranchView();
 		const kept = branch.find(entry => entry.id === keptId);
 		if (kept?.type !== "message" || !branch[0]) throw new Error("Expected the kept turn on the branch");
 		return { branch: new WeakRef(branch), first: new WeakRef(branch[0]), keptBody: new WeakRef(kept.message) };

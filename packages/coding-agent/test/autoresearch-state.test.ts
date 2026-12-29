@@ -284,6 +284,7 @@ describe("autoresearch control state", () => {
 		]);
 		expect(result.autoresearchMode).toBe(false);
 		expect(result.lastMode).toBe("off");
+		expect(result.goal).toBe("x");
 	});
 
 	it("clears the goal when the latest mode is `clear`", () => {

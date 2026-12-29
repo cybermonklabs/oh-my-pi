@@ -26,7 +26,6 @@ import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
 import { SqlSessionStorage } from "../src/session/sql-session-storage";
 import type { SubagentSpawnSpec } from "../src/task/spawn-spec";
-import { generateSession, KiB } from "./session/resume-tail-fixture";
 
 const IV_LENGTH = 12;
 const TEST_MAX_SEALED_BYTES = 4_000;
@@ -778,57 +777,6 @@ describe("shareSession", () => {
 			}
 			expect(sm.getHeader()).toMatchObject(data.header!);
 			expect(await Bun.file(file).text()).toBe(persisted);
-		} finally {
-			server.stop(true);
-			await sm.close();
-		}
-	});
-
-	test("uploads every entry of a session read from its newest compaction on", async () => {
-		using tempDir = TempDir.createSync("@omp-share-partial-");
-		const { file } = await generateSession(tempDir.path(), 1300 * KiB, { lastBefore: 100 * KiB });
-		const sm = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		const { server, uploads, base } = shareServer();
-		try {
-			expect(sm.isHistoryLoaded()).toBe(false);
-			const result = await shareSession(sm, { serverUrl: base });
-			const { entries } = await decodeUpload(result.url, uploads[0]!);
-			expect(entries[0]?.parentId).toBeNull();
-			expect(entries.map(entry => entry.id)).toEqual(sm.getEntries().map(entry => entry.id));
-		} finally {
-			server.stop(true);
-			await sm.close();
-		}
-	});
-
-	test("uploads nothing when another session replaces the shared one while its older entries are read", async () => {
-		using tempDir = TempDir.createSync("@omp-share-replaced-");
-		const { file } = await generateSession(tempDir.path(), 1300 * KiB, { lastBefore: 100 * KiB });
-		const other = tempDir.join("other.jsonl");
-		const data = sessionData([messageEntry("e1", null, "of the other session")], "e1", {
-			id: "other-session",
-			cwd: tempDir.path(),
-		});
-		await Bun.write(other, `${[data.header, ...data.entries].map(entry => JSON.stringify(entry)).join("\n")}\n`);
-		const sm = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		const { server, uploads, base } = shareServer();
-		const load = sm.loadHistory.bind(sm);
-		using _load = vi.spyOn(sm, "loadHistory").mockImplementation(async reason => {
-			const loading = load(reason);
-			await sm.setSessionFile(other);
-			await loading;
-		});
-		try {
-			expect(sm.isHistoryLoaded()).toBe(false);
-			await expect(shareSession(sm, { serverUrl: base })).rejects.toThrow(
-				"The session changed before it was shared.",
-			);
-			expect(sm.getSessionId()).toBe("other-session");
-			expect(uploads).toEqual([]);
 		} finally {
 			server.stop(true);
 			await sm.close();

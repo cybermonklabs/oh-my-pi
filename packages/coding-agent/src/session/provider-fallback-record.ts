@@ -9,15 +9,24 @@ import {
 	providerFallbacks,
 } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
-import { PROVIDER_FALLBACKS_ENTRY_TYPE, sessionFactsReducer } from "./open-facts";
+import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+
+/**
+ * Custom session entry holding `{ version: 1, fallbacks: ProviderFallback[] }`: the fallbacks the session's provider
+ * state keeps (an endpoint rejected part of a request with a 400, so the provider leaves it out of that model's
+ * requests there), written each time they change, but a `cache_control` fallback. The newest record on any branch is
+ * the session's: a process that reads the session puts those fallbacks back before it sends anything.
+ */
+const PROVIDER_FALLBACKS_ENTRY_TYPE = "provider-fallbacks";
 
 /** What a {@link ProviderFallbackRecord} reads and writes. */
 export interface ProviderFallbackRecordHost {
 	sessionManager: Pick<
 		SessionManager,
-		"readReducer" | "getSessionId" | "appendCustomEntry" | "loadRevision" | "bodyRevision"
+		"getEntriesView" | "getSessionId" | "appendCustomEntry" | "loadRevision" | "bodyRevision"
 	>;
 	/** The session's provider state, which the providers' requests keep their fallbacks in. */
 	providerSessionState: Map<string, ProviderSessionState>;
@@ -33,6 +42,23 @@ interface NewestRecord {
 	fallbacks: ProviderFallback[];
 	/** {@link fallbacksKey} of `fallbacks`. */
 	key: string;
+}
+
+/** One entry list as far as it was walked for the newest record, and the fallbacks of the newest one in that part. */
+interface WalkedRecords {
+	readonly length: number;
+	readonly fallbacks: readonly unknown[];
+}
+
+/** The fallbacks of the newest well-formed {@link PROVIDER_FALLBACKS_ENTRY_TYPE} record in `entries` from `from` on. */
+export function recordedProviderFallbacks(entries: readonly SessionEntry[], from = 0): readonly unknown[] | undefined {
+	for (let index = entries.length - 1; index >= from; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom" || entry.customType !== PROVIDER_FALLBACKS_ENTRY_TYPE) continue;
+		const { data } = entry;
+		if (isRecord(data) && data.version === 1 && Array.isArray(data.fallbacks)) return data.fallbacks;
+	}
+	return undefined;
 }
 
 /**
@@ -51,6 +77,7 @@ export class ProviderFallbackRecord {
 	/** {@link SessionManager.loadRevision} of the read whose newest record the provider state took in. */
 	#takenRevision: number | undefined;
 	#newest: NewestRecord | undefined;
+	readonly #walked = new WeakMap<readonly SessionEntry[], WalkedRecords>();
 
 	constructor(host: ProviderFallbackRecordHost) {
 		this.#host = host;
@@ -92,13 +119,23 @@ export class ProviderFallbackRecord {
 		) {
 			return cached;
 		}
-		const newest = sessionManager.readReducer(sessionFactsReducer).providerFallbacks;
-		const fallbacks: ProviderFallback[] = (newest?.fallbacks ?? [])
-			.filter(isProviderFallback)
-			.filter(outlivesProviderState);
+		const fallbacks = this.#recorded().filter(isProviderFallback).filter(outlivesProviderState);
 		const read = { sessionId, loadRevision, bodyRevision, fallbacks, key: fallbacksKey(fallbacks) };
 		this.#newest = read;
 		return read;
+	}
+
+	/**
+	 * The fallbacks the newest record holds. A prune moves the body revision at the end of a turn, so the next request
+	 * asks again: of an entry list walked before only the entries appended since are read, as nothing changes a record
+	 * in place.
+	 */
+	#recorded(): readonly unknown[] {
+		const entries = this.#host.sessionManager.getEntriesView();
+		const walked = this.#walked.get(entries);
+		const fallbacks = recordedProviderFallbacks(entries, walked?.length) ?? walked?.fallbacks ?? [];
+		this.#walked.set(entries, { length: entries.length, fallbacks });
+		return fallbacks;
 	}
 
 	/**

@@ -19,9 +19,8 @@ import {
 	type SessionEntry,
 	TODO_HUD_STATE_CUSTOM_TYPE,
 	todoSnapshotPhases,
-	USER_TODO_EDIT_CUSTOM_TYPE,
 } from "../session/session-entries";
-import type { SessionReducer } from "../session/session-reducers";
+import type { SessionManager } from "../session/session-manager";
 
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
@@ -255,12 +254,45 @@ export function createTodoHudStateData(
 	return { ...snapshot, visibility };
 }
 
-export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPhase[] {
+export function getLatestTodoPhasesFromEntries(entries: readonly SessionEntry[]): TodoPhase[] {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const phases = canonicalTodoPhases(entries[i]);
 		if (phases) return clonePhases(phases);
 	}
 	return [];
+}
+
+/** One branch view as far as {@link latestTodoPhases} read it. */
+interface TodoScan {
+	/** {@link SessionManager.editRevision} at the scan: an entry edited in place since is read again. */
+	readonly editRevision: number;
+	scanned: number;
+	/** The newest to-do snapshot before `scanned`. */
+	newest: SessionEntry | undefined;
+}
+
+const todoScans = new WeakMap<readonly SessionEntry[], TodoScan>();
+
+/**
+ * {@link getLatestTodoPhasesFromEntries} of `session`'s branch. Every prune asks, so a later call reads only the
+ * entries added since, and the newest snapshot itself.
+ */
+export function latestTodoPhases(session: Pick<SessionManager, "getBranchView" | "editRevision">): TodoPhase[] {
+	const branch = session.getBranchView();
+	const { editRevision } = session;
+	let scan = todoScans.get(branch);
+	if (!scan || scan.editRevision !== editRevision) {
+		scan = { editRevision, scanned: 0, newest: undefined };
+		todoScans.set(branch, scan);
+	}
+	let phases: TodoPhase[] | undefined;
+	for (let index = branch.length - 1; index >= scan.scanned && !phases; index--) {
+		phases = canonicalTodoPhases(branch[index]!);
+		if (phases) scan.newest = branch[index];
+	}
+	scan.scanned = branch.length;
+	phases ??= scan.newest && canonicalTodoPhases(scan.newest);
+	return phases ? clonePhases(phases) : [];
 }
 
 /** Max open-task labels quoted in a not-found hint; keeps repeated misses cheap. */
@@ -293,89 +325,6 @@ function taskNotFoundHint(phases: TodoPhase[], missing: readonly string[]): stri
 	const more = open.length > NOT_FOUND_LABEL_LIMIT ? ` (+${open.length - NOT_FOUND_LABEL_LIMIT} more; use view)` : "";
 	return `${lead} Open tasks: ${shown}${more}`;
 }
-
-/**
- * State of {@link todoReducer}: the newest canonical snapshot on the branch and the newest HUD choice for it, as a
- * stored state holds them; and, in memory only, the entries since then that may be snapshots or HUD choices, unread.
- * A read walks those newest first, as {@link getLatestTodoPhasesFromEntries} and {@link getTodoHudVisibility} do, so a
- * cold one is read back from the store only when the answer needs it.
- */
-export interface TodoState {
-	snapshot?: { sourceEntryId: string; fingerprint: string; phases: TodoPhase[] };
-	hud?: TodoHudVisibility;
-	/** The to-do results, edits and HUD choices after `snapshot`, in path order; never stored. */
-	later?: SessionEntry[];
-}
-
-/** What a resume restores of the to-do list: its phases, and the HUD choice for phases a caller holds. */
-export interface TodoAnswer {
-	/** {@link getLatestTodoPhasesFromEntries}. */
-	phases: TodoPhase[];
-	/** {@link getTodoHudVisibility} for the phases the read names, else for {@link phases}. */
-	hud: TodoHudVisibility | undefined;
-}
-
-/** Whether `entry` may be a to-do snapshot or HUD choice, by the fields a cold entry keeps in memory. */
-function isTodoCandidate(entry: SessionEntry): boolean {
-	if (entry.type === "message") return entry.message.role === "toolResult" && entry.message.toolName === "todo";
-	return (
-		entry.type === "custom" &&
-		(entry.customType === USER_TODO_EDIT_CUSTOM_TYPE || entry.customType === TODO_HUD_STATE_CUSTOM_TYPE)
-	);
-}
-
-/** The newest snapshot and its HUD choice: from `state.later` walked newest first, else `state`'s own. */
-function resolvedTodo(state: TodoState): Pick<TodoState, "snapshot" | "hud"> {
-	const later = state.later ?? [];
-	let snapshot = state.snapshot;
-	let hud = state.hud;
-	let start = -1;
-	for (let index = later.length - 1; index >= 0; index--) {
-		const phases = canonicalTodoPhases(later[index]!);
-		if (!phases) continue;
-		snapshot = { sourceEntryId: later[index]!.id, fingerprint: todoPhasesFingerprint(phases), phases };
-		hud = undefined;
-		start = index;
-		break;
-	}
-	if (!snapshot) return {};
-	for (let index = later.length - 1; index > start; index--) {
-		const entry = later[index]!;
-		const choice = hudChoiceOf(entry, snapshot);
-		if (choice !== undefined) {
-			hud = choice;
-			break;
-		}
-	}
-	return hud === undefined ? { snapshot } : { snapshot, hud };
-}
-
-/** The to-do list a resume restores ({@link getLatestTodoPhasesFromEntries}, {@link getTodoHudVisibility}) as a fold. */
-export const todoReducer: SessionReducer<TodoState, TodoAnswer, readonly TodoPhase[] | undefined> = {
-	id: "core.todo",
-	version: 2,
-	scope: "path",
-	retains: "the newest to-do snapshot, its blocked tasks read as pending, and the newest HUD choice recorded for it",
-	init: () => ({}),
-	step(state, entry) {
-		if (isTodoCandidate(entry)) (state.later ??= []).push(entry);
-	},
-	bound: state => resolvedTodo(state),
-	read(state, _now, held) {
-		const { snapshot, hud } = resolvedTodo(state);
-		const phases = snapshot ? clonePhases(snapshot.phases) : [];
-		const fingerprint = todoPhasesFingerprint(held ?? phases);
-		return { phases, hud: snapshot?.fingerprint === fingerprint ? hud : undefined };
-	},
-	validate: (state): state is TodoState =>
-		isRecord(state) &&
-		(state.later === undefined || Array.isArray(state.later)) &&
-		(state.snapshot === undefined ||
-			(isRecord(state.snapshot) &&
-				typeof state.snapshot.sourceEntryId === "string" &&
-				typeof state.snapshot.fingerprint === "string" &&
-				Array.isArray(state.snapshot.phases))),
-};
 
 function resolveTaskOrError(
 	phases: TodoPhase[],

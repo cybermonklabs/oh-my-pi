@@ -1,7 +1,7 @@
 /**
  * `/tan` inherits the parent's conversation for context, not as new memory.
  * The clone sends the parent's recalled prompt unchanged and retains only
- * the work added to its own transcript, also once it reopens from its newest
+ * the work added to its own transcript, also once it reopens after a
  * compaction; a copy of the clone, whose boundary names the clone, retains it all.
  */
 import { afterEach, expect, it, vi } from "bun:test";
@@ -52,13 +52,13 @@ function appendTurn(manager: SessionManager, question: string): void {
 /**
  * A parent of four turns, retained through its third to the scope a {@link Process} retains to, and a `/tan` fork of
  * it as the `/tan` command writes one (the parent's entries, then a boundary naming the fork), with two turns of its
- * own. `padding` characters lengthen each of the parent's first two questions. The fork is stored and open.
+ * own. The fork is stored and open.
  */
-async function tanFork(dir: TempDir, padding = 0): Promise<SessionManager> {
+async function tanFork(dir: TempDir): Promise<SessionManager> {
 	const sessions = dir.join("sessions");
 	const parent = SessionManager.create(dir.path(), sessions);
-	appendTurn(parent, `parent question one ${"p".repeat(padding)}`);
-	appendTurn(parent, `parent question two ${"p".repeat(padding)}`);
+	appendTurn(parent, "parent question one");
+	appendTurn(parent, "parent question two");
 	appendTurn(parent, "parent question three");
 	persistRetainedThrough(parent, retainScope(), entryIdOf(parent, "reply to parent question three"));
 	appendTurn(parent, "parent question four");
@@ -217,13 +217,11 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 });
 
 it.each(["last-turn", "append", "full-session"] as const)(
-	"retains only a compacted /tan fork's own turns once it reopens from its newest compaction, and recalls with the copied transcript (%s)",
+	"retains only a compacted /tan fork's own turns once it reopens, and recalls with the copied transcript (%s)",
 	async retainMode => {
 		startClock();
-		using dir = TempDir.createSync("@omp-tan-partial-retain-");
-		// The two long parent questions make the fork long enough, over 1 MiB, that a resume reads it from its newest
-		// compaction on.
-		const fork = await tanFork(dir, 600_000);
+		using dir = TempDir.createSync("@omp-tan-compacted-retain-");
+		const fork = await tanFork(dir);
 		fork.appendCompaction("fork summary", undefined, entryIdOf(fork, "fork question two"), 100);
 		await fork.flush();
 		const file = sessionFileOf(fork);
@@ -240,14 +238,12 @@ it.each(["last-turn", "append", "full-session"] as const)(
 			recallMaxQueryChars: 100_000,
 		});
 		try {
-			expect(reopened.isHistoryLoaded()).toBe(false);
 			await omp.state.beforeAgentStartPrompt("fork question three");
 			omp.userTurn("fork question three");
 			await omp.enqueue();
 
 			expect(bank.recallRequests.map(request => request.query).join("\n")).toContain("parent question four");
-			// Cut to 40 characters: a failure prints none of the long questions whole.
-			expect(bank.sent().map(texts => texts.map(text => text.slice(0, 40)))).toEqual([
+			expect(bank.sent()).toEqual([
 				[...turnTexts("fork question one"), ...turnTexts("fork question two"), ...turnTexts("fork question three")],
 			]);
 		} finally {

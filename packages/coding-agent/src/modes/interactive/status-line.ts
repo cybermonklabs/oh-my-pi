@@ -824,17 +824,9 @@ export class SessionStatusLine implements StatusLineModel {
 		};
 	}
 
-	/**
-	 * The `tree` segment's position; only the main session's tree has one. A session read from its newest compaction on
-	 * shows none until its older entries are read: the deepest fork can lie before the cut, and a render reads no
-	 * history.
-	 */
+	/** The `tree` segment's position; only the main session's tree has one. */
 	#treePosition(): StatusFacts["treePosition"] {
-		const manager = this.#session.sessionManager as {
-			getTreePosition?(): StatusFacts["treePosition"];
-			isHistoryLoaded?(): boolean;
-		};
-		if (manager.isHistoryLoaded?.() === false) return undefined;
+		const manager = this.#session.sessionManager as { getTreePosition?(): StatusFacts["treePosition"] };
 		return manager.getTreePosition?.();
 	}
 

@@ -119,9 +119,12 @@ afterEach(async () => {
 }, 50_000);
 
 /** Session whose only prune candidate is a big useless result inside the cache-warm window. */
-function setup() {
+function setup(kept: "in a file" | "in memory" = "in a file") {
 	const storage = new InstrumentedFileSessionStorage();
-	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path(), storage);
+	const sessionManager =
+		kept === "in memory"
+			? SessionManager.inMemory()
+			: SessionManager.create(harnessDir().path(), harnessDir().path(), storage);
 	onDispose(() => sessionManager.close());
 	[
 		user(FIRST_PROMPT),
@@ -563,5 +566,97 @@ describe("AgentSession per-turn prune persistence", () => {
 			expect(storedResult(sessionManager, grep.id).prunedAt).toBeDefined();
 			expect(storedResult(sessionManager, grep.id).content).toEqual([{ type: "text", text: USELESS_NOTICE }]);
 		}, 10_000);
+
+		/** What an OpenAI remote compaction stores: only OpenAI's models can read it. */
+		const openAiOnly = () => {
+			const compactionItem = { type: "compaction", encrypted_content: "native-state" };
+			return {
+				openaiRemoteCompaction: { provider: "openai", replacementHistory: [compactionItem], compactionItem },
+			};
+		};
+		const rebuildContext = (session: AgentSession) =>
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		const seededResultId = (manager: SessionManager): string => {
+			const entry = manager
+				.getBranch()
+				.find(candidate => candidate.type === "message" && candidate.message.role === "toolResult");
+			if (!entry) throw new Error("Expected seeded result");
+			return entry.id;
+		};
+
+		// If this regresses, each request sends a useless result again in full, or the pass blanks one that no request
+		// sends and the transcript loses it.
+		it.each([
+			{ after: "no clear", cleared: false },
+			{ after: "a clear", cleared: true },
+		])(
+			"starts at the newest compaction the model can read when a newer one is OpenAI's, with $after between them",
+			async ({ cleared }) => {
+				const { session, sessionManager } = setup("in memory");
+				const summarizedId = seededResultId(sessionManager);
+				const keptId = sessionManager.appendMessage(user("Look for the others."));
+				sessionManager.appendCompaction("Nothing found yet.", undefined, keptId, 10_000);
+				sessionManager.appendMessage(grepCall("call-between", "FIXME"));
+				const betweenId = sessionManager.appendMessage(toolResult("call-between", "grep", BIG_TEXT, true));
+				sessionManager.appendMessage(say("Nothing there either."));
+				if (cleared) sessionManager.appendResetBoundary();
+				const newestId = sessionManager.appendMessage(user("Go on."));
+				sessionManager.appendCompaction("OpenAI's own state.", undefined, newestId, 10_000, {
+					preserveData: openAiOnly(),
+				});
+				rebuildContext(session);
+				expect(resultText(session.agent.state.messages)).toBeUndefined();
+				expect(resultText(session.agent.state.messages, "call-between")).toBe(cleared ? undefined : BIG_TEXT);
+
+				await commitTurn(session);
+
+				const whole: ToolResultMessage["content"] = [{ type: "text", text: BIG_TEXT }];
+				expect({
+					summarized: storedResult(sessionManager, summarizedId).content,
+					between: storedResult(sessionManager, betweenId).content,
+				}).toEqual({ summarized: whole, between: cleared ? whole : [{ type: "text", text: USELESS_NOTICE }] });
+			},
+			10_000,
+		);
+
+		/** Each takes the seeded result out of the model's context, and gives the change that brings it back. */
+		const RETURNS: Record<string, (manager: SessionManager) => () => unknown> = {
+			"a move to the branch without the clear": manager => {
+				const leafId = manager.getLeafId();
+				if (!leafId) throw new Error("Expected seeded history");
+				manager.appendResetBoundary();
+				return () => manager.branch(leafId);
+			},
+			"a restore of the state before the clear": manager => {
+				const before = manager.captureState();
+				manager.appendResetBoundary();
+				return () => manager.restoreState(before);
+			},
+			"a patch that makes the only compaction OpenAI's": manager => {
+				const keptId = manager.appendMessage(user("Go on."));
+				const compactionId = manager.appendCompaction("Nothing found.", undefined, keptId, 10_000);
+				return () => manager.patchEntries([{ entryId: compactionId, entry: { preserveData: openAiOnly() } }]);
+			},
+		};
+		// If this regresses, a pass keeps the range that an earlier turn's pass found, and every later request sends the
+		// result again in full.
+		it.each(Object.keys(RETURNS))(
+			"prunes a useless result that %s brings back into the context",
+			async change => {
+				const { session, sessionManager } = setup("in memory");
+				const resultId = seededResultId(sessionManager);
+				const bringBack = RETURNS[change]!(sessionManager);
+				rebuildContext(session);
+				await commitTurn(session, [say("Noted.")]);
+				expect(storedResult(sessionManager, resultId).content).toEqual([{ type: "text", text: BIG_TEXT }]);
+
+				await bringBack();
+				rebuildContext(session);
+				expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
+				await commitTurn(session, [say("Moving on.")]);
+				expect(storedResult(sessionManager, resultId).content).toEqual([{ type: "text", text: USELESS_NOTICE }]);
+			},
+			10_000,
+		);
 	});
 });

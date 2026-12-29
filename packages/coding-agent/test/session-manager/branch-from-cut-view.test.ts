@@ -1,11 +1,9 @@
 /**
- * `SessionManager.getBranchFromCut()` of a session read from its newest compaction on, whose older entries are not
- * loaded, is the manager's memo, as `getBranchView()` is: the same array while the branch, the cut, the compactions
- * the cut comes from and the entry bodies do not change, grown at its end by an entry appended to the leaf, and a new
- * array once any of them changes. The caches that hold that array by identity (`AppendOnlySystemPrompt`,
- * `AppendOnlyResponses`) then keep what they read across requests instead of reading the whole part from the cut again
- * on each call, and still read what a turn between the requests adds. `SessionMaintenance`'s archive lookup reads
- * `getLoadedBranch()`, and keeps its miss in the same way.
+ * `SessionManager.getBranchFromCut()` is the manager's memo, as `getBranchView()` is: the same array while the branch,
+ * the cut, the compactions the cut comes from and the entry bodies do not change, grown at its end by an entry appended
+ * to the leaf, and a new array once any of them changes. The caches that hold a view by identity
+ * (`AppendOnlySystemPrompt`, `AppendOnlyResponses`, `SessionMaintenance`'s archive lookup) then keep what they read
+ * across requests instead of reading it again on each call, and still read what a turn between the requests adds.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -25,7 +23,6 @@ import {
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { promptCacheModelKey } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
@@ -34,7 +31,6 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 import {
 	assistant,
-	FullReadStorage,
 	type GeneratedSession,
 	generateSession,
 	OPENAI_NATIVE_COMPACTION,
@@ -131,7 +127,7 @@ function weakFromCut(manager: SessionManager): WeakRef<object> {
 	return new WeakRef(manager.getBranchFromCut());
 }
 
-describe("getBranchFromCut() of a session read from its newest compaction on", () => {
+describe("getBranchFromCut()", () => {
 	const cleanups: Array<() => Promise<void> | void> = [];
 	const originalAgentDir = getAgentDir();
 	let agentDir: TempDir;
@@ -181,34 +177,30 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 		return session;
 	}
 
-	/**
-	 * A generated session opened from its newest compaction on, or `whole` (storage that cannot read from an offset
-	 * reads every session whole, its history loaded).
-	 */
-	async function openFromCut(whole = false): Promise<FromCutSession> {
+	/** A generated session, resumed: one compaction about 300 KB before the end that keeps the last 100 KB. */
+	async function openCompacted(): Promise<FromCutSession> {
 		const dir = TempDir.createSync("@omp-branch-from-cut-");
 		cleanups.push(() => dir.removeSync());
-		// One compaction about 300 KB before the end that keeps the last 100 KB: a resume reads from its cut on.
 		const generated = await generateSession(dir.path(), 1.5 * MiB, { lastBefore: 300 * KiB });
-		const storage = whole ? new FullReadStorage() : new FileSessionStorage();
-		const manager = await SessionManager.open(generated.file, dir.path(), storage, { suppressBreadcrumb: true });
+		const manager = await SessionManager.open(generated.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
 		cleanups.push(() => manager.close());
-		expect(manager.isHistoryLoaded()).toBe(whole);
 		return { manager, generated };
 	}
 
-	/** The loaded branch from the entry `fromCut` starts at, as a fresh copy would give it. */
+	/** The branch from the entry `fromCut` starts at, as a fresh copy would give it. */
 	function freshFromCut(manager: SessionManager, fromCut: readonly SessionEntry[]): string[] {
-		const loaded = manager.getLoadedBranch();
-		const start = loaded.indexOf(fromCut[0]!);
+		const branch = manager.getBranchView();
+		const start = branch.indexOf(fromCut[0]!);
 		expect(start).toBeGreaterThanOrEqual(0);
-		return loaded.slice(start).map(entry => entry.id);
+		return branch.slice(start).map(entry => entry.id);
 	}
 
 	it(
 		"returns the same array on each call while nothing changes",
 		async () => {
-			const { manager, generated } = await openFromCut();
+			const { manager, generated } = await openCompacted();
 			const first = manager.getBranchFromCut();
 			expect(first[0]?.id).toBe(generated.cut);
 			expect(first.some(entry => entry.id === generated.compactions.at(-1))).toBe(true);
@@ -222,17 +214,17 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"grows the array it handed out at its end in the same step as the branch view when an entry extends the leaf",
 		async () => {
-			const { manager } = await openFromCut();
-			const loaded = manager.getLoadedBranch();
+			const { manager } = await openCompacted();
+			const branch = manager.getBranchView();
 			const before = manager.getBranchFromCut();
 			const length = before.length;
 			const appended = manager.appendMessage(user("one more request"));
-			// The loaded branch view grows in place: the append changes neither the branch view nor the cut.
-			expect(manager.getLoadedBranch()).toBe(loaded);
+			// The branch view grows in place: the append changes neither the branch view nor the cut.
+			expect(manager.getBranchView()).toBe(branch);
 			// A holder sees the entry before it calls again, as a holder of the branch view does.
 			expect(before).toHaveLength(length + 1);
 			expect(before.at(-1)?.id).toBe(appended);
-			expect(before.at(-1)).toBe(loaded.at(-1));
+			expect(before.at(-1)).toBe(branch.at(-1));
 			const after = manager.getBranchFromCut();
 			expect(after).toBe(before);
 			expect(after.map(entry => entry.id)).toEqual(freshFromCut(manager, after));
@@ -243,14 +235,14 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"returns a new array after the leaf moves, and leaves the one it handed out as it was",
 		async () => {
-			const { manager } = await openFromCut();
-			const loaded = manager.getLoadedBranch();
+			const { manager } = await openCompacted();
+			const branch = manager.getBranchView();
 			const before = manager.getBranchFromCut();
 			const length = before.length;
 			const leafBefore = before.at(-1)?.id;
 			const target = before.at(-3)!.id;
 			manager.branch(target);
-			expect(manager.getLoadedBranch()).not.toBe(loaded);
+			expect(manager.getBranchView()).not.toBe(branch);
 			const after = manager.getBranchFromCut();
 			expect(after).not.toBe(before);
 			expect(after.at(-1)?.id).toBe(target);
@@ -270,14 +262,14 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"returns a new array when a compaction appended to the leaf moves the cut",
 		async () => {
-			const { manager, generated } = await openFromCut();
-			const loaded = manager.getLoadedBranch();
+			const { manager, generated } = await openCompacted();
+			const branch = manager.getBranchView();
 			const before = manager.getBranchFromCut();
 			const length = before.length;
 			const kept = before.at(-2)!.id;
 			const compaction = manager.appendCompaction("a later summary", undefined, kept, 1000);
 			// The compaction extends the leaf: only the cut changed. The array handed out grows with the branch view.
-			expect(manager.getLoadedBranch()).toBe(loaded);
+			expect(manager.getBranchView()).toBe(branch);
 			expect(before).toHaveLength(length + 1);
 			expect(before.at(-1)?.id).toBe(compaction);
 			const after = manager.getBranchFromCut();
@@ -298,13 +290,13 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"returns a new array when a compaction appended to the leaf keeps the same cut",
 		async () => {
-			const { manager, generated } = await openFromCut();
-			const loaded = manager.getLoadedBranch();
+			const { manager, generated } = await openCompacted();
+			const branch = manager.getBranchView();
 			const before = manager.getBranchFromCut();
 			const length = before.length;
 			// Compacted again with no new turn: the new compaction keeps the entry the open's compaction kept.
 			const compaction = manager.appendCompaction("the same turns again", undefined, generated.cut, 1000);
-			expect(manager.getLoadedBranch()).toBe(loaded);
+			expect(manager.getBranchView()).toBe(branch);
 			expect(before).toHaveLength(length + 1);
 			expect(before.at(-1)?.id).toBe(compaction);
 			const after = manager.getBranchFromCut();
@@ -324,8 +316,8 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"returns a new array after a patch changes an entry's body in place",
 		async () => {
-			const { manager } = await openFromCut();
-			const loaded = manager.getLoadedBranch();
+			const { manager } = await openCompacted();
+			const branch = manager.getBranchView();
 			const before = manager.getBranchFromCut();
 			const length = before.length;
 			const target = before.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
@@ -334,10 +326,9 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 			await manager.patchEntries([{ entryId: target.id, message: { continued: true } }]);
 			expect(manager.bodyRevision).toBeGreaterThan(revision);
 			// The patch record extends the leaf and moves no cut: only the body revision changed.
-			expect(manager.getLoadedBranch()).toBe(loaded);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			expect(manager.getBranchView()).toBe(branch);
 			expect(before).toHaveLength(length + 1);
-			expect(before.at(-1)).toBe(loaded.at(-1));
+			expect(before.at(-1)).toBe(branch.at(-1));
 			const after = manager.getBranchFromCut();
 			expect(after).not.toBe(before);
 			expect(after[0]).toBe(before[0]);
@@ -354,7 +345,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"holds the array it hands out until the manager releases its entries",
 		async () => {
-			const { manager } = await openFromCut();
+			const { manager } = await openCompacted();
 			const ref = weakFromCut(manager);
 			// The manager keeps its memo: nothing else holds the array.
 			expect(await collected(ref, 1_000)).toBe(false);
@@ -370,7 +361,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"keeps AppendOnlySystemPrompt's scans across two requests, and reads the record a turn between them adds",
 		async () => {
-			const { manager, generated } = await openFromCut();
+			const { manager, generated } = await openCompacted();
 			const blocks = [`another model's prompt ${"p".repeat(64)}`];
 			const probeId = manager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, {
 				modelKey: PROBE_MODEL_KEY,
@@ -407,7 +398,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"keeps AppendOnlyResponses' scan across two requests, and reads the record a turn between them adds",
 		async () => {
-			const { manager } = await openFromCut();
+			const { manager } = await openCompacted();
 			const prompt = new AppendOnlySystemPrompt(manager);
 			const epoch = prompt.epoch;
 			const probeId = manager.appendCustomEntry("openai-responses-prefix", {
@@ -458,70 +449,58 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 		TIMEOUT,
 	);
 
-	for (const [opened, whole] of [
-		["read from its cut", false],
-		["read whole", true],
-	] as const) {
-		it(
-			`keeps SessionMaintenance's archive miss across two Claude requests of a session ${opened}, and finds an archive a patch then adds`,
-			async () => {
-				const { manager, generated } = await openFromCut(whole);
-				const compaction = manager.getEntry(generated.compactions.at(-1)!);
-				if (compaction?.type !== "compaction") throw new Error("Expected the open's compaction");
-				// No archive backs it, and its summary declares no reasoning: a Claude request looks the archive up.
-				expect(compaction.preserveData).toBeUndefined();
-				const session = startSession(manager);
-				const fromCut = manager.getBranchFromCut();
-				const lookups = countArchiveLookups(compaction);
-				const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
-				const request = async () =>
-					JSON.stringify(await session.convertMessagesToLlm(session.messages, undefined, claude));
-				const first = await request();
-				expect(first).toContain(compaction.summary);
-				expect(lookups.visits).toBe(1);
+	it(
+		"keeps SessionMaintenance's archive miss across two Claude requests, and finds an archive a patch then adds",
+		async () => {
+			const { manager, generated } = await openCompacted();
+			const compaction = manager.getEntry(generated.compactions.at(-1)!);
+			if (compaction?.type !== "compaction") throw new Error("Expected the open's compaction");
+			// No archive backs it, and its summary declares no reasoning: a Claude request looks the archive up.
+			expect(compaction.preserveData).toBeUndefined();
+			const session = startSession(manager);
+			const fromCut = manager.getBranchFromCut();
+			const lookups = countArchiveLookups(compaction);
+			const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
+			const request = async () =>
+				JSON.stringify(await session.convertMessagesToLlm(session.messages, undefined, claude));
+			const first = await request();
+			expect(first).toContain(compaction.summary);
+			expect(lookups.visits).toBe(1);
 
-				// A turn between the requests adds no archive: the second request is answered from the same miss.
-				manager.appendMessage(user("the next request"));
-				manager.appendMessage(assistant("its answer", "anthropic"));
-				expect(await request()).toBe(first);
-				expect(manager.getBranchFromCut()).toBe(fromCut);
-				expect(lookups.visits).toBe(1);
-				expect(archiveScans).not.toHaveBeenCalled();
+			// A turn between the requests adds no archive: the second request is answered from the same miss.
+			manager.appendMessage(user("the next request"));
+			manager.appendMessage(assistant("its answer", "anthropic"));
+			expect(await request()).toBe(first);
+			expect(manager.getBranchFromCut()).toBe(fromCut);
+			expect(lookups.visits).toBe(1);
+			expect(archiveScans).not.toHaveBeenCalled();
 
-				// A patch gives the summary's own compaction an archive in place: the body revision changes, so the next
-				// request looks again and finds it.
-				const rendered = await snapcompact.compact(
-					{
-						firstKeptEntryId: compaction.firstKeptEntryId,
-						messagesToSummarize: archivedTurns(),
-						turnPrefixMessages: [],
-						tokensBefore: 100_000,
-						fileOps: snapcompact.createFileOps(),
-					},
-					{ model: gpt },
-				);
-				if (!rendered.preserveData || !snapcompact.getPreservedArchive(rendered.preserveData)) {
-					throw new Error("Expected the rendered archive");
-				}
-				await manager.patchEntries([{ entryId: compaction.id, entry: { preserveData: rendered.preserveData } }]);
-				const third = await request();
-				// The archive was found and read: Claude gets its view without reasoning in place of the plain summary.
-				expect(archiveScans).toHaveBeenCalled();
-				expect(third).not.toBe(first);
-				expect(third).not.toContain(REASONING);
-				expect(manager.isHistoryLoaded()).toBe(whole);
-				if (!whole) {
-					// Beside an archive the context keeps user prompts from before the cut, which this session has not read:
-					// the part from the cut asks for the history now, as the request above did not.
-					expect(() => manager.getBranchFromCut()).toThrow(SessionHistoryNotLoadedError);
-					await manager.loadHistory();
-				}
-				expect(manager.getBranchFromCut()[0]).toBe(fromCut[0]);
-				expect(manager.getBranchFromCut()).not.toBe(fromCut);
-			},
-			TIMEOUT,
-		);
-	}
+			// A patch gives the summary's own compaction an archive in place: the body revision changes, so the next
+			// request looks again and finds it.
+			const rendered = await snapcompact.compact(
+				{
+					firstKeptEntryId: compaction.firstKeptEntryId,
+					messagesToSummarize: archivedTurns(),
+					turnPrefixMessages: [],
+					tokensBefore: 100_000,
+					fileOps: snapcompact.createFileOps(),
+				},
+				{ model: gpt },
+			);
+			if (!rendered.preserveData || !snapcompact.getPreservedArchive(rendered.preserveData)) {
+				throw new Error("Expected the rendered archive");
+			}
+			await manager.patchEntries([{ entryId: compaction.id, entry: { preserveData: rendered.preserveData } }]);
+			const third = await request();
+			// The archive was found and read: Claude gets its view without reasoning in place of the plain summary.
+			expect(archiveScans).toHaveBeenCalled();
+			expect(third).not.toBe(first);
+			expect(third).not.toContain(REASONING);
+			expect(manager.getBranchFromCut()[0]).toBe(fromCut[0]);
+			expect(manager.getBranchFromCut()).not.toBe(fromCut);
+		},
+		TIMEOUT,
+	);
 
 	it(
 		"returns a new array when a model switch changes which compaction the context can read",
@@ -546,8 +525,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 				preserveData: OPENAI_NATIVE_COMPACTION,
 			});
 			manager.appendMessage(user("the last request"));
-			expect(manager.isHistoryLoaded()).toBe(true);
-			const loaded = manager.getLoadedBranch();
+			const branch = manager.getBranchView();
 
 			manager.buildSessionContext({ model: gpt });
 			const forGpt = manager.getBranchFromCut();
@@ -556,7 +534,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 
 			// The branch view and the bodies stay; only the compaction the cut comes from changes.
 			manager.buildSessionContext({ model: claude });
-			expect(manager.getLoadedBranch()).toBe(loaded);
+			expect(manager.getBranchView()).toBe(branch);
 			const forClaude = manager.getBranchFromCut();
 			expect(forClaude).not.toBe(forGpt);
 			expect(forClaude[0]?.id).toBe(keptByOlder);
@@ -569,31 +547,6 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 			expect(back[0]?.id).toBe(keptByNewer);
 			expect(forGpt[0]?.id).toBe(keptByNewer);
 			expect(forClaude[0]?.id).toBe(keptByOlder);
-		},
-		TIMEOUT,
-	);
-
-	it(
-		"returns a new array once the history before the cut is loaded, and grows that one",
-		async () => {
-			const { manager, generated } = await openFromCut();
-			const before = manager.getBranchFromCut();
-			const ids = before.map(entry => entry.id);
-			const loadedBefore = manager.getLoadedBranch();
-			await manager.loadHistory();
-			expect(manager.isHistoryLoaded()).toBe(true);
-			expect(manager.getLoadedBranch()).not.toBe(loadedBefore);
-			expect(manager.getLoadedBranch().length).toBeGreaterThan(loadedBefore.length);
-			const after = manager.getBranchFromCut();
-			expect(after).not.toBe(before);
-			expect(after[0]?.id).toBe(generated.cut);
-			expect(after.map(entry => entry.id)).toEqual(ids);
-			expect(manager.getBranchFromCut()).toBe(after);
-			// The new array grows with the whole branch view; the one handed out before the load no longer does.
-			const appended = manager.appendMessage(user("a request after the load"));
-			expect(after.at(-1)?.id).toBe(appended);
-			expect(manager.getBranchView().at(-1)?.id).toBe(appended);
-			expect(before.map(entry => entry.id)).toEqual(ids);
 		},
 		TIMEOUT,
 	);

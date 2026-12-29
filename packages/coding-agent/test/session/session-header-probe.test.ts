@@ -12,15 +12,6 @@ import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-ti
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-import {
-	damageOlderLines,
-	deterministic,
-	FullReadStorage,
-	type GeneratedSession,
-	generateSession,
-	MiB,
-	pathSince,
-} from "./resume-tail-fixture";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 const STREAMED_BYTES = 8 * 1024 * 1024;
@@ -48,35 +39,6 @@ class CountingStorage extends FileSessionStorage {
 	override readText(file: string): Promise<string> {
 		this.reads.push("readText");
 		return super.readText(file);
-	}
-}
-
-/**
- * File storage on which another writer rewrites `target` to `next` right after the first read of its stored head:
- * the header probe's, before the open waits for the recorded cwd and loads the session.
- */
-class RewrittenAfterProbeStorage extends FileSessionStorage {
-	rewritten = false;
-
-	constructor(
-		readonly target: string,
-		readonly next: string,
-	) {
-		super();
-	}
-
-	override async readTextSlices(
-		file: string,
-		prefixBytes: number,
-		suffixBytes: number,
-		keepBom?: boolean,
-	): Promise<[string, string]> {
-		const slices = await super.readTextSlices(file, prefixBytes, suffixBytes, keepBom);
-		if (file === this.target && !this.rewritten) {
-			this.rewritten = true;
-			await Bun.write(file, this.next);
-		}
-		return slices;
 	}
 }
 
@@ -152,15 +114,14 @@ describe("probeSessionFile", () => {
 				await storage.writeText(file, coveredSession(bytes));
 				await storage.updateSessionTitle(file, { title: "Shown", source: "user", updatedAt: TIMESTAMP });
 
-				const probed = await probeSessionFile(file, storage, { tail: true });
+				const probed = await probeSessionFile(file, storage);
 				const loaded = await loadSessionFile(file, storage);
 
 				expect({
 					probed: probed.header?.id,
-					head: probed.head?.header.id,
 					loaded: (loaded.entries[0] as SessionHeader).id,
 					title: probed.header?.title,
-				}).toEqual({ probed: "stored", head: "stored", loaded: "stored", title: "Shown" });
+				}).toEqual({ probed: "stored", loaded: "stored", title: "Shown" });
 				expect(probed.header).toEqual(loaded.entries[0] as SessionHeader);
 			} finally {
 				await client.end();
@@ -169,95 +130,14 @@ describe("probeSessionFile", () => {
 	}
 });
 
-describe("SessionManager.open of a session it may read from its newest compaction on", () => {
-	// If this regresses, `omp --resume <path>` of a session whose stored header another writer changed after the open
-	// probed it (here its cwd, to another project's of the same length) resumes under the header and in the project
-	// the session no longer records, while a full load of the same bytes adopts the new ones.
-	it("adopts the header stored after its probe when it opens fail-closed from the newest compaction", async () => {
-		using before = TempDir.createSync("@omp-probe-before-");
-		using after = TempDir.createSync("@omp-probe-after--");
-		const undo = deterministic();
-		let fixture: GeneratedSession;
-		try {
-			fixture = await generateSession(before.path(), 2 * MiB, { lastBefore: 32 * 1024 });
-		} finally {
-			undo();
-		}
-		const text = await Bun.file(fixture.file).text();
-		const moved = text.replace(JSON.stringify(before.path()), JSON.stringify(after.path()));
-		const storage = new RewrittenAfterProbeStorage(fixture.file, moved);
-		const loads = { ...SessionManager.transcriptLoads };
-
-		const manager = await SessionManager.open(fixture.file, undefined, storage, {
-			throwIfMissing: true,
-			suppressBreadcrumb: true,
-		});
-		try {
-			expect({
-				sameSize: Buffer.byteLength(moved) === Buffer.byteLength(text),
-				rewritten: storage.rewritten,
-				path: pathSince(loads),
-				historyLoaded: manager.isHistoryLoaded(),
-				headerCwd: manager.getHeader()?.cwd,
-				cwd: manager.getCwd(),
-			}).toEqual({
-				sameSize: true,
-				rewritten: true,
-				path: "partial",
-				historyLoaded: false,
-				headerCwd: after.path(),
-				cwd: after.path(),
-			});
-		} finally {
-			await manager.close();
-		}
-	}, 120_000);
-
-	it("recovers damaged older lines against the corrected fail-closed header, not the stale probe", async () => {
-		using before = TempDir.createSync("@omp-probe-before-");
-		using after = TempDir.createSync("@omp-probe-after--");
-		const undo = deterministic();
-		let manager: SessionManager | undefined;
-		let full: SessionManager | undefined;
-		try {
-			const fixture = await generateSession(before.path(), 2 * MiB, { lastBefore: 32 * 1024 });
-			await damageOlderLines(fixture.file, "inserted junk");
-			const moved = (await Bun.file(fixture.file).text()).replace(
-				JSON.stringify(before.path()),
-				JSON.stringify(after.path()),
-			);
-			const storage = new RewrittenAfterProbeStorage(fixture.file, moved);
-			const loads = { ...SessionManager.transcriptLoads };
-			manager = await SessionManager.open(fixture.file, undefined, storage, {
-				throwIfMissing: true,
-				suppressBreadcrumb: true,
-			});
-			expect(pathSince(loads)).toBe("partial");
-			expect(manager.getHeader()?.cwd).toBe(after.path());
-			expect(manager.getCwd()).toBe(after.path());
-			full = await SessionManager.open(fixture.file, undefined, new FullReadStorage(), { suppressBreadcrumb: true });
-			await manager.loadHistory();
-			expect(JSON.stringify(manager.getEntries())).toBe(JSON.stringify(full.getEntries()));
-			expect(manager.getLeafId()).toBe(full.getLeafId());
-			expect(manager.getHeader()).toEqual(full.getHeader());
-			expect(manager.loadedMalformedRecords).toBe(full.loadedMalformedRecords);
-			expect(SessionManager.transcriptLoads.recovery - loads.recovery).toBe(1);
-			expect(await Bun.file(fixture.file).text()).toBe(moved);
-		} finally {
-			await manager?.close();
-			await full?.close();
-			undo();
-		}
-	}, 120_000);
-
+describe("SessionManager.open", () => {
 	// If this regresses, a resume of a session under 8 MiB whose header runs past the first 4 KiB reads and parses the
 	// whole transcript twice: once in the probe, for its header, and once more for the load.
 	it("opens a session under 8 MiB whose header runs past the slice from the one full read its probe made", async () => {
 		using dir = TempDir.createSync("@omp-header-probe-");
 		const previousSessionFiles = Array.from({ length: 200 }, (_, index) => `/sessions/older/${index}.jsonl`);
-		const file = await writeSession(dir.path(), 2 * MiB, { previousSessionFiles });
+		const file = await writeSession(dir.path(), 2 * 1024 * 1024, { previousSessionFiles });
 		const storage = new CountingStorage();
-		const loads = { ...SessionManager.transcriptLoads };
 
 		const manager = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
 		try {
@@ -265,12 +145,10 @@ describe("SessionManager.open of a session it may read from its newest compactio
 			const full = await loadSessionFile(file, new FileSessionStorage());
 			expect({
 				reads,
-				path: pathSince(loads),
 				previousSessionFiles: manager.getHeader()?.previousSessionFiles,
 				entries: manager.getEntries().map(entry => entry.id),
 			}).toEqual({
-				reads: ["readTextSlices(4096, 0)", "readText"],
-				path: "full",
+				reads: ["readText"],
 				previousSessionFiles,
 				entries: full.entries.slice(1).map(entry => (entry as SessionEntry).id),
 			});

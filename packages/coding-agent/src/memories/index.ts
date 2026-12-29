@@ -46,7 +46,6 @@ import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with 
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { journalCompletion } from "../session/model-usage-journal";
-import { MEMORY_SNAPSHOT_ENTRY_TYPE, type MemorySnapshot, memorySnapshotReducer } from "../session/open-facts";
 import { resolveTypedModelSelector } from "../session/retry-fallback-chains";
 import { transcriptByteChunks } from "../session/session-loader";
 import {
@@ -196,9 +195,7 @@ export function startMemoryStartupTask(options: {
 }
 
 interface MemoryInstructionSession {
-	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "appendCustomEntry"> & {
-		readReducer(reducer: typeof memorySnapshotReducer, root: string): Omit<MemorySnapshot, "root"> | undefined;
-	};
+	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "appendCustomEntry" | "getBranchView">;
 	agent?: { state: { messages: readonly unknown[] } };
 }
 
@@ -227,6 +224,18 @@ interface MemoryStartupWriteSession extends MemoryInstructionSession {
 }
 
 type MemoryStartupSession = MemoryStartupCommitSession | MemoryStartupWriteSession;
+
+/**
+ * Custom session entry holding a {@link MemorySnapshot}: the consolidated memory the session's prompt was built from,
+ * so a resumed process reuses it instead of rereading files another session may have changed. An entry without one
+ * (`/memory clear`) ends the recorded snapshot.
+ */
+const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
+
+/** With the memory root it was read under: a session moved to another project must not reuse it. */
+interface MemorySnapshot extends MemoryToolDeveloperInstructionsSnapshot {
+	root: string;
+}
 
 interface MemoryToolDeveloperInstructionsSnapshot {
 	summary: string;
@@ -260,6 +269,34 @@ const memoryClears = new WeakMap<MemoryInstructionSession, number>();
 
 function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
 	return session.sessionManager.getSessionFile() ?? undefined;
+}
+
+function isMemorySnapshot(value: unknown): value is MemorySnapshot {
+	return (
+		isRecord(value) &&
+		typeof value.root === "string" &&
+		typeof value.summary === "string" &&
+		typeof value.learned === "string"
+	);
+}
+
+/**
+ * The snapshot the branch's newest record holds for `root`. An empty record, which `clear` writes, and one of another
+ * root hold none.
+ */
+export function recordedMemorySnapshot(
+	sessionManager: Pick<AgentSession["sessionManager"], "getBranchView">,
+	root: string,
+): MemoryToolDeveloperInstructionsSnapshot | undefined {
+	const branch = sessionManager.getBranchView();
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type !== "custom" || entry.customType !== MEMORY_SNAPSHOT_ENTRY_TYPE) continue;
+		const data = entry.data;
+		if (!isMemorySnapshot(data) || data.root !== root) return undefined;
+		return { summary: data.summary, learned: data.learned };
+	}
+	return undefined;
 }
 
 async function readMemoryToolDeveloperInstructionsSnapshot(
@@ -334,7 +371,7 @@ function startupSnapshot(
 } {
 	// This session's own record comes first: the per-root baseline is shared, and another session under
 	// the same root may have replaced it since this session's first build. An empty record (after `clear`) holds none.
-	const recorded = session.sessionManager.readReducer(memorySnapshotReducer, root);
+	const recorded = recordedMemorySnapshot(session.sessionManager, root);
 	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
 	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
@@ -481,7 +518,7 @@ async function memoryToolDeveloperInstructionsSnapshot(
 		return cached.snapshot;
 	}
 
-	const persisted = session.sessionManager.readReducer(memorySnapshotReducer, root);
+	const persisted = recordedMemorySnapshot(session.sessionManager, root);
 	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
 	if (!persisted && snapshot) {
 		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });

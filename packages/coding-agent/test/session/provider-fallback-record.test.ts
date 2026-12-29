@@ -62,6 +62,42 @@ describe("a recorded strict-tools fallback of a model a wrapper transport sends 
 			.filter(entry => entry.type === "custom" && entry.customType === PROVIDER_FALLBACKS);
 		expect(records).toHaveLength(1);
 	});
+
+	it("is not looked for again among the session's older entries after a prune", () => {
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.push(() => authStorage.close());
+		const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/provider-fallback-record/models.yml");
+		const recorded: ProviderFallback = {
+			api: "anthropic-messages",
+			baseUrl: "https://gateway.test",
+			modelId: "claude-opus-5-5",
+			off: "strict-tools",
+		};
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendCustomEntry(PROVIDER_FALLBACKS, { version: 1, fallbacks: [recorded] });
+		for (let n = 0; n < 20; n++) {
+			sessionManager.appendMessage({ role: "user", content: `request ${n}`, timestamp: n });
+		}
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const record = new ProviderFallbackRecord({ sessionManager, providerSessionState, modelRegistry });
+		record.sync();
+
+		let reads = 0;
+		for (const entry of sessionManager.getEntries()) {
+			const { type } = entry;
+			const get = () => {
+				reads++;
+				return type;
+			};
+			Object.defineProperty(entry, "type", { get, enumerable: true, configurable: true });
+		}
+		sessionManager.notifyPruned([]);
+		record.sync();
+		expect(reads).toBe(0);
+		// Read as holding no fallback, the record would have been written again.
+		expect(sessionManager.getEntries()).toHaveLength(21);
+		expect(providerFallbacks(providerSessionState)).toEqual([recorded]);
+	});
 });
 
 describe("a cache_control fallback", () => {

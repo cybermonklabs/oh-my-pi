@@ -7,7 +7,7 @@
  * equals a retained one's, or valid markers outside the selected range can exhaust that range. The replay dates a
  * call from its newest valid marker within the range and otherwise leaves it untimed. Settled background-job frames
  * (`job_result`) come from the session's index.
- * The bounded fixtures compare 200 and 2,000 rounds after the session's reducers have folded. The retry fixture
+ * The bounded fixtures compare 200 and 2,000 rounds. The retry fixture
  * preserves timing from an older marker; the off-branch and invalidated fixtures preserve untimed cards without
  * imposing an entry-visits bound.
  */
@@ -19,7 +19,6 @@ import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import {
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 	toolExecutionStartTimes,
-	turnTailReducer,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CustomEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -153,12 +152,11 @@ function visitsOfReplay(rounds: number, shape: Shape): Visits {
 	}
 	if (shape === "retried") manager.appendCompaction("Summary", undefined, kept!, 1_000);
 	const context = { messages: replayed } as SessionContext;
-	manager.readReducer(turnTailReducer, undefined);
 
 	const drawn = replayed.flatMap(message => (message.role === "toolResult" ? [message.toolCallId] : []));
 	const starts = toolExecutionStartTimes(manager.getEntries());
-	const loaded = manager.getLoadedBranch();
-	const fromKept = toolExecutionStartTimes(loaded.slice(loaded.findIndex(entry => entry.id === kept)));
+	const branch = manager.getBranchView();
+	const fromKept = toolExecutionStartTimes(branch.slice(branch.findIndex(entry => entry.id === kept)));
 	const visits: Visits = {
 		copied: 0,
 		markers: new Set(),
@@ -180,10 +178,10 @@ function visitsOfReplay(rounds: number, shape: Shape): Visits {
 		return entries;
 	};
 	// One view per branch array, as the manager hands out one: a reader may compare the branch it holds with it.
-	const getLoadedBranch = manager.getLoadedBranch.bind(manager);
+	const getBranchView = manager.getBranchView.bind(manager);
 	let counted: { readonly of: readonly SessionEntry[]; readonly view: readonly SessionEntry[] } | undefined;
-	manager.getLoadedBranch = () => {
-		const branch = getLoadedBranch();
+	manager.getBranchView = () => {
+		const branch = getBranchView();
 		if (counted?.of !== branch) {
 			const view = new Proxy(branch, {
 				get(target, key, receiver) {

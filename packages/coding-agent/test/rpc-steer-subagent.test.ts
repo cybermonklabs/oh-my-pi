@@ -183,7 +183,6 @@ describe("handleRpcSteerSubagent", () => {
 		const queuedSteers: Array<{ text: string; message: UserMessage; queueId?: string; onTaken?: () => void }> = [];
 		let streaming = false;
 		const session = {
-			applyPendingPrompt: async (_reason: string) => {},
 			state: { messages: [] },
 			settings: Settings.isolated(),
 			agent: { state: { systemPrompt: ["test"] } },

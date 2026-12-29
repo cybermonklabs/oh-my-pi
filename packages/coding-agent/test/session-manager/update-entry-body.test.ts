@@ -9,7 +9,7 @@ function setInputTokens(entry: SessionEntry, input: number): void {
 }
 
 describe("SessionManager.updateEntryBody", () => {
-	it("folds a core reducer again after updateEntryBody changes a folded field", () => {
+	it("counts the usage of an entry again after updateEntryBody changes it", () => {
 		const session = SessionManager.inMemory();
 		session.appendMessage(userMsg("prompt"));
 		const reply = session.appendMessage(assistantMsg("reply"));
@@ -19,7 +19,7 @@ describe("SessionManager.updateEntryBody", () => {
 		expect(session.getUsageStatistics().input).toBe(40);
 	});
 
-	it("folds a core reducer again after updateEntryBody throws midway", () => {
+	it("counts the usage of an entry again after updateEntryBody throws midway", () => {
 		const session = SessionManager.inMemory();
 		session.appendMessage(userMsg("prompt"));
 		const reply = session.appendMessage(assistantMsg("reply"));

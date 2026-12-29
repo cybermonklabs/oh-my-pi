@@ -492,9 +492,10 @@ describe("a session that could not be left", () => {
 			refusedFrom: "the first entry after a load that owes a whole write",
 		});
 		const { manager } = left;
-		vi.spyOn(manager, "isHistoryLoaded").mockImplementationOnce(() => {
+		const captureState = manager.captureState.bind(manager);
+		vi.spyOn(manager, "captureState").mockImplementationOnce(() => {
 			left.refuseEntry();
-			return true;
+			return captureState();
 		});
 		vi.spyOn(manager, "setSessionFile").mockRejectedValueOnce(new Error("the other session does not load"));
 		const rolledBack = await tryToLeave(left, WAYS[1]!.leave);

@@ -536,8 +536,8 @@ export class UiHelpers {
 		// and a hash of each marked call's id; a worker-homed mirror keeps neither, so its entries are read.
 		const entries = sessionManager.getEntriesView?.() ?? sessionManager.getEntries();
 		const from = options.transcriptFromEntryId;
-		const branch = sessionManager.getLoadedBranch?.() ?? sessionManager.getBranch?.() ?? entries;
-		const positions = sessionManager.getLoadedBranchFacts?.().positions;
+		const branch = sessionManager.getBranchView?.() ?? sessionManager.getBranch?.() ?? entries;
+		const positions = sessionManager.getBranchFacts?.().positions;
 		const drawnFrom =
 			from === undefined
 				? 0
@@ -1144,12 +1144,6 @@ export class UiHelpers {
 	async #renderInitialMessages(options: RenderInitialMessagesOptions, generation: number): Promise<void> {
 		if (generation !== this.#replayGeneration) return;
 		const ctx = this.ctx;
-		// The replay reads the session's branch and counts its compactions: a session read from its newest compaction
-		// on reads the entries before the cut first, or both meet its fence.
-		if (ctx.viewSession.sessionManager.isHistoryLoaded?.() === false) {
-			await ctx.viewSession.sessionManager.loadHistory?.();
-			if (generation !== this.#replayGeneration) return;
-		}
 		const transcript = ctx.shell.transcript;
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
 		let { context, from } = this.buildTranscriptContext(ctx.viewSession.isStreaming);

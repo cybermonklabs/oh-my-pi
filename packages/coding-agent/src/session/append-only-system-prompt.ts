@@ -4,9 +4,8 @@ import { normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
 import { isRecord, isStringList, prompt } from "@oh-my-pi/pi-utils";
 import promptChangeTemplate from "../prompts/system/system-prompt-change.md" with { type: "text" };
 import { MARKER_PREFIX } from "../secrets/session-store-matcher";
-import { coldJournaledPrompt } from "./cold-message";
+import { coldJournaledPrompt, coldStoredPromptSummaryMark } from "./cold-message";
 import { type CustomMessage, SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE } from "./messages";
-import { branchFactsReducer } from "./open-facts";
 import {
 	diffPromptSections,
 	isPromptSectionKind,
@@ -142,6 +141,74 @@ interface EpochScan {
 	keyed: boolean;
 }
 
+/**
+ * Where a replaced system prompt ends the reasoning a model's later requests may replay: that of messages up to
+ * `through` stays out, and `epoch` names what follows.
+ */
+export interface ReasoningBoundary {
+	readonly through: number;
+	readonly epoch: string;
+}
+
+/**
+ * The reasoning boundary `entry` records, after the key of the model it is for. A cold record's marks tell a
+ * journal-only record and a prompt a resumed process may send again, neither of which holds one, so only an
+ * append-only model's record is read back from the store.
+ */
+function reasoningBoundaryOf(entry: SessionEntry): [modelKey: string, boundary: ReasoningBoundary] | undefined {
+	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE) return undefined;
+	if (coldJournaledPrompt(entry)?.journalOnly || coldStoredPromptSummaryMark(entry)) return undefined;
+	const data = entry.data;
+	if (!isRecord(data) || typeof data.modelKey !== "string" || !isRecord(data.reasoningBoundary)) return undefined;
+	const { through, epoch } = data.reasoningBoundary;
+	if (typeof through !== "number" || !Number.isFinite(through) || typeof epoch !== "string") return undefined;
+	return [data.modelKey, { through, epoch }];
+}
+
+/** The boundaries of one branch view, as far as it was read. */
+interface ReasoningBoundaryScan {
+	/** {@link SessionManager.editRevision} at the scan: an entry edited in place since is read again. */
+	readonly editRevision: number;
+	scanned: number;
+	readonly boundaries: Map<string, ReasoningBoundary>;
+}
+
+const reasoningBoundaryScans = new WeakMap<readonly SessionEntry[], ReasoningBoundaryScan>();
+
+/**
+ * The newest reasoning boundary the branch records for each model since its last `/clear`, by model key
+ * ({@link promptCacheModelKey}). Every request of an append-only model asks, and a branch view grows only at its end,
+ * so a later call reads only the entries added since.
+ */
+export function reasoningBoundaries(
+	session: Pick<SessionManager, "getBranchView" | "editRevision">,
+): ReadonlyMap<string, ReasoningBoundary> {
+	const branch = session.getBranchView();
+	const { editRevision } = session;
+	let scan = reasoningBoundaryScans.get(branch);
+	if (!scan || scan.editRevision !== editRevision) {
+		scan = { editRevision, scanned: branch.length, boundaries: new Map() };
+		reasoningBoundaryScans.set(branch, scan);
+		// Back from the end, so the walk takes each entry once and none from before the last `/clear`.
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "reset_boundary") break;
+			const recorded = reasoningBoundaryOf(entry);
+			if (recorded && !scan.boundaries.has(recorded[0])) scan.boundaries.set(...recorded);
+		}
+	}
+	for (; scan.scanned < branch.length; scan.scanned++) {
+		const entry = branch[scan.scanned];
+		if (entry.type === "reset_boundary") {
+			scan.boundaries.clear();
+			continue;
+		}
+		const recorded = reasoningBoundaryOf(entry);
+		if (recorded) scan.boundaries.set(...recorded);
+	}
+	return scan.boundaries;
+}
+
 /** The leading items and section changes of each model since the branch's last compaction or reset. */
 export class AppendOnlySystemPrompt {
 	#scan: BranchScan | undefined;
@@ -161,7 +228,7 @@ export class AppendOnlySystemPrompt {
 	 * before each prune ({@link keepsPrompt}).
 	 */
 	#readEpoch(): EpochScan {
-		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
+		const branch = this.session.getBranchView();
 		let scan = this.#epochScan;
 		if (scan?.view.deref() !== branch) {
 			scan = {
@@ -186,7 +253,7 @@ export class AppendOnlySystemPrompt {
 
 	/** Updates the scan and returns the current branch view its positions index for this call. */
 	#readBranch(): { scan: BranchScan; branch: readonly SessionEntry[] } {
-		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
+		const branch = this.session.getBranchView();
 		let scan = this.#scan;
 		if (scan?.view.deref() !== branch) {
 			// From the last compaction or reset, which drops all the loop below read before it: no older record is
@@ -279,10 +346,9 @@ export class AppendOnlySystemPrompt {
 			: undefined;
 	}
 
-	reasoningBoundary(model: Model) {
-		const boundaries = this.session.readReducer(branchFactsReducer).responsesReasoningBoundaries;
-		const route = promptCacheModelKey(model, undefined);
-		return boundaries !== undefined && Object.hasOwn(boundaries, route) ? boundaries[route] : undefined;
+	/** The newest reasoning boundary the branch records for `model` since its last `/clear`. */
+	reasoningBoundary(model: Model): ReasoningBoundary | undefined {
+		return reasoningBoundaries(this.session).get(promptCacheModelKey(model, undefined));
 	}
 
 	hasReasoningBoundary(model: Model): boolean {

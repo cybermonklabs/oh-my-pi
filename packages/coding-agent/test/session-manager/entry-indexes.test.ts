@@ -45,17 +45,14 @@ class HoldingIndex implements SessionEntryIndexHooks {
 const holding = { id: "test.holding-index", create: () => new HoldingIndex() };
 registerSessionEntryIndex(holding);
 
-/** An index that keeps values derived from entries, as a reader answers from: each patch record's patch count, and
- * each compaction's resume record as JSON. */
+/** An index that keeps values derived from entries, as a reader answers from: each patch record's patch count. */
 class DerivedValues implements SessionEntryIndexHooks {
 	readonly patchCounts = new Map<string, number>();
-	readonly resumes = new Map<string, string | undefined>();
 
 	note(entry: SessionEntry): void {
 		if (entry.type === "custom" && isRecord(entry.data) && Array.isArray(entry.data.patches)) {
 			this.patchCounts.set(entry.id, entry.data.patches.length);
 		}
-		if (entry.type === "compaction") this.resumes.set(entry.id, JSON.stringify(entry.resume));
 	}
 
 	changed(entry: SessionEntry): void {
@@ -308,23 +305,6 @@ describe("SessionManager entry indexes", () => {
 			await session.rewriteEntries();
 			expect(record.type === "custom" ? record.data : undefined).toEqual({ patches: [] });
 			expect(session.entryIndex(derived).patchCounts.get(record.id)).toBe(0);
-		} finally {
-			await session.close();
-		}
-	});
-
-	it("tells the index about a compaction whose resume record a write sets", async () => {
-		using dir = TempDir.createSync("@omp-entry-indexes-");
-		const session = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
-		try {
-			session.appendMessage(userMsg("prompt"));
-			const reply = session.appendMessage(assistantMsg("reply"));
-			await session.ensureOnDisk();
-			const compaction = session.appendCompaction("Summary", undefined, reply, 1_000);
-			await session.flush();
-			expect(session.entryIndex(recording).changes).toContain(compaction);
-			const held = session.getEntry(compaction) as { resume?: unknown };
-			expect(session.entryIndex(derived).resumes.get(compaction)).toBe(JSON.stringify(held.resume));
 		} finally {
 			await session.close();
 		}

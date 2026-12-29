@@ -414,12 +414,12 @@ describe("system prompt of a resumed session", () => {
 		expect(reconstructed).toEqual(sent);
 	}, 60_000);
 
-	// A resume of a session of 1 MiB or more reads it from its newest compaction's cut on, so a prompt journaled
-	// before the cut is not among the entries it holds. The journal must still hold that prompt's blocks once.
-	it("journals a prompt once when a partial resume's cut hides its earlier record", async () => {
-		using tempDir = TempDir.createSync("@pi-journal-prompt-partial-");
+	// A resume leaves the blocks of a prompt journaled before the newest compaction's cut in the store. The journal must
+	// still hold them once, and telling that it does must not read them back.
+	it("journals a prompt once when its earlier record lies cold before a compaction's cut", async () => {
+		using tempDir = TempDir.createSync("@pi-journal-prompt-cold-");
 		const dir = tempDir.path();
-		const promptA = ["Journaled before the cut.", "Second block of prompt A."];
+		const promptA = ["Journaled before the cut.", `Second block of prompt A. ${"x".repeat(4096)}`];
 		const promptB = ["First sent after the resume."];
 		const [digestA, digestB] = [systemPromptDigest(promptA), systemPromptDigest(promptB)];
 		const reply = (text: string): AssistantMessage => ({
@@ -443,34 +443,29 @@ describe("system prompt of a resumed session", () => {
 		writer.appendModelChange("anthropic/claude-opus-5-5");
 		await writer.ensureOnDisk();
 		standaloneSessionTools(writer).recordPromptDigest(digestA, undefined, promptA);
-		let kept = "";
-		for (let n = 0; n < 400; n++) {
-			const text = `turn ${n} `.repeat(400);
-			const id = writer.appendMessage(
-				n % 2 === 0 ? { role: "user", content: text, timestamp: Date.now() } : reply(text),
-			);
-			if (n === 396) kept = id;
-		}
+		writer.appendMessage({ role: "user", content: "earlier question", timestamp: Date.now() });
+		writer.appendMessage(reply("earlier answer"));
+		const kept = writer.appendMessage({ role: "user", content: "kept question", timestamp: Date.now() });
+		writer.appendMessage(reply("kept answer"));
 		writer.appendCompaction("summary of the earlier turns", undefined, kept, 1000);
 		const file = writer.getSessionFile();
 		if (!file) throw new Error("Expected a session file");
 		await writer.close();
-		expect(Bun.file(file).size).toBeGreaterThan(1024 * 1024);
 
-		const loads = { ...SessionManager.transcriptLoads };
 		const reader = await SessionManager.open(file, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
 		try {
-			expect(SessionManager.transcriptLoads.partial - loads.partial).toBe(1);
-			expect(reader.isHistoryLoaded()).toBe(false);
-			expect(
-				reader.getEntriesView().some(entry => entry.type === "custom" && entry.customType === "system-prompt"),
-			).toBe(false);
+			const record = reader
+				.getEntriesView()
+				.find(entry => entry.type === "custom" && entry.customType === "system-prompt");
+			if (!record) throw new Error("Expected the journaled prompt's record");
+			expect(isColdEntry(record)).toBe(true);
+			const reads = reader.coldStoreStats().materializations;
 			const tools = standaloneSessionTools(reader);
 			tools.recordPromptDigest(digestA, undefined, promptA);
 			tools.recordPromptDigest(digestB, undefined, promptB);
 			tools.recordPromptDigest(digestA, undefined, promptA);
+			expect(reader.coldStoreStats().materializations).toBe(reads);
 			await reader.flush();
-			expect(reader.isHistoryLoaded()).toBe(false);
 		} finally {
 			await reader.close();
 		}

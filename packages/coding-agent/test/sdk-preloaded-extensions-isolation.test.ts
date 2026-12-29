@@ -14,8 +14,7 @@
  * its prepared entry's scope; a file with no prepared entry is the caller's
  * own, `explicit`, and so is a bare path or a prepared extension without a
  * scope that a caller passes. A factory a caller passes in `extensions` is
- * kept as a prepared extension at `inline` scope, and a child session that
- * rebinds it keeps the reducer ownership that factory has in the parent.
+ * kept as a prepared extension at `inline` scope, which a child session rebinds.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -23,13 +22,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { bindPreparedExtensions, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { ExtensionFactory, LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
-import { isRecord, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 describe("createAgentSession preloadedExtensions isolation (issue #2190)", () => {
@@ -233,24 +231,9 @@ describe("createAgentSession forwarding of extensions a caller passes without a 
 		}
 	});
 
-	it("rebinds a host's inline factory in a child session under the reducer owner it has in the parent", async () => {
-		// Each run declares its own id: the reducer registry lasts for the process.
-		const kind = `sdk.inline-child-owner.${crypto.randomUUID()}`;
-		const reducer: SessionReducer<{ count: number }, number> = {
-			id: kind,
-			version: 1,
-			scope: "path",
-			retains: "the count of inline child entries",
-			init: () => ({ count: 0 }),
-			step(state, entry) {
-				if (entry.type === "custom" && entry.customType === kind) state.count++;
-			},
-			read: state => state.count,
-			validate: (state): state is { count: number } => isRecord(state) && Number.isSafeInteger(state.count),
-		};
+	it("rebinds a host's inline factory in a child session", async () => {
 		const factory: ExtensionFactory = pi => {
-			pi.registerSessionReducer(reducer);
-			pi.registerCommand("inline-child-owner", { handler: async () => {} });
+			pi.registerCommand("inline-child", { handler: async () => {} });
 		};
 		const { session: parent } = await createSession({ extensions: [factory] });
 
@@ -260,21 +243,11 @@ describe("createAgentSession forwarding of extensions a caller passes without a 
 			const { session: child } = await createSession({ preloadedPreparedExtensions: prepared });
 			try {
 				expect(child.extensionRunner?.getRegisteredCommands().map(command => command.name)).toContain(
-					"inline-child-owner",
+					"inline-child",
 				);
 			} finally {
 				await child.dispose();
 			}
-			// Another factory forwarded under the same display name has its own owner, so it cannot take the id.
-			const impostorFactory: ExtensionFactory = pi => {
-				pi.registerSessionReducer({ ...reducer, read: state => state.count * 10 });
-			};
-			const impostor = await bindPreparedExtensions(
-				prepared.map(entry => ({ ...entry, factory: impostorFactory })),
-				dir,
-			);
-			expect(impostor.extensions).toEqual([]);
-			expect(impostor.errors.map(item => item.error)).toEqual([expect.stringContaining("cannot register")]);
 		} finally {
 			await parent.dispose();
 		}

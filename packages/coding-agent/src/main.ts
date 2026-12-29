@@ -130,7 +130,7 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { recordSessionActivation, turnTailReducer } from "./session/exit-diagnostics";
+import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePlanYoloTarget, resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
@@ -163,7 +163,7 @@ import { sessionDirForCwd } from "./session/session-paths";
 import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway } from "./session/session-transfer";
-import { sessionFactsReducer } from "./session/open-facts";
+import { lastSessionTransfer } from "./session/session-transfer-marker";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./session/sql-session-storage";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -1636,7 +1636,7 @@ export async function createSessionManager(
 	if (parsed.continue) {
 		const manager = await continueRecent();
 		// Nothing to resume (none left, or all open elsewhere): start up as a plain launch would.
-		if (manager.isHistoryLoaded() && manager.getEntries().length === 0) parsed.continue = false;
+		if (!manager.hasEntries()) parsed.continue = false;
 		return manager;
 	}
 	// A named session is new: it never auto-resumes.
@@ -1657,7 +1657,7 @@ export async function createSessionManager(
 	// an explicit startup goal starts fresh. A start that names no session and picks none claims without waiting.
 	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
 		const manager = await continueRecent(false);
-		if (!manager.isHistoryLoaded() || manager.getEntries().length > 0) parsed.continue = true;
+		if (manager.hasEntries()) parsed.continue = true;
 		return manager;
 	}
 	return undefined;
@@ -1676,7 +1676,7 @@ async function forkIfMovedAwayUnlessExclusive(
 ): Promise<SessionManager> {
 	if (deferTransferChecks) return manager;
 	if (!isSessionExclusive()) return forkIfMovedAway(manager, sessionDir);
-	const marker = await manager.withHistory(() => manager.readReducer(sessionFactsReducer).transfer);
+	const marker = lastSessionTransfer(manager.getEntriesView());
 	if (marker?.kind !== "departed") return manager;
 	logger.warn("Session holds a departed entry; OMP_SESSION_EXCLUSIVE=1 opens it anyway", {
 		sessionId: manager.getSessionId(),
@@ -2702,9 +2702,7 @@ export async function runRootCommand(
 		const warnPendingTools = async (): Promise<void> => {
 			const manager = sessionManager;
 			if (!manager || !resuming) return;
-			const pendingToolWarning = await manager.withHistory(
-				() => manager.readReducer(turnTailReducer, undefined).pendingWarning,
-			);
+			const pendingToolWarning = describePendingToolCalls(manager.getBranchView());
 			if (pendingToolWarning) {
 				logger.warn("Resumed session has pending tool calls", {
 					sessionId: manager.getSessionId(),
@@ -2869,7 +2867,6 @@ export async function runRootCommand(
 					deferStartupSafe: deferStartupSafeExtensions,
 				});
 		if (sessionManager) {
-			await sessionManager.admitHistory();
 			const resumed = await forkIfMovedAwayUnlessExclusive(sessionManager, parsedArgs.sessionDir);
 			if (resumed !== sessionManager) {
 				sessionManager = await claimOpenedSession(resumed);

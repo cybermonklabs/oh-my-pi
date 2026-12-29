@@ -2,26 +2,28 @@ import { scheduler } from "node:timers/promises";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger } from "@oh-my-pi/pi-utils";
-import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { shortenPath } from "../utils/render-utils";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
-import { type PersistedRecall, persistRecall, recallReducer } from "../memory-backend/recall-entry";
+import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
-import type { SessionEntry, SessionMessageEntry } from "../session/session-entries";
+import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
-import { SessionHistoryNotLoadedError } from "../session/session-history-error";
-import { SessionReducerWindowCache } from "../session/session-reducers";
 import type { BasePromptRebuildOptions } from "../session/session-tools";
 import { resolveEditMode } from "../utils/edit-mode";
 import {
 	type AppendDocumentState,
+	appendDocumentEntities,
 	appendDocumentId,
 	appendOperationId,
+	appendRequestText,
+	findAppendState,
+	nextAppendWindow,
 	persistAppendClaim,
 	persistAppendMarker,
 	type UnfinishedAppend,
+	unfinishedAppendOf,
 } from "./append-entry";
 import { type BankScope, ensureBankExists, type HindsightBankSet, hindsightRecallScope } from "./bank";
 import {
@@ -49,27 +51,30 @@ import {
 	resolveSeedsForScope,
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
-import {
-	type MemoryTranscriptTrackingStart,
-	memoryTranscriptReducer,
-	readMemoryTranscript,
-	retentionHeaderId,
-} from "./memory-transcript";
 import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
 import { RecallFailureWait, type RecallWait, recallSkippedNotice } from "./recall-wait";
 import {
 	cutParts,
+	findRetainedThrough,
+	findUnfinishedRecord,
 	fromCodes,
+	newestPendingRecord,
+	nextDocumentTime,
+	nextRetainWindow,
 	persistRetainedThrough,
 	persistRetainPending,
+	retainedEntryId,
 	toCodes,
 	type UnfinishedRetain,
+	unfinishedRetainOf,
 } from "./retain-entry";
 import {
 	type AppendExtractOptions,
 	countUserTurns,
+	extractLastTurns,
 	extractMessages,
 	messageVersions,
+	retentionEntries,
 	retentionStart,
 	sameMessageVersions,
 } from "./transcript";
@@ -131,10 +136,7 @@ interface RetainOwnership {
 	headerId: string | undefined;
 	sessionFile: string | undefined;
 	scope: string;
-	/** Every read of the retain leaves out a `/tan` fork's copied transcript by it ({@link retentionHeaderId}). */
-	retentionHeaderId: string | undefined;
 	signal?: AbortSignal;
-	bodies: SessionReducerWindowCache;
 }
 /** One transcript retain request: its document, its text, its time and the `session_id` its metadata names. */
 interface RetainRequest {
@@ -360,7 +362,7 @@ function extendRetentionPrefixKey(key: string, messages: HindsightMessage[], fro
 /** A transcript's recall, retention and mental-model tracking ({@link HindsightSessionState.conversationTracking}). */
 export interface HindsightConversationTracking {
 	readonly lastRetainedTurn: number;
-	readonly turnsAtTrackingStart: MemoryTranscriptTrackingStart;
+	readonly turnsAtTrackingStart: number;
 	readonly hasRecalledForFirstTurn: boolean;
 	readonly lastRecallSnippet: string | undefined;
 	readonly retryRecallAfterFailure: boolean;
@@ -375,58 +377,32 @@ export interface HindsightConversationTracking {
 
 /**
  * What the full-session transcript cache covers: every entry of the session file from the retention start `start`
- * ({@link retentionStart}), its header aside, through the entry `lastId` at file order `lastOrder` (its index among
- * them: a whole manager's `getEntries()` index, the order a partial manager's memory reducer keeps across records). A
- * retain extends the cache from the entry after it while the session, the read of it and its retention start are the
- * same, that entry is still at that order (no entry at or before it was removed or inserted), and no covered user or
- * assistant message was rewritten in place: every in-place rewrite bumps its message's estimate version, including
- * messages a later compaction hides from the reducer's resident tail.
+ * ({@link retentionStart}) through the entry `lastId` at index `lastIndex`. A retain extends the cache from the entry
+ * after it while the session, the read of it and its retention start are the same, that entry is still at that index
+ * (no entry at or before it was removed or inserted), and no covered user or assistant message was rewritten in place:
+ * every in-place rewrite bumps its message's estimate version.
  */
 export interface RetainedEntries {
 	/** The session's header id. */
 	headerId: string | undefined;
-	/** The manager's {@link SessionManager.readRevision}: a read of the session again replaces every entry. */
-	readRevision: number;
-	/** A body change rechecks `versionEntries`; unrelated patches do not invalidate the transcript cache. */
-	bodyRevision: number;
-	/** The first entry a whole manager's retain reads, past a `/tan` fork's copied transcript; 0 on a partial one. */
+	/** The manager's {@link SessionManager.loadRevision}: a read of the session again replaces every entry. */
+	loadRevision: number;
+	/** The first entry a retain reads, past a `/tan` fork's copied transcript. */
 	start: number;
 	lastId: string;
-	lastOrder: number;
-	/**
-	 * Non-owning user/assistant entry references that only a partial manager's retains take: they keep neither entry
-	 * arrays nor omitted tool/custom payloads alive.
-	 */
-	versionEntries: readonly WeakRef<SessionMessageEntry>[];
+	lastIndex: number;
 	/** The estimate version of each covered user or assistant message whose version is not 0, by entry id. */
 	versions: ReadonlyMap<string, number>;
 }
 
 /** What the transcript cache is validated against besides the entries it covers ({@link RetainedEntries}). */
-type RetainSource = Pick<RetainedEntries, "headerId" | "readRevision" | "bodyRevision" | "start">;
-
-/** Capture only message identities; checking their estimate versions never reads cold bodies. */
-function weakMessageEntries(
-	entries: readonly SessionEntry[],
-	from: number,
-	into?: readonly WeakRef<SessionMessageEntry>[],
-): WeakRef<SessionMessageEntry>[] {
-	const refs: WeakRef<SessionMessageEntry>[] = into ? [...into] : [];
-	for (let index = from; index < entries.length; index++) {
-		const entry = entries[index]!;
-		if (entry.type !== "message") continue;
-		const role = entry.message.role;
-		if (role === "user" || role === "assistant") refs.push(new WeakRef(entry));
-	}
-	return refs;
-}
+type RetainSource = Pick<RetainedEntries, "headerId" | "loadRevision" | "start">;
 
 /** The user turn a transcript retain counts new turns from, how many new turns it waits for, and whether it waits. */
 interface RetainGate {
 	lastUserTurn: number;
 	everyNTurns: number;
 	forced: boolean;
-	trackingStart?: MemoryTranscriptTrackingStart;
 }
 
 /** Whether a retain under `gate` still waits for user turns, the transcript holding `userTurns`. */
@@ -442,7 +418,6 @@ interface PendingRetain {
 	 */
 	retain(): Promise<boolean>;
 	messages: number;
-	userTurns: number;
 }
 
 /** Per-session Hindsight runtime state owned by its AgentSession. */
@@ -489,7 +464,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * User turns the transcript already held when tracking started (a resumed or branched
 	 * session). A `remaining` retain does not count them as new: this process did not add them.
 	 */
-	#turnsAtTrackingStart: MemoryTranscriptTrackingStart = 0;
+	#turnsAtTrackingStart = 0;
 	/** Append mode: the bank's resolved `config.store_document_text`, read once before the first write. */
 	#bankKeepsText?: boolean;
 	/** Append mode: the next try of a retain held behind an open operation ({@link #holdAppendRetain}). */
@@ -549,22 +524,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#turnsAtTrackingStart = this.#currentUserTurns();
 	}
 
-	/** A partial resume's unknown count stays tied to the entry tracking actually started after. */
-	#currentUserTurns(): MemoryTranscriptTrackingStart {
+	/** User turns in the retention span of the current transcript. */
+	#currentUserTurns(): number {
 		const sessionManager = this.session.sessionManager;
-		if (!sessionManager?.readReducer) return 0;
-		try {
-			return sessionManager.readReducer(memoryTranscriptReducer, {
-				retentionHeaderId: retentionHeaderId(sessionManager),
-			}).userTurns;
-		} catch (error) {
-			if (error instanceof SessionHistoryNotLoadedError) {
-				const entry = sessionManager.getEntriesView().at(-1);
-				if (!entry) throw error;
-				return { entryId: entry.id };
-			}
-			throw error;
-		}
+		const entries = sessionManager?.getEntriesView?.();
+		return entries ? countUserTurns(entries, retentionStart(entries, sessionManager.getHeader?.())) : 0;
 	}
 
 	setSessionId(sessionId: string): void {
@@ -821,181 +785,50 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * cache no longer covers the entries as it was built, {@link #coveredIndex}). Undefined when the span holds no
 	 * message. A `last-turn` retain reads its window in {@link #retainSinceMarker}.
 	 */
-	#fullSessionRetain(
-		sessionManager: SessionManager,
-		forced: boolean,
-		userTurns: number,
-		signal?: AbortSignal,
-	): PendingRetain | undefined {
-		const entries = sessionManager.getEntries();
-		const source = this.#retainSource(sessionManager, retentionStart(entries, sessionManager.getHeader?.()));
-		const covered = this.#coveredIndex(source, entries, 0);
+	#fullSessionRetain(sessionManager: SessionManager, signal?: AbortSignal): PendingRetain | undefined {
+		const entries = sessionManager.getEntriesView();
+		const header = sessionManager.getHeader?.();
+		const source: RetainSource = {
+			headerId: header?.id,
+			loadRevision: sessionManager.loadRevision,
+			start: retentionStart(entries, header),
+		};
+		const covered = this.#coveredIndex(source, entries);
 		if (covered === -1) this.#resetRetentionCache();
-		const start = covered === -1 ? source.start : covered + 1;
-		return this.#retainFrom(source, entries, 0, start, forced, userTurns, false, signal);
-	}
-
-	/**
-	 * A partial manager stays partial. Its first full-session retain reads every older message past a `/tan` fork's
-	 * copied transcript ({@link retentionStart}) into the operation's own map; later retains validate and extend the
-	 * same transcript cache over the entries the reducer holds from the newest entry the cache covers on: its resident
-	 * tail, and, once a compaction in this process moved the cut past that entry, the stored frames from it to the tail
-	 * with their messages as the manager holds them (`residentTail`).
-	 * A cut the cache cannot follow (the record dropped an entry after the one it covers through), or a cache that no
-	 * longer covers those entries as it was built, reads every older message again. A body change also rechecks the
-	 * covered messages through non-owning references: a new compaction can hide a patched message before the newest
-	 * covered entry. This checks message versions only, without reading their bodies or rejecting unrelated patches.
-	 * A session switch or conversation reset during the read of every message leaves nothing to send, and the tracking
-	 * as the switch or reset set it. A failed read throws, as a failed send does, for the caller to report as it reports
-	 * a retain of a manager that holds every entry.
-	 */
-	async #partialFullSessionRetain(
-		sessionManager: SessionManager,
-		kind: RetainKind,
-		signal?: AbortSignal,
-	): Promise<PendingRetain | undefined> {
-		const gate = this.#retainGate(kind);
-		// Taken in the same tick as the full read's own snapshot of the manager's entries below, before it awaits.
-		const source = this.#retainSource(sessionManager, 0);
+		const from = covered === -1 ? source.start : covered + 1;
+		const messages = extractMessages(entries, from);
+		if (from === source.start && messages.length === 0) return undefined;
 		const generation = this.#retentionGeneration;
-		try {
-			const read = sessionManager.readReducer(memoryTranscriptReducer, {
-				residentTail: { from: this.#retainedEntries?.lastOrder },
-				gate,
-				retentionHeaderId: retentionHeaderId(sessionManager),
-			});
-			if (read.gateWaits) return undefined;
-			const { entries, from } = read.residentTail!;
-			const covered = this.#coveredIndex(source, entries, from);
-			if (covered !== -1) {
-				return this.#retainFrom(source, entries, from, covered + 1, gate.forced, read.userTurns, true, signal);
-			}
-		} catch (error) {
-			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-		}
-		const ownership = {
-			headerId: sessionManager.getHeader()?.id,
-			sessionFile: sessionManager.getSessionFile(),
-			signal,
-		};
-		const full = await sessionManager.readFullRetentionMessages();
-		const messages = extractMessages(full.messages, retentionStart(full.messages, sessionManager.getHeader?.()));
-		const userTurns = messages.filter(message => message.role === "user").length;
-		if (
-			generation !== this.#retentionGeneration ||
-			!this.#ownsSession(sessionManager, ownership) ||
-			messages.length === 0 ||
-			this.#fullRetainWaits(gate, userTurns, full.residentTail)
-		)
-			return undefined;
-		const tail = full.residentTail;
-		const lastIndex = tail.length - 1;
-		const covers: RetainedEntries = {
-			...source,
-			lastId: tail[lastIndex]!.id,
-			lastOrder: full.residentFrom + lastIndex,
-			versionEntries: weakMessageEntries(tail, 0),
-			versions: full.residentVersions,
-		};
-		this.#resetRetentionCache();
-		return {
-			retain: () => this.#retainEntryMessages(covers, messages, gate.forced, generation, signal),
-			messages: messages.length,
-			userTurns,
-		};
-	}
-
-	#fullRetainWaits(gate: RetainGate, userTurns: number, tail: readonly SessionEntry[]): boolean {
-		const start = gate.trackingStart;
-		if (start === undefined) return gateWaits(gate, userTurns);
-		let trackingTurns = start;
-		if (typeof trackingTurns !== "number") {
-			const { entryId } = trackingTurns;
-			const index = tail.findIndex(entry => entry.id === entryId);
-			if (index === -1) {
-				throw new SessionHistoryNotLoadedError("resolve the remaining retain's tracking-start entry");
-			}
-			const from = Math.max(index + 1, retentionStart(tail, this.session.sessionManager.getHeader?.()));
-			trackingTurns = userTurns - countUserTurns(tail, from);
-		}
-		return gateWaits({ ...gate, lastUserTurn: Math.max(gate.lastUserTurn, trackingTurns) }, userTurns);
-	}
-
-	/**
-	 * The session, its read and body revisions and the retention start `start`: what the transcript cache validates
-	 * against.
-	 */
-	#retainSource(sessionManager: SessionManager, start: number): RetainSource {
-		return {
-			headerId: sessionManager.getHeader?.()?.id,
-			readRevision: sessionManager.readRevision,
-			bodyRevision: sessionManager.bodyRevision,
-			start,
-		};
-	}
-
-	/**
-	 * The index in `entries`, the session file's entries from file order `from` on, of the newest entry the transcript
-	 * cache covers; -1 when the cache covers none of `entries` as it was built: there is no cache, the session, its read
-	 * or its retention start changed, that entry is not at its order (an entry at or before it was removed or inserted),
-	 * or a covered user or assistant message was rewritten in place, even if a later compaction hides it from `entries`.
-	 */
-	#coveredIndex(source: RetainSource, entries: readonly SessionEntry[], from: number): number {
-		const covered = this.#retainedEntries;
-		if (
-			!covered ||
-			covered.headerId !== source.headerId ||
-			covered.readRevision !== source.readRevision ||
-			covered.start !== source.start
-		)
-			return -1;
-		const index = covered.lastOrder - from;
-		if (index < 0 || index >= entries.length || entries[index]!.id !== covered.lastId) return -1;
-		if (covered.bodyRevision !== source.bodyRevision) {
-			for (const reference of covered.versionEntries) {
-				const entry = reference.deref();
-				if (!entry || messageEstimateVersion(entry.message) !== (covered.versions.get(entry.id) ?? 0)) return -1;
-			}
-		}
-		return sameMessageVersions(entries, source.start, index, covered.versions) ? index : -1;
-	}
-
-	/**
-	 * The full-session retain of the messages of `entries[start…]`, where `entries` are the session file's entries from
-	 * file order `from` on and the cache covers those before `start`; the cache then covers every one of `entries`.
-	 * Only the retain of a `partial` manager, whose later entries can start after messages it covers, takes weak
-	 * references to them; a manager that holds every entry gives each covered message to {@link #coveredIndex}, so
-	 * its retain keeps the cache's references as they are.
-	 * Undefined when the retention span holds no message.
-	 */
-	#retainFrom(
-		source: RetainSource,
-		entries: readonly SessionEntry[],
-		from: number,
-		start: number,
-		forced: boolean,
-		userTurns: number,
-		partial: boolean,
-		signal?: AbortSignal,
-	): PendingRetain | undefined {
-		const messages = extractMessages(entries, start);
-		const generation = this.#retentionGeneration;
-		if (start === source.start && messages.length === 0 && !(forced && this.#cachedTranscript)) return undefined;
 		const lastIndex = entries.length - 1;
 		const covers: RetainedEntries = {
 			...source,
 			lastId: entries[lastIndex]!.id,
-			lastOrder: from + lastIndex,
-			versionEntries: partial
-				? weakMessageEntries(entries, start, this.#retainedEntries?.versionEntries)
-				: (this.#retainedEntries?.versionEntries ?? []),
-			versions: messageVersions(entries, start, lastIndex, this.#retainedEntries?.versions),
+			lastIndex,
+			versions: messageVersions(entries, from, lastIndex, this.#retainedEntries?.versions),
 		};
 		return {
-			retain: () => this.#retainEntryMessages(covers, messages, forced, generation, signal),
+			retain: () => this.#retainEntryMessages(covers, messages, generation, signal),
 			messages: messages.length,
-			userTurns,
 		};
+	}
+
+	/**
+	 * The index in `entries`, the session file's, of the newest entry the transcript cache covers; -1 when the cache
+	 * covers none of them as it was built: there is no cache, the session, its read or its retention start changed, that
+	 * entry is not at its index (an entry at or before it was removed or inserted), or a covered user or assistant
+	 * message was rewritten in place.
+	 */
+	#coveredIndex(source: RetainSource, entries: readonly SessionEntry[]): number {
+		const covered = this.#retainedEntries;
+		if (
+			!covered ||
+			covered.headerId !== source.headerId ||
+			covered.loadRevision !== source.loadRevision ||
+			covered.start !== source.start ||
+			entries[covered.lastIndex]?.id !== covered.lastId
+		)
+			return -1;
+		return sameMessageVersions(entries, source.start, covered.lastIndex, covered.versions) ? covered.lastIndex : -1;
 	}
 
 	/**
@@ -1008,19 +841,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async #retainEntryMessages(
 		covers: RetainedEntries,
 		messages: HindsightMessage[],
-		forced: boolean,
 		generation: number,
 		signal?: AbortSignal,
 	): Promise<boolean> {
 		if (generation !== this.#retentionGeneration) return false;
 		const sourceTimestamp = this.#sessionSourceTimestamp() ?? new Date();
 		const { transcript: newPart } = prepareRetentionTranscript(messages, true, { includeTimestamps: true });
-		if (!newPart && !(forced && this.#cachedTranscript)) return true;
-		const transcript = newPart
-			? this.#cachedTranscript
-				? `${this.#cachedTranscript}\n\n${newPart}`
-				: newPart
-			: this.#cachedTranscript;
+		if (!newPart) return true;
+		const transcript = this.#cachedTranscript ? `${this.#cachedTranscript}\n\n${newPart}` : newPart;
 		await this.#sendRetain(this.sessionId, transcript, sourceTimestamp, signal);
 		if (generation !== this.#retentionGeneration) return false;
 		this.#cachedTranscript = transcript;
@@ -1067,10 +895,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	#retainGate(kind: RetainKind): RetainGate {
 		if (kind === "remaining") {
 			return {
-				lastUserTurn: this.lastRetainedTurn,
+				lastUserTurn: Math.max(this.lastRetainedTurn, this.#turnsAtTrackingStart),
 				everyNTurns: 1,
 				forced: false,
-				trackingStart: this.#turnsAtTrackingStart,
 			};
 		}
 		return {
@@ -1078,6 +905,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			everyNTurns: this.config.retainEveryNTurns,
 			forced: kind === "forced",
 		};
+	}
+
+	/**
+	 * `everyNTurns` of a `kind` retain's window: for `remaining` every turn its gate counts as new, since no later
+	 * retain of this process sends them; else `retainEveryNTurns`.
+	 */
+	#windowTurns(kind: RetainKind, gate: RetainGate, userTurns: number): number {
+		return kind === "remaining" ? userTurns - gate.lastUserTurn : this.config.retainEveryNTurns;
 	}
 
 	/**
@@ -1089,20 +924,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (!this.config.autoRetain) return;
 		const signal = kind === "remaining" ? this.#remainingSignal : undefined;
 		if (signal?.aborted) return;
-		const sessionManager = this.session.sessionManager;
-		const gate = this.#retainGate(kind);
 		// Cheap gate first: most turn ends are not retain turns, so skip text extraction.
-		let userTurns: number | undefined;
-		try {
-			const read = sessionManager.readReducer(memoryTranscriptReducer, {
-				gate,
-				retentionHeaderId: retentionHeaderId(sessionManager),
-			});
-			userTurns = read.userTurns;
-			if (read.gateWaits) return;
-		} catch (error) {
-			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-		}
+		const userTurns = this.#currentUserTurns();
+		if (gateWaits(this.#retainGate(kind), userTurns)) return;
 		if (this.config.retainMode === "last-turn") {
 			await this.#retainSinceMarker(kind, signal);
 			return;
@@ -1112,14 +936,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			return;
 		}
 		try {
-			// After a partial resume, a failed read of every message is reported as a failed send is.
-			const pending =
-				sessionManager.isHistoryLoaded?.() === false
-					? await this.#partialFullSessionRetain(sessionManager, kind, signal)
-					: this.#fullSessionRetain(sessionManager, false, userTurns!, signal);
+			const pending = this.#fullSessionRetain(this.session.sessionManager, signal);
 			// A session switch or conversation reset during the retain keeps the retain position it set.
 			if (!pending || !(await pending.retain())) return;
-			this.lastRetainedTurn = pending.userTurns;
+			this.lastRetainedTurn = userTurns;
 			if (this.config.debug) {
 				logger.debug("Hindsight: auto-retain succeeded", {
 					providerSessionId: this.sessionId,
@@ -1166,17 +986,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			await this.#appendRetain("forced");
 			return;
 		}
-		const sessionManager = this.session.sessionManager;
 		try {
-			if (sessionManager.isHistoryLoaded?.() === false) {
-				const pending = await this.#partialFullSessionRetain(sessionManager, "forced");
-				if (pending && (await pending.retain())) this.lastRetainedTurn = pending.userTurns;
-				return;
-			}
-			const entries = sessionManager.getEntries();
-			const start = retentionStart(entries, sessionManager.getHeader?.());
-			const messages = extractMessages(entries, start);
+			const messages = extractMessages(retentionEntries(this.session.sessionManager));
 			if (messages.length === 0) return;
+			const userTurns = this.#currentUserTurns();
 			const generation = this.#retentionGeneration;
 			// Forced retains are user-initiated rebuilds (`/memory enqueue`): drop the
 			// incremental cache so the full transcript is reformatted and resent even
@@ -1186,7 +999,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			this.#resetRetentionCache();
 			await this.retainSession(messages);
 			// A session switch or conversation reset while it was sent keeps the retain position it set.
-			if (generation === this.#retentionGeneration) this.lastRetainedTurn = countUserTurns(entries, start);
+			if (generation === this.#retentionGeneration) this.lastRetainedTurn = userTurns;
 		} catch (err) {
 			logger.warn("Hindsight: forced retain failed", {
 				providerSessionId: this.sessionId,
@@ -1198,15 +1011,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	/**
 	 * A `last-turn` retain: sends what no earlier retain to this scope sent, as one new
-	 * document, then appends a marker naming the last entry it sent (the reducer's retain window).
+	 * document, then appends a marker naming the last entry it sent ({@link nextRetainWindow}).
 	 * `forced` (`/memory enqueue`) also sends the last turns again. Runs inside
 	 * {@link #drainRetains}, so two turn ends never read the same marker.
 	 *
 	 * In the step that reads the window, it appends a pending record of that window
 	 * ({@link persistRetainPending}), and it sends only once the session's storage holds the
 	 * record, so a process that stops between the send and the marker leaves the window
-	 * recorded. A record with no marker of its scope after it is an unfinished window:
-	 * a retain first sends its transcript again under the
+	 * recorded. A record with no marker of its scope after it is an unfinished window
+	 * ({@link findUnfinishedRecord}): a retain first sends its transcript again under the
 	 * record's document id and session id, which the bank replaces, then takes its own window;
 	 * an unfinished append claim is finished by the append mode's own resend ({@link #finishUnfinished}).
 	 * The marker that completes a record ends it. That marker is written only while the record
@@ -1229,40 +1042,24 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#resetRetentionCache();
 		let sentMessages = 0;
 		try {
-			const query = {
-				scope,
-				retentionHeaderId: ownership.retentionHeaderId,
-				gate,
-				retain: {
-					everyNTurns: this.config.retainEveryNTurns,
-					overlapTurns: this.config.retainOverlapTurns,
-					forced,
-				},
-			};
-			let read = await readMemoryTranscript(sessionManager, query, ownership.bodies);
-			let userTurns = read.userTurns;
-			if (read.gateWaits) return;
-			if (read.unfinished) {
+			if (findUnfinishedRecord(retentionEntries(sessionManager), scope)) {
 				if (!(await this.#finishUnfinished(sessionManager, ownership, undefined))) return;
-				read = await readMemoryTranscript(sessionManager, query, ownership.bodies);
-				userTurns = read.userTurns;
+				if (!this.#ownsSession(sessionManager, ownership)) return;
 			}
-			if (!this.#ownsSession(sessionManager, ownership)) return;
-			const fresh = sessionManager.readReducer(
-				memoryTranscriptReducer,
-				{ scope, retentionHeaderId: ownership.retentionHeaderId, metadataOnly: true },
-				undefined,
-				ownership.bodies,
-			);
-			if (fresh.newestPending !== read.newestPending || fresh.retained?.entryId !== read.retained?.entryId) return;
-			const window = read.retainWindow;
+			const entries = retentionEntries(sessionManager);
+			const userTurns = countUserTurns(entries);
+			const window = nextRetainWindow(entries, scope, {
+				everyNTurns: this.#windowTurns(kind, gate, userTurns),
+				overlapTurns: this.config.retainOverlapTurns,
+				forced,
+			});
 			const transcript = window
 				? prepareRetentionTranscript(window.messages, true, { includeTimestamps: true }).transcript
 				: null;
 			if (window && transcript) {
 				const retainedAt = Date.now();
 				const sourceTime = this.#sessionSourceTimestamp()?.getTime() ?? retainedAt;
-				const documentTime = read.documentTime;
+				const documentTime = nextDocumentTime(entries, retainedAt);
 				const sendingId = this.sessionId;
 				const pendingEntryId = persistRetainPending(sessionManager, {
 					version: 1,
@@ -1328,23 +1125,21 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	): Promise<boolean> {
 		const repaired = new Set<string>();
 		for (;;) {
-			const read = await readMemoryTranscript(
-				sessionManager,
-				{ scope: ownership.scope, retentionHeaderId: ownership.retentionHeaderId },
-				ownership.bodies,
-			);
 			if (!this.#ownsSession(sessionManager, ownership)) return false;
-			if (!read.unfinished) return true;
-			if (read.unfinishedRetain) {
-				if (!(await this.#finishRetainRecord(sessionManager, ownership, read.unfinishedRetain))) return false;
+			const entries = retentionEntries(sessionManager);
+			const record = findUnfinishedRecord(entries, ownership.scope);
+			if (!record) return true;
+			if (record.kind === "retain") {
+				const unfinished = unfinishedRetainOf(entries, record);
+				if (!(await this.#finishRetainRecord(sessionManager, ownership, unfinished))) return false;
 				continue;
 			}
-			const claim = read.unfinishedAppend!;
+			const claim = unfinishedAppendOf(entries, record);
 			const outcome = await this.#sendAppendClaim(sessionManager, ownership, claim, true);
 			if (outcome === undefined) return false;
 			if (claim.documentId !== currentDocument && !repaired.has(claim.documentId)) {
 				repaired.add(claim.documentId);
-				await this.#claimRepair(sessionManager, ownership, claim);
+				this.#claimRepair(sessionManager, ownership, claim);
 			}
 		}
 	}
@@ -1409,26 +1204,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		let userTurns = this.lastRetainedTurn;
 		try {
 			for (;;) {
-				let read = await readMemoryTranscript(
-					sessionManager,
-					{
-						scope,
-						retentionHeaderId: ownership.retentionHeaderId,
-						gate,
-						documentId,
-						documentText: true,
-						append: { everyNTurns: this.config.retainEveryNTurns, options: extract },
-					},
-					ownership.bodies,
-				);
-				userTurns = read.userTurns;
-				if (read.gateWaits) return;
-				if (read.unfinished) {
-					if (!(await this.#finishUnfinished(sessionManager, ownership, documentId))) return;
-					continue;
-				}
+				if (!(await this.#finishUnfinished(sessionManager, ownership, documentId))) return;
 				if (!this.#ownsSession(sessionManager, ownership)) return;
-				let state = read.appendState!;
+				let entries = retentionEntries(sessionManager);
+				userTurns = countUserTurns(entries);
+				let state = findAppendState(entries, scope, documentId);
+				let window = nextAppendWindow(entries, scope, this.#windowTurns(kind, gate, userTurns), extract);
 				if (replaceAll) {
 					replaceAll = false;
 					if (state.written && !state.replaceNext) {
@@ -1436,7 +1217,6 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 						this.#writeAppendState(sessionManager, ownership, documentId, state);
 					}
 				}
-				let window = read.appendWindow!;
 				if (window.length === 0 && !(state.written && state.replaceNext)) break;
 
 				await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
@@ -1464,37 +1244,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				const metadata = await this.#resolveMetadata(extract.cwd);
 				if (!this.#ownsSession(sessionManager, ownership)) return;
 
-				// Fetch bodies first, then recheck ownership/position and claim with no intervening await.
-				read = await readMemoryTranscript(
-					sessionManager,
-					{
-						scope,
-						retentionHeaderId: ownership.retentionHeaderId,
-						gate,
-						documentId,
-						append: { everyNTurns: this.config.retainEveryNTurns, options: extract },
-					},
-					ownership.bodies,
-				);
-				userTurns = read.userTurns;
-				if (read.gateWaits) return;
-				if (!this.#ownsSession(sessionManager, ownership)) return;
-				if (read.unfinished) continue;
-				const fresh = sessionManager.readReducer(
-					memoryTranscriptReducer,
-					{
-						scope,
-						retentionHeaderId: ownership.retentionHeaderId,
-						documentId,
-						metadataOnly: true,
-					},
-					undefined,
-					ownership.bodies,
-				).appendState!;
+				// No await from here to the claim: a switch in between would write the claim into another session's file.
+				entries = retentionEntries(sessionManager);
+				if (findUnfinishedRecord(entries, scope)) continue;
+				const fresh = findAppendState(entries, scope, documentId);
 				// Another retain wrote this document meanwhile: start over from what it left.
 				if (fresh.lastOperationId !== state.lastOperationId) continue;
 				state = { ...fresh, openOperationIds: [], replaceNext: fresh.replaceNext || state.replaceNext };
-				window = read.appendWindow!;
+				userTurns = countUserTurns(entries);
+				window = nextAppendWindow(entries, scope, this.#windowTurns(kind, gate, userTurns), extract);
 				if (window.length === 0 && !(state.written && state.replaceNext)) break;
 				const replace = state.replaceNext || !state.written || !keepsText;
 				const transcript =
@@ -1508,27 +1266,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				const storeMask = sessionManager.storeMask();
 				const stored = (value: string): string => storeMask?.maskText(value) ?? value;
 				const parts = transcript ? cutParts(stored(transcript)) : [];
-				const document = await readMemoryTranscript(
-					sessionManager,
-					{
-						scope,
-						retentionHeaderId: ownership.retentionHeaderId,
-						documentId,
-						documentText: true,
-						documentRequest: { replace, parts, entities: [] },
-					},
-					ownership.bodies,
-				);
-				if (!this.#ownsSession(sessionManager, ownership)) return;
-				const latest = sessionManager.readReducer(
-					memoryTranscriptReducer,
-					{ scope, retentionHeaderId: ownership.retentionHeaderId, documentId, metadataOnly: true },
-					undefined,
-					ownership.bodies,
-				);
-				if (latest.unfinished || latest.appendState!.lastOperationId !== state.lastOperationId) continue;
-				const text = document.documentText!;
-				const lastEntryId = window.at(-1)?.entryId ?? read.retained?.entryId;
+				const text = appendRequestText(entries, scope, documentId, replace, parts);
+				const lastEntryId = window.at(-1)?.entryId ?? retainedEntryId(entries, scope);
 				if (!text || lastEntryId === undefined) {
 					// Nothing left after the cut: the position still moves past the window.
 					const last = window.at(-1);
@@ -1613,26 +1352,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (!this.#ownsPending(sessionManager, ownership, claim.entryId)) return undefined;
 		const { data, documentId, operationId } = claim;
 		const { scope } = ownership;
-		const request = await readMemoryTranscript(
-			sessionManager,
-			{
-				scope,
-				retentionHeaderId: ownership.retentionHeaderId,
-				documentId,
-				documentText: true,
-				documentRequest: {
-					replace: data.replace,
-					parts: data.parts,
-					entities: data.entities,
-					before: claim.entryId,
-				},
-			},
-			ownership.bodies,
-		);
-		if (!this.#ownsPending(sessionManager, ownership, claim.entryId)) return undefined;
+		const entries = retentionEntries(sessionManager);
+		const claimedAt = entries.findIndex(entry => entry.id === claim.entryId);
+		const text = appendRequestText(entries, scope, documentId, data.replace, data.parts, claimedAt);
+		const entities = appendDocumentEntities(entries, scope, documentId, data.entities, claimedAt);
 		let outcome: AppendOutcome;
 		try {
-			await this.client.retain(this.bankId, request.documentText!, {
+			await this.client.retain(this.bankId, text, {
 				documentId,
 				context: this.config.retainContext,
 				metadata: { ...data.metadata, session_id: fromCodes(data.sessionIdCodes) },
@@ -1641,7 +1367,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				async: true,
 				updateMode: data.replace ? "replace" : "append",
 				operationId,
-				entities: request.documentEntities,
+				entities,
 				signal: ownership.signal,
 			});
 			outcome = "sent";
@@ -1650,12 +1376,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			outcome = await this.#appendRefusal(err, data.replace, documentId);
 		}
 		if (!this.#ownsPending(sessionManager, ownership, claim.entryId)) return undefined;
-		const prior = sessionManager.readReducer(
-			memoryTranscriptReducer,
-			{ scope, retentionHeaderId: ownership.retentionHeaderId, documentId, metadataOnly: true },
-			undefined,
-			ownership.bodies,
-		).appendState!;
+		const prior = findAppendState(retentionEntries(sessionManager), scope, documentId);
 		let open =
 			outcome === "sent" || outcome === "no-text"
 				? [...new Set([...prior.openOperationIds, operationId])]
@@ -1714,28 +1435,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * `replaceNext` with no open operation: claims a replace of that document from this file's
 	 * claims, which {@link #finishUnfinished} then sends (a whole-file copy repairing its parent's).
 	 */
-	async #claimRepair(
-		sessionManager: SessionManager,
-		ownership: RetainOwnership,
-		claim: UnfinishedAppend,
-	): Promise<void> {
+	#claimRepair(sessionManager: SessionManager, ownership: RetainOwnership, claim: UnfinishedAppend): void {
+		if (!this.#ownsSession(sessionManager, ownership)) return;
 		const { documentId } = claim;
 		const { scope } = ownership;
-		const read = await readMemoryTranscript(
-			sessionManager,
-			{
-				scope,
-				retentionHeaderId: ownership.retentionHeaderId,
-				documentId,
-				documentText: true,
-				hasEntry: claim.lastEntryId,
-			},
-			ownership.bodies,
-		);
-		if (!this.#ownsSession(sessionManager, ownership)) return;
-		const state = read.appendState!;
-		if (!state.replaceNext || state.openOperationIds.length > 0 || read.unfinished || !read.hasEntry) return;
-		const text = read.documentText;
+		const entries = retentionEntries(sessionManager);
+		const state = findAppendState(entries, scope, documentId);
+		if (!state.replaceNext || state.openOperationIds.length > 0 || findUnfinishedRecord(entries, scope)) return;
+		if (!entries.some(entry => entry.id === claim.lastEntryId)) return;
+		const text = appendRequestText(entries, scope, documentId, true, []);
 		if (!text) return;
 		const operationId = appendOperationId(this.bankId, documentId, "replace", state.lastOperationId, text);
 		persistAppendClaim(sessionManager, {
@@ -1761,14 +1469,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		lastEntryId?: string,
 	): void {
 		const { scope } = ownership;
-		const read = sessionManager.readReducer(
-			memoryTranscriptReducer,
-			{ scope, retentionHeaderId: ownership.retentionHeaderId, metadataOnly: true },
-			undefined,
-			ownership.bodies,
-		);
-		if (read.unfinished) return;
-		const at = lastEntryId ?? read.retained?.entryId;
+		const entries = retentionEntries(sessionManager);
+		if (findUnfinishedRecord(entries, scope)) return;
+		const at = lastEntryId ?? retainedEntryId(entries, scope);
 		if (at === undefined) return;
 		persistAppendMarker(sessionManager, {
 			version: 1,
@@ -1897,9 +1600,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			headerId: sessionManager.getHeader()?.id,
 			sessionFile: sessionManager.getSessionFile(),
 			scope: this.#retainScope(),
-			retentionHeaderId: retentionHeaderId(sessionManager),
 			signal,
-			bodies: new SessionReducerWindowCache(),
 		};
 	}
 
@@ -1914,15 +1615,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		);
 	}
 	#ownsPending(sessionManager: SessionManager, ownership: RetainOwnership, pendingEntryId: string): boolean {
-		return (
-			this.#ownsSession(sessionManager, ownership) &&
-			sessionManager.readReducer(
-				memoryTranscriptReducer,
-				{ retentionHeaderId: ownership.retentionHeaderId, hasEntry: pendingEntryId, metadataOnly: true },
-				undefined,
-				ownership.bodies,
-			).hasEntry === true
-		);
+		return this.#ownsSession(sessionManager, ownership) && sessionManager.getEntry(pendingEntryId) !== undefined;
 	}
 
 	async #durable(sessionManager: SessionManager, ownership: RetainOwnership, entryId: string): Promise<boolean> {
@@ -1965,19 +1658,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		lastEntryId: string,
 	): boolean {
 		if (!this.#ownsPending(sessionManager, ownership, pendingEntryId)) return false;
-		return (
-			sessionManager.readReducer(
-				memoryTranscriptReducer,
-				{
-					scope: ownership.scope,
-					retentionHeaderId: ownership.retentionHeaderId,
-					metadataOnly: true,
-					completing: { pendingEntryId, lastEntryId },
-				},
-				undefined,
-				ownership.bodies,
-			).mayComplete === true
-		);
+		const entries = retentionEntries(sessionManager);
+		if (newestPendingRecord(entries, ownership.scope) !== pendingEntryId) return false;
+		const lastIndex = entries.findIndex(entry => entry.id === lastEntryId);
+		return lastIndex !== -1 && lastIndex >= findRetainedThrough(entries, ownership.scope);
 	}
 
 	async #sendPendingRetain(
@@ -2047,17 +1731,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const generation = staged ? this.#recallGeneration : ++this.#recallGeneration;
 		const canCommit = () => this.#recallGeneration === generation && !this.hasRecalledForFirstTurn;
 		// Reuse this transcript's recall so a resumed session sends the same prompt. Hindsight
-		// memories cannot be looked up by id, so changes since are not reported. The recall reducer
-		// answers from a partial resume's record, where a walk of the branch would meet the history fence.
-		let persisted: PersistedRecall | undefined;
-		try {
-			persisted = this.session.sessionManager.readReducer(recallReducer, {
-				scope: hindsightRecallScope(this.config, this),
-			}).persisted;
-		} catch (error) {
-			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			return this.#recallHistoryUnavailable(error);
-		}
+		// memories cannot be looked up by id, so changes since are not reported.
+		const persisted = findPersistedRecall(this.session.sessionManager, hindsightRecallScope(this.config, this));
 		if (persisted !== undefined) {
 			const { text } = persisted;
 			return {
@@ -2107,26 +1782,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		};
 	}
 
-	/**
-	 * Query composition and outcome recording shared by first-turn injection and late recovery. A recall that cannot
-	 * read the history it needs is reported and skipped ({@link #recallHistoryUnavailable}).
-	 */
+	/** Query composition and outcome recording shared by first-turn injection and late recovery. */
 	async #recallForPrompt(
 		latestPrompt: string,
 		generation: number,
 		signal?: AbortSignal,
 	): Promise<RecallOutcome | undefined> {
-		let history: HindsightMessage[];
-		try {
-			history = (
-				await readMemoryTranscript(this.session.sessionManager, {
-					recallTurns: this.config.recallContextTurns,
-				})
-			).recallMessages!;
-		} catch (error) {
-			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			return this.#recallHistoryUnavailable(error);
-		}
+		const history = extractLastTurns(this.session.sessionManager.getEntriesView(), this.config.recallContextTurns);
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
 		const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
 		const truncated = truncateRecallQuery(
@@ -2140,17 +1802,6 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// A cancelled turn sends nothing, so the next prompt is still the first turn.
 		if (signal?.aborted || this.#recallGeneration !== generation) return undefined;
 		return outcome;
-	}
-
-	/** A recall that cannot read the history it needs is reported and skipped: nothing is stored, the turn goes on. */
-	#recallHistoryUnavailable(error: SessionHistoryNotLoadedError): undefined {
-		logger.warn("Hindsight: recall history unavailable", { bankId: this.bankId, error: error.message });
-		this.session.emitNotice(
-			"warning",
-			`Memory recall skipped: ${memoryNoticeErrorText(error.message)}`,
-			HINDSIGHT_NOTICE_SOURCE,
-		);
-		return undefined;
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */

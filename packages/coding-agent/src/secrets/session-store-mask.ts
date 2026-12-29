@@ -88,33 +88,17 @@ const UNSAFE_NAME_CHARS = /[^A-Za-z0-9_.-]/g;
 export class SessionStoreMask {
 	readonly sources: readonly SessionStoreMaskSource[];
 	readonly empty: boolean;
-	/** Enabled masking plus the digest of sorted regex source/flag keys; never includes a held literal value. */
-	readonly ruleIdentity: string;
 	readonly #matcher: SessionStoreMatcher;
-	readonly #literals: SessionStoreMatcher;
 
-	constructor(
-		matcher: SessionStoreMatcher,
-		literals: SessionStoreMatcher,
-		sources: readonly SessionStoreMaskSource[],
-		empty: boolean,
-		ruleIdentity: string,
-	) {
+	constructor(matcher: SessionStoreMatcher, sources: readonly SessionStoreMaskSource[], empty: boolean) {
 		this.#matcher = matcher;
-		this.#literals = literals;
 		this.sources = sources;
 		this.empty = empty;
-		this.ruleIdentity = ruleIdentity;
 	}
 
 	/** Replace every held secret in `text` with a marker. Throws rather than return text that may hold one. */
 	maskText(text: string): string {
 		return this.empty ? text : this.#matcher.mask(text);
-	}
-
-	/** Search held literal values and their JSON-escaped forms only. Regex rules never scan reducer state text. */
-	hasLiteral(text: string): boolean {
-		return this.#literals.mask(text) !== text;
 	}
 }
 
@@ -559,18 +543,8 @@ export class SessionStoreMasker {
 			literals,
 			Array.from(regexes.values(), ({ regex, source }) => ({ regex, marker: markers.get(source)! })),
 		);
-		const literalMatcher = regexes.size === 0 ? matcher : buildSessionStoreMatcher(literals, []);
-		const ruleDigest = new Bun.CryptoHasher("sha256")
-			.update(JSON.stringify([...regexes.keys()].sort()))
-			.digest("hex");
 		logger.info("Session store masking sources", { sources: [...listed] });
-		return new SessionStoreMask(
-			matcher,
-			literalMatcher,
-			sources,
-			literals.size === 0 && regexes.size === 0,
-			`on:${ruleDigest}`,
-		);
+		return new SessionStoreMask(matcher, sources, literals.size === 0 && regexes.size === 0);
 	}
 }
 

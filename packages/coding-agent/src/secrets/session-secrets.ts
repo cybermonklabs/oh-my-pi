@@ -1,10 +1,9 @@
 import type { RichTextAtom } from "@oh-my-pi/pi-wire";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import { collectSecretIdsFromRichText } from "../atoms/transform";
 import { readSkillPromptDetails, SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import type { Settings } from "../config/settings";
 import type { SessionEntry } from "../session/session-entries";
-import type { SessionReducer } from "../session/session-reducers";
 import { buildSecretObfuscator, getSecretPlaceholderKey } from "./index";
 import { SECRET_ID_RE } from "./id";
 import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
@@ -12,14 +11,10 @@ import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } fro
 import { UserSecretStore } from "./store";
 
 /**
- * The saved secret ids `entry` references: a user message's rich text, or a user-invoked skill prompt's. Undefined,
- * not an empty list, for an entry that can reference none: a fold steps every entry of the session.
+ * The saved secret ids the user-invoked skill prompt `entry` references. Undefined, not an empty list, for any other
+ * entry: a walk asks every entry of the branch.
  */
-function referencedSecretIds(entry: SessionEntry): Iterable<string> | undefined {
-	if (entry.type === "message") {
-		const message = entry.message;
-		return message.role === "user" && message.richText ? collectSecretIdsFromRichText(message.richText) : undefined;
-	}
+export function skillPromptSecretIds(entry: SessionEntry): Iterable<string> | undefined {
 	if (
 		entry.type !== "custom_message" ||
 		entry.customType !== SKILL_PROMPT_MESSAGE_TYPE ||
@@ -34,30 +29,6 @@ function referencedSecretIds(entry: SessionEntry): Iterable<string> | undefined 
 	}
 	return ids;
 }
-
-/** State of {@link secretIdsReducer}: each saved secret id in the order the branch first references it. */
-interface SecretIdsState {
-	ids: string[];
-}
-
-/**
- * The saved secret ids the branch references, in the order first referenced: the ones {@link SessionSecrets.load}
- * authorizes, so a session read from its newest compaction on reads no older entry for them.
- */
-export const secretIdsReducer: SessionReducer<SecretIdsState, string[]> = {
-	id: "core.secret-ids",
-	version: 1,
-	scope: "path",
-	retains: "each saved secret id the branch's user messages and user-invoked skill prompts reference",
-	init: () => ({ ids: [] }),
-	step(state, entry) {
-		const ids = referencedSecretIds(entry);
-		if (ids) for (const id of ids) if (!state.ids.includes(id)) state.ids.push(id);
-	},
-	read: state => [...state.ids],
-	validate: (state): state is SecretIdsState =>
-		isRecord(state) && Array.isArray(state.ids) && state.ids.every(id => typeof id === "string"),
-};
 
 /** A session's authorized values, independent of all other sessions using the same store. */
 export class SessionSecrets {
@@ -92,10 +63,7 @@ export class SessionSecrets {
 		}));
 	}
 
-	/**
-	 * Build a new transcript's registry using only its authorized references (`referenced`, from
-	 * {@link secretIdsReducer}) and explicit parent grants.
-	 */
+	/** Build a new transcript's registry using only the ids its branch references and explicit parent grants. */
 	async load(referenced: readonly string[], inherited: readonly NamedSecretEntry[] = []): Promise<void> {
 		await this.#serialize(async () => {
 			const named = new Map(inherited.map(entry => [entry.id, entry]));

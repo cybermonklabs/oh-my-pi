@@ -36,7 +36,7 @@ function createRuntime() {
 		_sessionName: undefined as string | undefined,
 		getSessionId: () => "fake-session-id",
 		getSessionFile: () => fakeSessionManager._sessionFile,
-		readReducer: () => ({ phases: [], hud: undefined }),
+		getBranchView: () => [],
 		appendCustomEntry(customType: string, data?: unknown) {
 			fakeSessionManager._customEntries.push({ customType, data });
 			return "fake-entry-id";

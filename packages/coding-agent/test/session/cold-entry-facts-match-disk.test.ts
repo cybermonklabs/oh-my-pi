@@ -1,32 +1,29 @@
 /**
  * Contract: every fact a live session keeps in memory for a cold entry (one whose body the cold-entry store holds)
- * answers as a fresh reading of the session file answers; every registered reducer folded over the entries the
- * session holds equals the same reducer folded over that reading; and the resume record a compaction holds and
- * writes equals one built from that reading, each entry as its stored line holds it.
+ * answers as a fresh reading of the session file answers, and the session holds the entries and the branch that reading
+ * gives.
  *
  * Sessions are generated from seeds. An earlier process writes the start of each: lines written directly (turns,
- * tool start markers with and without their own start time, images as blob references, a side branch, a compaction
- * without a resume record) and appends made through a SessionManager (text that persistence truncates, MCP
- * structured content that it strips, secrets that store masking replaces, a compaction with a record). The live
- * process opens the file with its cold store on and runs seeded steps through the real API: turns, direct and
- * command-transport (bash) checkpoints, rewinds, recall and extension custom messages, mode changes, stored system
- * prompts, compactions, branches, a reopen of the file, and in-place edits of the entries it holds (`updateEntryBody`,
- * `patchEntries`, and writes to the fields a caller reaches through `getEntries`, made through `updateEntryBody`; each
- * persisted as its API says). A write the session is not told of is outside what the marks answer for, which one case
- * pins. After every step the file is copied and read again with no cold store, through the same loader, so the
- * stored line's truncation, stripping, masking and blob references apply.
+ * tool start markers with and without their own start time, images as blob references, a side branch, a compaction)
+ * and appends made through a SessionManager (text that persistence truncates, MCP structured content that it strips,
+ * secrets that store masking replaces, a compaction). The live process opens the file with its cold store on and runs
+ * seeded steps through the real API: turns, direct and command-transport (bash) checkpoints, rewinds, recall and
+ * extension custom messages, mode changes, stored system prompts, compactions, branches, a reopen of the file, and
+ * in-place edits of the entries it holds (`updateEntryBody`, `patchEntries`, and writes to the fields a caller reaches
+ * through `getEntries`, made through `updateEntryBody`; each persisted as its API says). A write the session is not
+ * told of is outside what the marks answer for, which one case pins. After every step the file is copied and read
+ * again with no cold store, through the same loader, so the stored line's truncation, stripping, masking and blob
+ * references apply.
  *
- * The facts come from the code's registries, so one added later is compared without editing this file: the marks
- * from `COLD_ENTRY_MARKS`, which a cold conversion sets and a hydration clears, each with the readers that answer from
- * it in {@link MARK_READERS}; the reducers from the reducer registry, which `foldSessionReducers` folds whole. A
- * registry mark with no readers listed fails, and so does any hidden slot on a live cold entry that is neither a mark
- * the table lists nor one of {@link NOT_FACTS}. The table is keyed by each symbol's description, so it compiles where
- * a mark does not exist yet.
+ * The facts come from the code's registry, so one added later is compared without editing this file: the marks from
+ * `COLD_ENTRY_MARKS`, which a cold conversion sets and a hydration clears, each with the readers that answer from it in
+ * {@link MARK_READERS}. A registry mark with no readers listed fails, and so does any hidden slot on a live cold entry
+ * that is neither a mark the table lists nor one of {@link NOT_FACTS}. The table is keyed by each symbol's description,
+ * so it compiles where a mark does not exist yet.
  *
  * A session holds the real values of what it writes, and its line can hold less: an entry written or edited in this
  * process with text past the line's string bound, MCP structured content or a masked secret differs from its line by
- * design. Such an entry's marks are still compared with the disk, since a mark must keep nothing its line does not;
- * the reducer fold over the held entries reads that one entry as stored.
+ * design. Such an entry's marks are still compared with the disk, since a mark must keep nothing its line does not.
  *
  * A mismatch names the seed, the step, the entry and both answers; `bun test <this file> -t "seed <n>$"` runs that
  * seed again.
@@ -48,7 +45,10 @@ import {
 	MEMORY_RECALL_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
-import { SYSTEM_PROMPT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
+import {
+	reasoningBoundaries,
+	SYSTEM_PROMPT_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import {
 	checkpointStartedAtFromEntry,
@@ -65,11 +65,7 @@ import {
 	customMessageOpensUserTurn,
 	isEvalActivityEntry,
 } from "@oh-my-pi/pi-coding-agent/session/cold-message";
-import {
-	type EntryPatch,
-	isEntryPatchRecord,
-	maskEntryPatchRecord,
-} from "@oh-my-pi/pi-coding-agent/session/entry-patches";
+import type { EntryPatch } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import {
 	collectPendingToolCalls,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
@@ -81,24 +77,13 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
-import { buildResumeRecordCandidate, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { customMessageLiveVoiceScope, isRolloverRequestEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	CURRENT_SESSION_VERSION,
-	type CustomEntry,
-	type ResumeRecord,
 	type SessionEntry,
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { maskSessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entry-mask";
 import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { persistedEntryText } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
-import {
-	decodeReducerState,
-	foldSessionReducers,
-	sessionReducerIdentities,
-} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { journaledPromptDigestOf, storedPromptSummaryOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { getBlobsDir, isRecord, TempDir } from "@oh-my-pi/pi-utils";
@@ -164,13 +149,8 @@ const MARK_READERS: Readonly<Record<string, readonly MarkReader[]>> = {
 					: undefined,
 		},
 		{
-			// The system-prompt case of branchFactsReducer's step in open-facts.ts.
-			name: "the reasoning boundary the branch facts take from a system-prompt record",
-			read: entry => {
-				const state = branchFactsReducer.init();
-				branchFactsReducer.step(state, entry, { onPath: true });
-				return state.responsesReasoningBoundaries;
-			},
+			name: "the reasoning boundary of a system-prompt record",
+			read: entry => Object.fromEntries(reasoningBoundaries({ getBranchView: () => [entry], editRevision: 0 })),
 		},
 	],
 	"omp.coldOpensUserTurn": [{ name: "customMessageOpensUserTurn", read: customMessageOpensUserTurn }],
@@ -274,11 +254,6 @@ interface Mismatch {
 	readonly detail: string;
 }
 
-interface CompactionCheck {
-	readonly id: string;
-	readonly record: ResumeRecord | undefined;
-}
-
 const coverage = {
 	seeds: 0,
 	checks: 0,
@@ -288,9 +263,6 @@ const coverage = {
 	edits: {} as Record<string, number>,
 	patches: {} as Record<string, number>,
 	coldEntries: 0,
-	reducerStates: 0,
-	records: 0,
-	recordsOmitted: 0,
 	ms: 0,
 };
 
@@ -656,7 +628,7 @@ function appendSystemPrompt(run: Run, manager: SessionManager): string {
 }
 
 /** Compacts the branch, keeping from one of its newest prompts, and builds the context as a session does after. */
-function compact(run: Run, manager: SessionManager): CompactionCheck | undefined {
+function compact(run: Run, manager: SessionManager): string | undefined {
 	const branch = manager.getBranch();
 	const last = branch.findLastIndex(entry => entry.type === "compaction");
 	const prompts = branch.filter(
@@ -672,10 +644,8 @@ function compact(run: Run, manager: SessionManager): CompactionCheck | undefined
 		1000 + n,
 		run.rng.chance(0.25) ? { details: { kind: "experimental-context-rollover" } } : {},
 	);
-	const entry = manager.getEntry(id);
-	const record = entry?.type === "compaction" ? readResumeRecord(entry, manager.getSessionId()) : undefined;
 	manager.buildSessionContext();
-	return { id, record };
+	return id;
 }
 
 /**
@@ -819,7 +789,6 @@ async function openLive(run: Run): Promise<SessionManager> {
 		coldStore: true,
 	});
 	manager.setStoreMasking(run.binding);
-	if (!manager.isHistoryLoaded()) await manager.loadHistory();
 	return manager;
 }
 
@@ -833,7 +802,6 @@ async function readStored(run: Run): Promise<{ manager: SessionManager; dir: str
 		suppressBreadcrumb: true,
 		coldStore: false,
 	});
-	if (!manager.isHistoryLoaded()) await manager.loadHistory();
 	return { manager, dir };
 }
 
@@ -878,143 +846,7 @@ function compareMarks(run: Run, entry: SessionEntry, stored: SessionEntry): void
 	}
 }
 
-function compareReducers(
-	run: Run,
-	held: readonly SessionEntry[],
-	read: readonly SessionEntry[],
-	readById: ReadonlyMap<string, SessionEntry>,
-	heldBranch: readonly string[],
-	readBranch: readonly string[],
-): void {
-	const folded = held.map(entry => (run.diverged.has(entry.id) ? (readById.get(entry.id) ?? entry) : entry));
-	const builtAt = Date.now();
-	const heldStates = attempt(() => foldSessionReducers(folded, new Set(heldBranch), builtAt));
-	const readStates = attempt(() => foldSessionReducers(read, new Set(readBranch), builtAt));
-	if (!isReducerSnapshot(heldStates) || !isReducerSnapshot(readStates)) {
-		run.compare(
-			"(session)",
-			"every reducer folded",
-			() => heldStates,
-			() => readStates,
-		);
-		return;
-	}
-	for (const { id } of sessionReducerIdentities()) {
-		coverage.reducerStates++;
-		run.compare(
-			"(session)",
-			`reducer ${id} folded over the held entries`,
-			() => decodeReducerState(heldStates, id),
-			() => decodeReducerState(readStates, id),
-		);
-	}
-}
-
-function isReducerSnapshot(value: unknown): value is ResumeRecord["reducers"] {
-	return isRecord(value) && typeof value.digest === "string" && isRecord(value.states);
-}
-
-/** `record` as a reader takes it: each reducer's state decoded, the carried entries as their JSON holds them. */
-function asRead(record: ResumeRecord) {
-	const { reducers, carried, ...fields } = record;
-	const states: Record<string, unknown> = {};
-	for (const id of Object.keys(reducers.states)) states[id] = decodeReducerState(reducers, id);
-	return { fields, digest: reducers.digest, states, carried: JSON.parse(JSON.stringify(carried)) as unknown };
-}
-
-function compareRecord(run: Run, fact: string, record: ResumeRecord, reference: ResumeRecord): void {
-	const live = asRead(record);
-	const built = asRead(reference);
-	run.compare(
-		"(session)",
-		`${fact}: fields`,
-		() => live.fields,
-		() => built.fields,
-	);
-	run.compare(
-		"(session)",
-		`${fact}: reducer digest`,
-		() => live.digest,
-		() => built.digest,
-	);
-	run.compare(
-		"(session)",
-		`${fact}: carried entries`,
-		() => live.carried,
-		() => built.carried,
-	);
-	for (const id of new Set([...Object.keys(live.states), ...Object.keys(built.states)])) {
-		run.compare(
-			"(session)",
-			`${fact}: state of ${id}`,
-			() => live.states[id],
-			() => built.states[id],
-		);
-	}
-}
-
-/**
- * The record `compaction` holds and the one its line holds, each against a record built from the stored reading:
- * every entry before the compaction as its line holds it, masked as the live session masks.
- */
-function compareResumeRecord(
-	run: Run,
-	stored: SessionManager,
-	read: readonly SessionEntry[],
-	readById: ReadonlyMap<string, SessionEntry>,
-	compaction: CompactionCheck,
-): void {
-	const { record } = compaction;
-	if (!record) {
-		coverage.recordsOmitted++;
-		return;
-	}
-	const entry = readById.get(compaction.id);
-	if (!entry || entry.type !== "compaction") {
-		run.compare(
-			"(session)",
-			"the compaction's line",
-			() => compaction.id,
-			() => entry?.type,
-		);
-		return;
-	}
-	const { resume: written, ...bare } = entry;
-	const mask = run.manager.storeMask();
-	const blobs = new BlobStore(getBlobsDir());
-	const targets = { get: (id: string) => readById.get(id) };
-	const reference = buildResumeRecordCandidate({
-		sessionId: stored.getSessionId(),
-		entries: read.slice(0, read.indexOf(entry)),
-		path: entry.parentId === null ? [] : stored.getBranch(entry.parentId),
-		compaction: bare,
-		copy: source => {
-			const masked = isEntryPatchRecord(source)
-				? maskEntryPatchRecord(source as CustomEntry, targets, mask, "live")
-				: maskSessionEntry(source, mask, "live");
-			return JSON.parse(persistedEntryText(masked, blobs)) as SessionEntry;
-		},
-		held: id => readById.get(id),
-		holdsEveryEntry: true,
-		now: record.builtAt,
-		storeMaskRules: record.storeMaskRules,
-	});
-	coverage.records++;
-	if (!reference) {
-		run.compare(
-			"(session)",
-			"resume record built from the file",
-			() => "built",
-			() => "no record",
-		);
-		return;
-	}
-	compareRecord(run, "resume record the compaction holds", record, reference);
-	const writtenRecord = written ? readResumeRecord(entry, stored.getSessionId()) : undefined;
-	if (writtenRecord) compareRecord(run, "resume record the compaction's line holds", writtenRecord, reference);
-}
-
-async function check(run: Run, compaction?: CompactionCheck): Promise<void> {
+async function check(run: Run): Promise<void> {
 	const live = run.manager;
 	await live.flush();
 	coverage.checks++;
@@ -1044,8 +876,6 @@ async function check(run: Run, compaction?: CompactionCheck): Promise<void> {
 			coverage.coldEntries++;
 			compareMarks(run, entry, storedEntry);
 		}
-		compareReducers(run, held, read, readById, heldBranch, readBranch);
-		if (compaction) compareResumeRecord(run, stored, read, readById, compaction);
 	} finally {
 		await stored.close();
 		await fs.rm(dir, { recursive: true, force: true });
@@ -1421,7 +1251,7 @@ function pickTarget<T>(
 	return { entry, options: options(entry) };
 }
 
-async function runStep(run: Run, kind: StepKind): Promise<{ detail: string; compaction?: CompactionCheck }> {
+async function runStep(run: Run, kind: StepKind): Promise<{ detail: string }> {
 	const { rng } = run;
 	const live = run.manager;
 	switch (kind) {
@@ -1447,10 +1277,7 @@ async function runStep(run: Run, kind: StepKind): Promise<{ detail: string; comp
 				made = compact(run, live);
 			}
 			if (!made) return { detail: "no prompt to keep" };
-			return {
-				detail: `compaction ${made.id} ${made.record ? "with" : "without"} a resume record`,
-				compaction: made,
-			};
+			return { detail: `compaction ${made}` };
 		}
 		case "field write": {
 			const entries = live.getEntries();
@@ -1567,7 +1394,7 @@ function program(rng: Random): StepKind[] {
 		const other = rng.int(index + 1);
 		[steps[index], steps[other]] = [steps[other]!, steps[index]!];
 	}
-	// The record of a last compaction folds whatever the steps before it changed.
+	// A last compaction puts entries whatever the steps before it changed into the store.
 	steps.push("field write", "compaction");
 	return steps;
 }
@@ -1582,7 +1409,7 @@ async function runSeed(run: Run): Promise<void> {
 		count(coverage.steps, kind);
 		run.step = `#${index + 1} ${kind}`;
 		const known = new Set(run.manager.getEntries().map(entry => entry.id));
-		let outcome: { detail: string; compaction?: CompactionCheck };
+		let outcome: { detail: string };
 		try {
 			outcome = await runStep(run, kind);
 		} catch (error) {
@@ -1592,7 +1419,7 @@ async function runSeed(run: Run): Promise<void> {
 			for (const entry of run.manager.getEntries()) if (!known.has(entry.id)) run.recordedHere.add(entry.id);
 		}
 		run.step = `#${index + 1} ${outcome.detail}`;
-		await check(run, outcome.compaction);
+		await check(run);
 	}
 }
 
@@ -1730,7 +1557,7 @@ describe("facts kept in memory for cold entries against a fresh reading of the s
 			const entry = manager.getEntries().find(candidate => candidate.id === "irc");
 			if (entry?.type !== "custom_message") throw new Error("No custom message");
 			expect(isColdEntry(entry)).toBe(true);
-			manager.getLoadedBranchFacts();
+			manager.getBranchFacts();
 			Object.defineProperty(entry, "details", {
 				value: { fromParent: true },
 				writable: true,
@@ -1741,8 +1568,8 @@ describe("facts kept in memory for cold entries against a fresh reading of the s
 			const fresh = new SessionEntryIndex();
 			fresh.rebuild(manager.getEntries());
 			fresh.setLeaf(manager.getLeafId());
-			expect(fresh.branchFacts().requests).toContain(fresh.branchView(false).indexOf(entry));
-			expect(manager.getLoadedBranchFacts().requests).toEqual(fresh.branchFacts().requests);
+			expect(fresh.branchFacts().requests).toContain(fresh.branchView().indexOf(entry));
+			expect(manager.getBranchFacts().requests).toEqual(fresh.branchFacts().requests);
 		} finally {
 			await manager.close();
 		}
@@ -1890,20 +1717,17 @@ describe("facts kept in memory for cold entries against a fresh reading of the s
 		);
 	}
 
-	// Without this the generator could stop making some mark, edit or record, and the seeds would pass on nothing.
-	it("compares every registry mark, every reducer, resume records and field writes to cold entries", () => {
+	// Without this the generator could stop making some mark or edit, and the seeds would pass on nothing.
+	it("compares every registry mark and field writes to cold entries", () => {
 		console.log(
 			`cold-entry equivalence: ${coverage.seeds} seeds, ${coverage.checks} readings, ${Math.round(coverage.ms)} ms; ` +
-				`${coverage.coldEntries} cold entries, ${coverage.reducerStates} reducer states, ` +
-				`${coverage.records} resume records (${coverage.recordsOmitted} compactions without one)\n` +
+				`${coverage.coldEntries} cold entries\n` +
 				`marks ${JSON.stringify(coverage.marks)}\nsteps ${JSON.stringify(coverage.steps)}\n` +
 				`writes ${JSON.stringify(coverage.writes)}\nedits ${JSON.stringify(coverage.edits)}\n` +
 				`patches ${JSON.stringify(coverage.patches)}`,
 		);
 		for (const mark of COLD_ENTRY_MARKS)
 			expect(coverage.marks[mark.description ?? String(mark)] ?? 0).toBeGreaterThan(0);
-		expect(coverage.reducerStates).toBeGreaterThan(0);
-		expect(coverage.records).toBeGreaterThan(0);
 		const coldWrites = (field: string) =>
 			Object.entries(coverage.writes)
 				.filter(([key]) => key.endsWith(`.${field} (cold)`))

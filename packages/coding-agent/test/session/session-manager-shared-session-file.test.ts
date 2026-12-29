@@ -1021,7 +1021,7 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 		}, 30_000);
 
 		for (const place of ["before", "after"] as const) {
-			it(`loses and unmasks no entry of a session opened in part, where the host changed one ${place} the cut`, async () => {
+			it(`loses and unmasks no entry of a compacted session, where the host changed one ${place} the cut`, async () => {
 				using dir = TempDir.createSync("@omp-late-copy-");
 				await using store = await open(dir);
 				const generated = await generateSession(dir.join("generated"), 1.25 * 1024 * 1024, {
@@ -1034,14 +1034,12 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 					SessionManager.open(file, dir.join("sessions"), store.storage, { suppressBreadcrumb: true });
 				const host = await opened();
 				host.setStoreMasking({ enabled: () => true, agentDir: dir.path() });
-				const inPart = !host.isHistoryLoaded();
 				const running = host.getCwd();
 				host.appendMessage(userTurn("the host before the command ends"));
 				await host.flush();
 				const copy = host.cloneCurrentSession();
 				await host.newSession();
 				await host.setSessionFile(file);
-				await host.loadHistory();
 				const turns = host.getEntries().filter(entry => entry.type === "message" && entry.message.role === "user");
 				host.updateEntryBody((place === "before" ? turns[0] : turns.at(-1))?.id ?? "", entry => {
 					if (entry.type === "message" && entry.message.role === "user")
@@ -1060,7 +1058,6 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 					Array.from(body.matchAll(/^\{"type":"[^"]+","id":"([^"]+)"/gm), match => match[1]);
 				await host.close();
 				expect({
-					inPart,
 					elsewhere: running !== project,
 					lost: ids(text).filter(id => !ids(content).includes(id)).length,
 					twice: ids(content).length - new Set(ids(content)).size,
@@ -1069,7 +1066,6 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 					goesOn: times(content, "the host goes on"),
 					output: times(content, "the command's output"),
 				}).toEqual({
-					inPart: true,
 					elsewhere: true,
 					lost: 0,
 					twice: 0,

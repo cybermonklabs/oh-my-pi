@@ -660,18 +660,6 @@ export class CommandController {
 	}
 
 	async handleSessionCommand(): Promise<void> {
-		// The info counts every entry: those before the newest compaction's cut are read first.
-		const sessionManager = this.ctx.session.sessionManager;
-		if (sessionManager.isHistoryLoaded?.() === false) {
-			try {
-				await sessionManager.loadHistory();
-			} catch (error: unknown) {
-				this.ctx.showError(
-					`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
-				);
-				return;
-			}
-		}
 		// A collab guest reads the host's replica; only the host scans its persisted subagents.
 		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
 		const stats = this.ctx.session.getSessionStats();
@@ -1982,8 +1970,6 @@ export class CommandController {
 	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */
 	async #relocateSession(resolvedPath: string): Promise<boolean> {
 		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
-		if (this.ctx.sessionManager.isHistoryLoaded?.() === false) await this.ctx.sessionManager.loadHistory();
-
 		const previousState = this.ctx.sessionManager.captureState();
 		try {
 			await this.ctx.session.moveSession(resolvedPath);
@@ -2215,25 +2201,13 @@ export class CommandController {
 		this.ctx.statusLine.refreshVcs();
 	}
 
-	/**
-	 * Whether `/compact` and `/handoff` refuse the session up front for holding fewer than two `message` entries. A
-	 * session read from its newest compaction on is not counted here: a read of its older entries here would run before
-	 * the session's compaction or handoff holds the session, where Esc cannot cancel it. That operation reads them
-	 * inside its guard and refuses a session with nothing to compact or hand off itself.
-	 */
-	#holdsTooFewMessages(): boolean {
-		const sessionManager = this.ctx.sessionManager;
-		if (!sessionManager.isHistoryLoaded()) return false;
-		return sessionManager.getEntries().filter(entry => entry.type === "message").length < 2;
-	}
-
 	async handleCompactCommand(
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome> {
-		if (this.#holdsTooFewMessages()) {
+		if (this.ctx.sessionManager.getEntries().filter(entry => entry.type === "message").length < 2) {
 			this.ctx.showWarning("Nothing to compact (no messages yet)");
 			return "ok";
 		}

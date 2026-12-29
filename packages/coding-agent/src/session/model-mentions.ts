@@ -21,7 +21,6 @@ import {
 } from "./model-mention-syntax";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import type { SessionReducer } from "./session-reducers";
 
 /** Journal entry identifying a model the user authorized for delegation. */
 export const MODEL_MENTION_ENTRY_TYPE = "model_mention";
@@ -60,25 +59,34 @@ export function readModelMentions(entries: readonly SessionEntry[]): ModelMentio
 	return mentions;
 }
 
-/** State of {@link modelMentionsReducer}: the mention entries {@link readModelMentions} keeps, in order. */
-export interface ModelMentionsState {
-	kept: SessionEntry[];
+/** The mention records of one branch view, as far as it was read. */
+interface ModelMentionScan {
+	/** {@link SessionManager.editRevision} at the scan: an entry edited in place since is read again. */
+	readonly editRevision: number;
+	scanned: number;
+	readonly records: SessionEntry[];
 }
 
-/** {@link readModelMentions} as a fold over the branch: the first valid mention of each agent and selector. */
-export const modelMentionsReducer: SessionReducer<ModelMentionsState, ModelMention[]> = {
-	id: "core.model-mentions",
-	version: 1,
-	scope: "path",
-	retains: "the first valid mention entry of each agent and selector",
-	init: () => ({ kept: [] }),
-	step(state, entry) {
-		if (entry.type !== "custom" || entry.customType !== MODEL_MENTION_ENTRY_TYPE) return;
-		if (readModelMentions([...state.kept, entry]).length > state.kept.length) state.kept.push(entry);
-	},
-	read: state => readModelMentions(state.kept),
-	validate: (state): state is ModelMentionsState => isRecord(state) && Array.isArray(state.kept),
-};
+const modelMentionScans = new WeakMap<readonly SessionEntry[], ModelMentionScan>();
+
+/**
+ * {@link readModelMentions} of `session`'s branch, as a new list. Every prune asks, so a later call reads only the
+ * mention records and the entries added since.
+ */
+export function branchModelMentions(session: Pick<SessionManager, "getBranchView" | "editRevision">): ModelMention[] {
+	const branch = session.getBranchView();
+	const { editRevision } = session;
+	let scan = modelMentionScans.get(branch);
+	if (!scan || scan.editRevision !== editRevision) {
+		scan = { editRevision, scanned: 0, records: [] };
+		modelMentionScans.set(branch, scan);
+	}
+	for (; scan.scanned < branch.length; scan.scanned++) {
+		const entry = branch[scan.scanned]!;
+		if (entry.type === "custom" && entry.customType === MODEL_MENTION_ENTRY_TYPE) scan.records.push(entry);
+	}
+	return readModelMentions(scan.records);
+}
 
 /** A `^` selector resolved within the session picker's model scope. */
 export type ResolvedModelMention = Omit<ModelMention, "agent">;
@@ -110,7 +118,7 @@ export class ModelMentionRegistry {
 
 	/** Rebuild pseudonyms after resume, rewind, or a session switch. */
 	syncFromBranch(): void {
-		this.#mentions = this.#host.sessionManager.readReducer(modelMentionsReducer);
+		this.#mentions = branchModelMentions(this.#host.sessionManager);
 		this.#bySelector.clear();
 		this.#agents.clear();
 		for (const agent of this.#inheritedAgents) {

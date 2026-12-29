@@ -3,15 +3,18 @@
  * picker and a compaction do as much work on a resumed session of 100,000 entries as on one of 10,000: each visits
  * the entries it adds or changes and a tail of the same size at both lengths, never the whole session.
  *
+ * A reader that has to answer from the whole branch or file may walk it once, at its first read, and keeps the answer.
+ * That holds for each of {@link KEPT_READERS} wherever its first read comes, and in the first turn for the five of
+ * {@link FIRST_TURN_WALKS}. From then on the count is exact: a turn after a prune (`pruned-turn`) or a patch
+ * (`patched-turn`) visits the entries from the first changed one on, a turn after neither (`turn`) those added.
+ *
  * The sessions are files in the format the CLI writes. A head is written through `SessionManager` on file storage and
- * ends in a compaction whose resume record `appendCompaction` builds; the rest is appended through the storage's
- * writer as the CLI's own lines: rounds of a prompt, a reply calling `read`, `bash` or `edit`, the call's start
- * marker, its result and a closing reply; an extension's custom message every 25 rounds; a prompt the user edited (a
- * branch); a checkpoint that was rewound (a second branch, its summary and the rewind report); and near the end a
- * compaction without a resume record, as an older build or a record past its size cap leaves it, keeping eight rounds
- * before it, with six after it. A resume therefore reads the whole file, and every entry before that compaction's cut
- * is cold: its body lives in the cold-entry store. The two sizes differ only in the middle, so a tail or window the
- * operation reads holds the same entries at both.
+ * ends in a compaction; the rest is appended through the storage's writer as the CLI's own lines: rounds of a prompt,
+ * a reply calling `read`, `bash` or `edit`, the call's start marker, its result and a closing reply; an extension's
+ * custom message every 25 rounds; a prompt the user edited (a branch); a checkpoint that was rewound (a second branch,
+ * its summary and the rewind report); and near the end a compaction keeping eight rounds before it, with six after it.
+ * Every entry before that compaction's cut is cold: its body lives in the cold-entry store. The two sizes differ only
+ * in the middle, so a tail or window the operation reads holds the same entries at both.
  *
  * Counting. Before each operation every entry the manager holds is instrumented; while it runs, each entry it reads
  * counts once:
@@ -29,28 +32,28 @@
  * the code builds from these is itself filled through them, and each entry of it the code uses is read through (1).
  *
  * Attribution. Some whole-session work the published build also does, in the same shape, is known and not yet
- * bounded: the context build, the resume-record build, the persisted-message key index, the prune passes'
- * reset-boundary scan, the turn-persistence reads, `checkCompaction`'s own work, `pathTo`, the vibe registry's rehydrate
+ * bounded: the context build, `checkCompaction`'s own work in the first turn, `pathTo`, the vibe registry's rehydrate
  * at open, the to-do HUD's walk back to its newest snapshot, the transcript replay's copies of the entry list for its
  * length, and the tree picker's tree build, tool-call index, the parent map and row layout its component builds
  * over every node, the entry-tab filter it runs on every row (it reads every reply's text to hide those that only call
  * tools and, on the user-only tab, every custom message's content), and the search text it reads of every row a
  * search tests. Seams set the site of every visit made inside such a call, for the call's synchronous extent: on the
- * manager's, the entry index's, the vibe registry's and the session's methods, on the context reducer's read, on
- * `checkCompaction` (whose site follows its awaits), and on module functions through a spy on their module, which Bun
+ * manager's, the entry index's, the vibe registry's and the session's methods, on `checkCompaction` (whose site
+ * follows its awaits), and on module functions through a spy on their module, which Bun
  * puts in place of the binding both their importers and their own module call (the to-do HUD walk, the tool-call
  * index, the entry-tab filter, the search text, and the picker component, inside which the conversation tree it
  * builds for its Branches tab still counts).
- * Two kinds of known call no seam reaches are found by their callers, read once per call: a scan of the entry list or
- * branch inside the private methods of two known sites, and a copy of the entry list made by the replay's private
- * `#renderInitialMessages`. A seam that does not find its target fails the test, so a rename cannot move a site's
- * visits out of the count. The innermost seam names the site, so a required site's walk inside a known call (a
- * reducer refold or a re-cool inside `checkCompaction`) still counts. Visits at a known site are printed and left out
- * of the bound; every other visit counts against it, whatever site makes it, so a required site's growth fails here
- * while a known one still grows. The tree picker and the compaction keep their walk over the entries by design; they
- * are held to the cold bodies they read outside the known sites (the picker's tool-call index reads every reply's
- * body, as the published build's picker does). The picker opens on its Branches tab, searches there, then shows each
- * entry tab and searches on the last, so each tab's rows count.
+ * One kind of known call no seam reaches is found by its caller, read once per call: a copy of the entry list made by
+ * the replay's private `#renderInitialMessages`. A seam that does not find its target fails the test, so a rename
+ * cannot move a site's visits out of the count. The innermost seam names the site, so a required site's walk inside a
+ * known call (a re-cool inside the first `checkCompaction`) still counts, and so does every later call of a kept
+ * reader. Visits at a known site are printed and left out of the bound; every
+ * other visit counts against it, whatever site makes it, so a required site's growth fails here while a known one
+ * still grows. The first reads and the first turn's walks are held to the entry heads: a cold body
+ * one of them reads counts. The tree picker and the compaction keep their walk over the entries by design; they are
+ * held to the cold bodies they read outside the known sites (the picker's tool-call index reads every reply's body,
+ * as the published build's picker does). The picker opens on its Branches tab, searches there, then shows each entry
+ * tab and searches on the last, so each tab's rows count.
  */
 import { afterAll, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -60,26 +63,33 @@ import {
 	pruneSupersededToolResults,
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import * as branchReferences from "@oh-my-pi/pi-coding-agent/atoms/branch-references";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import * as treeEntryLabels from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/tree-entry-labels";
+import * as agentSession from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import * as appendOnlySystemPrompt from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import * as coldEntries from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import * as coldEntryPolicy from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { ColdEntryStore, type ColdRecord } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import * as conversationTree from "@oh-my-pi/pi-coding-agent/session/conversation-tree";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { REWIND_REPORT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import * as modelMentions from "@oh-my-pi/pi-coding-agent/session/model-mentions";
+import { PromptCacheObservationReader } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as sessionStats from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import * as sessionTools from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import * as storedSystemPrompt from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import {
 	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
 	toToolResultPruneData,
 } from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
-import { turnPersistenceReducer } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
+import { TurnPersistenceIndex } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { isCompleteReadResult } from "@oh-my-pi/pi-coding-agent/tools/read-supersede";
 import * as todo from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
@@ -119,23 +129,40 @@ const STARTUP_BACKGROUND_WAIT_MS = 400;
  */
 const SAMPLE_EVERY = 512;
 
-const OPERATIONS = ["append", "turn", "render", "clear-rebuild", "turn-end", "tree-picker", "compaction"] as const;
+const OPERATIONS = [
+	"append",
+	"first-turn",
+	"pruned-turn",
+	"patched-turn",
+	"turn",
+	"render",
+	"clear-rebuild",
+	"turn-end",
+	"tree-picker",
+	"compaction",
+] as const;
 type Operation = (typeof OPERATIONS)[number];
 
+type Metric = "visits" | "coldReads";
 /** What each operation is held to: the entries it visits, or the cold bodies it reads where it walks by design. */
-const MEASURE: Record<Operation, "visits" | "coldReads"> = {
-	append: "visits",
-	turn: "visits",
-	render: "visits",
-	"clear-rebuild": "visits",
-	"turn-end": "visits",
-	"tree-picker": "coldReads",
-	compaction: "coldReads",
+const MEASURE: Record<Operation, readonly Metric[]> = {
+	append: ["visits"],
+	"first-turn": ["visits", "coldReads"],
+	"pruned-turn": ["visits"],
+	"patched-turn": ["visits"],
+	turn: ["visits"],
+	render: ["visits"],
+	"clear-rebuild": ["visits"],
+	"turn-end": ["visits"],
+	"tree-picker": ["coldReads"],
+	compaction: ["coldReads"],
 };
 
 interface Site {
 	readonly site: string;
 	readonly known: boolean;
+	/** A known site whose cold reads count all the same: it may walk the entry heads, not bring bodies back. */
+	readonly headsOnly?: boolean;
 }
 /**
  * Sites a seam names; `known` ones are left out of the bound: work the published build does in the same shape, not
@@ -143,17 +170,12 @@ interface Site {
  */
 const SITES = {
 	tree: { site: "1 tree position", known: false },
-	reducerRead: { site: "2/9/22 reducer read", known: false },
 	fromCut: { site: "12 getBranchFromCut", known: false },
 	recool: { site: "16 re-cool", known: false },
 	branchView: { site: "21 branch walk outside the context build", known: false },
 	contextUsage: { site: "24 context usage", known: false },
 	contextBuild: { site: "4 context build", known: true },
-	recordBuild: { site: "6 resume-record build", known: true },
-	persist: { site: "10 PERSIST", known: true },
-	resetScan: { site: "11 RESETSCAN", known: true },
-	turnPersistence: { site: "14 turn persistence", known: true },
-	checkCompaction: { site: "17 checkCompaction", known: true },
+	checkCompaction: { site: "17 checkCompaction", known: false },
 	pathTo: { site: "23 pathTo", known: true },
 	vibeRehydrate: { site: "vibe rehydrate", known: true },
 	todoHud: { site: "to-do HUD walk", known: true },
@@ -172,10 +194,56 @@ const SITES = {
 	pickerTabFilter: { site: "picker entry-tab filter", known: true },
 	pickerSearchText: { site: "picker search text", known: true },
 } as const satisfies Record<string, Site>;
-/** Known sites inside private methods, found by a frame of the callers of a scan of the entry list or branch. */
-const SITES_BY_CALLER: readonly { frame: string; site: Site }[] = [
-	{ frame: "PersistedMessageKeys", site: SITES.persist },
-	{ frame: "pruneHistory", site: SITES.resetScan },
+/** A reader of the whole branch or file that keeps its answer between calls. */
+interface KeptReader {
+	/** Its first call for a session, which may walk the entry heads. */
+	readonly first: Site;
+	/** Each later call, which reads what was added or changed since. */
+	readonly later: Site;
+}
+const keptReader = (reader: string): KeptReader => ({
+	first: { site: `first read: ${reader}`, known: true, headsOnly: true },
+	later: { site: `later read: ${reader}`, known: false },
+});
+const KEPT_READERS = {
+	modelChanges: keptReader("model changes"),
+	credentialPins: keptReader("credential pins"),
+	storedMessages: keptReader("stored messages"),
+	promptCache: keptReader("prompt cache"),
+	promptRecords: keptReader("prompt and tool records"),
+	journaledPrompts: keptReader("journaled prompts"),
+	reasoningBoundaries: keptReader("reasoning boundaries"),
+	sideUsage: keptReader("side calls' usage"),
+	evalHistory: keptReader("eval history"),
+	todoList: keptReader("to-do list"),
+	modelMentions: keptReader("model mentions"),
+	references: keptReader("image numbers and secrets"),
+} as const satisfies Record<string, KeptReader>;
+/** The kept readers that have read the session under measurement, counted or not. */
+const readBefore = new Set<KeptReader>();
+const firstTurnWalk = (reader: string): Site => ({ site: `first turn: ${reader}`, known: true, headsOnly: true });
+/** The first turn's `checkCompaction` walks the branch once; that of each later turn counts. */
+const FIRST_CHECK_COMPACTION = firstTurnWalk("checkCompaction, the whole branch once");
+/**
+ * The readers that walk the session once at the first request after an open, found by a frame of their callers and
+ * known in the first turn alone. Upstream's full load walks at its first request too.
+ */
+const FIRST_TURN_WALKS: readonly { frame: string; site: Site }[] = [
+	{
+		// The whole file when it holds no such record; later calls read only the entries appended since.
+		frame: "recordedProviderFallbacks",
+		site: firstTurnWalk("provider fallbacks, the file back to the newest record"),
+	},
+	{ frame: "recordedImageDrops", site: firstTurnWalk("image drops, the whole file once per load") },
+	{
+		frame: "#recordModelCallSystemPrompt",
+		site: firstTurnWalk("session contract, the file back to the newest session_init"),
+	},
+	{
+		frame: "demotedReasoningRefusals",
+		site: firstTurnWalk("reasoning refusals, the whole branch once per session"),
+	},
+	{ frame: "date-cwd-reminder.ts", site: firstTurnWalk("date and folder notes, the branch since the last /clear") },
 ];
 interface SourceFrame {
 	readonly fn: string;
@@ -189,10 +257,7 @@ const UNATTRIBUTED: Site = { site: "unattributed", known: false };
  */
 const NAMED_SITES: readonly { site: string; frame: string }[] = [
 	{ site: "1 tree position", frame: "computeTreePosition" },
-	{ site: "2/9 reducer fold", frame: "foldSessionReducer" },
-	{ site: "22 resume-record scan", frame: "reducerResumeBase" },
 	{ site: "4 context build", frame: "buildSessionContext" },
-	{ site: "6 resume-record build", frame: "buildResumeRecord" },
 	{ site: "7 thinking display", frame: "noteDisplayableThinkingContent" },
 	{ site: "13 tree picker", frame: "TreeSelector" },
 	{ site: "14 turn-persistence state", frame: "turn-persistence.ts" },
@@ -289,9 +354,12 @@ function noteEntry(entry: object, at?: Site): void {
 	}
 }
 
-/** The site of a read: its innermost seam's. */
+/** The site of a read: its innermost seam's, else in the first turn the walk of {@link FIRST_TURN_WALKS} that made it. */
 function siteOfRead(): Site {
-	return site ?? asyncSite.getStore() ?? UNATTRIBUTED;
+	const seamed = site ?? asyncSite.getStore();
+	if (seamed || !windows.has("first-turn")) return seamed ?? UNATTRIBUTED;
+	const frames = callerFrames(40);
+	return FIRST_TURN_WALKS.find(({ frame }) => frames.some(line => line.includes(frame)))?.site ?? UNATTRIBUTED;
 }
 
 function noteDiskLines(lines: number): void {
@@ -335,16 +403,6 @@ function atSeam<T>(seam: Site, run: () => T): T {
 	} finally {
 		site = outer;
 	}
-}
-
-/** Run a scan of the entry list or branch at the known site of a private method among its callers, if any. */
-function atScan<T>(run: () => T): T {
-	if (site !== undefined || !counting()) return run();
-	for (const frame of callerFrames(80)) {
-		const caller = SITES_BY_CALLER.find(known => frame.includes(known.frame));
-		if (caller) return atSeam(caller.site, run);
-	}
-	return run();
 }
 
 function closeWindow(name: string, added: readonly object[], problem: string | undefined): OperationCount {
@@ -494,7 +552,7 @@ function noteColdRecord(record: ColdRecord): void {
 	const at = siteOfRead();
 	for (const window of windows.values()) {
 		window.allColdRecords.add(key);
-		if (!at.known) window.coldRecords.add(key);
+		if (!at.known || at.headsOnly) window.coldRecords.add(key);
 	}
 	let entry = recordEntries.get(record.store)?.get(record.offset);
 	if (!entry) {
@@ -504,27 +562,6 @@ function noteColdRecord(record: ColdRecord): void {
 	noteEntry(entry, at);
 }
 
-/** Array methods that scan: each is a seam, so a scan inside a known site counts there. */
-const LIST_SCANS = [
-	"indexOf",
-	"lastIndexOf",
-	"includes",
-	"find",
-	"findIndex",
-	"findLast",
-	"findLastIndex",
-	"filter",
-	"map",
-	"flatMap",
-	"forEach",
-	"some",
-	"every",
-	"reduce",
-	"reduceRight",
-	"slice",
-	"toReversed",
-	"concat",
-] as const;
 const instrumentedLists = new WeakSet<object>();
 
 function instrumentList(list: readonly unknown[]): void {
@@ -547,20 +584,7 @@ function instrumentList(list: readonly unknown[]): void {
 			configurable: true,
 		});
 	}
-	if (instrumentedLists.has(target)) return;
 	instrumentedLists.add(target);
-	const methods = Array.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
-	for (const name of LIST_SCANS) {
-		const scan = methods[name]!;
-		Object.defineProperty(target, name, {
-			value(this: unknown, ...args: unknown[]): unknown {
-				return atScan(() => scan.apply(this, args));
-			},
-			writable: true,
-			enumerable: false,
-			configurable: true,
-		});
-	}
 }
 
 const instrumentedMaps = new WeakSet<object>();
@@ -626,7 +650,7 @@ function instrumentSession(manager: SessionManager): void {
 		const entries = manager.getEntriesView();
 		for (const entry of entries) instrumentEntry(entry);
 		instrumentList(entries);
-		instrumentList(manager.getLoadedBranch());
+		instrumentList(manager.getBranchView());
 		instrumentIdIndex(entryIndexOf(manager).entriesById());
 	});
 }
@@ -647,14 +671,22 @@ function replaceMethod(target: object, name: string, wrap: (original: Method) =>
 	};
 }
 
+/** Run `run` with its visits at `at`: a site, or the one of this call of a kept reader. */
+function through<T>(at: Site | KeptReader, run: () => T): T {
+	if (!("first" in at)) return atSeam(at, run);
+	const call = readBefore.has(at) ? at.later : at.first;
+	readBefore.add(at);
+	return atSeam(call, run);
+}
+
 /** A seam on `target[name]`: the visits made inside a call are at `site`'s site, until an inner seam names another. */
-function seam(target: object, name: string, at: Site | ((args: unknown[]) => Site)): () => void {
+function seam(target: object, name: string, at: Site | KeptReader): () => void {
 	return replaceMethod(
 		target,
 		name,
 		method =>
 			function (this: unknown, ...args: unknown[]): unknown {
-				return atSeam(typeof at === "function" ? at(args) : at, () => method.apply(this, args));
+				return through(at, () => method.apply(this, args));
 			},
 	);
 }
@@ -663,12 +695,12 @@ function seam(target: object, name: string, at: Site | ((args: unknown[]) => Sit
  * A seam on a module's exported function. Bun's spy takes the place of the binding both the module's importers and the
  * module itself call, so a call from inside the module passes through it too.
  */
-function exportSeam(module: object, name: string, at: Site): () => void {
+function exportSeam(module: object, name: string, at: Site | KeptReader): () => void {
 	const exports = module as Record<string, Method>;
 	const original = exports[name];
 	if (typeof original !== "function") throw new Error(`No export ${name} to count through`);
 	const spy = spyOn(exports, name).mockImplementation(function (this: unknown, ...args: unknown[]): unknown {
-		return atSeam(at, () => original.apply(this, args));
+		return through(at, () => original.apply(this, args));
 	});
 	return () => spy.mockRestore();
 }
@@ -704,16 +736,11 @@ function installCounting(): () => void {
 		seam(SessionEntryIndex.prototype, "refreshBranchFacts", SITES.factsRebuild),
 		exportSeam(coldEntryPolicy, "coldBoundaryUnder", SITES.wholeBoundary),
 		exportSeam(coldEntries, "convertColdEntries", SITES.wholeBoundary),
-		seam(SessionManager.prototype, "readReducer", args =>
-			args[0] === turnPersistenceReducer ? SITES.turnPersistence : SITES.reducerRead,
-		),
 		seam(SessionManager.prototype, "getBranchFromCut", SITES.fromCut),
 		seam(SessionManager.prototype, "recoolEntries", SITES.recool),
 		seam(AgentSession.prototype, "getContextUsage", SITES.contextUsage),
 		seam(SessionManager.prototype, "buildSessionContext", SITES.contextBuild),
 		seam(SessionManager.prototype, "buildTranscriptSinceCompaction", SITES.contextBuild),
-		seam(modelContextReducer, "read", SITES.contextBuild),
-		seam(SessionManager.prototype, "appendCompaction", SITES.recordBuild),
 		seam(SessionEntryIndex.prototype, "pathTo", SITES.pathTo),
 		seam(VibeSessionRegistry.prototype, "rehydrate", SITES.vibeRehydrate),
 		seam(SessionEntryIndex.prototype, "tree", SITES.pickerTree),
@@ -725,6 +752,19 @@ function installCounting(): () => void {
 		exportSeam(treeSelector, "TreeSelector", SITES.pickerBody),
 		// The published build's picker has no Branches tab, so the conversation tree this one builds for it counts.
 		exportSeam(conversationTree, "sessionConversationTree", UNATTRIBUTED),
+		seam(SessionManager.prototype, "getLastModelChangeRole", KEPT_READERS.modelChanges),
+		seam(SessionManager.prototype, "getLastModelChange", KEPT_READERS.modelChanges),
+		seam(SessionManager.prototype, "getCredentialPins", KEPT_READERS.credentialPins),
+		seam(TurnPersistenceIndex.prototype, "sync", KEPT_READERS.storedMessages),
+		seam(PromptCacheObservationReader.prototype, "read", KEPT_READERS.promptCache),
+		exportSeam(sessionTools, "branchPromptRecords", KEPT_READERS.promptRecords),
+		exportSeam(storedSystemPrompt, "journaledPromptDigests", KEPT_READERS.journaledPrompts),
+		exportSeam(appendOnlySystemPrompt, "reasoningBoundaries", KEPT_READERS.reasoningBoundaries),
+		exportSeam(sessionStats, "activeModelUsages", KEPT_READERS.sideUsage),
+		exportSeam(agentSession, "hasEvalActivity", KEPT_READERS.evalHistory),
+		exportSeam(todo, "latestTodoPhases", KEPT_READERS.todoList),
+		exportSeam(modelMentions, "branchModelMentions", KEPT_READERS.modelMentions),
+		exportSeam(branchReferences, "branchReferences", KEPT_READERS.references),
 		replaceMethod(
 			SessionManager.prototype,
 			"getEntries",
@@ -739,7 +779,8 @@ function installCounting(): () => void {
 			"checkCompaction",
 			checkCompaction =>
 				function (this: unknown, ...args: unknown[]): unknown {
-					return asyncSite.run(SITES.checkCompaction, () => checkCompaction.apply(this, args));
+					const at = windows.has("first-turn") ? FIRST_CHECK_COMPACTION : SITES.checkCompaction;
+					return asyncSite.run(at, () => checkCompaction.apply(this, args));
 				},
 		),
 		replaceMethod(
@@ -767,7 +808,6 @@ const SESSION_FILE_READS = [
 	"readTextSlices",
 	"readStoredSlices",
 	"readTextFrom",
-	"readBytesRange",
 	"readChunks",
 	"readTextRefreshing",
 	"readTextRefreshingCapped",
@@ -1085,7 +1125,7 @@ interface SessionHead {
 	readonly entries: number;
 }
 
-/** The head, written through the session manager: rounds and a compaction carrying the resume record it builds. */
+/** The head, written through the session manager: rounds and a compaction. */
 async function writeHead(dir: string, storage: FileSessionStorage): Promise<SessionHead> {
 	const manager = SessionManager.create(dir, dir, storage, { suppressBreadcrumb: true });
 	manager.appendModelChange(`anthropic/${MODEL}`);
@@ -1102,9 +1142,7 @@ async function writeHead(dir: string, storage: FileSessionStorage): Promise<Sess
 	}
 	const compaction = manager.appendCompaction(prose("Summary of the first requests", 400), undefined, kept, 40_000);
 	const written = manager.getEntry(compaction);
-	if (written?.type !== "compaction" || written.resume === undefined) {
-		throw new Error("The first compaction was written without a resume record.");
-	}
+	if (written?.type !== "compaction") throw new Error("The first compaction is not in the session.");
 	const head = { file, compaction, runtime: written.runtime, entries: manager.getEntries().length };
 	await manager.close();
 	return head;
@@ -1178,7 +1216,7 @@ function probe(manager: SessionManager): Probes {
 	instrumentSession(manager);
 	const { listLength, branchLength, ids } = quietly(() => ({
 		listLength: manager.getEntriesView().length,
-		branchLength: manager.getLoadedBranch().length,
+		branchLength: manager.getBranchView().length,
 		ids: manager.getEntriesView().map(entry => entry.id),
 	}));
 	const visitsOf = (walk: () => void): number => {
@@ -1190,7 +1228,7 @@ function probe(manager: SessionManager): Probes {
 		listLength,
 		listCopy: visitsOf(() => void [...manager.getEntriesView()]),
 		branchLength,
-		branchCopy: visitsOf(() => void [...manager.getLoadedBranch()]),
+		branchCopy: visitsOf(() => void [...manager.getBranchView()]),
 		ids: ids.length,
 		idLookups: visitsOf(() => {
 			for (const id of ids) manager.getEntry(id);
@@ -1202,7 +1240,6 @@ interface SizeRun {
 	readonly size: number;
 	readonly entries: number;
 	readonly cold: number;
-	readonly openPath: string;
 	readonly writeMs: number;
 	readonly openMs: number;
 	readonly shapeProblem?: string;
@@ -1224,8 +1261,10 @@ async function measure(size: number): Promise<SizeRun> {
 	const writeMs = Math.round(performance.now() - started);
 	const storage = new FileSessionStorage();
 	countSessionFileReads(storage, written.file);
-	let readCalled = false;
+	/** Whether the turn under way has called `read`. No turn is under way yet. */
+	let readCalled = true;
 	let requests: MessagesRequest[] = [];
+	readBefore.clear();
 	started = performance.now();
 	const opened = await openAgentSession(
 		written.file,
@@ -1233,7 +1272,7 @@ async function measure(size: number): Promise<SizeRun> {
 		storage,
 		{ toolNames: ["read"], settings: Settings.isolated({ "compaction.enabled": true, "retry.enabled": false }) },
 		turn => {
-			// The first request that offers `read` is the turn's: it calls `read` once; every other request gets text.
+			// The first request of a turn that offers `read` calls it once; every other request gets text.
 			if (!readCalled && requests.at(-1)?.tools?.some(tool => tool.name === "read")) {
 				readCalled = true;
 				return toolCallAnswer(turn, "read", { path: notes });
@@ -1251,14 +1290,11 @@ async function measure(size: number): Promise<SizeRun> {
 		const shape = quietly(() => ({
 			entries: manager.getEntriesView().length,
 			cold: manager.coldStoreStats().coldEntries,
-			loaded: manager.isHistoryLoaded(),
 		}));
 		const shapeProblem =
-			opened.path !== "full" || !shape.loaded
-				? `the resume took the ${opened.path} path; a resume of a session whose newest compaction has no record reads it whole`
-				: shape.cold < shape.entries / 2
-					? `only ${shape.cold} of ${shape.entries} entries are cold after the resume`
-					: undefined;
+			shape.cold < shape.entries / 2
+				? `only ${shape.cold} of ${shape.entries} entries are cold after the resume`
+				: undefined;
 		const probes = probe(manager);
 
 		Object.assign(
@@ -1276,17 +1312,21 @@ async function measure(size: number): Promise<SizeRun> {
 		const mode = ui.mode;
 		if (!mode) throw new Error("The interactive mode was not built.");
 
-		Object.assign(
-			counts,
-			await measureOperation(manager, ["turn", "turn-end"], async () => {
+		/**
+		 * One turn that reads the notes, counted under `name`. With `prunes`, it commits a prune as its last reply ends; in
+		 * `turn`, the window `turn-end` opens there.
+		 */
+		const runTurn = (name: "first-turn" | "pruned-turn" | "patched-turn" | "turn", prunes: boolean) =>
+			measureOperation(manager, name === "turn" ? ["turn", "turn-end"] : [name], async () => {
+				readCalled = false;
 				const sent = requests.length;
-				const prunes = quietly(() => countPruneRecords(manager));
+				const committed = quietly(() => countPruneRecords(manager));
 				// The agent's own listeners run as the loop emits; the session's subscribers hear later, after awaits.
 				const unsubscribe = session.agent.subscribe(event => {
 					if (event.type !== "message_end" || event.message.role !== "assistant") return;
 					if (event.message.content.some(block => block.type === "toolCall")) return;
-					openWindow("turn-end");
-					commitStalePrune(session, manager);
+					if (name === "turn") openWindow("turn-end");
+					if (prunes) commitStalePrune(session, manager);
 				});
 				try {
 					await session.prompt("Read the notes again and say what changed");
@@ -1296,10 +1336,21 @@ async function measure(size: number): Promise<SizeRun> {
 					unsubscribe();
 				}
 				if (requests.length - sent < 2) return `the turn sent ${requests.length - sent} model requests`;
-				if (quietly(() => countPruneRecords(manager)) === prunes) return "no prune was committed as the turn ended";
+				if (prunes && quietly(() => countPruneRecords(manager)) === committed) {
+					return "no prune was committed as the turn ended";
+				}
 				return undefined;
-			}),
+			});
+		Object.assign(counts, await runTurn("first-turn", true));
+		Object.assign(counts, await runTurn("pruned-turn", false));
+		// What the end of a retried turn does (`TurnRecovery.#writeRecoveryStamps`): it patches the reply it recovered.
+		const reply = quietly(() =>
+			manager.getBranchView().findLast(entry => entry.type === "message" && entry.message.role === "assistant"),
 		);
+		if (!reply) throw new Error("The branch holds no reply to patch.");
+		await manager.patchEntries([{ entryId: reply.id, message: { continued: true } }]);
+		Object.assign(counts, await runTurn("patched-turn", false));
+		Object.assign(counts, await runTurn("turn", true));
 
 		Object.assign(
 			counts,
@@ -1351,7 +1402,7 @@ async function measure(size: number): Promise<SizeRun> {
 		pressKey(mode.shell, "escape");
 		await term.settle();
 
-		const kept = quietly(() => manager.getLoadedBranch().findLast(entry => entry.type === "message")?.id);
+		const kept = quietly(() => manager.getBranchView().findLast(entry => entry.type === "message")?.id);
 		Object.assign(
 			counts,
 			await measureOperation(manager, ["compaction"], async () => {
@@ -1370,7 +1421,6 @@ async function measure(size: number): Promise<SizeRun> {
 			size,
 			entries: shape.entries,
 			cold: shape.cold,
-			openPath: opened.path,
 			writeMs,
 			openMs,
 			...(shapeProblem ? { shapeProblem } : {}),
@@ -1429,7 +1479,7 @@ function report(runs: readonly SizeRun[]): string {
 	const lines: string[] = [];
 	for (const run of runs) {
 		lines.push(
-			`${run.size} entries: ${run.entries} loaded, ${run.cold} cold, ${run.openPath} resume; written in ${run.writeMs} ms, resumed in ${run.openMs} ms`,
+			`${run.size} entries: ${run.entries} loaded, ${run.cold} cold; written in ${run.writeMs} ms, resumed in ${run.openMs} ms`,
 		);
 		for (const operation of OPERATIONS) {
 			const count = run.counts[operation];
@@ -1448,12 +1498,17 @@ function judge(operation: Operation, small: SizeRun, large: SizeRun): string {
 	const [a, b] = [small.counts[operation], large.counts[operation]];
 	if (!a || !b) return `${operation} was not measured`;
 	if (a.problem || b.problem) return `${operation} did not run as the CLI runs it: ${a.problem ?? b.problem}`;
-	const metric = MEASURE[operation];
-	const noun =
-		metric === "visits" ? "entries visited outside the known sites" : "cold bodies read outside the known sites";
-	if (b[metric] <= a[metric] + SLACK) return "bounded";
+	const over = MEASURE[operation].filter(metric => b[metric] > a[metric] + SLACK);
+	if (over.length === 0) return "bounded";
+	const noun: Record<Metric, string> = {
+		visits: "entries visited outside the known sites",
+		coldReads: "cold bodies read outside the known sites",
+	};
 	return [
-		`${operation}: ${b[metric]} ${noun} at ${large.size} entries against ${a[metric]} at ${small.size} (bound ${a[metric] + SLACK})`,
+		...over.map(
+			metric =>
+				`${operation}: ${b[metric]} ${noun[metric]} at ${large.size} entries against ${a[metric]} at ${small.size} (bound ${a[metric] + SLACK})`,
+		),
 		`  at ${small.size}: ${describeCount(a)}`,
 		`  at ${large.size}: ${describeCount(b)}`,
 		`  listed sites at ${large.size} (sampled reads): ${b.named.join(", ") || "none"}`,
@@ -1470,7 +1525,12 @@ describe("an operation on a resumed session visits no more entries as the sessio
 			uninstall = installCounting();
 			const small = await measure(SMALL);
 			const large = await measure(LARGE);
-			const known = Object.values(SITES).filter(seamSite => seamSite.known);
+			const known = [
+				...Object.values(SITES),
+				...Object.values(KEPT_READERS).map(reader => reader.first),
+				...FIRST_TURN_WALKS.map(walk => walk.site),
+				FIRST_CHECK_COMPACTION,
+			].filter(at => at.known);
 			console.log(`${report([small, large])}\nknown sites: ${known.map(seamSite => seamSite.site).join(", ")}`);
 			return [small, large] as const;
 		})();
@@ -1493,8 +1553,12 @@ describe("an operation on a resumed session visits no more entries as the sessio
 		TIMEOUT,
 	);
 
+	const promises: Record<Metric, string> = {
+		visits: "visits no more entries",
+		coldReads: "reads no more cold bodies",
+	};
 	for (const operation of OPERATIONS) {
-		const promise = MEASURE[operation] === "visits" ? "visits no more entries" : "reads no more cold bodies";
+		const promise = MEASURE[operation].map(metric => promises[metric]).join(" and ");
 		it(
 			`${operation} ${promise} at ${LARGE} entries than at ${SMALL}, past a constant`,
 			async () => {

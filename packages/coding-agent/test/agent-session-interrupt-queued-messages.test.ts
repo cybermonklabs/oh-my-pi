@@ -20,6 +20,7 @@ import type { AgentSessionDisposeOptions, DroppedPrompt } from "@oh-my-pi/pi-cod
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { duringMemoryRecall } from "./helpers/maintenance-guard";
 import {
 	createExtensionSession,
 	createTestSession,
@@ -458,13 +459,10 @@ async function holdNextPreparation(
 		},
 	);
 	if (holdBy === "backend") {
-		const applyPendingPrompt = harness.session.applyPendingPrompt.bind(harness.session);
-		vi.spyOn(harness.session, "applyPendingPrompt").mockImplementation(async reason => {
-			if (reason === "stored prompt first request" && hold) {
-				await holdOnce();
-				if (options.fail) throw new Error("the recall backend failed");
-			}
-			return applyPendingPrompt(reason);
+		duringMemoryRecall(async () => {
+			if (!hold) return;
+			await holdOnce();
+			if (options.fail) throw new Error("the recall backend failed");
 		});
 	}
 	if (holdBy === "images") {

@@ -1,12 +1,6 @@
-/**
- * What a branch says about the prompt cache its newest cached reply left, as a fold over the branch: read at open, so
- * that a resumed session's first request knows whether the provider still holds the entry its prefix wrote.
- */
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
 import { observedPromptCacheTtlMs } from "./cache-warmer";
 import type { SessionEntry } from "./session-entries";
-import type { SessionReducer } from "./session-reducers";
 import { promptDigestOfEntry, toolsDigestOfEntry } from "./session-tools";
 
 /** What a branch says about the prompt cache its newest cached reply left. */
@@ -30,7 +24,7 @@ export interface BranchPromptCacheObservation {
 }
 
 /** What {@link stepPromptCache} folds the branch's entries into. */
-export interface PromptCacheFold {
+interface PromptCacheFold {
 	/** Newest system prompt digest recorded in the scanned entries. */
 	digest: string | undefined;
 	/** Newest tool definitions digest recorded in the scanned entries. */
@@ -103,22 +97,32 @@ function stepPromptCache(fold: PromptCacheFold, entry: SessionEntry): void {
 	};
 }
 
-/** What a fold of `branch` observes of the prompt cache, as an open reads it. */
+/** What a fold of the whole `branch` observes of the prompt cache. */
 export function observePromptCache(branch: readonly SessionEntry[]): BranchPromptCacheObservation | undefined {
 	const fold = emptyPromptCacheFold();
 	for (const entry of branch) stepPromptCache(fold, entry);
 	return fold.observation;
 }
 
-/** {@link observePromptCache} as a fold over the branch. */
-export const promptCacheReducer: SessionReducer<PromptCacheFold, BranchPromptCacheObservation | undefined> = {
-	id: "core.prompt-cache",
-	version: 2,
-	scope: "path",
-	retains: "the newest reply that read or wrote the prompt cache, with what followed it, and the newest digests",
-	init: emptyPromptCacheFold,
-	step: stepPromptCache,
-	read: state => state.observation && { ...state.observation },
-	validate: (state): state is PromptCacheFold =>
-		isRecord(state) && (state.observation === undefined || isRecord(state.observation)),
-};
+/** The fold of one branch view, as far as it was read. */
+interface PromptCacheScan {
+	readonly revision: number;
+	scanned: number;
+	readonly fold: PromptCacheFold;
+}
+
+export class PromptCacheObservationReader {
+	/** Kept with the branch view, so the reader holds neither a branch the session left nor its replies. */
+	readonly #scans = new WeakMap<readonly SessionEntry[], PromptCacheScan>();
+
+	read(branch: readonly SessionEntry[], revision: number): BranchPromptCacheObservation | undefined {
+		let scan = this.#scans.get(branch);
+		if (!scan || scan.revision !== revision) {
+			scan = { revision, scanned: 0, fold: emptyPromptCacheFold() };
+			this.#scans.set(branch, scan);
+		}
+		for (; scan.scanned < branch.length; scan.scanned++) stepPromptCache(scan.fold, branch[scan.scanned]!);
+		const { observation } = scan.fold;
+		return observation && { ...observation };
+	}
+}

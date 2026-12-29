@@ -260,8 +260,6 @@ export class SessionFocusController {
 			// reads of `target` already show, so nothing is drawn twice or into a replaced chat.
 			let arrivals = 0;
 			let shown: ShownByRebuild | undefined;
-			// Not read from the entries: a session opened from its newest compaction lists them only once the
-			// rebuild has loaded its history.
 			const newestStored = target.sessionManager.getLeafId();
 			this.ctx.unsubscribe = target.subscribe(event => {
 				const arrival = ++arrivals;

@@ -34,7 +34,6 @@ import { discoverSessionExtensionPaths } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AuthStorage } from "../session/auth-storage";
-import { sessionFactsReducer } from "../session/open-facts";
 import {
 	formatRetryFallbackBaseSelector,
 	getRetryFallbackRole,
@@ -1154,9 +1153,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		await reopened.close();
 		throw new Error(`Cannot revive subagent "${spec.id}": ${RETIRED_CONSULT_REVIVAL_REASON}.`);
 	}
-	// Through the session's facts, as the warm revive reads it: a transcript of a MiB or more reopens from its newest
-	// compaction's cut, and its entry list refuses to answer for the entries before it.
-	const newestInit = reopened.readReducer(sessionFactsReducer).sessionInit;
+	const newestInit = reopened.getEntriesView().findLast(entry => entry.type === "session_init");
 	const init = newestInit ? extractSessionInit([newestInit]) : null;
 	if (!init) {
 		await reopened.close();

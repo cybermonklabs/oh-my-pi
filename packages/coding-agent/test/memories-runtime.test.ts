@@ -72,7 +72,7 @@ async function createFixture(overrides?: Record<string, unknown>) {
 			getCwd: () => agentDir,
 			// Memories read past sessions through the session's storage; these are files.
 			getStorage: () => new FileSessionStorage(),
-			readReducer: () => undefined,
+			getBranchView: () => [],
 			appendCustomEntry: () => "",
 		},
 		settings,

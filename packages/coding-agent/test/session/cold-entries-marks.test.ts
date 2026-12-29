@@ -34,14 +34,15 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/cold-message";
 import {
 	collectPendingToolCalls,
+	createInterruptedToolResults,
+	createInterruptedTurnAbortMessage,
+	hasRestorableTurn,
 	lastBatchStarted,
 	readToolExecutionStart,
-	restorableTurnReducer,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 	toolExecutionStartTimes,
 	ToolFactsIndex,
 	toolStartTimesOnBranch,
-	turnTailReducer,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import {
 	LIVE_DELEGATION_MESSAGE_TYPE,
@@ -442,9 +443,9 @@ describe("cold-entry marks across copying and hydration", () => {
 		}
 	});
 
-	// A resume without a record folds every turn, start marker and result of the branch for the calls an interrupted
-	// turn left and the newest checkpoint. A copy must answer from memory too, and an entry made whole must answer from
-	// its edited body rather than a stale mark.
+	// A resume walks the branch's turns, start markers and results for the calls an interrupted turn left and the newest
+	// checkpoint. A copy must answer from memory too, and an entry made whole must answer from its edited body rather
+	// than a stale mark.
 	it("keeps call, checkpoint and start marker answers cold on copies and uses the edited body after hydration", () => {
 		using dir = TempDir.createSync("@omp-cold-reader-marks-");
 		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
@@ -2026,17 +2027,11 @@ const STARTS: readonly unknown[] = [
 
 /**
  * What every reader of a turn's calls or a marker's start answers of `entries`: each entry's calls in place and its
- * start, the mark readers of each ({@link markReaderAnswers}), and the folds over all of them in order (the restorable
- * turn and the turn tail as an open without a resume record folds them, the tool facts index, whether the last tool
- * batch started, the start times of every call and of the calls a replay asks for, the calls left pending).
+ * start, the mark readers of each ({@link markReaderAnswers}), and the walks over all of them in order (whether the
+ * turn can be restored, the abort and the results that close it, the tool facts index, whether the last tool batch
+ * started, the start times of every call and of the calls a replay asks for, the calls left pending).
  */
 function toolReaderAnswers(entries: readonly SessionEntry[]) {
-	const restorable = restorableTurnReducer.init();
-	const tail = turnTailReducer.init();
-	for (const entry of entries) {
-		restorableTurnReducer.step(restorable, entry, { onPath: true });
-		turnTailReducer.step(tail, entry, { onPath: true });
-	}
 	const facts = ToolFactsIndex.of(entries);
 	const ids = [...TOOL_TEXTS, "call-2"];
 	return {
@@ -2052,8 +2047,9 @@ function toolReaderAnswers(entries: readonly SessionEntry[]) {
 			return start && { ...start };
 		}),
 		marks: entries.map(markReaderAnswers),
-		restorable,
-		tail: turnTailReducer.read(tail, 0, "fork"),
+		restorable: hasRestorableTurn(entries),
+		abort: createInterruptedTurnAbortMessage(entries, undefined, { now: 0, assumeExit: true }),
+		forkedResults: createInterruptedToolResults(entries, "fork", 0),
 		facts: ids.map(id => facts.started(id)),
 		lastBatchStarted: lastBatchStarted(entries),
 		startTimes: toolExecutionStartTimes(entries),
@@ -2106,7 +2102,7 @@ describe("the readers of a cold turn's calls and of a cold start marker", () => 
 			}
 		});
 
-		it(`answer a turn, the starts of its calls and a result folded together as the whole entries do, ${conversion}`, () => {
+		it(`answer a turn, the starts of its calls and a result read together as the whole entries do, ${conversion}`, () => {
 			using dir = TempDir.createSync("@omp-cold-mark-readers-");
 			const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
 			try {

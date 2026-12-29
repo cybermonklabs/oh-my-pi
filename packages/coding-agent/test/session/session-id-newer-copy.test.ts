@@ -212,9 +212,7 @@ async function launch(
 		);
 		if (!manager) throw new Error(`omp ${argv.join(" ")} opened no session`);
 		try {
-			const turns = await manager.withHistory(
-				() => manager.getEntries().filter(entry => entry.type === "message").length,
-			);
+			const turns = manager.getEntries().filter(entry => entry.type === "message").length;
 			return { file: manager.getSessionFile(), turns, reported, notices, cwd: manager.getCwd() };
 		} finally {
 			await manager.close();
@@ -990,9 +988,7 @@ describe("what makes a copy newer: only real conversation entries of the same se
 		await store(storage, [[other, `${lines.slice(0, -1).join("\n")}\n\t ${lines.at(-1)}\n`]]);
 		const loaded = await SessionManager.open(other, undefined, storage, { suppressBreadcrumb: true });
 		try {
-			const turns = await loaded.withHistory(
-				() => loaded.getEntries().filter(entry => entry.type === "message").length,
-			);
+			const turns = loaded.getEntries().filter(entry => entry.type === "message").length;
 			expect(turns, "the session load reads the indented turn").toBe(NEWER_TURNS.length);
 		} finally {
 			await loaded.close();

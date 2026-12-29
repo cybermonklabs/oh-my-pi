@@ -103,7 +103,7 @@ describe("replayed tool cards", () => {
 		const messages = turn("bash", { command: "make" });
 		for (const message of messages) manager.appendMessage(message as Message);
 		// Control: a walk over the transcript's window, from the kept start on, finds no start for the call.
-		const branch = manager.getLoadedBranch();
+		const branch = manager.getBranchView();
 		expect(toolExecutionStartTimes(branch.slice(branch.findIndex(entry => entry.id === kept))).has("call-1")).toBe(
 			false,
 		);

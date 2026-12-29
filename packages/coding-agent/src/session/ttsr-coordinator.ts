@@ -879,9 +879,8 @@ export class TtsrCoordinator {
 						}),
 					);
 					// No later live request holds a dropped turn and no retry answers it, whatever row the session
-					// stores after it: record the drop, so a rebuild drops the turn too. The injection and the retry wait
-					// for those records: after a partial resume a record first reads the history before the newest
-					// compaction's cut, and its mark goes before the retry's entries, as in a session read whole.
+					// stores after it: record the drop, so a rebuild drops the turn too. A record waits for its turn to
+					// be stored, and its mark goes before the injection's and the retry's entries.
 					const recorded: Promise<void>[] = [];
 					for (const turn of droppedTurns) {
 						if (turn.role === "assistant") recorded.push(this.#host.recordDroppedTurn(turn));

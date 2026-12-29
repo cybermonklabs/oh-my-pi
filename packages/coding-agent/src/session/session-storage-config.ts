@@ -178,7 +178,6 @@ const OPTIONAL_STORAGE_METHODS = {
 	readTextHeads: true,
 	readStoredHeads: true,
 	readTextFrom: true,
-	readBytesRange: true,
 	readChunks: true,
 	readTextRefreshing: true,
 	readTextRefreshingCapped: true,

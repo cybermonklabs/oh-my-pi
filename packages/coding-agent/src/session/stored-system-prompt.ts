@@ -5,7 +5,7 @@
  * record keeps as it goes cold (`convertToColdEntry` in `cold-entries.ts`),
  * which loads no code of the session's tools; the models the session
  * stores them for ({@link isPromptRestoringModel}); the digests whose
- * blocks the journal holds for its readers ({@link journaledPromptsReducer});
+ * blocks the journal holds for its readers ({@link journaledPromptDigests});
  * and the blocks a copy of one branch takes along ({@link journalOnlyCopiesForPath}).
  */
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -14,7 +14,7 @@ import { isRecord, isStringList } from "@oh-my-pi/pi-utils";
 import { SYSTEM_PROMPT_CUSTOM_TYPE, SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE } from "./append-only-system-prompt";
 import { coldJournaledPrompt, coldStoredPromptSummaryMark, type JournaledPromptMark } from "./cold-message";
 import type { SessionEntry } from "./session-entries";
-import type { SessionReducer } from "./session-reducers";
+import type { SessionManager } from "./session-manager";
 import type { CommittedPromptRequestSwitches } from "./session-tools";
 
 /**
@@ -112,7 +112,7 @@ export function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | u
  * The prompt the `data` of a {@link SYSTEM_PROMPT_CUSTOM_TYPE} record stores, or `undefined` for a malformed one: one
  * without the mounted commands and skills it lists cannot tell the mount and skill notices what the model holds, an
  * append-only model's record (`modelKey`, `AppendOnlySystemPrompt.record`) stores none, and neither does a
- * journal-only record (`journalOnly`, {@link journaledPromptsReducer}), which keeps the blocks for readers of the
+ * journal-only record (`journalOnly`, {@link journaledPromptDigests}), which keeps the blocks for readers of the
  * journal. A record whose {@link StoredSystemPrompt.settingsRead} or {@link StoredSystemPrompt.operatorFrameDigest} is
  * missing or malformed is read without it. A record written before the mounted commands were named so is read by its
  * `xdevNames`, and one of those that names no request switches gets them from the settings its build read where those
@@ -211,31 +211,39 @@ export function journaledPromptDigestOf(entry: SessionEntry): string | undefined
 	return hasPromptBlocks(data) ? data.digest : undefined;
 }
 
-/** State of {@link journaledPromptsReducer}: each digest whose blocks a record of the file stores, in written order. */
-export interface JournaledPromptsState {
-	digests: string[];
+/** The digests of one entry list, as far as it was read. */
+interface JournaledDigestScan {
+	/** {@link SessionManager.editRevision} at the scan: an entry edited in place since is read again. */
+	readonly editRevision: number;
+	scanned: number;
+	readonly digests: Set<string>;
 }
 
+const journaledDigestScans = new WeakMap<readonly SessionEntry[], JournaledDigestScan>();
+
 /**
- * Whether any {@link SYSTEM_PROMPT_CUSTOM_TYPE} record of the session file, on any branch and before a partial open's
- * cut too, stores the blocks of a prompt digest ({@link journaledPromptDigestOf}). `SessionTools.recordPromptDigest`
- * writes a journal-only record of a reply's base prompt only where none does, so the journal holds each prompt's
- * blocks once, and a reader recovers every reply's prompt from the digest record on its path.
+ * The digest of each prompt whose blocks a {@link SYSTEM_PROMPT_CUSTOM_TYPE} record of the session file stores, on any
+ * branch ({@link journaledPromptDigestOf}). `SessionTools.recordPromptDigest` writes a journal-only record of a
+ * reply's base prompt only where none does, so the journal holds each prompt's blocks once, and a reader recovers
+ * every reply's prompt from the digest record on its path. Every reply asks, so a later call reads only the entries
+ * added since.
  */
-export const journaledPromptsReducer: SessionReducer<JournaledPromptsState, boolean, string> = {
-	id: "core.journaled-prompts",
-	version: 1,
-	scope: "file",
-	retains: "the digest of every system prompt whose blocks a record of the session file stores",
-	init: () => ({ digests: [] }),
-	step(state, entry) {
-		const digest = journaledPromptDigestOf(entry);
-		if (digest !== undefined && !state.digests.includes(digest)) state.digests.push(digest);
-	},
-	read: (state, _now, digest) => state.digests.includes(digest),
-	validate: (state): state is JournaledPromptsState =>
-		isRecord(state) && Array.isArray(state.digests) && state.digests.every(digest => typeof digest === "string"),
-};
+export function journaledPromptDigests(
+	session: Pick<SessionManager, "getEntriesView" | "editRevision">,
+): ReadonlySet<string> {
+	const entries = session.getEntriesView();
+	const { editRevision } = session;
+	let scan = journaledDigestScans.get(entries);
+	if (!scan || scan.editRevision !== editRevision) {
+		scan = { editRevision, scanned: 0, digests: new Set() };
+		journaledDigestScans.set(entries, scan);
+	}
+	for (; scan.scanned < entries.length; scan.scanned++) {
+		const digest = journaledPromptDigestOf(entries[scan.scanned]!);
+		if (digest !== undefined) scan.digests.add(digest);
+	}
+	return scan.digests;
+}
 
 /** The `data` of a journal-only {@link SYSTEM_PROMPT_CUSTOM_TYPE} record, which no replay reads. */
 export interface JournalOnlyPrompt {

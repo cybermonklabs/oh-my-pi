@@ -221,19 +221,12 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	 * worker-homed mirror, whose readers read its entries.
 	 */
 	entryIndex?<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T;
-	/** The loaded branch, without the copy (`SessionManager.getLoadedBranch`). Absent on a mirror. */
-	getLoadedBranch?(): readonly SessionEntry[];
-	/** Each entry's place on the loaded branch, by id (`SessionManager.getLoadedBranchFacts`). Absent on a mirror. */
-	getLoadedBranchFacts?(): { readonly positions: BranchPositions };
+	/** {@link getBranch} at the current leaf without the copy (`SessionManager.getBranchView`). Absent on a mirror. */
+	getBranchView?(): readonly SessionEntry[];
+	/** Each entry's place on that branch, by id (`SessionManager.getBranchFacts`). Absent on a mirror. */
+	getBranchFacts?(): { readonly positions: BranchPositions };
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
-	/**
-	 * Whether the session holds every entry: false after a resume read it from its newest compaction on, until
-	 * {@link loadHistory} has read the older ones. Absent on a session that always holds them (a worker-homed mirror).
-	 */
-	isHistoryLoaded?(): boolean;
-	/** Read the entries before the newest compaction's cut of a session a resume read from it on (`SessionManager.loadHistory`). */
-	loadHistory?(): Promise<void>;
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */

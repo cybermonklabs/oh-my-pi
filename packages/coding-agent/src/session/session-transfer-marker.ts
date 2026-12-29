@@ -1,7 +1,6 @@
 /**
  * The transcript entries that record a session moving between machines, and how they are read: the pure readers
- * that `session-transfer.ts`, the open of a session and the resume record's carry rule share, with no dependency on
- * the session manager.
+ * that `session-transfer.ts` and the open of a session share, with no dependency on the session manager.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { FileEntry } from "./session-entries";

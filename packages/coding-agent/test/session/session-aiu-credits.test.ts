@@ -19,7 +19,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { generateSession } from "./resume-tail-fixture";
 
 /** Usage carrying a billing frame (`aiuNano`), a recorded miss (`missing`), or neither (a legacy transcript). */
 function usage(totalTokens: number, aiuNano?: number, missing?: boolean): Usage {
@@ -334,22 +333,5 @@ describe("resumed session AI credits", () => {
 			vi.restoreAllMocks();
 			AgentRegistry.global().unregister("Grand");
 		}
-	});
-
-	it("scans a root a read skipped, for want of its older entries, at a later read", async () => {
-		// Read from its newest compaction on: the entries before the cut stay in the file until something loads them.
-		const dir = path.join(tempDir.path(), "partial");
-		const generated = await generateSession(dir, 1.25 * 1024 * 1024, { lastBefore: 300 * 1024 });
-		await writeSession(path.join(generated.file.slice(0, -".jsonl".length), "Worker.jsonl"), dir, [priced(0.2)]);
-		const session = await resume(generated.file);
-		expect(session.sessionManager.isHistoryLoaded()).toBe(false);
-		// With its file gone from the store, the older entries a scan of it would read are nowhere the scan may read.
-		const away = `${generated.file}.away`;
-		fs.renameSync(generated.file, away);
-		await session.hydratePersistedSubagents();
-		expect(session.getSubagentTreeSpend().cost).toBe(0);
-		fs.renameSync(away, generated.file);
-		await session.hydratePersistedSubagents();
-		expect(session.getSubagentTreeSpend().cost).toBeCloseTo(0.2, 10);
 	});
 });

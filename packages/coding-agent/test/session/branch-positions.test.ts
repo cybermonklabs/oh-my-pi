@@ -204,7 +204,7 @@ function expectMapAnswers(
 	where: string,
 	withTreePosition: boolean,
 ): number {
-	const branch = index.branchView(false);
+	const branch = index.branchView();
 	const facts = index.branchFacts();
 	const map = mapOf(branch);
 	const fresh = new SessionEntryIndex();
@@ -241,7 +241,7 @@ function expectMapAnswers(
 		where,
 		lookups: [],
 		onBranch: [],
-		branch: ids(fresh.branchView(false)),
+		branch: ids(fresh.branchView()),
 		facts: factsOf(fresh.branchFacts()),
 		tree: withTreePosition ? fresh.treePosition() : null,
 		readers: byScan,
@@ -308,7 +308,7 @@ describe("the active branch's positions by id", () => {
 			};
 			insert(entryOf("user", nextId(), null));
 			for (let step = 0; step < 120; step++) {
-				const branch = index.branchView(false);
+				const branch = index.branchView();
 				const leaf = index.leafId();
 				const onPath = pick(branch);
 				const anywhere = pick(inserted);
@@ -394,19 +394,17 @@ describe("the active branch's positions by id", () => {
 		// Control: the first of every pair lies earlier on the branch, so a table that trusts the hash answers each second
 		// id with its first id's position.
 		const seconds = pairs.map(([, second]) => second);
-		expect(expectAnswers(atRoot, index.branchView(false))).toEqual(seconds);
+		expect(expectAnswers(atRoot, index.branchView())).toEqual(seconds);
 
 		// The second of three more pairs on a branch from the root, where the first ids are not.
 		index.setLeaf("f-root");
 		for (const [, second] of pairs.slice(3, 6)) append(second);
-		expect(expectAnswers(index.branchFacts(), index.branchView(false))).toEqual(
-			pairs.slice(3, 6).map(([first]) => first),
-		);
+		expect(expectAnswers(index.branchFacts(), index.branchView())).toEqual(pairs.slice(3, 6).map(([first]) => first));
 
 		// Back on the first branch, its facts built afresh; the second of the last three pairs is nowhere.
 		index.setLeaf(main);
-		expect(ids(index.branchView(false))).toEqual(ids(inserted.slice(0, 13)));
-		expect(expectAnswers(index.branchFacts(), index.branchView(false))).toEqual(seconds);
+		expect(ids(index.branchView())).toEqual(ids(inserted.slice(0, 13)));
+		expect(expectAnswers(index.branchFacts(), index.branchView())).toEqual(seconds);
 	});
 
 	// A journal's load checks no id field: an entry can come under a number or another value that is not a string.
@@ -423,7 +421,7 @@ describe("the active branch's positions by id", () => {
 		const rebuilt = index.branchFacts();
 		const others = ["8", { odd: "an object id" }, "[object Object]", undefined, null, Number.NaN, 0, false];
 		const asked = [...onBranch, ...(others as unknown as string[])];
-		const map = mapOf(index.branchView(false));
+		const map = mapOf(index.branchView());
 		expect(asked.map(id => map.get(id))).toEqual([0, 1, 2, 3, 4, ...others.map(() => undefined)]);
 		expect(asked.map(id => extended.positions.get(id))).toEqual(asked.map(id => map.get(id)));
 		expect(asked.map(id => rebuilt.positions.get(id))).toEqual(asked.map(id => map.get(id)));
@@ -503,9 +501,9 @@ describe("a transcript redraw from an entry", () => {
 			expect(elapsedFrom(late)).toEqual([undefined]);
 			// Control: with positions that trust the hash, the redraw from `late` starts at `early` and dates the call
 			// from the marker there.
-			const facts = manager.getLoadedBranchFacts();
-			const trusting = new HashOnlyPositions(manager.getLoadedBranch());
-			manager.getLoadedBranchFacts = () => ({ ...facts, positions: trusting });
+			const facts = manager.getBranchFacts();
+			const trusting = new HashOnlyPositions(manager.getBranchView());
+			manager.getBranchFacts = () => ({ ...facts, positions: trusting });
 			expect(elapsedFrom(late)).toEqual([1_500]);
 		} finally {
 			await manager.close();
@@ -555,8 +553,8 @@ describe("a journal whose rollover compaction names no kept entry", () => {
 			suppressBreadcrumb: true,
 		});
 		try {
-			const branch = manager.getLoadedBranch();
-			const facts = manager.getLoadedBranchFacts();
+			const branch = manager.getBranchView();
+			const facts = manager.getBranchFacts();
 			const compaction = branch[2] as CompactionEntry;
 			expect(ids(branch)).toEqual(["a0000001", "a0000002", "a0000003", "a0000004", "a0000005"]);
 			expect(facts.positions.get(compaction.firstKeptEntryId)).toBeUndefined();

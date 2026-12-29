@@ -137,14 +137,14 @@ function todoSession(): object[] {
 /** The entries `manager` holds whole that the full cold boundary for its leaf puts in the store. */
 function wholeButCold(manager: SessionManager): string[] {
 	const entries = manager.getEntries();
-	const boundary = coldBoundary(entries, manager.getLoadedBranch(), undefined);
+	const boundary = coldBoundary(entries, manager.getBranchView(), undefined);
 	return entries.filter((entry, index) => belongsCold(boundary, index) && !isColdEntry(entry)).map(entry => entry.id);
 }
 
 /** The entries `manager` holds cold that the full cold boundary for its leaf keeps whole. */
 function coldButWhole(manager: SessionManager): string[] {
 	const entries = manager.getEntries();
-	const boundary = coldBoundary(entries, manager.getLoadedBranch(), undefined);
+	const boundary = coldBoundary(entries, manager.getBranchView(), undefined);
 	return entries.filter((entry, index) => !belongsCold(boundary, index) && isColdEntry(entry)).map(entry => entry.id);
 }
 
@@ -517,7 +517,7 @@ describe("what the cut leaves whole", () => {
 				},
 			},
 		]);
-		const branch = manager.getLoadedBranch();
+		const branch = manager.getBranchView();
 		const scanned = branch.slice(coldCutPathIndex(branch, readCompactions(branch, gpt)));
 		expect(scanned[0]?.id).toBe("u1");
 		expect(manager.getBranchFromCut().map(entry => entry.id)).toEqual(scanned.map(entry => entry.id));
@@ -588,13 +588,13 @@ describe("what the cut leaves whole", () => {
 		/** Each entry whose place, cold or whole, differs from what the full boundary for `model` gives. */
 		function misplaced(manager: SessionManager, model: Model): string[] {
 			const entries = manager.getEntries();
-			const boundary = coldBoundary(entries, manager.getLoadedBranch(), model);
+			const boundary = coldBoundary(entries, manager.getBranchView(), model);
 			return entries.filter((entry, index) => belongsCold(boundary, index) !== isColdEntry(entry)).map(e => e.id);
 		}
 
 		function expectScanAnswers(manager: SessionManager): void {
 			manager.buildSessionContext({ model: claude });
-			const branch = manager.getLoadedBranch();
+			const branch = manager.getBranchView();
 			const scanned = branch.slice(coldCutPathIndex(branch, readCompactions(branch, claude)));
 			expect(manager.getBranchFromCut().map(entry => entry.id)).toEqual(scanned.map(entry => entry.id));
 			expect(misplaced(manager, claude)).toEqual([]);

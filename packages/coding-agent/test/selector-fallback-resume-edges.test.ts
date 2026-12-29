@@ -11,7 +11,6 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SELECTOR_FALLBACK_SERVED_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SESSION_TAIL_FIRST_WINDOW_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
@@ -152,16 +151,8 @@ describe("a selector's fallback", () => {
 		return requests;
 	};
 
-	describe("resumed from its newest compaction's cut", () => {
-		/**
-		 * A file-backed session switched to the selector's fallback, with the prompts `before` (answered, or failed
-		 * with a 400), grown past twice the first window a resume reads back from the end and then compacted, so that a
-		 * resume reads it from the compaction's cut on, with the model change before that cut. Then a resume of it
-		 * (`SessionManager.open`, `createAgentSession`), the entries before the cut read first where `loadHistory`,
-		 * and one prompt: what the resumed session asked, how its reply ended, its fallback events, and whether it read
-		 * the entries before the cut.
-		 */
-		const resumeAfterCompaction = (before: readonly ("answer" | "fail")[], loadHistory: boolean) =>
+	describe("resumed after compaction", () => {
+		const resumeAfterCompaction = (before: readonly ("answer" | "fail")[]) =>
 			withoutAmbientCredentials(async () => {
 				const { settings, options } = sessionBase();
 				const storage = new FileSessionStorage();
@@ -174,11 +165,6 @@ describe("a selector's fallback", () => {
 				try {
 					await selectFallback(first, settings);
 					for (const [index, outcome] of before.entries()) await prompt(first, `before ${index}`, outcome);
-					// Eight requests of half the first window each: the session holds four windows.
-					const padding = "padding ".repeat(SESSION_TAIL_FIRST_WINDOW_BYTES / 16);
-					for (let index = 0; index < 8; index++) {
-						manager.appendMessage({ role: "user", content: `${index} ${padding}`, timestamp: Date.now() });
-					}
 					const kept = manager.appendMessage({
 						role: "user",
 						content: "kept at the compaction's cut",
@@ -195,19 +181,15 @@ describe("a selector's fallback", () => {
 					throwIfMissing: true,
 					suppressBreadcrumb: true,
 				});
-				const readFromCut = !reopened.isHistoryLoaded();
-				if (loadHistory) await reopened.loadHistory();
 				const resumed = (await createAgentSession({ ...options, sessionManager: reopened })).session;
 				try {
 					const events = countFallbackEvents(resumed);
 					const requests = await prompt(resumed, "after the resume");
 					const last = resumed.messages.at(-1);
 					return {
-						readFromCut,
 						requests,
 						ended: last?.role === "assistant" ? (last.errorMessage ?? last.stopReason) : last?.role,
 						events,
-						historyRead: reopened.isHistoryLoaded(),
 					};
 				} finally {
 					await resumed.dispose();
@@ -226,27 +208,11 @@ describe("a selector's fallback", () => {
 				events: { applied: 1, succeeded: 1 },
 			},
 		] as const) {
-			// If this regresses, the resumed session's first prompt makes no request: the selector's fallback reads
-			// what follows its model change on the whole branch, the change lies before the cut, and the walk meets the
-			// history fence, which ends the turn on "Cannot walk a branch past the newest compaction's cut".
-			test(`answers without reading the entries before the cut where ${record}`, async () => {
-				expect(await resumeAfterCompaction(before, false)).toEqual({
-					readFromCut: true,
+			test(`restores the fallback's recorded state where ${record}`, async () => {
+				expect(await resumeAfterCompaction(before)).toEqual({
 					requests: [chainEntry],
 					ended: "stop",
 					events,
-					historyRead: false,
-				});
-			});
-
-			test(`decides the same with the entries before the cut read first where ${record}`, async () => {
-				// The control: the whole branch in memory, as every resume held it before a resume read from the cut.
-				expect(await resumeAfterCompaction(before, true)).toEqual({
-					readFromCut: true,
-					requests: [chainEntry],
-					ended: "stop",
-					events,
-					historyRead: true,
 				});
 			});
 		}

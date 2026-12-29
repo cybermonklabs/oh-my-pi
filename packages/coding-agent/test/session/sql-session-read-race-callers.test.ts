@@ -70,12 +70,11 @@ async function storedSession(
 }
 
 /**
- * Make the older release re-create `file` of `db` as {@link AFTER} once the
- * reads of it through `reader` yielded `afterBytes` bytes (by default, right
- * after the first chunk).
+ * Make the older release re-create `file` of `db` as {@link AFTER} right after
+ * the first chunk of the reads of it through `reader`.
  */
-function olderReleaseRecreates(reader: SqlSessionStorage, db: LeaseDb, file: string, afterBytes?: number): Race {
-	return raceAfterFirstChunk(reader, file, () => olderWriterWrites(db, file, AFTER), afterBytes);
+function olderReleaseRecreates(reader: SqlSessionStorage, db: LeaseDb, file: string): Race {
+	return raceAfterFirstChunk(reader, file, () => olderWriterWrites(db, file, AFTER));
 }
 
 describe("a reader of a SQLite session an older release re-creates after the first chunk of its read", () => {
@@ -146,9 +145,7 @@ describe("a reader of a SQLite session an older release re-creates after the fir
 		// data the export would embed (buildSessionData).
 		await using db = await openLeaseDb("sqlite", "sqlite");
 		const { reader, file, release } = await storedSession(db, BEFORE);
-		// That open reads the session twice (again after it looked at the recorded directory) and keeps the
-		// second read, so the race lands right after the second read's first chunk.
-		const race = olderReleaseRecreates(reader, db, file, Buffer.byteLength(BEFORE.join("")) + 1);
+		const race = olderReleaseRecreates(reader, db, file);
 		const previous = defaultSessionStorage();
 		setDefaultSessionStorage(reader);
 		let exported: string;

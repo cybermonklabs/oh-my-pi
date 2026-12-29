@@ -3,9 +3,8 @@
  * when it opens it, keeps writing through a stall of the database it cannot
  * confirm its claim through, and moves to a sibling at once when another
  * holder took the session over — unless the launcher named the session, which
- * then stops instead of writing a sibling. A session it read from its newest
- * compaction on reads the entries before the cut before such a move, so the
- * sibling holds every entry. On PostgreSQL a write whose lease check times out
+ * then stops instead of writing a sibling. The sibling holds every entry,
+ * those before a compaction too. On PostgreSQL a write whose lease check times out
  * keeps the session and its id, and a later write sends what it refused. The
  * exit record a session writes as it ends is logged as recorded only where the
  * store holds it. SQLite always; PostgreSQL and MySQL when
@@ -139,8 +138,8 @@ function retriesOfAStaleSize(writes: readonly FullWrite[]): FullWrite[] {
 }
 
 /**
- * A session a resume reads from its newest compaction's cut on: about 1.25 MiB with that compaction 300 KiB before
- * its end, generated through `SessionManager` on file storage under `db`'s directory, then stored in `db` as a long
+ * A session of about 1.25 MiB with a compaction 300 KiB before its end, whose older bodies a resume keeps in the cold
+ * store: generated through `SessionManager` on file storage under `db`'s directory, then stored in `db` as a long
  * session is, its first two lines whole and the rest in appends of about 64 KiB, by a store that claims nothing.
  * Returns where it is stored.
  */
@@ -165,10 +164,9 @@ async function storeCompactedSession(db: LeaseDb): Promise<string> {
 	return file;
 }
 
-/** The session at `file` in `db` as a read of it whole gives it: its id, the session its header names, its entries' ids. */
+/** The session at `file` in `db`: its id, the session its header names, its entries' ids. */
 async function readWhole(db: LeaseDb, file: string): Promise<{ id: string; parentSession?: string; ids: string[] }> {
 	const storage = await db.open({ claims: false });
-	Object.defineProperty(storage, "readChunks", { value: undefined });
 	const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
 	try {
 		return {
@@ -942,10 +940,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			if (errors.length > 1) throw new AggregateError(errors, "SQL handover body and cleanup failed");
 		});
 
-		// If this regresses, a second manager that read the session from its newest compaction on moves to a sibling at
-		// its refused claim before it reads the entries before the cut: its first write then meets the history fence, and
-		// flush rejects with its entry in no row.
-		it("moves a second manager that read the session from its newest compaction on once it read the older entries", async () => {
+		it("moves a second manager to a sibling that holds every entry of a compacted session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = await storeCompactedSession(db);
@@ -954,25 +949,21 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await first.manager.flush();
 			const before = await db.row(file);
 			const atOpen = await readWhole(db, file);
-			const second = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
-			expect(second.isHistoryLoaded()).toBe(false);
-			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
-			second.onPersistenceNotice(notice => moves.push({ notice, loaded: second.isHistoryLoaded() }));
-
-			await second.claimOpenedSession();
-			const sibling = second.getSessionFile() ?? "";
-			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
-			const appended = second.appendMessage(userTurn("from the second"));
-			await second.flush();
+			const second = await resume(storage, file);
+			await second.manager.claimOpenedSession();
+			const sibling = second.manager.getSessionFile() ?? "";
+			expect(second.notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+			const appended = second.manager.appendMessage(userTurn("from the second"));
+			await second.manager.flush();
 
 			expect(await readWhole(db, sibling)).toEqual({
-				id: second.getSessionId(),
+				id: second.manager.getSessionId(),
 				parentSession: atOpen.id,
 				ids: [...atOpen.ids, appended],
 			});
 			expect(await db.row(file)).toEqual(before);
 			await first.manager.close();
-			await second.close();
+			await second.manager.close();
 		}, 60_000);
 	});
 }
@@ -1212,21 +1203,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			ROW_GUARD_MS,
 		);
 
-		// If this regresses, a session read from its newest compaction on that another holder took over moves to a
-		// sibling before it reads the entries before the cut: the sibling's whole body meets the history fence, and the
-		// entry the fence refused is in no row.
-		it("writes an entry the fence refused in a sibling that holds every entry, once it read the older entries", async () => {
+		it("writes an entry the fence refused in a sibling that holds every entry of a compacted session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = await storeCompactedSession(db);
 			const atOpen = await readWhole(db, file);
-			const { manager } = await resume(storage, file);
-			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
-			manager.onPersistenceNotice(notice => moves.push({ notice, loaded: manager.isHistoryLoaded() }));
+			const { manager, notices } = await resume(storage, file);
 			const kept = manager.appendMessage(userTurn("kept in the session"));
 			await manager.flush();
-			// The append of a session nobody else holds reads nothing before the cut.
-			expect(manager.isHistoryLoaded()).toBe(false);
 			const before = await db.row(file);
 			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
 			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
@@ -1237,7 +1221,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.flush();
 
 			const sibling = manager.getSessionFile() ?? "";
-			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
 			expect(await readWhole(db, sibling)).toEqual({
 				id: manager.getSessionId(),
 				parentSession: atOpen.id,
@@ -1899,59 +1883,6 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 			}
 		}, 30_000);
 	}
-
-	// If this regresses, a session left while its whole rewrite waits for the entries before the newest compaction's
-	// cut has that rewrite resume against the successor, and the entry the fence refused reaches no row.
-	it("newSession keeps the outgoing session until its whole rewrite has read the entries before the cut", async () => {
-		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
-		const storage = await db.open({ lease: STILL });
-		const file = await storeCompactedSession(db);
-		const atOpen = await readWhole(db, file);
-		const { manager, notices } = await resume(storage, file);
-		const kept = manager.appendMessage(userTurn("kept in the session"));
-		await manager.flush();
-		expect(manager.isHistoryLoaded()).toBe(false);
-		await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
-		const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
-		expect(releaseNext).toBeFunction();
-		const parked = Promise.withResolvers<void>();
-		const resumeLoad = Promise.withResolvers<void>();
-		const loadHistory = manager.loadHistory.bind(manager);
-		// The whole rewrite that moves the session off reads the entries before the cut first: hold that read.
-		const loads = spyOn(manager, "loadHistory").mockImplementation(async (reason?: string) => {
-			parked.resolve();
-			await resumeLoad.promise;
-			return loadHistory(reason);
-		});
-		try {
-			const refused = manager.appendMessage(userTurn("refused by the fence"));
-			await parked.promise;
-			const left = manager.newSession();
-			// Nothing between the drain and the identity change waits on I/O, so without the wait for the whole
-			// rewrite the identity has changed within these turns.
-			for (let turn = 0; turn < 3; turn++) await eventLoopTurn();
-			const duringLoad = manager.getSessionId();
-			resumeLoad.resolve();
-			await left;
-			const sibling = notices[0]?.to ?? "";
-			expect({
-				duringLoad,
-				notices,
-				sibling: await readWhole(db, sibling),
-				left: manager.getSessionId() !== atOpen.id && manager.getSessionFile() !== sibling,
-			}).toEqual({
-				duringLoad: atOpen.id,
-				notices: [{ reason: "open-elsewhere", from: file, to: sibling }],
-				sibling: { id: expect.any(String), parentSession: atOpen.id, ids: [...atOpen.ids, kept, refused] },
-				left: true,
-			});
-		} finally {
-			resumeLoad.resolve();
-			loads.mockRestore();
-			await manager.close().catch(() => undefined);
-			releaseNext?.();
-		}
-	}, 60_000);
 });
 
 /** What the exit recorder logs about its record: that it was recorded, or that it failed. */

@@ -1,15 +1,18 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { recallReducer } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { findConversationRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { hasEvalActivity, readCheckpointState } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { reasoningBoundaries } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { coldToolStartMark } from "@oh-my-pi/pi-coding-agent/session/cold-message";
 import {
-	restorableTurnReducer,
+	createInterruptedToolResults,
+	createInterruptedTurnAbortMessage,
+	describePendingToolCalls,
+	hasRestorableTurn,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
-	turnTailReducer,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
-import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -44,9 +47,9 @@ function assistant(id: string, callId: string, command: string): AssistantMessag
 }
 
 /**
- * A session written with no resume record, so its open folds every entry. Before the cut of `c1` lie a finished
- * `bash` turn, a job card, and the newest turn, whose call `call_new` started and got no result: every one of them
- * is cold, the newest turn's call is the one an interrupted turn leaves pending.
+ * A session whose entries before the cut of `c1` are a finished `bash` turn, a job card, and the newest turn, whose
+ * call `call_new` started and got no result: every one of them is cold, the newest turn's call is the one an
+ * interrupted turn leaves pending.
  */
 async function sessionWithColdTurns(dir: string, newestCommand: string, newestIntent?: string): Promise<string> {
 	const file = path.join(dir, "session.jsonl");
@@ -102,9 +105,9 @@ async function sessionWithColdTurns(dir: string, newestCommand: string, newestIn
 }
 
 /**
- * A session written with no resume record whose `turns` finished `bash` turns lie before the cut of `c1`, each a
- * prompt, a reply with one call, the call's start marker and its result: every one of them goes cold as the open
- * reads it. With `promptRecord`, a `system-prompt` record `sp` holding it comes first, before the cut too.
+ * A session whose `turns` finished `bash` turns lie before the cut of `c1`, each a prompt, a reply with one call, the
+ * call's start marker and its result: every one of them goes cold as the open reads it. With `promptRecord`, a
+ * `system-prompt` record `sp` holding it comes first, before the cut too.
  */
 async function sessionWithFinishedTurns(dir: string, turns: number, promptRecord?: object): Promise<string> {
 	const file = path.join(dir, "session.jsonl");
@@ -160,14 +163,19 @@ function open(file: string, coldStore: boolean): Promise<SessionManager> {
 	return SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true, coldStore });
 }
 
-/** The answers the readers a resume runs at open give, each read at {@link NOW}. */
+/** The answers the readers a resume runs give, each read at {@link NOW}. */
 function openAnswers(manager: SessionManager) {
+	const branch = manager.getBranchView();
 	return {
-		restorable: manager.readReducer(restorableTurnReducer, undefined, NOW),
-		tail: manager.readReducer(turnTailReducer, undefined, NOW),
-		forkTail: manager.readReducer(turnTailReducer, "fork", NOW),
-		branch: manager.readReducer(branchFactsReducer, undefined, NOW),
-		recall: manager.readReducer(recallReducer, { scope: undefined }, NOW),
+		restorable: hasRestorableTurn(branch),
+		abort: createInterruptedTurnAbortMessage(branch, undefined, { now: NOW, assumeExit: true }),
+		pendingWarning: describePendingToolCalls(branch),
+		interruptedResults: createInterruptedToolResults(branch, "process-exit", NOW),
+		forkedResults: createInterruptedToolResults(branch, "fork", NOW),
+		checkpoint: readCheckpointState(branch),
+		evalActivity: hasEvalActivity(manager),
+		boundaries: Object.fromEntries(reasoningBoundaries(manager)),
+		recall: findConversationRecall(branch, () => "scope"),
 	};
 }
 
@@ -196,10 +204,10 @@ async function toolCallClonesOf<T>(run: () => Promise<T>): Promise<{ result: T; 
 	}
 }
 
-describe("the readers a resume runs fold cold entries", () => {
-	// An open without a resume record folds every entry of the file in one turn of the event loop, where each older
-	// turn's, marker's, result's or card's record read back costs a parse and, every 16 MiB, a full collection. Only the
-	// arguments of the call still pending at the end are read back, from the one turn that made it.
+describe("the readers a resume runs over cold entries", () => {
+	// A resume walks the whole branch in one turn of the event loop, where each older turn's, marker's, result's or
+	// card's record read back costs a parse and, every 16 MiB, a full collection. Only the arguments of the call still
+	// pending at the end are read back, from the one turn that made it.
 	it("answer as a manager holding every entry does, reading back only the turn whose call is pending", async () => {
 		using dir = TempDir.createSync("@omp-cold-open-folds-");
 		const file = await sessionWithColdTurns(dir.path(), "bun test");
@@ -208,8 +216,8 @@ describe("the readers a resume runs fold cold entries", () => {
 		for (const id of ["a1", "x1", "r1", "card", "a2", "x2"]) expect(isColdEntry(cold.getEntry(id)!)).toBe(true);
 
 		const answers = openAnswers(cold);
-		expect(answers.tail.pendingWarning).toContain("call_new command `bun test`");
-		expect(answers.forkTail.interruptedToolResults.map(result => result.toolCallId)).toEqual(["call_new"]);
+		expect(answers.pendingWarning).toContain("call_new command `bun test`");
+		expect(answers.forkedResults.map(result => result.toolCallId)).toEqual(["call_new"]);
 		expect(answers).toEqual(openAnswers(whole));
 		expect(cold.coldStoreStats().materializations).toBe(1);
 		await cold.close();
@@ -227,7 +235,7 @@ describe("the readers a resume runs fold cold entries", () => {
 		expect(isColdEntry(cold.getEntry("a2")!)).toBe(true);
 
 		const answers = openAnswers(cold);
-		expect(answers.tail.pendingWarning).toContain(command);
+		expect(answers.pendingWarning).toContain(command);
 		expect(answers).toEqual(openAnswers(whole));
 		expect(cold.coldStoreStats().materializations).toBe(1);
 		await cold.close();
@@ -270,10 +278,10 @@ describe("the readers a resume runs fold cold entries", () => {
 	});
 
 	// A journal-only prompt record keeps a prompt's blocks for the journal's readers and holds no fact of the branch.
-	// Its mark says so, so the branch facts leave its blocks in the store. A record of an append-only model's reasoning
+	// Its mark says so, so the readers leave its blocks in the store. A record of an append-only model's reasoning
 	// boundary is read back for that boundary, which only its body holds.
 	it("leave a journal-only prompt record's blocks in the store, and read back a reasoning boundary's record", async () => {
-		const foldOf = async (record: object) => {
+		const readBackOf = async (record: object) => {
 			using dir = TempDir.createSync("@omp-cold-open-folds-");
 			const file = await sessionWithFinishedTurns(dir.path(), 2, record);
 			const cold = await open(file, true);
@@ -283,7 +291,7 @@ describe("the readers a resume runs fold cold entries", () => {
 				const answers = openAnswers(cold);
 				expect(answers).toEqual(openAnswers(whole));
 				return {
-					boundaries: answers.branch.responsesReasoningBoundaries,
+					boundaries: answers.boundaries,
 					reads: cold.coldStoreStats().materializations,
 				};
 			} finally {
@@ -291,13 +299,12 @@ describe("the readers a resume runs fold cold entries", () => {
 				await whole.close();
 			}
 		};
-		expect(await foldOf({ digest: "prompt-a", blocks: [BODY], journalOnly: true })).toEqual({
-			boundaries: undefined,
+		expect(await readBackOf({ digest: "prompt-a", blocks: [BODY], journalOnly: true })).toEqual({
+			boundaries: {},
 			reads: 0,
 		});
 		const boundary = { through: 3, epoch: "epoch-1" };
-		expect(
-			await foldOf({ modelKey: "openai/gpt-5", digest: "prompt-a", blocks: [BODY], reasoningBoundary: boundary }),
-		).toEqual({ boundaries: { "openai/gpt-5": boundary }, reads: 1 });
+		const recorded = { modelKey: "openai/gpt-5", digest: "prompt-a", blocks: [BODY], reasoningBoundary: boundary };
+		expect(await readBackOf(recorded)).toEqual({ boundaries: { "openai/gpt-5": boundary }, reads: 1 });
 	});
 });

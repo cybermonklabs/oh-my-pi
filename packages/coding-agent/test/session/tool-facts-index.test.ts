@@ -133,7 +133,7 @@ function callIds(entries: readonly SessionEntry[]): Set<string> {
 function startsOnBranch(manager: SessionManager, ids: Iterable<string>): Map<string, number> {
 	const index = manager.entryIndex(toolFactsIndex);
 	return toolStartTimesOnBranch(
-		manager.getLoadedBranch(),
+		manager.getBranchView(),
 		0,
 		[...ids].filter(id => index.started(id)),
 	);
@@ -166,7 +166,7 @@ function expectTodaysAnswers(manager: SessionManager, step: string): void {
 /**
  * The answers of a replay from `fromId` on equal the walks member `ba88dd5f` makes: starts over the branch from
  * `fromId` on, in branch order, frames over the file from `fromId` on. The replay starts at the branch position the
- * manager keeps for `fromId` (`getLoadedBranchFacts`).
+ * manager keeps for `fromId` (`getBranchFacts`).
  */
 function expectRangedAnswers(manager: SessionManager, fromId: string): void {
 	const index = manager.entryIndex(toolFactsIndex);
@@ -176,10 +176,10 @@ function expectRangedAnswers(manager: SessionManager, fromId: string): void {
 	const firstShown = entries.findIndex(entry => entry.id === fromId);
 	const starts = toolExecutionStartTimes(branchStart > 0 ? branch.slice(branchStart) : branch);
 	const jobs = jobResults(firstShown > 0 ? entries.slice(firstShown) : entries);
-	const drawnFrom = manager.getLoadedBranchFacts().positions.get(fromId) ?? 0;
+	const drawnFrom = manager.getBranchFacts().positions.get(fromId) ?? 0;
 	const ids = callIds(entries);
 	const read = toolStartTimesOnBranch(
-		manager.getLoadedBranch(),
+		manager.getBranchView(),
 		drawnFrom,
 		[...ids].filter(id => index.started(id)),
 	);
@@ -398,7 +398,7 @@ describe("the tool facts index", () => {
 			round(manager, "retried");
 			for (let n = 0; n < rounds; n++) round(manager, `c${n}`);
 			round(manager, "retried");
-			const branch = manager.getLoadedBranch();
+			const branch = manager.getBranchView();
 			const read = new Set<SessionEntry>();
 			const counted = branch.map(
 				entry =>
@@ -582,7 +582,6 @@ describe("the tool facts index", () => {
 			suppressBreadcrumb: true,
 			coldStore: true,
 		});
-		if (!reader.isHistoryLoaded()) await reader.loadHistory();
 		try {
 			expect(reader.getEntries().some(isColdEntry)).toBe(true);
 			expectTodaysAnswers(reader, "reopened, cold");

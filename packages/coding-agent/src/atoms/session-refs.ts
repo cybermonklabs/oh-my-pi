@@ -3,7 +3,6 @@ import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { ModelMention } from "../session/model-mention-syntax";
-import type { SessionReducer } from "../session/session-reducers";
 import { imageAttachmentSource } from "../utils/image-source";
 import type { ProviderWireResolver } from "./format";
 import { legacyTextToRichText } from "./legacy";
@@ -65,35 +64,30 @@ export interface AtomRefCounters {
 	attachment: number;
 }
 
-/** Raises `counters` to the wire IDs `message` binds. */
-function observeMessage(counters: AtomRefCounters, message: AgentMessage): void {
-	if (message.role === "custom") {
-		if (
-			(message.customType === IMAGE_ATTACHMENT_TYPE || message.customType === VIDEO_ATTACHMENT_TYPE) &&
-			isRecord(message.details)
-		) {
-			const ref = typeof message.details.ref === "number" ? message.details.ref : undefined;
-			if (ref && Number.isSafeInteger(ref) && ref > 0) {
-				if (message.customType === VIDEO_ATTACHMENT_TYPE) {
-					if (ref > counters.video) counters.video = ref;
-				} else if (ref > counters.image) {
-					counters.image = ref;
-				}
-			}
-			return;
+/** Raises `counters` to the wire IDs an attachment notice or a skill prompt binds; another custom message has none. */
+export function observeCustomMessage(
+	counters: AtomRefCounters,
+	message: Extract<AgentMessage, { role: "custom" }>,
+): void {
+	const { customType } = message;
+	const attachment =
+		customType === IMAGE_ATTACHMENT_TYPE ? "image" : customType === VIDEO_ATTACHMENT_TYPE ? "video" : undefined;
+	if (!attachment && customType !== SKILL_PROMPT_TYPE) return;
+	const { details } = message;
+	if (!isRecord(details)) return;
+	if (attachment) {
+		const { ref } = details;
+		if (typeof ref === "number" && Number.isSafeInteger(ref)) {
+			counters[attachment] = Math.max(counters[attachment], ref);
 		}
-		if (message.customType === SKILL_PROMPT_TYPE && isRecord(message.details)) {
-			if (Array.isArray(message.details.richText)) observeRichText(counters, message.details.richText);
-			if (Array.isArray(message.details.argsRichText)) observeRichText(counters, message.details.argsRichText);
-			return;
-		}
+		return;
 	}
-	if (message.role === "user" && message.richText) {
-		observeRichText(counters, message.richText);
-	}
+	if (Array.isArray(details.richText)) observeRichText(counters, details.richText);
+	if (Array.isArray(details.argsRichText)) observeRichText(counters, details.argsRichText);
 }
 
-function observeRichText(counters: AtomRefCounters, rich: RichText): void {
+/** Raises `counters` to the wire IDs `rich` binds. */
+export function observeRichText(counters: AtomRefCounters, rich: RichText): void {
 	for (const part of flattenRichText(rich)) {
 		if (typeof part === "string") continue;
 		if (part.type === "image") {
@@ -112,32 +106,11 @@ function observeRichText(counters: AtomRefCounters, rich: RichText): void {
 	}
 }
 
-/**
- * The wire IDs the branch's messages bind, as a fold: {@link SessionAtomRefs.seed} takes its answer, so a reloaded or
- * rewound session, also one read from its newest compaction on, never reuses one.
- */
-export const atomRefsReducer: SessionReducer<AtomRefCounters, AtomRefCounters> = {
-	id: "core.atom-refs",
-	version: 1,
-	scope: "path",
-	retains: "the highest image, video and attachment wire IDs the branch's messages bind",
-	init: () => ({ image: 0, video: 0, attachment: 0 }),
-	step(state, entry) {
-		if (entry.type === "message") observeMessage(state, entry.message);
-	},
-	read: state => ({ ...state }),
-	validate: (state): state is AtomRefCounters =>
-		isRecord(state) &&
-		Number.isSafeInteger(state.image) &&
-		Number.isSafeInteger(state.video) &&
-		Number.isSafeInteger(state.attachment),
-};
-
 /** Branch-scoped monotonic allocator for `$$IMG<N>$$`, `$$VID<N>$$`, and `$$ATT<N>$$` wire IDs. */
 export class SessionAtomRefs {
 	#next: AtomRefCounters = { image: 0, video: 0, attachment: 0 };
 
-	/** Seed counters from the branch's persisted history ({@link atomRefsReducer}). */
+	/** Seed counters from the branch's persisted history, so a reloaded or rewound session never reuses a wire ID. */
 	seed(counters: AtomRefCounters): void {
 		this.#next = { ...counters };
 	}

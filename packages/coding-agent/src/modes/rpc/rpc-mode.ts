@@ -1886,11 +1886,8 @@ export function registerRpcPersistenceSurface(
 	};
 }
 
-/** The prompt/tool portion of get_state, after its stored prompt has been applied. */
-export async function readRpcPromptState(
-	session: AgentSession,
-): Promise<Required<Pick<RpcSessionState, "systemPrompt" | "dumpTools">>> {
-	await session.applyPendingPrompt("stored prompt RPC get_state");
+/** The prompt/tool portion of get_state. */
+function readRpcPromptState(session: AgentSession): Required<Pick<RpcSessionState, "systemPrompt" | "dumpTools">> {
 	return {
 		systemPrompt: session.systemPrompt,
 		dumpTools: session.agent.state.tools.map(tool => ({
@@ -2915,7 +2912,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "get_state": {
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await goalController.settled();
-				const promptState = await readRpcPromptState(session);
+				const promptState = readRpcPromptState(session);
 				const queuedMessages = session.getQueuedMessages();
 				const state: RpcSessionState = {
 					model: session.model,
@@ -2997,8 +2994,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_entries": {
-				// The listing holds every entry: those before the newest compaction's cut are read first.
-				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				let selected: { entries: SessionEntry[]; leafId: string | null };
 				try {
 					selected = selectRpcEntries(
@@ -3014,8 +3009,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_tree": {
-				// The tree holds every entry: those before the newest compaction's cut are read first.
-				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				const tree = session.sessionManager.getTree();
 				const leafId = session.sessionManager.getLeafId();
 				const nodes: SessionTreeNode[] = [];
@@ -3343,8 +3336,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_session_stats": {
-				// The stats count every entry: those before the newest compaction's cut are read first.
-				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				// A resumed session's persisted subagents count toward its credits from the first call.
 				await session.hydratePersistedSubagents();
 				const stats = session.getSessionStats();
@@ -3371,8 +3362,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_branch_messages": {
-				// The branch's user messages reach back before the newest compaction's cut: those entries are read first.
-				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				const messages = session.getUserMessagesForBranching();
 				return success(id, "get_branch_messages", { messages });
 			}

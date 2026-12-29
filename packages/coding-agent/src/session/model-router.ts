@@ -56,6 +56,7 @@
 import type { AgentRouteStop, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { calculateRateLimitBackoffMs, parseRateLimitReason } from "@oh-my-pi/pi-ai";
+import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 import { effortCeilingFor, modelSupportsEffortCeiling, type ThinkingLevelCeiling } from "../thinking/levels";
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
@@ -182,6 +183,29 @@ export interface RecordedCooldown {
 	walkOnly?: true;
 	/** It follows a rate limit ({@link RouteFailure.rateLimited}). */
 	rateLimited?: true;
+}
+
+/** A cooldown the session's router recorded, kept in its transcript so a resume in a new process keeps it. */
+export const MODEL_COOLDOWN_ENTRY_TYPE = "model-cooldown";
+
+export interface ModelCooldownEntryData {
+	/** The cooling route (`provider/id` with its `@upstream`), if present. */
+	route?: string;
+	untilMs: number;
+	cause?: string;
+	/** Only walks read the route's cooldown ({@link RouteFailure.walkOnly}); absent for one that holds every request. */
+	walkOnly?: true;
+	/**
+	 * A rate limit caused it ({@link RouteFailure.rateLimited}); absent for another cause and in files of older
+	 * versions.
+	 */
+	rateLimited?: true;
+}
+
+/** Whether a rate limit caused a stored cooldown; one of a version without the flag shows it in its cause's text. */
+export function cooldownRateLimited({ rateLimited, cause }: ModelCooldownEntryData): true | undefined {
+	if (rateLimited) return true;
+	return cause?.startsWith("error: ") && extractHttpStatusFromError({ message: cause }) === 429 ? true : undefined;
 }
 
 /**

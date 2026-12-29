@@ -18,7 +18,7 @@ import {
 	createExperimentState,
 	createRuntimeStore,
 	findBestKeptMetric,
-	autoresearchControlReducer,
+	reconstructControlState,
 } from "./state";
 import { openAutoresearchStorage, openAutoresearchStorageIfExists, type RunRow, type SessionRow } from "./storage";
 import { createInitExperimentTool } from "./tools/init-experiment";
@@ -50,7 +50,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 
 	const rehydrate = async (ctx: ExtensionContext): Promise<void> => {
 		const runtime = getRuntime(ctx);
-		const control = ctx.sessionManager.readReducer(autoresearchControlReducer);
+		const control = reconstructControlState(ctx.sessionManager.getBranch());
 		runtime.goal = control.goal;
 		runtime.autoResumeArmed = false;
 		runtime.lastAutoResumePendingRunNumber = null;

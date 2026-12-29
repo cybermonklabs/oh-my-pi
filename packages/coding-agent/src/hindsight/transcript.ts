@@ -22,12 +22,8 @@ import { splitPathAndSel } from "../tools/details/read";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { EditModeSetting } from "../edit/settings";
 import { type SessionEntry, type SessionHeader, TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../session/session-entries";
+import type { SessionManager } from "../session/session-manager";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
-
-/** The transcript view needed by a bounded backward scan. */
-interface ReadonlySessionManagerLike {
-	getEntries(): readonly SessionEntry[];
-}
 
 /** Finds the first retainable entry, skipping the transcript copied into this `/tan` fork. */
 export function retentionStart(entries: readonly SessionEntry[], header?: SessionHeader | null): number {
@@ -38,6 +34,18 @@ export function retentionStart(entries: readonly SessionEntry[], header?: Sessio
 				entry.type === "custom" && entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE && entry.data === header.id,
 		) + 1
 	);
+}
+
+/**
+ * Every entry of the session file, abandoned branches included, that a Hindsight retain may read: those from
+ * {@link retentionStart} on. It can be the manager's live view, so read it again after an await.
+ */
+export function retentionEntries(
+	session: Pick<SessionManager, "getEntriesView" | "getHeader">,
+): readonly SessionEntry[] {
+	const entries = session.getEntriesView();
+	const start = retentionStart(entries, session.getHeader?.());
+	return start === 0 ? entries : entries.slice(start);
 }
 
 /**
@@ -64,20 +72,18 @@ export function extractMessages(entries: readonly SessionEntry[], start = 0): Hi
 }
 
 /**
- * `sliceLastTurnsByUserBoundary(extractMessages(sessionManager.getEntries()), turns)`, read
- * from the newest entry back to the `turns`-th last user turn, so the entries
- * before that turn are not read.
+ * `sliceLastTurnsByUserBoundary(extractMessages(entries), turns)`, read from the newest entry back to the `turns`-th
+ * last user turn, so the entries before that turn are not read.
  */
-export function extractLastTurns(sessionManager: ReadonlySessionManagerLike, turns: number): HindsightMessage[] {
+export function extractLastTurns(entries: readonly SessionEntry[], turns: number): HindsightMessage[] {
 	if (turns <= 0) return [];
-	const entries = sessionManager.getEntries();
 	const messages: HindsightMessage[] = [];
 	let userTurns = 0;
-	for (let index = entries.length - 1; index >= 0 && userTurns < turns; index--) {
+	for (let index = entries.length - 1; index >= 0; index--) {
 		const message = toHindsightMessage(entries[index]!);
 		if (!message) continue;
 		messages.push(message);
-		if (message.role === "user") userTurns++;
+		if (message.role === "user" && ++userTurns >= turns) break;
 	}
 	return messages.reverse();
 }
@@ -127,18 +133,7 @@ const userTurnVerdicts = new WeakMap<object, { version: number; counts: boolean 
  */
 export function countUserTurns(entries: readonly SessionEntry[], start = 0): number {
 	let count = 0;
-	for (let i = start; i < entries.length; i++) {
-		const entry = entries[i]!;
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		const message = entry.message;
-		const version = messageEstimateVersion(message);
-		let verdict = userTurnVerdicts.get(message);
-		if (verdict?.version !== version) {
-			verdict = { version, counts: hasSubstantiveContent(extractUserText(message)) };
-			userTurnVerdicts.set(message, verdict);
-		}
-		if (verdict.counts) count++;
-	}
+	for (let i = start; i < entries.length; i++) if (isUserTurn(entries[i]!)) count++;
 	return count;
 }
 

@@ -2,10 +2,10 @@ import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TodoItem, TodoPhase } from "../../tools/details/todo";
 import {
 	applyOpsToPhases,
+	getLatestTodoPhasesFromEntries,
 	markdownToPhases,
 	phasesToMarkdown,
 	resolveTodoMarkdownPath,
-	todoReducer,
 } from "../../tools/todo";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 import { commandConsumed, parseSubcommand, usage } from "./parse";
@@ -84,13 +84,10 @@ export function findTaskFuzzy(phases: TodoPhase[], query: string): TodoTaskMatch
 	return undefined;
 }
 
-/**
- * The newest list on the branch, else the session's own. The reducer answers it also for a session a resume read from
- * its newest compaction on, whose older entries an ACP or RPC host does not load.
- */
+/** The newest list on the branch, else the session's own. */
 function currentPhases(runtime: SlashCommandRuntime): TodoPhase[] {
-	const { phases } = runtime.sessionManager.readReducer(todoReducer, undefined);
-	return phases.length > 0 ? phases : runtime.session.getTodoPhases();
+	const fromEntries = getLatestTodoPhasesFromEntries(runtime.sessionManager.getBranchView());
+	return fromEntries.length > 0 ? fromEntries : runtime.session.getTodoPhases();
 }
 
 const TODO_HELP_TEXT = [

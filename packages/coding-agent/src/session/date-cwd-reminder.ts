@@ -17,8 +17,7 @@ import type { Context, Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { isPerCallContextMessage, markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import dateCwdReminderTemplate from "../prompts/system/date-cwd-reminder.md" with { type: "text" };
-import type { SessionEntry } from "./session-entries";
-import type { SessionReducer } from "./session-reducers";
+import { entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 
 /** Renders the reminder text for the given local calendar date and cwd. */
 export function renderDateCwdReminder(date: string, cwd: string): string {
@@ -85,33 +84,9 @@ function firstTurnDigest(message: UserMessage): string {
 	return Bun.hash(JSON.stringify([message.attribution ?? "", message.content])).toString(16);
 }
 
-/** State of {@link dateCwdPlacementsReducer}: the placements on the branch since its last `/clear`, in order. */
-export interface DateCwdPlacementsState {
-	placements: DateCwdReminderPlacement[];
-}
-
-/**
- * The placements a journal loads ({@link createSessionDateCwdReminderJournal}) as a fold over the branch: the model's
- * history starts after the latest `/clear`, and earlier placements belong to a history it no longer sees.
- */
-export const dateCwdPlacementsReducer: SessionReducer<DateCwdPlacementsState, DateCwdReminderPlacement[]> = {
-	id: "core.date-cwd-placements",
-	version: 1,
-	scope: "path",
-	retains: "every reminder placement on the branch since its last /clear",
-	init: () => ({ placements: [] }),
-	step(state, entry) {
-		if (entry.type === "reset_boundary") state.placements = [];
-		const placement = placementOfEntry(entry);
-		if (placement) state.placements.push(placement);
-	},
-	read: state => [...state.placements],
-	validate: (state): state is DateCwdPlacementsState => isRecord(state) && Array.isArray(state.placements),
-};
-
 /** A journal kept as custom entries on the session's branch: fork, branch switch and resume read the right set. */
 export function createSessionDateCwdReminderJournal(sessionManager: {
-	readReducer(reducer: typeof dateCwdPlacementsReducer): DateCwdReminderPlacement[];
+	getBranchView(): readonly SessionEntry[];
 	appendCustomEntry(customType: string, data?: unknown): string;
 	getSessionId(): string;
 	getLeafId(): string | null;
@@ -138,7 +113,9 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 		return false;
 	};
 	return {
-		load: () => sessionManager.readReducer(dateCwdPlacementsReducer),
+		// The model's history starts after the latest `/clear`; earlier placements belong to a history it no longer sees.
+		load: () =>
+			entriesAfterLatestReset(sessionManager.getBranchView()).flatMap(entry => placementOfEntry(entry) ?? []),
 		record: placement => {
 			written.add(sessionManager.appendCustomEntry(DATE_CWD_REMINDER_CUSTOM_TYPE, placement));
 		},

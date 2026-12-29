@@ -54,43 +54,18 @@ function freshIndex(session: SessionManager): SessionEntryIndex {
 const ids = (entries: readonly SessionEntry[]): string[] => entries.map(entry => entry.id);
 
 describe("SessionEntryIndex branch memo", () => {
-	it("reads no entry to meet the fence after the first fenced read of a branch read from a cut on", () => {
-		const session = SessionManager.inMemory();
-		turns(session, 300);
-		const loaded = session.getEntries().slice(100);
-		const crossed = new Error("crossed the cut");
-		const index = new SessionEntryIndex();
-		index.rebuild(loaded, {
-			crossed: () => {
-				throw crossed;
-			},
-		});
-		expect(() => index.branchView()).toThrow(crossed);
-		expect(index.branchView(false)).toEqual(loaded);
-
-		const byId = index.entriesById();
-		const get = byId.get.bind(byId);
-		let lookups = 0;
-		byId.get = (id: string) => {
-			lookups++;
-			return get(id);
-		};
-		for (let read = 0; read < 50; read++) expect(() => index.branchView()).toThrow(crossed);
-		expect(lookups).toBeLessThan(loaded.length);
-	});
-
-	it("keeps the loaded branch when an append leaves the leaf where it was", () => {
+	it("keeps the branch when an append leaves the leaf where it was", () => {
 		const session = SessionManager.inMemory();
 		turns(session, 50);
-		const view = session.getLoadedBranch();
+		const view = session.getBranchView();
 		const leaf = session.getLeafId();
 		session.appendMessageToBranch(assistantMsg("side reply"), view[10]!.id);
 		session.appendMessageToBranch(userMsg("side prompt"), view[30]!.id);
 		expect(usageOf(session, view[20]!.id, true)).toBeDefined();
 
 		expect(session.getLeafId()).toBe(leaf);
-		expect(session.getLoadedBranch()).toBe(view);
-		expect(ids(view)).toEqual(ids(freshIndex(session).branchView(false)));
+		expect(session.getBranchView()).toBe(view);
+		expect(ids(view)).toEqual(ids(freshIndex(session).branchView()));
 	});
 
 	it("reads the tree position after a rebuild without scanning back to the fork", () => {
@@ -134,7 +109,7 @@ describe("SessionEntryIndex branch memo", () => {
 			const mirror = new SessionEntryIndex();
 			let mirrored = 0;
 			for (let step = 0; step < 120; step++) {
-				const branch = session.getLoadedBranch();
+				const branch = session.getBranchView();
 				const entries = session.getEntries();
 				const onPath = branch[Math.floor(rand() * branch.length)];
 				const anywhere = entries[Math.floor(rand() * entries.length)];
@@ -155,7 +130,7 @@ describe("SessionEntryIndex branch memo", () => {
 				for (; mirrored < all.length; mirrored++) mirror.insert(all[mirrored]!);
 				mirror.setLeaf(session.getLeafId());
 				const fresh = freshIndex(session);
-				const walked = fresh.branchView(false);
+				const walked = fresh.branchView();
 				const compactions = walked.filter(entry => entry.type === "compaction").length;
 				const expected = {
 					seed,
@@ -169,12 +144,12 @@ describe("SessionEntryIndex branch memo", () => {
 				expect({
 					seed,
 					step,
-					branch: ids(session.getLoadedBranch()),
+					branch: ids(session.getBranchView()),
 					cut: ids(session.getBranchFromCut()),
 					count: session.getCompactionCount(),
 					position: session.getTreePosition(),
 					mirror: {
-						branch: ids(mirror.branchView(false)),
+						branch: ids(mirror.branchView()),
 						count: mirror.compactionCount(),
 						position: mirror.treePosition(),
 					},
@@ -188,7 +163,7 @@ describe("SessionEntryIndex branch memo", () => {
 		turns(session, 1000);
 		session.appendCompaction("Summary of the first thousand requests", undefined, "absent-kept-entry", 40_000);
 		turns(session, 5, 1000);
-		const branch = session.getLoadedBranch() as SessionEntry[];
+		const branch = session.getBranchView() as SessionEntry[];
 		const expected = ids(branch.slice(coldCutPathIndex(branch, readCompactions(branch, undefined))));
 		let reads = 0;
 		for (let index = 0; index < branch.length; index++) {
@@ -215,7 +190,7 @@ describe("SessionEntryIndex branch memo", () => {
 			const mirror = new SessionEntryIndex();
 			let mirrored = 0;
 			for (let step = 0; step < 150; step++) {
-				const branch = session.getLoadedBranch();
+				const branch = session.getBranchView();
 				const anywhere = session.getEntries()[Math.floor(rand() * session.getEntries().length)];
 				const onPath = branch[Math.floor(rand() * branch.length)];
 				const roll = rand();
@@ -244,7 +219,7 @@ describe("SessionEntryIndex branch memo", () => {
 				const all = session.getEntries();
 				for (; mirrored < all.length; mirrored++) mirror.insert(all[mirrored]!);
 				mirror.setLeaf(session.getLeafId());
-				const path = mirror.branchView(false);
+				const path = mirror.branchView();
 				const facts = mirror.branchFacts();
 				const scanned = readCompactions(path, undefined);
 				const fromFacts = readCompactions(path, undefined, facts);
@@ -279,7 +254,7 @@ describe("SessionEntryIndex branch memo", () => {
 	it("keeps the branch facts across patches that change no input of theirs", async () => {
 		const session = SessionManager.inMemory();
 		turns(session, 3);
-		const reply = session.getLoadedBranch().at(-1)!.id;
+		const reply = session.getBranchView().at(-1)!.id;
 		const compaction = session.appendCompaction("Summary", undefined, reply, 1_000);
 		turns(session, 2, 3);
 		session.getBranchFromCut();
@@ -300,12 +275,12 @@ describe("SessionEntryIndex branch memo", () => {
 		const index = new SessionEntryIndex();
 		index.rebuild(entries.slice(2));
 		const leaf = index.leafId();
-		expect(index.branchView(false).map(entry => entry.id)).toEqual(entries.slice(2).map(entry => entry.id));
+		expect(index.branchView().map(entry => entry.id)).toEqual(entries.slice(2).map(entry => entry.id));
 
 		const parent = { ...entries[1]!, activeLeafId: leaf } as SessionEntry;
 		index.insert(parent);
 		expect(index.leafId()).toBe(leaf);
-		expect(index.branchView(false).map(entry => entry.id)).toEqual(entries.slice(1).map(entry => entry.id));
+		expect(index.branchView().map(entry => entry.id)).toEqual(entries.slice(1).map(entry => entry.id));
 		expect(index.branchFacts().positions.get(entries[1]!.id)).toBe(0);
 	});
 
@@ -330,7 +305,7 @@ describe("SessionEntryIndex branch memo", () => {
 		{
 			change: "a compaction becomes a custom entry",
 			append: (session: SessionManager) =>
-				session.appendCompaction("Summary", undefined, session.getLoadedBranch()[2]!.id, 1_000),
+				session.appendCompaction("Summary", undefined, session.getBranchView()[2]!.id, 1_000),
 			update: (entry: SessionEntry) => Object.assign(entry, { type: "custom", customType: "test.ordinary" }),
 		},
 		{

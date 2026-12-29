@@ -9,6 +9,9 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionTeardown } from "@oh-my-pi/pi-coding-agent/modes/session-teardown";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { convertToColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
@@ -461,6 +464,39 @@ describe("session exit diagnostics", () => {
 			expect(createInterruptedTurnAbortMessage(sm.getBranch())).toBeUndefined();
 		}
 	});
+});
+
+it("closes a cold tool-call tail without reading completed older turn bodies", () => {
+	using dir = TempDir.createSync("@omp-cold-interrupted-tail-");
+	const store = ColdEntryStore.open(new BlobStore(dir.path()));
+	try {
+		const manager = SessionManager.inMemory();
+		for (let index = 0; index < 12; index++) {
+			manager.appendMessage({
+				...pendingAssistant,
+				content: [{ type: "text", text: "finished ".repeat(1_000) }],
+				stopReason: "stop",
+				timestamp: index,
+			});
+		}
+		manager.appendMessage({ ...pendingAssistant, content: structuredClone(pendingAssistant.content) });
+		for (const entry of manager.getBranchView()) convertToColdEntry(entry, () => store);
+		const before = store.materializations;
+		const branch = manager.getBranchView();
+		expect(hasRestorableTurn(branch)).toBe(true);
+		expect(createInterruptedTurnAbortMessage(branch, undefined, { assumeExit: true, now: 100 })).toMatchObject({
+			stopReason: "aborted",
+			model: pendingAssistant.model,
+			timestamp: 100,
+		});
+		expect(store.materializations).toBe(before);
+		expect(createInterruptedToolResults(branch, "process-exit", 100)).toMatchObject([
+			{ toolCallId: "toolu_repro", toolName: "bash", isError: true, timestamp: 100 },
+		]);
+		expect(store.materializations - before).toBeLessThanOrEqual(1);
+	} finally {
+		store.close();
+	}
 });
 
 describe("isRestoreSkippedCallResult", () => {

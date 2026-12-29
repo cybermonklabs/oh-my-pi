@@ -201,7 +201,6 @@ export class TanCommandController {
 			this.ctx.showError("/tan requires a persisted session.");
 			return false;
 		}
-		await session.applyPendingPrompt("stored prompt tan");
 
 		const parentSessionId = session.sessionId;
 		// Explicit keys stay pinned; automatic candidates must remain model-gated

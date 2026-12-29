@@ -28,6 +28,7 @@ import * as utils from "@oh-my-pi/pi-utils";
 import { getProjectDir, postmortem, setProjectDir, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { duringMemoryRecall } from "./helpers/maintenance-guard";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { disableStartupChrome } from "./helpers/Ucodingagen27";
 
@@ -141,14 +142,11 @@ describe("InteractiveMode signal teardown while /btw cannot save its history", (
 			const preparing = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			let held = false;
-			const applyPendingPrompt = session.applyPendingPrompt.bind(session);
-			spyOn(session, "applyPendingPrompt").mockImplementation(async pending => {
-				if (pending === "stored prompt first request" && !held) {
-					held = true;
-					preparing.resolve();
-					await release.promise;
-				}
-				return applyPendingPrompt(pending);
+			duringMemoryRecall(async () => {
+				if (held) return;
+				held = true;
+				preparing.resolve();
+				await release.promise;
 			});
 			cleanup.defer(() => release.resolve());
 			const prompting = session.prompt("typed while quitting", { followUps }).catch(() => false);

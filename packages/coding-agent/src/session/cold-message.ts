@@ -200,14 +200,13 @@ function afterPackedText(mark: string, at: number): number {
  * call as its `type`, `id` and `name` alone, decided as the entry went cold
  * while every call has `arguments` other than null, an `id` and a `name` that
  * are strings or absent, and the mark fits in `COLD_TOOL_CALLS_MAX_BYTES`
- * (`cold-entries.ts`). A session that opens
- * without a resume record folds every turn of its branch for the calls an
- * interrupted turn left (`restorableTurnReducer` and `turnTailReducer` in
+ * (`cold-entries.ts`). A session that opens looks for the calls an interrupted
+ * turn left (`collectPendingToolCalls` and `createInterruptedToolResults` in
  * `exit-diagnostics.ts`), and the calls are in `content`, which a cold entry
  * reads back from the store with the turn's text. The mark answers for them
  * from memory, each call at its index in the content. Their `arguments` stay
- * in the store: those folds read them back only for the calls still pending at
- * their end, so a mark holds no command or file text. It is packed in one
+ * in the store: those readers read them back only for the calls still pending
+ * at the end, so a mark holds no command or file text. It is packed in one
  * string ({@link packColdToolCalls}), and each read of it gives a new array.
  */
 export const COLD_TOOL_CALLS = Symbol("omp.coldToolCalls");
@@ -309,7 +308,7 @@ export const COLD_STORED_PROMPT_SUMMARY = Symbol("omp.coldStoredPromptSummary");
  * The mark a cold `system-prompt` custom entry carries for the journal of base prompts: the digest of the blocks it
  * stores, of any record that stores blocks (a stored prompt, an append-only model's record, a journal-only record),
  * and whether it is journal-only (`journalOnly`), which no replay reads. Decided as the entry went cold
- * (`summarizeJournaledPrompt` in `stored-system-prompt.ts`), so a fold for the digests the journal holds and a scan of
+ * (`summarizeJournaledPrompt` in `stored-system-prompt.ts`), so a walk for the digests the journal holds and a scan of
  * replay records read no blocks ({@link COLD_ENTRY_MARKS}).
  */
 export const COLD_JOURNALED_PROMPT = Symbol("omp.coldJournaledPrompt");
@@ -337,8 +336,8 @@ export function coldStoredPromptSummaryMark(entry: object): StoredPromptSummary 
  * carries: the checkpoint-domain tool its `details` report as the last
  * successful tool command (`semanticToolResult` in `checkpoint-entries.ts`),
  * or null for none, decided as the entry went cold. A session that opens
- * without a resume record folds every result of its branch for its newest
- * checkpoint, and those `details` lie in the store. The mark holds only that
+ * walks back over the results of its branch for its newest checkpoint, and
+ * those `details` lie in the store. The mark holds only that
  * fact of the `details`: a reader uses it while the result's `toolName` is
  * still a transport, and tells a direct `checkpoint` or `rewind` result by its
  * `toolName` and `isError` as they are now. No other result has the mark.
@@ -359,8 +358,8 @@ export function coldCheckpointToolMark(entry: object): SemanticCheckpointToolNam
  * The mark a cold `tool_execution_start` custom entry carries: the start it
  * records (`readToolExecutionStart` in `exit-diagnostics.ts`) without its
  * `args`, or null for a malformed one, decided as the entry went cold. A
- * session that opens without a resume record folds every marker of its branch
- * for the calls an interrupted turn left, the session's index of tool facts
+ * session that opens steps the markers after its last assistant turn for the
+ * calls an interrupted turn left, the session's index of tool facts
  * notes every marker as it loads for the call id it names, a transcript replay
  * reads the markers of the calls it draws for their start times, and a marker
  * keeps its `data` in the store however small (`ColdKind.coreCustom` in

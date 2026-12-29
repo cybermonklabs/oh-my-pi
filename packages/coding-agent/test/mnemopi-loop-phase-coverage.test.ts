@@ -11,7 +11,6 @@ import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, TempDir } from "@oh-my-pi/pi-utils";
 import { memoryRelevanceJudge } from "./helpers/memory-relevance-judge";
-import { sessionReducerReader } from "./helpers/session-reducer-reader";
 
 // Main still resolves bank paths and clips recall previews with the preloaded modules.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -125,9 +124,10 @@ function registerMnemopiState(entries: () => unknown[]): MnemopiSessionState {
 				resolver: () => async () => undefined,
 			} as never,
 			sessionManager: {
-				...sessionReducerReader(entries),
 				getEntries: entries,
+				getEntriesView: entries,
 				getBranch: entries,
+				getBranchView: entries,
 				appendCustomEntry: () => {},
 				getCwd: () => "/work/project-alpha",
 			} as never,

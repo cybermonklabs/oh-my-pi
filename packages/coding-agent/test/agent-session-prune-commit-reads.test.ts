@@ -111,7 +111,7 @@ async function commitPrune(turns: number): Promise<CommittedPrune> {
 		const id = appendCustomEntry(customType, data);
 		if (customType !== TOOL_RESULT_PRUNE_CUSTOM_TYPE) return id;
 		prunes++;
-		const branch = sessionManager.getLoadedBranch();
+		const branch = sessionManager.getBranchView();
 		if (!counted.has(branch)) {
 			counted.add(branch);
 			branch.forEach((entry, index) => {

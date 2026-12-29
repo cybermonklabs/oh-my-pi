@@ -649,13 +649,6 @@ function redactShareMessage(
 
 /** Share the session; uploads to the share server unless `options.store` is `"gist"`. */
 export async function shareSession(sm: SessionManager, options?: ShareSessionOptions): Promise<ShareSessionResult> {
-	// The share holds every entry: those before a newest compaction's cut are read too. The options, redaction among
-	// them, belong to this session, so another that replaced it during the read is not shared.
-	if (sm.isHistoryLoaded?.() === false) {
-		const sessionId = sm.getSessionId();
-		await sm.loadHistory();
-		if (sm.getSessionId() !== sessionId) throw new Error("The session changed before it was shared.");
-	}
 	const source = buildSessionData(sm, options?.state);
 	const obfuscator = options?.obfuscator?.hasSecrets() ? options.obfuscator : undefined;
 	omitShareReplayProvenance(source, obfuscator !== undefined);

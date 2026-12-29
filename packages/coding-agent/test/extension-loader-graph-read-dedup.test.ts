@@ -174,10 +174,9 @@ export default function(pi) {
 		expect(counts).toEqual(counts.map(([name]) => [name, 1]));
 	});
 
-	it("loads the entry bytes its module hash names when the file changes while it is loaded again", async () => {
+	it("runs the entry bytes its walk read when the file changes while it is loaded again", async () => {
 		// If this regresses, a re-import compiles the entry from a second read of the file, so an edit landing between
-		// the graph walk's read and the import runs the new code under the old code's hash: a session reducer or carry
-		// rule record built under the old code is then trusted for the new code.
+		// the graph walk's read and the import runs an entry beside the imports of the entry before it.
 		const cwd = tempDir.absolute();
 		const extDir = path.join(cwd, "ext");
 		const { entryPath, entrySource: before } = writeChainExtension(extDir, 1, "hash-before");
@@ -199,13 +198,7 @@ export default function(pi) {
 			: extension.tools.has("hash-after")
 				? "after"
 				: "neither";
-		const hashNames =
-			{
-				[new Bun.CryptoHasher("sha256").update(before).digest("hex")]: "before",
-				[new Bun.CryptoHasher("sha256").update(after).digest("hex")]: "after",
-			}[extension.moduleHash ?? ""] ?? "neither";
-		expect(compiledFrom).not.toBe("neither");
-		expect({ compiledFrom, hashNames }).toEqual({ compiledFrom, hashNames: compiledFrom });
+		expect(compiledFrom).toBe("before");
 		// The edit did land on disk, so a later load picks it up.
 		expect(fs.readFileSync(entryPath, "utf-8")).toBe(after);
 	});

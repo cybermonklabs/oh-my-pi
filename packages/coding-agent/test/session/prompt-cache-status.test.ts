@@ -5,6 +5,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
+import { PromptCacheObservationReader } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgProvidersCacheRetention, cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { useSessionHarness } from "../helpers/agent-session-9";
@@ -400,4 +402,37 @@ describe("AgentSession prompt-cache status", () => {
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
 		});
 	});
+});
+
+it("keeps prompt-cache observations incremental and invalidates them after a rewrite or branch move", () => {
+	const session = SessionManager.inMemory();
+	const reader = new PromptCacheObservationReader();
+	const digestId = session.appendCustomEntry("system-prompt-digest", "first");
+	const cachedReply = {
+		...createAssistantMessage("cached reply"),
+		usage: usage({ cacheWrite: 100 }),
+	};
+	const replyId = session.appendMessage(cachedReply);
+	const branch = session.getBranchView();
+	expect(reader.read(branch, session.bodyRevision)).toMatchObject({ promptDigest: "first", compacted: false });
+	const digestEntry = branch[0]!;
+	let visits = 0;
+	Object.defineProperty(digestEntry, "type", {
+		configurable: true,
+		get: () => {
+			visits++;
+			return "custom";
+		},
+	});
+	session.appendCompaction("summary", undefined, replyId, 100);
+	visits = 0;
+	expect(reader.read(branch, session.bodyRevision)).toMatchObject({ compacted: true });
+	expect(visits).toBe(0);
+	Object.defineProperty(digestEntry, "type", { configurable: true, writable: true, value: "custom" });
+	session.updateEntryBody(digestId, entry => {
+		if (entry.type === "custom") entry.data = "rewritten";
+	});
+	expect(reader.read(branch, session.bodyRevision)).toMatchObject({ promptDigest: "rewritten", compacted: true });
+	session.branch(digestId);
+	expect(reader.read(session.getBranchView(), session.bodyRevision)).toBeUndefined();
 });

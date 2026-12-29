@@ -72,8 +72,8 @@ import {
 	AutoLearnController,
 	buildAutoLearnInstructions,
 } from "./autolearn/controller";
+import { branchReferences } from "./atoms/branch-references";
 import { createAutoresearchExtension } from "./autoresearch";
-import { autoresearchControlReducer } from "./autoresearch/state";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import { MAIN_AGENT_RULE_NAME, type Rule, ruleCapability, SUB_AGENT_RULE_NAME } from "./capability/rule";
 import { bucketRules } from "./capability/rule-buckets";
@@ -231,7 +231,7 @@ import { createSessionMemoryRuntimeContext, renderMemoryInstructions, resolveMem
 import {
 	appendRecallBlock,
 	type ConversationRecall,
-	recallReducer,
+	findConversationRecall,
 	recallsIntoConversation,
 	withoutDeliveredRecall,
 } from "./memory-backend/recall-entry";
@@ -282,9 +282,7 @@ import {
 	formatCredentialDisabledNotice,
 } from "./session/credential-disabled-notice";
 import { createSessionDateCwdReminderJournal, DateCwdReminderInjector } from "./session/date-cwd-reminder";
-import { interruptedTurnAbortOf, restorableTurnReducer, turnTailReducer } from "./session/exit-diagnostics";
-import { usageReducer } from "./session/session-usage";
-import { branchFactsReducer } from "./session/open-facts";
+import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import {
 	type CustomMessage,
@@ -304,6 +302,7 @@ import {
 import {
 	absentModelChainContext,
 	areCandidatesOf,
+	readModelCandidatesEntry,
 	chainServedNotice,
 	configuredRetryFallbackChainKey,
 	disabledRoleRefusal,
@@ -556,7 +555,7 @@ import {
 	cfgMcpStartupTimeoutMs,
 } from "./mcp/settings";
 import { maskAssistantMessage, obfuscateProviderError, obfuscateProviderStream } from "./secrets/provider-stream";
-import { SessionSecrets, secretIdsReducer } from "./secrets/session-secrets";
+import { SessionSecrets } from "./secrets/session-secrets";
 import {
 	cfgSecretsEnabled,
 	cfgSecretsMaskSessionStore,
@@ -2647,7 +2646,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			logger.error("Failed to load extension", { path, error });
 		}
 	}
-	// File-backed and caller extensions declare their reducers before the first restored-state read.
 	if (!restrictToolNames && options.extensions?.length) {
 		let inlineIndex = 0;
 		for (const extension of extensionsResult.extensions) {
@@ -2667,28 +2665,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 		}
 	}
-	let deferredExtensionPaths = restrictToolNames ? [] : [...(options.deferredExtensionPaths ?? [])];
-	if (!sessionManager.isHistoryLoaded() && deferredExtensionPaths.length > 0) {
-		const loaded = await loadExtensions(deferredExtensionPaths, cwd, eventBus, extensionsResult.runtime);
-		extensionsResult.extensions.push(...loaded.extensions);
-		extensionsResult.errors.push(...loaded.errors);
-		(extensionsResult.preparedExtensions ??= []).push(...(loaded.preparedExtensions ?? []));
-		extensionPaths.push(...boundExtensionPaths(loaded));
-		deferredExtensionPaths = [];
-	}
+	const deferredExtensionPaths = restrictToolNames ? [] : [...(options.deferredExtensionPaths ?? [])];
 	const customToolPaths = await (customToolPathsPromise ?? Promise.resolve<ToolPathWithSource[]>([]));
-	// Legacy factories cannot declare reducers before model-dependent tool construction.
-	// Their open-time callbacks receive complete history, without replaying a factory or a hook.
-	if (customToolPaths.length > 0 && !sessionManager.isHistoryLoaded()) {
-		await sessionManager.loadHistory("legacy custom-tool declarations");
-	}
-	await sessionManager.admitHistory();
-	await sessionManager.withHistory(() => sessionManager.readReducer(usageReducer));
-	await sessionManager.withHistory(() =>
-		sessionManager.readReducer(recallReducer, {
-			scope: memoryRecallScope(settings, sessionManager.getCwd(), agentDir),
-		}),
-	);
 	const configuredDirs = options.additionalDirectories
 		? options.additionalDirectories
 		: cfgWorkspaceAdditionalDirectories.get(settings);
@@ -2779,25 +2757,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// evidence that the old process can no longer finish that turn. Preserve the
 	// partial transcript and append one terminal aborted assistant record before
 	// rebuilding runtime context. The helper is idempotent once that record exists.
-	const interruptedTurnAbort = await sessionManager.withHistory(() =>
-		interruptedTurnAbortOf(sessionManager.readReducer(restorableTurnReducer)),
-	);
+	const interruptedTurnAbort = createInterruptedTurnAbortMessage(sessionManager.getBranchView());
 	if (interruptedTurnAbort) {
-		for (const result of sessionManager.readReducer(turnTailReducer, undefined).interruptedToolResults) {
+		for (const result of createInterruptedToolResults(sessionManager.getBranchView())) {
 			sessionManager.appendMessage(result);
 		}
 		sessionManager.appendMessage(interruptedTurnAbort);
 	}
-	let existingSession = await sessionManager.withHistory(() =>
-		logger.time("loadSessionContext", () => sessionManager.buildSessionContext()),
-	);
-	await secrets.load(
-		await sessionManager.withHistory(() => sessionManager.readReducer(secretIdsReducer)),
-		options.inheritedNamedSecrets,
-	);
+	let existingSession = logger.time("loadSessionContext", () => sessionManager.buildSessionContext());
+	await secrets.load(branchReferences(sessionManager).secretIds, options.inheritedNamedSecrets);
 	const hasExistingSession = sessionManager.getLeafEntry() !== undefined;
-	const branchFacts = await sessionManager.withHistory(() => sessionManager.readReducer(branchFactsReducer));
-	const { hasThinkingEntry, hasServiceTierEntry } = branchFacts;
+	const hasThinkingEntry = sessionManager.getBranchView().some(entry => entry.type === "thinking_level_change");
+	const hasServiceTierEntry = sessionManager.getBranchView().some(entry => entry.type === "service_tier_change");
 
 	// Saved model selectors use exact provider lookup, unlike configured model
 	// patterns, which can also be raw aggregator IDs or resolve through aliases.
@@ -2882,7 +2853,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// read from the branch the session restores, not from a sibling branch of its file.
 	let listCandidates: ModelCandidates | undefined;
 	if (hasExistingSession && deferredModelPatterns.length === 0) {
-		const recorded = branchFacts.modelCandidates;
+		const recorded = readModelCandidatesEntry(sessionManager.getBranchView());
 		if (recorded && (!options.model || areCandidatesOf(recorded, options.model, modelRegistry))) {
 			listCandidates = recorded;
 		}
@@ -3850,18 +3821,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		// Caller-provided `extensions` were bound, and prepared for child sessions, before reducer admission. These
-		// factories (`topLevelExtensions` and this session's own autoresearch and MCP-tool adapters) bind once and stay
-		// with this session.
+		// Caller-provided `extensions` were bound, and prepared for child sessions, above. These factories
+		// (`topLevelExtensions` and this session's own autoresearch and MCP-tool adapters) bind once and stay with this
+		// session.
 		const modelKeepingExtensions = new WeakSet<Extension>();
 		for (const factory of inlineExtensions) {
 			const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
 			const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
-			// This adapter consumes a core-registered host reducer; declaring its dependency must not transfer ownership.
-			if (factory === createAutoresearchExtension) {
-				(loaded.sessionReducerIds ??= new Set()).add(autoresearchControlReducer.id);
-				modelKeepingExtensions.add(loaded);
-			}
+			if (factory === createAutoresearchExtension) modelKeepingExtensions.add(loaded);
 			extensionsResult.extensions.push(loaded);
 		}
 		// File custom tools load per cwd: each cwd this session is scoped to gets one
@@ -3885,7 +3852,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (extension) extensionsResult.extensions.push(extension);
 			customToolGenerations.set(scopeKey, { extension, paths: customToolPaths });
 		}
-		await sessionManager.admitHistory();
 		// Deferred extensions append to the forwarded lists after the session
 		// captured them, so subagents and forks still inherit them.
 		if (deferredExtensionPaths.length > 0) extensionsResult.preparedExtensions ??= [];
@@ -4857,13 +4823,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// has selected its final model, use that model to terminate the
 		// interrupted turn before the live agent consumes the restored context.
 		if (model) {
-			const selectedModelAbort = interruptedTurnAbortOf(sessionManager.readReducer(restorableTurnReducer), {
+			const selectedModelAbort = createInterruptedTurnAbortMessage(sessionManager.getBranchView(), {
 				api: model.api,
 				provider: model.provider,
 				model: model.id,
 			});
 			if (selectedModelAbort) {
-				for (const result of sessionManager.readReducer(turnTailReducer, undefined).interruptedToolResults) {
+				for (const result of createInterruptedToolResults(sessionManager.getBranchView())) {
 					sessionManager.appendMessage(result);
 				}
 				sessionManager.appendMessage(selectedModelAbort);
@@ -5550,9 +5516,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (hasSession) {
 				memoryRecall = session.memoryRecall;
 			} else if (!restrictToolNames && recallsIntoConversation(cfgMemoryBackend.get(settings))) {
-				memoryRecall = sessionManager.readReducer(recallReducer, {
-					scope: memoryRecallScope(settings, sessionManager.getCwd(), agentDir),
-				}).conversation;
+				memoryRecall = findConversationRecall(sessionManager.getBranchView(), () =>
+					memoryRecallScope(settings, sessionManager.getCwd(), agentDir),
+				);
 			}
 			const recallBlock = memoryRecall && !memoryRecall.hidden ? memoryRecall.text : undefined;
 			// A caller's prompt that ends with that block already (a `/tan` clone sends its parent's prompt as sent, a
@@ -6645,9 +6611,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Restore messages if session has existing data
 		if (hasExistingSession) {
 			const frameBudget = frameDataBytesBudget(model);
-			const restored = await sessionManager.withHistory(() =>
-				sessionManager.buildSessionContext({ maxFrameDataBytes: frameBudget, model }),
-			);
+			const restored = sessionManager.buildSessionContext({ maxFrameDataBytes: frameBudget, model });
 			agent.replaceMessages(restored.messages);
 			// Only an explicit role alias re-owns a resumed branch; any other explicit model
 			// (subagent revival, SDK callers) keeps the role its history recorded.

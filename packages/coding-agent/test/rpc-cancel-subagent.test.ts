@@ -233,7 +233,6 @@ describe("handleRpcCancelSubagent", () => {
 			}
 		};
 		const session = {
-			applyPendingPrompt: async (_reason: string) => {},
 			state: { messages: [] },
 			settings: Settings.isolated(),
 			agent: { state: { systemPrompt: ["test"] } },
@@ -487,7 +486,6 @@ describe("handleRpcCancelSubagent", () => {
 		const listeners = new Set<(event: AgentSessionEvent) => void>();
 		// Minimal session whose turn never finishes on its own: only a cancel can end the run.
 		const session = {
-			applyPendingPrompt: async (_reason: string) => {},
 			state: { messages: [] },
 			settings: Settings.isolated(),
 			agent: { state: { systemPrompt: ["test"] } },

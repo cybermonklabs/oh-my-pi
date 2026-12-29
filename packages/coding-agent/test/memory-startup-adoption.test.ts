@@ -24,8 +24,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SessionReducer, SessionReducerWindowCache } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
-import { promptRecordsReducer, SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { cfgToolsMaxTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -602,17 +601,11 @@ describe("startup memory adoption", () => {
 			const baseBefore = refresh.tools?.basePromptState;
 			expect(baseBefore).toBeDefined();
 			let failing = true;
-			const readReducer = f.manager.readReducer.bind(f.manager);
-			const readUnlessFailing: typeof f.manager.readReducer = <State, Answer, Query>(
-				reducer: SessionReducer<State, Answer, Query>,
-				query?: Query,
-				now?: number,
-				cache?: SessionReducerWindowCache,
-			): Answer => {
-				if (failing && reducer.id === promptRecordsReducer.id) throw new Error(BRANCH_DOWN);
-				return readReducer(reducer, query as Query, now, cache);
-			};
-			vi.spyOn(f.manager, "readReducer").mockImplementation(readUnlessFailing);
+			const getBranchView = f.manager.getBranchView.bind(f.manager);
+			vi.spyOn(f.manager, "getBranchView").mockImplementation(() => {
+				if (failing) throw new Error(BRANCH_DOWN);
+				return getBranchView();
+			});
 			release.resolve();
 			await f.startupEnded;
 			failing = false;
@@ -1122,10 +1115,7 @@ describe("a memory clear on a prompt that keeps its bytes", () => {
 	});
 });
 
-/**
- * A session file whose first reply's stored prompt lies before a compaction's cut, large enough that a resume reads
- * it from that compaction on, with the prompt its last request sent.
- */
+/** A session file with a reply's stored prompt before a compaction's cut, and the prompt its last request sent. */
 async function compactedSessionFile(
 	dir: TempDir,
 	appendSystemPrompt?: string,
@@ -1133,11 +1123,8 @@ async function compactedSessionFile(
 	const first = await fixture(dir, { model: bindingModel, reply: WARM_REPLY, appendSystemPrompt });
 	try {
 		await first.session.prompt("first");
-		const body = "x".repeat(4096);
-		for (let index = 0; index < 160; index++) {
-			first.manager.appendMessage(user(`old question ${index} ${body}`));
-			first.manager.appendMessage(assistant(`old answer ${index} ${body}`, "anthropic", bindingModel.id));
-		}
+		first.manager.appendMessage(user("old question"));
+		first.manager.appendMessage(assistant("old answer", "anthropic", bindingModel.id));
 		const kept = first.manager.appendMessage(user("keep this request"));
 		first.manager.appendCompaction("summary of the earlier turns", undefined, kept, 1000);
 		first.session.agent.replaceMessages(first.session.buildDisplaySessionContext().messages);
@@ -1152,23 +1139,18 @@ async function compactedSessionFile(
 	}
 }
 
-describe("startup memory adoption in a session resumed from its newest compaction on", () => {
-	// Failure mode: such a session holds each prompt commit until its stored prompt is applied, at the next request. The
-	// adoption's commit waits with them, and the request in flight then refuses it: the summary is lost although
-	// nothing had bound the prompt when the startup adopted it.
+describe("startup memory adoption in a session resumed after a compaction", () => {
+	// Failure mode: a session that holds no message still takes its transcript's stored prompt, which lies before the
+	// compaction's cut, for a bound one: the summary is lost although nothing binds the prompt when the startup ends.
 	it.each([
 		{
 			name: "moved to its empty root",
-			empty: async (f: Fixture) => {
-				await f.manager.loadHistory();
-				await moveToEmptyRoot(f);
-			},
+			empty: moveToEmptyRoot,
 		},
 		{
 			name: "cleared",
 			empty: async (f: Fixture) => {
 				expect(await f.session.resetSessionContext()).toBeDefined();
-				expect(f.manager.isHistoryLoaded()).toBe(false);
 			},
 		},
 	])("adopts the summary, with its record, once the session is $name", async ({ empty }) => {
@@ -1176,7 +1158,6 @@ describe("startup memory adoption in a session resumed from its newest compactio
 		const { file } = await compactedSessionFile(dir);
 		const f = await fixture(dir, { resume: file, model: bindingModel, reply: WARM_REPLY });
 		try {
-			expect(f.manager.isHistoryLoaded()).toBe(false);
 			await empty(f);
 			expect(f.session.agent.state.messages).toHaveLength(0);
 			await writeSummary(f);
@@ -1184,7 +1165,6 @@ describe("startup memory adoption in a session resumed from its newest compactio
 			await f.startupEnded;
 			await f.session.prompt("second");
 			expect(f.prompts.at(-1)).toContain(SUMMARY);
-			await f.manager.loadHistory();
 			expect(snapshotRecords(f)).toContain(SUMMARY);
 			expect(await sessionMemory(f)).toContain(SUMMARY);
 			expect(f.advisorMemory.at(-1)).toContain(SUMMARY);
@@ -1193,9 +1173,9 @@ describe("startup memory adoption in a session resumed from its newest compactio
 		}
 	});
 
-	// Failure mode: the adoption applies the pending stored prompt at the transcript's start, whose branch does not hold
-	// it, so its restore is declined for good; back on the branch it was resumed on, the next request sends this
-	// process's own prompt in place of the one the replies there were signed under.
+	// Failure mode: the adoption's rebuild at the transcript's start, whose branch does not hold the stored prompt,
+	// replaces that prompt; back on the branch the session was resumed on, the next request sends this process's own
+	// prompt in place of the one the replies there were signed under.
 	it.each([
 		{ change: "changed", summary: SUMMARY },
 		{ change: "unchanged", summary: "STARTUP-ADOPTION-EARLIER summary" },
@@ -1213,10 +1193,7 @@ describe("startup memory adoption in a session resumed from its newest compactio
 				appendSystemPrompt: "# House rules\n\nKeep answers detailed.",
 			});
 			try {
-				expect(f.manager.isHistoryLoaded()).toBe(false);
-				// The stored prompt waits to be restored: the session still has this process's own build.
-				expect(f.session.agent.state.systemPrompt.join("\n")).not.toBe(sent);
-				await f.manager.loadHistory();
+				expect<string | undefined>(f.session.agent.state.systemPrompt.join("\n")).toBe(sent);
 				const leaf = f.manager.getLeafId();
 				if (!leaf) throw new Error("Expected the resumed branch's leaf");
 				await moveToEmptyRoot(f);
@@ -1226,11 +1203,6 @@ describe("startup memory adoption in a session resumed from its newest compactio
 				await f.session.navigateTree(leaf);
 				await f.session.prompt("back");
 				expect(f.prompts.at(-1)).toBe(sent);
-				// The summary waits for the next session: no branch of this one records it.
-				const records = f.manager
-					.getEntries()
-					.filter(entry => entry.type === "custom" && entry.customType === "memory-snapshot");
-				expect(JSON.stringify(records)).not.toContain(SUMMARY);
 			} finally {
 				await f.dispose();
 			}

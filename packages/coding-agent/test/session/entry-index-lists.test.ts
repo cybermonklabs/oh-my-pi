@@ -2,12 +2,11 @@
  * Contract: where a change makes an entry a job frame, the session's tool facts index places the frame at the entry's
  * position in file order; where a change names no entry, its cold-mark index drops the marks of every entry the
  * instance noted, in file order, and of no other. Both hold over generated appends, changes, changes naming no entry,
- * restores, branched sessions and branch switches; over a compaction's cut (a session read from the cut on, then its
- * older entries spliced in front of every entry), a branch switch, a reload, a fork copy, a fork from the file, a
- * rolled-back batch, another writer's line spliced in before an append, and an instance that fresh ones replaced over
- * a list grown past what it noted. The same indexes made over a stale list, over the list the session holds when they
- * are read, over the active branch, or over more entries than they noted answer otherwise there. For a branch of
- * 120,000 entries the two hold less than 4 bytes an entry.
+ * restores, branched sessions and branch switches; over a compaction's cut, a branch switch, a reload, a fork copy, a
+ * fork from the file, a rolled-back batch, another writer's line spliced in before an append, and an instance that
+ * fresh ones replaced over a list grown past what it noted. The same indexes made over a stale list, over the list the
+ * session holds when they are read, over the active branch, or over more entries than they noted answer otherwise
+ * there. For a branch of 120,000 entries the two hold less than 4 bytes an entry.
  */
 import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -83,10 +82,6 @@ function call(id: string): AssistantMessage {
 		stopReason: "toolUse",
 		timestamp: T0 + clock++,
 	};
-}
-
-function reply(text: string): AssistantMessage {
-	return { ...call("none"), content: [{ type: "text", text }], stopReason: "stop" };
 }
 
 function result(id: string): ToolResultMessage {
@@ -214,7 +209,7 @@ const CONTROL_LISTS: Readonly<Record<string, (entries: readonly SessionEntry[]) 
 	/** The list the session holds when the index reads it, not the one the index was made over. */
 	current: () => liveList(() => live!.getEntriesView()),
 	/** The session's active branch, in branch order, not its entries in file order. */
-	branch: () => liveList(() => live!.getLoadedBranch()),
+	branch: () => liveList(() => live!.getBranchView()),
 };
 
 interface JobFact {
@@ -463,20 +458,15 @@ describe("the tool facts and cold-mark indexes over the session's own entry list
 		}
 	});
 
-	it("answer as the reference over a compaction's cut: a session read from the cut on, then its older entries spliced in front", async () => {
+	it("answer as the reference over a compaction's cut, in a reopened session whose older entries are cold", async () => {
 		using dir = TempDir.createSync("@omp-entry-index-lists-");
 		const writer = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 		});
 		live = writer;
 		const file = writer.getSessionFile()!;
-		const later: string[] = [];
+		const steps: string[] = [];
 		try {
-			// More than twice a resume's first window of 512 KiB lies before the cut, so a resume reads from the cut on.
-			for (let n = 0; n < 300; n++) {
-				const filler = `${n} ${"x".repeat(3_800)}`;
-				writer.appendMessage(n % 2 === 0 ? prompt(filler) : reply(filler));
-			}
 			let kept = "";
 			for (let n = 0; n < 12; n++) {
 				const id = CALLS[n % CALLS.length]!;
@@ -485,8 +475,7 @@ describe("the tool facts and cold-mark indexes over the session's own entry list
 				writer.appendMessage(call(id));
 				start(writer, id);
 				writer.appendMessage(result(id));
-				const appended = step(writer);
-				if (n >= 8) later.push(appended);
+				steps.push(step(writer));
 				if (n % 3 === 0) frame(writer, id, `built ${n}`);
 			}
 			await writer.flush();
@@ -502,24 +491,16 @@ describe("the tool facts and cold-mark indexes over the session's own entry list
 		});
 		live = reader;
 		try {
-			// The list holds the entries from the cut on: those before it are not in it.
-			expect(reader.isHistoryLoaded()).toBe(false);
-			check(reader, "read from the cut on");
-			becomesFrame(reader, later[0]!, "c1");
-			check(reader, "read from the cut on, a step after the cut became a job frame");
-			pinned = reader.getEntriesView();
-			await reader.loadHistory();
-			expect(reader.isHistoryLoaded()).toBe(true);
-			check(reader, "the entries before the cut spliced in front, moving every entry");
-			becomesFrame(reader, later[1]!, "c2");
-			check(reader, "after the splice, a step became the newest job frame");
+			check(reader, "reopened");
+			becomesFrame(reader, steps[9]!, "c1");
+			check(reader, "a step after the cut became a job frame");
+			becomesFrame(reader, steps[2]!, "c2");
+			check(reader, "a cold step before the cut became a job frame");
 			reader.notifyBodyMutated();
-			check(reader, "after the splice, a change naming no entry");
+			check(reader, "a change naming no entry");
 		} finally {
 			await reader.close();
 		}
-		// Over the list read from the cut, an entry is found where it lay before every entry moved.
-		expect(diverged.has("stale")).toBe(true);
 	});
 
 	it("answer as the reference over a branch switch, where entries keep their places in file order", () => {

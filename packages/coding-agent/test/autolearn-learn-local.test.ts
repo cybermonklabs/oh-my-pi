@@ -44,7 +44,7 @@ function save(content: string, context?: string) {
 
 function sessionWithFile(sessionFile: string) {
 	return {
-		sessionManager: { getSessionFile: () => sessionFile, readReducer: () => undefined, appendCustomEntry: () => "" },
+		sessionManager: { getSessionFile: () => sessionFile, getBranchView: () => [], appendCustomEntry: () => "" },
 	};
 }
 
@@ -195,7 +195,7 @@ describe("learned-lesson read-back", () => {
 		const session = {
 			sessionManager: {
 				getSessionFile: () => "session-active-startup.jsonl",
-				readReducer: () => undefined,
+				getBranchView: () => [],
 				appendCustomEntry: () => "",
 			},
 			agent: { state: { messages: [{ role: "user" }] } },

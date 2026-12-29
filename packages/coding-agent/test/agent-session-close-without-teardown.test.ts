@@ -17,6 +17,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { duringMemoryRecall } from "./helpers/maintenance-guard";
 
 const LISTS = [
 	{ list: "alone", followUps: undefined },
@@ -71,14 +72,11 @@ describe("AgentSession closed without the teardown that ends its turns", () => {
 		const preparing = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		let held = false;
-		const applyPendingPrompt = session.applyPendingPrompt.bind(session);
-		vi.spyOn(session, "applyPendingPrompt").mockImplementation(async reason => {
-			if (reason === "stored prompt first request" && !held) {
-				held = true;
-				preparing.resolve();
-				await release.promise;
-			}
-			return applyPendingPrompt(reason);
+		duringMemoryRecall(async () => {
+			if (held) return;
+			held = true;
+			preparing.resolve();
+			await release.promise;
 		});
 		cleanup.defer(async () => {
 			release.resolve();

@@ -44,6 +44,7 @@
 
 import type { SessionEntry as WireSessionEntry } from "@oh-my-pi/pi-wire";
 import type { AgentSessionEvent } from "../session/agent-session";
+import { dropOldResumeRecord, holdsOldResumeRecord } from "../session/old-resume-records";
 import type { SessionEntry } from "../session/session-entries";
 
 /**
@@ -345,14 +346,16 @@ function omittedDetail(type: string, bytes: number | null): string {
 }
 
 /**
- * `entry` without a compaction's resume record: its copies hold entries the host sends guests none of (extension
- * state, the system prompt of `session_init`), and a guest resumes nothing from the host's record. The welcome
- * snapshot takes its entries through it in host.ts, and the live path through {@link serializeReplicatedEntry}.
+ * `entry` without the resume record an older build stored on a compaction ({@link holdsOldResumeRecord}): its copies
+ * hold entries the host sends guests none of (extension state, the system prompt of `session_init`). A load drops it
+ * already; this holds for an entry that reached the host's session another way. The welcome snapshot takes its entries
+ * through it in host.ts, and the live path through {@link serializeReplicatedEntry}.
  */
 export function withoutResumeRecord(entry: ReplicatedEntry): ReplicatedEntry {
-	if (entry.type !== "compaction" || !("resume" in entry)) return entry;
-	const { resume: _resume, ...rest } = entry;
-	return rest as ReplicatedEntry;
+	if (!holdsOldResumeRecord(entry)) return entry;
+	const copy = { ...entry };
+	dropOldResumeRecord(copy);
+	return copy;
 }
 
 /**

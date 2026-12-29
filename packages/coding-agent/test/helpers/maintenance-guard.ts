@@ -1,6 +1,6 @@
 import { vi } from "bun:test";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 
 /** A prompt's passage through the maintenance wait every prompt setup takes (`waitForMaintenanceCleanup`). */
 export interface PromptAdmission {
@@ -31,29 +31,14 @@ export function watchPromptAdmission(): PromptAdmission {
 	return admission;
 }
 
-/** A stored-prompt apply held open by {@link gateStoredPromptApply}. */
-export interface GatedStoredPromptApply {
-	/** Resolves when the first apply starts. */
-	applying: Promise<void>;
-	/** Let every apply held so far, and every later one, run. */
-	release(): void;
-}
-
-/**
- * Hold `session`'s stored-prompt apply open until `release()`, as a resumed session's range read from disk does
- * (every caller meanwhile waits for the same apply). Records each apply's label in `order` as `apply <label>`
- * when it starts and `applied` when it ends.
- */
-export function gateStoredPromptApply(session: AgentSession, order: string[] = []): GatedStoredPromptApply {
-	const applying = Promise.withResolvers<void>();
-	const gate = Promise.withResolvers<void>();
-	const apply = session.applyPendingPrompt.bind(session);
-	vi.spyOn(session, "applyPendingPrompt").mockImplementation(async label => {
-		order.push(`apply ${label}`);
-		applying.resolve();
-		await gate.promise;
-		await apply(label);
-		order.push("applied");
+/** Runs `hold` where a prompt's preparation waits for the memory backend's recall, an await no abort ends. */
+export function duringMemoryRecall(hold: () => Promise<void>): void {
+	const build = SessionTools.prototype.buildSystemPromptForAgentStart;
+	vi.spyOn(SessionTools.prototype, "buildSystemPromptForAgentStart").mockImplementation(async function (
+		this: SessionTools,
+		...args
+	) {
+		await hold();
+		return build.apply(this, args);
 	});
-	return { applying: applying.promise, release: () => gate.resolve() };
 }
