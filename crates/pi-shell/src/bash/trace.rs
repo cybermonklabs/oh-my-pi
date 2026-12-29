@@ -298,6 +298,36 @@ pub struct Snapshot {
 		serialize_with = "history::decimal::serialize"
 	)]
 	pub lineage_dropped:   u64,
+	/// Units announced past [`UNITS_BYTES`]: the trace keeps no source or
+	/// node table for them, so their commands draw without source. A decimal
+	/// string, absent when 0.
+	#[serde(
+		rename = "unitsDropped",
+		skip_serializing_if = "is_zero_u64",
+		serialize_with = "history::decimal::serialize"
+	)]
+	pub units_dropped:     u64,
+}
+
+/// Most bytes of unit JSON a trace keeps.
+///
+/// Each unit is measured as it is announced (and again when a later
+/// announcement adds to it). A unit announced past the bound is dropped and
+/// counted ([`Snapshot::units_dropped`]): the live snapshot, the settled
+/// result and the trace artifact's trailer stay bounded however many strings
+/// a run evaluates.
+pub const UNITS_BYTES: u64 = 8 * 1024 * 1024;
+
+/// What [`Inner::by_id`] maps a dropped unit to: no unit.
+const DROPPED_UNIT: u32 = u32::MAX;
+
+/// A unit's syntax parent, as a key.
+type ParentKey = Option<(u32, u32, u32, u32)>;
+
+fn parent_key(syntax: Option<&Arc<syntax::UnitSyntax>>) -> ParentKey {
+	syntax
+		.and_then(|syntax| syntax.parent)
+		.map(|parent| (parent.unit, parent.node, parent.lo, parent.hi))
 }
 
 /// A unit as the fold keeps it.
@@ -319,7 +349,30 @@ struct UnitState {
 	placeholder: bool,
 	/// See [`Unit::callout`].
 	callout:     bool,
+	/// Bytes of its JSON when last measured; see [`UNITS_BYTES`].
+	json_bytes:  u64,
 }
+
+impl UnitState {
+	/// The keys [`Inner::find_unit`] looks it up by: its id, and its family.
+	fn keys(&self) -> Option<(UnitIdKey, Option<UnitFamilyKey>)> {
+		if self.placeholder {
+			return None;
+		}
+		let parent = parent_key(self.syntax.as_ref());
+		Some((
+			(self.segment, self.line, parent, self.id?, self.callout),
+			self
+				.family
+				.map(|family| (self.segment, self.line, parent, family)),
+		))
+	}
+}
+
+/// A unit by segment, line, syntax parent, id and callout.
+type UnitIdKey = (Option<u32>, u32, ParentKey, UnitId, bool);
+/// A unit by segment, line, syntax parent and family.
+type UnitFamilyKey = (Option<u32>, u32, ParentKey, UnitId);
 
 #[derive(Debug)]
 struct Inner {
@@ -339,6 +392,15 @@ struct Inner {
 	run_order:       VecDeque<RunId>,
 	units:           Vec<UnitState>,
 	by_id:           HashMap<Vpid, HashMap<(Option<u32>, UnitId), u32>>,
+	/// Units by [`UnitIdKey`] and by [`UnitFamilyKey`], so an announcement
+	/// finds the unit it merges into without a scan. An entry can be stale
+	/// (the unit's key changed since); lookups check each candidate.
+	unit_ids:        HashMap<UnitIdKey, Vec<u32>>,
+	unit_families:   HashMap<UnitFamilyKey, Vec<u32>>,
+	/// Bytes of the kept units' JSON, as last measured.
+	units_bytes:     u64,
+	/// See [`Snapshot::units_dropped`].
+	units_dropped:   u64,
 	diags:           Vec<Diag>,
 	journal:         history::Journal,
 	/// Lineage table evictions: see [`Snapshot::lineage_dropped`].
@@ -441,6 +503,10 @@ impl RunTrace {
 				run_order:       VecDeque::new(),
 				units:           Vec::new(),
 				by_id:           HashMap::new(),
+				unit_ids:        HashMap::new(),
+				unit_families:   HashMap::new(),
+				units_bytes:     0,
+				units_dropped:   0,
 				diags:           Vec::new(),
 				journal:         history::Journal::new(sink),
 				lineage_dropped: 0,
@@ -507,8 +573,12 @@ impl RunTrace {
 		for unit in &mut inner.units {
 			derive_states(&mut unit.nodes, &unit.kids, ended);
 		}
-		serde_json::to_string(&SnapshotJson { inner: &inner, trailer: false, cut: 0 })
-			.expect("the snapshot serializes")
+		serde_json::to_string(&SnapshotJson {
+			inner:   &inner,
+			trailer: false,
+			plan:    artifact::SealPlan::default(),
+		})
+		.expect("the snapshot serializes")
 	}
 
 	/// The first write error of the trace artifact or its index
@@ -545,12 +615,13 @@ impl RunTrace {
 		for unit in &mut inner.units {
 			derive_states(&mut unit.nodes, &unit.kids, ended);
 		}
+		inner.journal.flush_artifact();
 		let model: &Inner = &inner;
-		let cut = model
+		let plan = model
 			.journal
-			.seal_cut(|cut| trailer_json(model, cut).len() as u64);
-		let trailer = trailer_json(model, cut);
-		let sealed = inner.journal.seal(cut, &trailer);
+			.seal_plan(|cut, trim| trailer_json(model, artifact::SealPlan { cut, trim }).len() as u64);
+		let trailer = trailer_json(model, plan);
+		let sealed = inner.journal.seal(plan, &trailer);
 		inner.sealed = Some(sealed.clone());
 		// The snapshot is the sealed state now, still at the trailer's `seq`.
 		self.version.fetch_add(1, Ordering::AcqRel);
@@ -902,26 +973,28 @@ impl Inner {
 		let nref = ev.node()?;
 		let span = ev.span()?;
 		let key = self.unit_key(nref.unit);
-		let u = if let Some(u) = self.unit_index(ev.vpid, nref.unit) {
-			u as usize
-		} else {
-			let u = self.units.len();
-			self.units.push(UnitState {
-				segment:     self.segment_index(),
-				family:      None,
-				id:          Some(nref.unit),
-				at:          None,
-				line:        span.line,
-				source:      BString::default(),
-				syntax:      None,
-				projection:  0,
-				nodes:       Vec::new(),
-				kids:        Vec::new(),
-				placeholder: true,
-				callout:     false,
-			});
-			self.by_id.entry(ev.vpid).or_default().insert(key, u as u32);
-			u
+		let u = match self.unit_index(ev.vpid, nref.unit) {
+			Some(DROPPED_UNIT) => return None,
+			Some(u) => u as usize,
+			None => {
+				let unit = UnitState {
+					segment:     self.segment_index(),
+					family:      None,
+					id:          Some(nref.unit),
+					at:          None,
+					line:        span.line,
+					source:      BString::default(),
+					syntax:      None,
+					projection:  0,
+					nodes:       Vec::new(),
+					kids:        Vec::new(),
+					placeholder: true,
+					callout:     false,
+					json_bytes:  0,
+				};
+				let u = self.keep_unit(ev.vpid, key, unit)?;
+				u as usize
+			},
 		};
 		let unit = &mut self.units[u];
 		let id = nref.node.0 as usize;
@@ -996,27 +1069,19 @@ impl Inner {
 		let segment = self.segment_index();
 		let key = self.unit_key(id);
 		let parents = nodes::parents(nodes);
-		let existing = self
-			.unit_index(vpid, id)
+		let known = self.unit_index(vpid, id);
+		if known == Some(DROPPED_UNIT) {
+			// Dropped past the bound already, and counted then.
+			return;
+		}
+		let parent = parent_key(syntax.as_ref());
+		let existing = known
 			.map(|u| u as usize)
 			.filter(|&u| {
-				self.units[u].placeholder
-					|| self.units[u]
-						.syntax
-						.as_ref()
-						.and_then(|syntax| syntax.parent)
-						== syntax.as_ref().and_then(|syntax| syntax.parent)
+				self.units[u].placeholder || parent_key(self.units[u].syntax.as_ref()) == parent
 			})
 			.or_else(|| {
-				self.units.iter().position(|unit| {
-					unit.segment == segment
-						&& !unit.placeholder
-						&& unit.line == line
-						&& (unit.id == Some(id) && unit.callout == callout
-							|| function && unit.family == Some(family))
-						&& unit.syntax.as_ref().and_then(|syntax| syntax.parent)
-							== syntax.as_ref().and_then(|syntax| syntax.parent)
-				})
+				self.find_unit(segment, line, parent, id, callout, function.then_some(family))
 			});
 		if let Some(u) = existing {
 			let unit = &mut self.units[u];
@@ -1081,6 +1146,14 @@ impl Inner {
 				}
 				unit.kids = nodes::statement_children(&merged, &merged_parents);
 			}
+			let before = unit.json_bytes;
+			let after = artifact::json_len(&UnitJson { unit: &*unit });
+			unit.json_bytes = after;
+			self.units_bytes = self
+				.units_bytes
+				.saturating_sub(before)
+				.saturating_add(after);
+			self.index_unit(u);
 			self.by_id.entry(vpid).or_default().insert(key, u as u32);
 			return;
 		}
@@ -1091,7 +1164,7 @@ impl Inner {
 				None
 			}
 		});
-		self.units.push(UnitState {
+		let unit = UnitState {
 			segment,
 			family: Some(family),
 			id: Some(id),
@@ -1108,12 +1181,94 @@ impl Inner {
 			kids: nodes::statement_children(nodes, &parents),
 			placeholder: false,
 			callout,
-		});
-		self
-			.by_id
-			.entry(vpid)
-			.or_default()
-			.insert(key, self.units.len() as u32 - 1);
+			json_bytes: 0,
+		};
+		self.keep_unit(vpid, key, unit);
+	}
+
+	/// Keep a new unit announced by `vpid` under `key`, while the kept units
+	/// stay within [`UNITS_BYTES`]; past it the unit is dropped and counted,
+	/// and `key` maps to no unit, so its events never make a placeholder.
+	/// Returns its index, `None` when dropped.
+	fn keep_unit(
+		&mut self,
+		vpid: Vpid,
+		key: (Option<u32>, UnitId),
+		mut unit: UnitState,
+	) -> Option<u32> {
+		let bytes = artifact::json_len(&UnitJson { unit: &unit });
+		if self.units_bytes.saturating_add(bytes) > UNITS_BYTES {
+			self.units_dropped = self.units_dropped.saturating_add(1);
+			self
+				.by_id
+				.entry(vpid)
+				.or_default()
+				.insert(key, DROPPED_UNIT);
+			return None;
+		}
+		unit.json_bytes = bytes;
+		self.units_bytes = self.units_bytes.saturating_add(bytes);
+		let u = self.units.len();
+		self.units.push(unit);
+		self.index_unit(u);
+		self.by_id.entry(vpid).or_default().insert(key, u as u32);
+		Some(u as u32)
+	}
+
+	/// File unit `u` under its current keys ([`UnitState::keys`]).
+	fn index_unit(&mut self, u: usize) {
+		let Some((id_key, family_key)) = self.units[u].keys() else {
+			return;
+		};
+		let u = u as u32;
+		let ids = self.unit_ids.entry(id_key).or_default();
+		if !ids.contains(&u) {
+			ids.push(u);
+		}
+		if let Some(family_key) = family_key {
+			let families = self.unit_families.entry(family_key).or_default();
+			if !families.contains(&u) {
+				families.push(u);
+			}
+		}
+	}
+
+	/// The first unit an announcement merges into: of `segment`, on `line`,
+	/// under the syntax `parent`, not a placeholder, and either `id` with the
+	/// same `callout`, or a function body's `family`.
+	fn find_unit(
+		&self,
+		segment: Option<u32>,
+		line: u32,
+		parent: ParentKey,
+		id: UnitId,
+		callout: bool,
+		family: Option<UnitId>,
+	) -> Option<usize> {
+		let matches = |u: u32| {
+			let unit = &self.units[u as usize];
+			unit.segment == segment
+				&& !unit.placeholder
+				&& unit.line == line
+				&& (unit.id == Some(id) && unit.callout == callout
+					|| family.is_some() && unit.family == family)
+				&& parent_key(unit.syntax.as_ref()) == parent
+		};
+		let by_id = self
+			.unit_ids
+			.get(&(segment, line, parent, id, callout))
+			.into_iter()
+			.flatten();
+		let by_family = family
+			.and_then(|family| self.unit_families.get(&(segment, line, parent, family)))
+			.into_iter()
+			.flatten();
+		by_id
+			.chain(by_family)
+			.copied()
+			.filter(|&u| matches(u))
+			.min()
+			.map(|u| u as usize)
 	}
 
 	/// Where `source` (announced for script line `line`) lies in the
@@ -1185,6 +1340,7 @@ impl Inner {
 			history_dropped:   self.journal.drops(),
 			history_spilled:   self.journal.spilled(),
 			lineage_dropped:   self.lineage_dropped,
+			units_dropped:     self.units_dropped,
 		}
 	}
 }
@@ -1196,13 +1352,13 @@ impl Inner {
 struct SnapshotJson<'a> {
 	inner:   &'a Inner,
 	trailer: bool,
-	cut:     u64,
+	plan:    artifact::SealPlan,
 }
 
-/// The trailer that seals the trace artifact when the seal leaves out the
-/// `cut` oldest retained entries.
-fn trailer_json(inner: &Inner, cut: u64) -> Vec<u8> {
-	serde_json::to_vec(&SnapshotJson { inner, trailer: true, cut }).expect("the snapshot serializes")
+/// The trailer that seals the trace artifact when the seal follows `plan`.
+fn trailer_json(inner: &Inner, plan: artifact::SealPlan) -> Vec<u8> {
+	serde_json::to_vec(&SnapshotJson { inner, trailer: true, plan })
+		.expect("the snapshot serializes")
 }
 
 impl Serialize for SnapshotJson<'_> {
@@ -1223,9 +1379,13 @@ impl Serialize for SnapshotJson<'_> {
 		if !inner.diags.is_empty() {
 			out.serialize_field("diags", &inner.diags)?;
 		}
-		let cut = if self.trailer { self.cut } else { 0 };
+		let plan = if self.trailer {
+			self.plan
+		} else {
+			artifact::SealPlan::default()
+		};
 		let truncated = if self.trailer {
-			inner.journal.lost() || cut != 0
+			inner.journal.lost() || plan.cut != 0 || plan.trim != 0
 		} else {
 			out.serialize_field("history", &inner.journal.entries)?;
 			inner.journal.starts_late()
@@ -1233,7 +1393,7 @@ impl Serialize for SnapshotJson<'_> {
 		if truncated {
 			out.serialize_field("historyTruncated", &true)?;
 		}
-		let dropped = inner.journal.drops_with(cut);
+		let dropped = inner.journal.drops_with(plan);
 		if !dropped.is_empty() {
 			out.serialize_field("historyDropped", &dropped)?;
 		}
@@ -1243,6 +1403,9 @@ impl Serialize for SnapshotJson<'_> {
 		}
 		if inner.lineage_dropped != 0 {
 			out.serialize_field("lineageDropped", &inner.lineage_dropped.to_string())?;
+		}
+		if inner.units_dropped != 0 {
+			out.serialize_field("unitsDropped", &inner.units_dropped.to_string())?;
 		}
 		out.end()
 	}

@@ -1,11 +1,12 @@
 /**
  * `ShellHistoryReplay` replays a trace artifact through its 32-byte-per-event seek index. Its constructor finds the
  * artifact's trailer by a bounded read from the end, so an empty or wrong index never makes it read the events, and
- * then checks every index record against the artifact; it throws naming the damage. `ShellHistoryReplay.open` runs on
- * a libuv worker: when the index is absent, empty or damaged, or the artifact was saved before seek indexes (one
- * `ShellTrace` object with `history` at any key position), it rebuilds the index in one streaming pass, holding a read
- * buffer and one event, never the history. A backward seek reduces from the newest of at most 8 checkpoints at or
- * before its cursor, so it reduces at most one checkpoint spacing of events, not the run from event 0.
+ * then checks every index record against the artifact and the whole index against the trailer's `indexDigest`; it
+ * throws naming the damage. `ShellHistoryReplay.open` runs on a libuv worker: when the index is absent, empty or
+ * damaged, or the artifact was saved before seek indexes (one `ShellTrace` object with `history` at any key position),
+ * it rebuilds the index in one streaming pass, holding a read buffer and one event, never the history. Checkpoints are
+ * spaced by event weight (the bytes of event JSON plus a fixed cost per event), so a backward seek reduces at most one
+ * stride of weight from the newest checkpoint at or before its cursor, not the run from event 0.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -23,10 +24,10 @@ const loop = (lines: number, filler = FILLER) =>
 	`i=0; while [ $i -lt ${lines} ]; do printf 'line-%04d-%s\\n' "$i" '${filler}'; i=$((i+1)); done`;
 /** The native journal's limit on the events it keeps (`HISTORY_EVENTS`). */
 const JOURNAL_EVENTS = 20_000;
-/** Fewest events between two replay checkpoints (`CHECKPOINT_SPACING`). */
-const CHECKPOINT_SPACING = 4096;
-/** Most checkpoints a replay keeps (`CHECKPOINTS`). */
-const CHECKPOINTS = 8;
+/** Event weight between two replay checkpoints (`CHECKPOINT_STRIDE`). */
+const CHECKPOINT_STRIDE = 2 * 1024 * 1024;
+/** What one event weighs besides its JSON bytes (`EVENT_WEIGHT`). */
+const EVENT_WEIGHT = 64;
 /** One frame of playback: a backward seek must present within it. */
 const TICK_MS = 80;
 
@@ -90,6 +91,13 @@ const peakKiB = () => procNumber("/proc/self/status", /^VmHWM:\s+(\d+) kB$/m);
 function resetPeak(): number {
 	fs.writeFileSync("/proc/self/clear_refs", "5");
 	return peakKiB();
+}
+
+/** The weight of the events before `cursor`: the end of the last one's JSON plus `EVENT_WEIGHT` per event. */
+function weightBefore(index: Buffer, cursor: number): number {
+	if (cursor === 0) return 0;
+	const at = (cursor - 1) * 32;
+	return Number(index.readBigUInt64LE(at) + index.readBigUInt64LE(at + 8)) + cursor * EVENT_WEIGHT;
 }
 
 /** A copy of `indexPath` with `change` applied to its bytes, at a new path. */
@@ -283,13 +291,24 @@ describe("trace index validation and rebuild", () => {
 				replay.close();
 			}
 
-			// A t_ns lower than the record before is a real index's shape, not damage.
+			// A t_ns lower than the record before is a real index's shape, but this one is not the artifact's clock: the
+			// trailer's digest refuses it, and open() rebuilds the index with the clock the artifact holds.
+			const intact = new ShellHistoryReplay(run.historyPath, run.indexPath);
+			const clock = intact.tNs(301);
+			intact.close();
 			const earlier = damaged(run.indexPath, "earlier-clock.idx", bytes => {
 				expect(bytes.readBigUInt64LE(300 * 32 + 16)).toBeGreaterThan(0n);
 				bytes.writeBigUInt64LE(0n, 301 * 32 + 16);
 				return bytes;
 			});
-			expect(new ShellHistoryReplay(run.historyPath, earlier).length).toBe(length);
+			expect(() => new ShellHistoryReplay(run.historyPath, earlier)).toThrow(`trace index ${earlier}: `);
+			expect(() => new ShellHistoryReplay(run.historyPath, earlier)).toThrow(/digest/);
+			const reclocked = await ShellHistoryReplay.open(run.historyPath, earlier);
+			expect(reclocked.indexRebuilt).toMatch(/digest/);
+			expect(reclocked.length).toBe(length);
+			expect(reclocked.tNs(301)).toBe(clock);
+			expect(clock).toBeGreaterThan(0);
+			reclocked.close();
 
 			for (const index of [undefined, null, path.join(root, "no-such-index")]) {
 				const replay = await ShellHistoryReplay.open(run.historyPath, index);
@@ -306,7 +325,7 @@ describe("trace index validation and rebuild", () => {
 	);
 
 	it(
-		"rebuilds the index of a 196 MiB artifact in one pass without holding its history in memory",
+		"rebuilds the index of a 196 MiB artifact in one pass without holding its history in memory, then prepares it",
 		async () => {
 			// The other fields from a real run's snapshot, v first, as a sealed artifact ends.
 			const dir = path.join(root, "bounded");
@@ -339,8 +358,10 @@ describe("trace index validation and rebuild", () => {
 			const read = readChars() - beforeRead;
 			console.log(JSON.stringify({ size, rebuildPeakMiB: peakMiB, rebuildRead: read }));
 			expect(peakMiB).toBeLessThan(64);
-			expect(read).toBeGreaterThanOrEqual(size);
-			expect(read).toBeLessThan(size * 1.25);
+			// Two passes over the artifact: one rebuilds the index (the trailer, which names the root process the
+			// reduction needs, comes after the history), one reduces every event for the replay's checkpoints.
+			expect(read).toBeGreaterThanOrEqual(2 * size);
+			expect(read).toBeLessThan(size * 2.25);
 			expect(replay.indexRebuilt).toBe("absent");
 			expect(replay.length).toBe(events);
 			expect(replay.seq(events - 1)).toBe(events);
@@ -363,13 +384,22 @@ describe("trace index validation and rebuild", () => {
 	);
 
 	it(
-		"seeks backward on a 100,000-event artifact within one tick, reducing at most one checkpoint spacing",
+		"seeks backward on a 100,000-event artifact within one tick, reducing at most one checkpoint stride of weight",
 		async () => {
 			const run = await sealedRun(loop(8_600, "x".repeat(8)));
+			const index = fs.readFileSync(run.indexPath);
 			const replay = new ShellHistoryReplay(run.historyPath, run.indexPath);
 			const length = replay.length;
 			expect(length).toBeGreaterThan(100_000);
-			const spacing = Math.max(CHECKPOINT_SPACING, Math.ceil(length / CHECKPOINTS));
+			expect(index.length).toBe(length * 32);
+			// The cursors whose event crosses a multiple of the stride: where the replay takes its checkpoints.
+			const checkpoints: number[] = [];
+			for (let cursor = 1; cursor <= length; cursor++) {
+				const before = Math.floor(weightBefore(index, cursor - 1) / CHECKPOINT_STRIDE);
+				if (before !== Math.floor(weightBefore(index, cursor) / CHECKPOINT_STRIDE)) checkpoints.push(cursor);
+			}
+			// Control: the run spans several strides, so a seek reducing from event 0 would pass the bound below.
+			expect(checkpoints.length).toBeGreaterThanOrEqual(4);
 			let peakMiB: number | string = "UNKNOWN (no /proc/self/clear_refs)";
 			let baseline = 0;
 			try {
@@ -382,36 +412,40 @@ describe("trace index validation and rebuild", () => {
 			const fullMs = performance.now() - started;
 			if (baseline >= 0) peakMiB = (peakKiB() - baseline) / 1024;
 			const forward = replay.reduced;
-			// Each target is a backward move from the one before, just short of the next checkpoint: the most it reduces.
+			// Each target is a backward move from the one before, just short of a checkpoint: the most it reduces.
 			const targets = [length - 1];
-			for (let k = CHECKPOINTS; k >= 1; k--) if (k * spacing - 1 < length - 1) targets.push(k * spacing - 1);
-			const seeks: { cursor: number; ms: number; reduced: number }[] = [];
+			for (const cursor of checkpoints.toReversed())
+				if (cursor - 1 < length - 1 && cursor > 1) targets.push(cursor - 1);
+			const seeks: { cursor: number; ms: number; reduced: number; weight: number }[] = [];
 			for (const cursor of targets) {
 				started = performance.now();
 				const presented = JSON.parse(replay.present(options(cursor)));
 				const ms = performance.now() - started;
 				expect(presented.timeline.cursor).toBe(cursor);
-				seeks.push({ cursor, ms: Math.round(ms * 10) / 10, reduced: replay.reduced });
+				const reduced = replay.reduced;
+				const weight = weightBefore(index, cursor) - weightBefore(index, cursor - reduced);
+				seeks.push({ cursor, ms: Math.round(ms * 10) / 10, reduced, weight });
 			}
 			const worstMs = Math.max(...seeks.map(seek => seek.ms));
-			const mostReduced = Math.max(...seeks.map(seek => seek.reduced));
+			const mostWeight = Math.max(...seeks.map(seek => seek.weight));
 			console.log(
 				JSON.stringify({
 					length,
-					spacing,
+					checkpoints: checkpoints.length,
 					fullMs: Math.round(fullMs * 10) / 10,
 					forward,
 					firstPresentPeakMiB: peakMiB,
 					worstMs,
-					mostReduced,
+					mostWeight,
 					seeks,
 				}),
 			);
 			expect(worstMs).toBeLessThan(TICK_MS);
 			expect(forward).toBe(length);
-			expect(mostReduced).toBeLessThanOrEqual(spacing);
+			expect(weightBefore(index, length)).toBeGreaterThan(2 * CHECKPOINT_STRIDE);
+			expect(mostWeight).toBeLessThan(CHECKPOINT_STRIDE);
 			// A seek from a checkpoint presents what a reduction from event 0 does.
-			for (const cursor of [targets[1], targets[targets.length - 2], 3 * spacing, 3 * spacing + 1]) {
+			for (const cursor of [targets[1], targets[targets.length - 2], checkpoints[2], checkpoints[2] + 1]) {
 				const fresh = new ShellHistoryReplay(run.historyPath, run.indexPath);
 				expect(replay.present(options(cursor)), `at ${cursor}`).toBe(fresh.present(options(cursor)));
 				fresh.close();

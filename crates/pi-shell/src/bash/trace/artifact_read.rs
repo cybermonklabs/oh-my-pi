@@ -1,11 +1,13 @@
 //! Reading a run's trace artifact: validating its seek index, and rebuilding
 //! an index that is absent or damaged.
 //!
-//! [`ArtifactSource::open`] takes a sealed artifact and its index as given. A
-//! bounded read backward from the artifact's end finds its trailer (the
-//! history's `]`, then `,"v":` and the trace's other fields), never reading
-//! below where the index says the events end; then every index record is
-//! checked against the artifact. It reads no event.
+//! [`ArtifactSource::open`] takes a sealed artifact and its index as given.
+//! The trailer (the history's `]`, then `,"v":` and the trace's other fields)
+//! must start where the index says the events end; it is read forward from
+//! there, and a second `history` field stops the read at once. Then every
+//! index record is checked against the artifact, and their digest against
+//! the one the trailer holds (`indexDigest`), so an index that does not
+//! describe the artifact, in any field, is refused. It reads no event.
 //!
 //! [`ArtifactSource::open_or_rebuild`] does the same; when the index is
 //! absent, empty or damaged, or the artifact was saved before seek indexes
@@ -24,7 +26,7 @@ use std::{
 };
 
 use super::{
-	artifact::{PREFIX, RECORD_BYTES, Record},
+	artifact::{DIGEST_KEY, DIGEST_SEED, PREFIX, RECORD_BYTES, Record, TRAILER_LIMIT, digest_step},
 	history::HistoryEvent,
 };
 
@@ -32,14 +34,16 @@ use super::{
 const RECORD_PAGE: u64 = 1024;
 /// Event bytes read at once (one event alone may be longer).
 const EVENT_PAGE: u64 = 1024 * 1024;
-/// Artifact bytes read at once backward from its end, finding the trailer.
+/// Artifact bytes read from its end, to check that it closes the trace.
 const TRAILER_PAGE: u64 = 16 * 1024;
+/// Read buffer of the trailer's forward read.
+const TRAILER_BUFFER: usize = 64 * 1024;
 /// How the trailer starts: the history's `]`, then the trace's first field,
 /// `v`, which the writer always puts first.
 const BOUNDARY: &[u8] = b"],\"v\":";
 /// Most bytes of the trace's fields besides `history`: the trailer, or the
-/// fields a rebuild collects.
-pub const FIELDS_LIMIT: u64 = 64 * 1024 * 1024;
+/// fields a rebuild collects. The writer never writes a longer trailer.
+pub const FIELDS_LIMIT: u64 = TRAILER_LIMIT;
 /// Most bytes of one event's JSON.
 pub const EVENT_LIMIT: u64 = 16 * 1024 * 1024;
 /// Most bytes of one field name a rebuild reads.
@@ -86,6 +90,8 @@ pub struct ArtifactSource {
 	header:  String,
 	/// Why the index was rebuilt; `None` when the given one was used.
 	rebuilt: Option<String>,
+	/// "trace artifact <path>": what an error reading an event starts with.
+	name:    String,
 }
 
 fn read_at(mut file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -124,7 +130,7 @@ impl ArtifactSource {
 		let history =
 			File::open(history_path).map_err(|error| OpenError::Artifact(error.to_string()))?;
 		let index = File::open(index_path).map_err(|error| OpenError::Index(error.to_string()))?;
-		Self::validated(history, index)
+		Self::validated(history, index).map(|source| source.named(history_path))
 	}
 
 	/// As [`Self::open`]; when the index is absent (`None`, or no file),
@@ -146,7 +152,7 @@ impl ArtifactSource {
 			Some(Ok(index)) => {
 				let history = File::open(history_path).map_err(|error| artifact(&error))?;
 				match Self::validated(history, index) {
-					Ok(source) => return Ok(source),
+					Ok(source) => return Ok(source.named(history_path)),
 					Err(OpenError::Index(what) | OpenError::Artifact(what)) => what,
 				}
 			},
@@ -164,7 +170,14 @@ impl ArtifactSource {
 			} else {
 				PRE_INDEX.to_owned()
 			}),
-		})
+			name: String::new(),
+		}
+		.named(history_path))
+	}
+
+	fn named(mut self, history_path: &Path) -> Self {
+		self.name = format!("trace artifact {}", history_path.display());
+		self
 	}
 
 	fn validated(history: File, index: File) -> Result<Self, OpenError> {
@@ -193,9 +206,31 @@ impl ArtifactSource {
 				.map_err(|error| OpenError::Index(error.to_string()))?[0]
 				.end(),
 		};
-		let (trailer_at, header) = trailer(&history, history_len, claimed, length)?;
-		check_records(&index, length, first, trailer_at)?;
-		Ok(Self { history, index, length, events: first..trailer_at, header, rebuilt: None })
+		let (trailer_at, header, expected) = trailer(&history, history_len, claimed, length)?;
+		let digest = check_records(&index, length, first, trailer_at)?;
+		match expected {
+			None => {
+				return Err(OpenError::Index(format!(
+					"the artifact's trailer holds no `{DIGEST_KEY}` to check the index against"
+				)));
+			},
+			Some(expected) if expected != digest => {
+				return Err(OpenError::Index(format!(
+					"the index's records digest to {digest:016x}, but the artifact's trailer says \
+					 {expected:016x}: the index does not describe this artifact"
+				)));
+			},
+			Some(_) => {},
+		}
+		Ok(Self {
+			history,
+			index,
+			length,
+			events: first..trailer_at,
+			header,
+			rebuilt: None,
+			name: String::new(),
+		})
 	}
 
 	/// Events in the artifact.
@@ -244,8 +279,8 @@ impl ArtifactSource {
 		read_records(&self.index, start, count.min(self.length - start))
 	}
 
-	/// Visit events `start..end` in order, reading one bounded page at a
-	/// time, until `visit` returns `false`.
+	/// Visit events `start..end` in order, each with its index record,
+	/// reading one bounded page at a time, until `visit` returns `false`.
 	///
 	/// # Errors
 	/// A read fails, a record lies outside the artifact's events or overlaps
@@ -254,7 +289,7 @@ impl ArtifactSource {
 		&self,
 		start: u64,
 		end_at: u64,
-		mut visit: impl FnMut(HistoryEvent) -> bool,
+		mut visit: impl FnMut(HistoryEvent, Record) -> bool,
 	) -> io::Result<()> {
 		let end_at = end_at.min(self.length);
 		let mut next = start;
@@ -277,20 +312,27 @@ impl ArtifactSource {
 						|| record.end() > self.events.end
 					{
 						return Err(io::Error::other(format!(
-							"index record at offset {} lies outside the trace's events",
-							record.offset
+							"{}: index record at offset {} lies outside the trace's events",
+							self.name, record.offset
 						)));
 					}
 					previous_end = record.end();
 				}
 				buffer.resize((previous_end - first.offset) as usize, 0);
-				read_at(&self.history, first.offset, &mut buffer)?;
+				read_at(&self.history, first.offset, &mut buffer)
+					.map_err(|error| io::Error::other(format!("{}: {error}", self.name)))?;
 				for record in &records[group..stop] {
 					let at = (record.offset - first.offset) as usize;
-					let event: HistoryEvent =
-						serde_json::from_slice(&buffer[at..at + record.len as usize])
-							.map_err(io::Error::other)?;
-					if !visit(event) {
+					let event: HistoryEvent = serde_json::from_slice(
+						&buffer[at..at + record.len as usize],
+					)
+					.map_err(|error| {
+						io::Error::other(format!(
+							"{}: the event at byte {} does not parse: {error}",
+							self.name, record.offset
+						))
+					})?;
+					if !visit(event, *record) {
 						return Ok(());
 					}
 				}
@@ -302,104 +344,120 @@ impl ArtifactSource {
 	}
 }
 
-/// Find the trailer by reading backward from the artifact's end, never
-/// below `claimed` (where the index's events end, or the prefix's end for an
-/// empty index), and return where it starts and the trace's other fields as
-/// one JSON object. Past the first page, it reads on only when the bytes at
-/// `claimed` start a trailer.
+/// Read the trailer forward from `claimed` (where the index's events end,
+/// or the prefix's end for an empty index) and return where it starts, the
+/// trace's other fields as one JSON object and the index digest it holds.
+/// First a bounded read of the artifact's end checks that it closes the
+/// trace; then the bytes at `claimed` must start a trailer, so an empty or
+/// wrong index never makes it read the events. A second `history` field
+/// stops the read where it starts.
 fn trailer(
 	history: &File,
 	history_len: u64,
 	claimed: u64,
 	records: u64,
-) -> Result<(u64, String), OpenError> {
-	let mismatch = |at: Option<u64>| {
-		OpenError::Index(match (records.checked_sub(1), at) {
-			(None, _) => "empty".to_owned(),
-			(Some(last), Some(at)) => {
-				format!("record {last} ends at byte {claimed}, but the trailer starts at byte {at}")
-			},
-			(Some(last), None) => {
+) -> Result<(u64, String, Option<u64>), OpenError> {
+	let mismatch = || {
+		OpenError::Index(match records.checked_sub(1) {
+			None => "empty".to_owned(),
+			Some(last) => {
 				format!("record {last} ends at byte {claimed}, where the trailer does not start")
 			},
 		})
 	};
-	let artifact = |error: io::Error| OpenError::Artifact(error.to_string());
+	let damaged = |what: String| OpenError::Artifact(format!("the trailer {what}"));
 	if claimed > history_len {
-		return Err(mismatch(None));
+		return Err(mismatch());
 	}
-	let floor = claimed.max(history_len.saturating_sub(FIELDS_LIMIT));
-	let mut scan = Reverse::new();
-	// The pages read, the artifact's last one first.
-	let mut pages: Vec<Vec<u8>> = Vec::new();
-	let mut page_end = history_len;
-	let found = loop {
-		let page_start = page_end.saturating_sub(TRAILER_PAGE).max(floor);
-		let mut page = vec![0; (page_end - page_start) as usize];
-		read_at(history, page_start, &mut page).map_err(artifact)?;
-		let mut boundary = None;
-		for (at, &byte) in page.iter().enumerate().rev() {
-			let position = page_start + at as u64;
-			if scan
-				.step(byte)
-				.map_err(|what| OpenError::Artifact(format!("the trailer {what} (byte {position})")))?
-			{
-				boundary = Some(at);
-				break;
-			}
-		}
-		if let Some(at) = boundary {
-			page.drain(..at);
-			pages.push(page);
-			break Some(page_start + at as u64);
-		}
-		pages.push(page);
-		if page_start == floor {
-			break None;
-		}
-		if pages.len() == 1 {
-			let mut start = [0; BOUNDARY.len()];
-			if claimed + BOUNDARY.len() as u64 > history_len
-				|| read_at(history, claimed, &mut start).is_err()
-				|| start != BOUNDARY
-			{
-				return Err(mismatch(None));
-			}
-		}
-		page_end = page_start;
-	};
-	let Some(at) = found else {
-		return Err(if scan.trailing {
-			OpenError::Artifact("the trailer does not end with `}`".into())
-		} else if floor > claimed {
-			OpenError::Artifact(format!("the trailer is longer than {FIELDS_LIMIT} bytes"))
-		} else {
-			mismatch(None)
-		});
-	};
-	let mut header = Vec::with_capacity((history_len - at) as usize);
-	for page in pages.iter().rev() {
-		header.extend_from_slice(page);
+	let end_start = history_len.saturating_sub(TRAILER_PAGE);
+	let mut end = vec![0; (history_len - end_start) as usize];
+	read_at(history, end_start, &mut end).map_err(|error| OpenError::Artifact(error.to_string()))?;
+	if end.iter().rev().find(|&&byte| !is_space(byte)) != Some(&b'}') {
+		return Err(damaged("does not end with `}`".into()));
+	}
+	let mut start = [0; BOUNDARY.len()];
+	if claimed + BOUNDARY.len() as u64 > history_len
+		|| read_at(history, claimed, &mut start).is_err()
+		|| start != BOUNDARY
+	{
+		return Err(mismatch());
 	}
 	// `],"v":...}` becomes `{"v":...}`: the trailer's own `],` is not a field.
-	header.remove(0);
-	header[0] = b'{';
-	let header = String::from_utf8(header)
-		.map_err(|error| OpenError::Artifact(format!("the trailer is not UTF-8: {error}")))?;
-	serde_json::from_str::<serde::de::IgnoredAny>(&header)
-		.map_err(|error| OpenError::Artifact(format!("the trailer does not parse: {error}")))?;
-	if at != claimed {
-		return Err(mismatch(Some(at)));
+	let mut stream = Stream::at(history, claimed + 2, TRAILER_BUFFER).map_err(damaged)?;
+	let mut header = vec![b'{'];
+	let mut key = Vec::new();
+	let mut digest = None;
+	loop {
+		stream.skip_space().map_err(damaged)?;
+		let at = stream.position();
+		let found = stream.peek().map_err(damaged)?;
+		if found != Some(b'"') {
+			return Err(damaged(unexpected(found, at, "a field name")));
+		}
+		key.clear();
+		stream
+			.value(&mut key, KEY_LIMIT, "a field name")
+			.map_err(damaged)?;
+		let name: String = serde_json::from_slice(&key).map_err(|error| {
+			damaged(format!("has a field name at byte {at} that does not parse: {error}"))
+		})?;
+		stream.skip_space().map_err(damaged)?;
+		stream.expect(b':', "`:`").map_err(damaged)?;
+		stream.skip_space().map_err(damaged)?;
+		if name == "history" {
+			return Err(damaged(format!("holds a second history at byte {at}")));
+		}
+		if header.len() > 1 {
+			header.push(b',');
+		}
+		header.extend_from_slice(&key);
+		header.push(b':');
+		let value_at = header.len();
+		let room = FIELDS_LIMIT.saturating_sub(header.len() as u64);
+		stream
+			.value(&mut header, room, "its value")
+			.map_err(|what| damaged(format!("holds {what}; at most {FIELDS_LIMIT} bytes are read")))?;
+		if name == DIGEST_KEY {
+			digest = serde_json::from_slice::<String>(&header[value_at..])
+				.ok()
+				.filter(|hex| hex.len() == 16)
+				.and_then(|hex| u64::from_str_radix(&hex, 16).ok());
+			if digest.is_none() {
+				return Err(damaged(format!(
+					"holds a `{DIGEST_KEY}` at byte {at} that is not 16 hex digits"
+				)));
+			}
+		}
+		stream.skip_space().map_err(damaged)?;
+		let at = stream.position();
+		match stream.next().map_err(damaged)? {
+			Some(b',') => {},
+			Some(b'}') => break,
+			found => return Err(damaged(unexpected(found, at, "`,` or `}` after a field"))),
+		}
 	}
-	Ok((at, header))
+	stream.skip_space().map_err(damaged)?;
+	if stream.peek().map_err(damaged)?.is_some() {
+		return Err(damaged(format!(
+			"holds bytes past the trace's end, from byte {}",
+			stream.position()
+		)));
+	}
+	header.push(b'}');
+	let header =
+		String::from_utf8(header).map_err(|error| damaged(format!("is not UTF-8: {error}")))?;
+	serde_json::from_str::<serde::de::IgnoredAny>(&header)
+		.map_err(|error| damaged(format!("does not parse: {error}")))?;
+	Ok((claimed, header, digest))
 }
 
 /// Check every index record against the artifact: record 0 starts at
 /// `first`, each next one a byte (the comma) after the one before ends,
 /// `seq` never decreases (`t_ns` may), and the last one ends at
-/// `trailer_at`.
-fn check_records(index: &File, length: u64, first: u64, trailer_at: u64) -> Result<(), OpenError> {
+/// `trailer_at`. Returns the records' digest.
+fn check_records(index: &File, length: u64, first: u64, trailer_at: u64) -> Result<u64, OpenError> {
 	let mut previous: Option<Record> = None;
+	let mut digest = DIGEST_SEED;
 	let mut start = 0;
 	while start < length {
 		let count = RECORD_PAGE.min(length - start);
@@ -432,6 +490,7 @@ fn check_records(index: &File, length: u64, first: u64, trailer_at: u64) -> Resu
 			if let Some(damage) = damage {
 				return Err(OpenError::Index(damage));
 			}
+			digest = digest_step(digest, &record.encode());
 			previous = Some(record);
 		}
 		start += count;
@@ -445,97 +504,7 @@ fn check_records(index: &File, length: u64, first: u64, trailer_at: u64) -> Resu
 			last.end()
 		)));
 	}
-	Ok(())
-}
-
-/// Where a backward scan of JSON text is, relative to strings.
-#[derive(Clone, Copy)]
-enum Text {
-	Outside,
-	Inside,
-	/// A `"` inside a string, then this many backslashes before it: an even
-	/// count makes it the string's opening quote.
-	Quote(u32),
-}
-
-/// A backward scan of a JSON document's end, byte by byte, which finds where
-/// the trailer starts: the `]` that closes an array at the top level and is
-/// followed by `,"v":`. It rejects bytes that cannot be JSON as it goes.
-struct Reverse {
-	/// Still in the whitespace after the closing `}`.
-	trailing: bool,
-	/// Containers the scan is in, from the end; 1 once past the closing `}`.
-	depth:    u32,
-	text:     Text,
-	/// The bytes after the current one, nearest first.
-	ahead:    [u8; BOUNDARY.len() - 1],
-}
-
-impl Reverse {
-	const fn new() -> Self {
-		Self {
-			trailing: true,
-			depth:    0,
-			text:     Text::Outside,
-			ahead:    [0; BOUNDARY.len() - 1],
-		}
-	}
-
-	/// Take the byte before the last one taken; `true` when it is the `]`
-	/// that starts the trailer.
-	fn step(&mut self, byte: u8) -> Result<bool, String> {
-		let boundary = self.classify(byte)?;
-		self.ahead.copy_within(..BOUNDARY.len() - 2, 1);
-		self.ahead[0] = byte;
-		Ok(boundary)
-	}
-
-	fn classify(&mut self, byte: u8) -> Result<bool, String> {
-		if self.trailing {
-			if is_space(byte) {
-				return Ok(false);
-			}
-			if byte != b'}' {
-				return Err("does not end with `}`".into());
-			}
-			self.trailing = false;
-			self.depth = 1;
-			return Ok(false);
-		}
-		if let Text::Quote(backslashes) = self.text {
-			if byte == b'\\' {
-				self.text = Text::Quote(backslashes + 1);
-				return Ok(false);
-			}
-			self.text = if backslashes.is_multiple_of(2) {
-				Text::Outside
-			} else {
-				Text::Inside
-			};
-		}
-		match self.text {
-			Text::Inside if byte == b'"' => self.text = Text::Quote(0),
-			Text::Inside if byte < 0x20 => {
-				return Err(format!("holds control byte {byte:#04x} inside a string"));
-			},
-			Text::Inside | Text::Quote(_) => {},
-			Text::Outside => match byte {
-				b'"' => self.text = Text::Inside,
-				b']' if self.depth == 1 && self.ahead == BOUNDARY[1..] => return Ok(true),
-				b']' | b'}' => self.depth += 1,
-				b'[' | b'{' => {
-					self.depth -= 1;
-					if self.depth == 0 {
-						return Err("holds no `],\"v\":` after the history".into());
-					}
-				},
-				b',' | b':' | b'-' | b'+' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'E' => {},
-				byte if is_space(byte) => {},
-				_ => return Err(format!("holds byte {byte:#04x} outside a string")),
-			},
-		}
-		Ok(false)
-	}
+	Ok(digest)
 }
 
 /// An index a streaming pass built.
@@ -573,11 +542,16 @@ struct Stream<'f> {
 
 impl<'f> Stream<'f> {
 	fn new(file: &'f File) -> Result<Self, String> {
+		Self::at(file, 0, STREAM_BUFFER)
+	}
+
+	/// The artifact from byte `offset`, read `buffer` bytes at a time.
+	fn at(file: &'f File, offset: u64, buffer: usize) -> Result<Self, String> {
 		let mut rewind = file;
 		rewind
-			.seek(SeekFrom::Start(0))
+			.seek(SeekFrom::Start(offset))
 			.map_err(|error| error.to_string())?;
-		Ok(Self { file, buffer: vec![0; STREAM_BUFFER], base: 0, at: 0, filled: 0 })
+		Ok(Self { file, buffer: vec![0; buffer], base: offset, at: 0, filled: 0 })
 	}
 
 	const fn position(&self) -> u64 {

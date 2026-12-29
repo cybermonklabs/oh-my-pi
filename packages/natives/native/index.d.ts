@@ -718,13 +718,14 @@ export declare class Shell {
 export declare class ShellHistoryReplay {
   /**
    * Open a sealed trace artifact through its index, on the calling
-   * thread. First a bounded read from the artifact's end rejects a
-   * malformed trailer (an empty index never makes it read the events);
-   * then every index record is checked: record 0 starts right after the
-   * prefix, each next one a byte (the comma) after the one before ends,
-   * `seq` never decreases (`t_ns` may), the last one ends where the trailer
-   * starts. Reads the index and bounded windows of the artifact, no
-   * event. Throws naming the damage.
+   * thread. The trailer must start where the index's last record ends; it
+   * is read forward from there (an empty index never makes it read the
+   * events, and a second `history` field stops the read). Then every index
+   * record is checked (record 0 starts right after the prefix, each next
+   * one a byte, the comma, after the one before ends, `seq` never
+   * decreases), and their digest must equal the trailer's `indexDigest`,
+   * so a change to any field of the index is refused. Reads the index and
+   * bounded windows of the artifact, no event. Throws naming the damage.
    */
   constructor(historyPath: string, indexPath: string)
   /**
@@ -734,8 +735,11 @@ export declare class ShellHistoryReplay {
    * `history` at any key position), one streaming pass over the artifact
    * rebuilds the index into an unlinked temporary file (bounded memory: a
    * read buffer and one event, never the history) and collects the trace's
-   * other fields. Rejects only when the artifact is not one whole trace,
-   * naming the damage.
+   * other fields. Then, still off the JS thread, one pass reduces every
+   * event and takes the replay's checkpoints (`prepared`), so no later
+   * `present` (a first seek to the end included) reduces more than one
+   * checkpoint stride. Rejects only when the artifact is not one whole
+   * trace, naming the damage.
    */
   static open(historyPath: string, indexPath?: string | undefined | null): Promise<ShellHistoryReplay>
   /** Events in the artifact. */
@@ -765,15 +769,30 @@ export declare class ShellHistoryReplay {
   /**
    * As `ShellVisualization.present`; `cursor` counts events of the whole
    * artifact. Reduces incrementally, reading events one page at a time: a
-   * forward move applies only the events it passes; a backward one starts
-   * from the nearest of at most 8 checkpoints at or before its cursor
-   * (spaced length / 8 events apart, at least 4,096; together at most
-   * 32 MiB), so it reduces at most one spacing. The presentation's
-   * `output` is the newest 2 MiB (`HISTORY_OUTPUT_BYTES`).
+   * forward move applies only the events it passes, from the current
+   * state or a later checkpoint; a backward one starts from the newest
+   * checkpoint at or before its cursor. Checkpoints are taken where the
+   * events' weight (their JSON bytes plus 64 each) crosses a multiple of
+   * 2 MiB, the stride doubling while they take more than 32 MiB, so a
+   * backward move reduces at most one stride however long the artifact.
+   * The presentation's `output` is the newest 2 MiB
+   * (`HISTORY_OUTPUT_BYTES`).
    */
   present(options: ShellVizOptions): string
   /** Events the last `present` reduced (applied to the replay state). */
   get reduced(): number
+  /**
+   * Whether `open()` took every checkpoint off the JS thread: then no
+   * `present` reduces more than one stride. False for the constructor.
+   */
+  get prepared(): boolean
+  /**
+   * The weight of the events `present` at `cursor` would reduce now,
+   * from the current state or the newest checkpoint at or before it: their
+   * JSON bytes plus 64 each, the measure checkpoints are spaced by. Reads
+   * two index records.
+   */
+  pendingWeight(cursor: number): number
   /** Drop file handles and buffers; later calls throw. */
   close(): void
 }

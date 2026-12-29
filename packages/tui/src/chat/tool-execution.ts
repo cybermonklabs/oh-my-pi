@@ -261,6 +261,15 @@ export interface ToolExecutionUi {
  */
 export const SHELL_HISTORY_LOAD_BOUND_MS = 10_000;
 
+/**
+ * Most event weight (JSON bytes plus 64 per event, as `ShellHistoryReplay.pendingWeight` measures it) a replay reduces
+ * on the render thread for one presentation of a whole history opened there, before its checkpoints are taken: about
+ * 46 ms, half an 80 ms tick, at the 5.5 ns per byte a 1,032,013-event artifact measured. A move that needs more waits
+ * for the copy `ShellHistoryReplay.open()` prepares off the JS thread (every checkpoint taken), which then replaces
+ * the one opened here.
+ */
+export const SHELL_HISTORY_SYNC_WEIGHT = 8 * 1024 * 1024;
+
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
 	/** Allow the name-keyed renderer registry only when the active tool is the built-in implementation. */
@@ -285,6 +294,16 @@ export interface ToolExecutionOptions {
 interface ShellHistoryLoadLink {
 	card: ToolExecutionComponent | undefined;
 	readonly epoch: number;
+}
+
+/**
+ * The link from the off-thread preparation of a whole history ({@link ToolExecutionComponent}'s prepare) to the card
+ * whose render-thread copy it replaces: `history` is that copy, and the answer applies only while the card still holds
+ * it. Dispose clears `card`, so a late answer is closed, never opened into a disposed card.
+ */
+interface ShellHistoryPrepareLink {
+	card: ToolExecutionComponent | undefined;
+	readonly history: ShellHistory;
 }
 
 /** A tool result or progress frame as a card shows it. */
@@ -514,6 +533,10 @@ export class ToolExecutionComponent extends Container {
 	#shellHistoryLoadTimer: NodeJS.Timeout | undefined;
 	/** The pending load's link back to this card; see {@link ShellHistoryLoadLink}. */
 	#shellHistoryLink: ShellHistoryLoadLink | undefined;
+	/** The off-thread preparation of {@link #shellHistory}, while one runs; see {@link ShellHistoryPrepareLink}. */
+	#shellHistoryPrepare: ShellHistoryPrepareLink | undefined;
+	/** The last presentation waited for {@link #shellHistoryPrepare}: the move needed more than {@link SHELL_HISTORY_SYNC_WEIGHT}. */
+	#shellHistoryWaiting = false;
 	/**
 	 * Bumped when a load's answer no longer applies: a new stored trace, the replay went live, the load timed out or
 	 * ended, or the card was disposed.
@@ -910,11 +933,68 @@ export class ToolExecutionComponent extends Container {
 
 	/** Close the whole history's native source, if open; the replay runs over the preview again. */
 	#closeShellHistory(): void {
+		const prepare = this.#shellHistoryPrepare;
+		if (prepare) prepare.card = undefined;
+		this.#shellHistoryPrepare = undefined;
+		this.#shellHistoryWaiting = false;
 		const history = this.#shellHistory;
 		if (!history) return;
 		this.#shellHistory = undefined;
 		this.#shellPresentationKey = undefined;
 		history.source.close();
+	}
+
+	/**
+	 * Prepare the whole history the card just opened on the render thread, off it: `ShellHistoryReplay.open()` takes
+	 * every checkpoint on a libuv worker, so no move on the prepared copy reduces more than one checkpoint stride. A
+	 * static method, so its reaction holds only `link`; an answer the card no longer takes is closed.
+	 */
+	static #startShellHistoryPrepare(
+		link: ShellHistoryPrepareLink,
+		historyPath: string,
+		indexPath: string,
+		stored: ShellTrace,
+	): void {
+		void rebuildShellHistory(historyPath, indexPath, stored).then(opened => {
+			if (link.card) link.card.#shellHistoryPrepared(link, opened);
+			else if (opened.kind === "opened") opened.history.source.close();
+		});
+	}
+
+	/**
+	 * The prepared copy of the whole history answered: it replaces the render-thread copy (same artifact, so the cursor
+	 * counts the same events), which closes. A copy that did not open leaves the render-thread one in place.
+	 */
+	#shellHistoryPrepared(link: ShellHistoryPrepareLink, opened: ShellHistoryOpening): void {
+		if (this.#shellHistoryPrepare !== link || this.#shellHistory !== link.history) {
+			if (opened.kind === "opened") opened.history.source.close();
+			return;
+		}
+		this.#shellHistoryPrepare = undefined;
+		if (opened.kind !== "opened") {
+			logger.debug("The trace artifact's replay could not be prepared off the render thread", {
+				opened: opened.kind,
+			});
+			return;
+		}
+		link.history.source.close();
+		this.#shellHistory = opened.history;
+		this.#shellHistoryWaiting = false;
+		this.#shellPresentationKey = undefined;
+		this.#shellChanged();
+	}
+
+	/**
+	 * Whether the open whole history is the render-thread copy, still being prepared, and presenting the current cursor
+	 * from it would reduce more than {@link SHELL_HISTORY_SYNC_WEIGHT}: the presentation then waits for the prepared copy.
+	 */
+	#shellHistoryMustWait(): boolean {
+		const history = this.#shellHistory;
+		if (!history || !this.#shellHistoryPrepare) return false;
+		const cursor = this.#shellPreferences.cursor ?? history.source.length;
+		const pending =
+			this.#fromShellHistory(source => (source.prepared ? 0 : source.pendingWeight(cursor)))?.value ?? 0;
+		return pending > SHELL_HISTORY_SYNC_WEIGHT;
 	}
 
 	/**
@@ -977,8 +1057,14 @@ export class ToolExecutionComponent extends Container {
 			return;
 		}
 		const opened = indexPath ? readShellHistory(historyPath, indexPath, stored) : undefined;
-		if (opened && opened.kind !== "damaged") this.#shellHistorySettled(opened);
-		else ToolExecutionComponent.#startShellHistoryRebuild(link, historyPath, indexPath, stored);
+		if (opened && opened.kind !== "damaged") {
+			this.#shellHistorySettled(opened);
+			if (indexPath && opened.kind === "opened" && this.#shellHistory === opened.history) {
+				const prepare: ShellHistoryPrepareLink = { card: this, history: opened.history };
+				this.#shellHistoryPrepare = prepare;
+				ToolExecutionComponent.#startShellHistoryPrepare(prepare, historyPath, indexPath, stored);
+			}
+		} else ToolExecutionComponent.#startShellHistoryRebuild(link, historyPath, indexPath, stored);
 	}
 
 	#shellHistoryRebuilt(epoch: number, opened: ShellHistoryOpening): void {
@@ -1033,6 +1119,10 @@ export class ToolExecutionComponent extends Container {
 		const url = this.#shellTraceArtifact;
 		if (!url) return undefined;
 		if (this.#shellHistoryLoad === "loading") return `Loading the rest of the replay history from ${url}`;
+		if (this.#shellHistoryWaiting) {
+			const events = this.#shellHistory?.source.length ?? 0;
+			return `Preparing the replay of ${events.toLocaleString("en-US")} events from ${url}`;
+		}
 		if (this.#shellHistoryLoad === "damaged") return `The trace artifact is damaged: ${this.#shellHistoryDamage}`;
 		const kept = this.#shellTrace?.history?.length ?? 0;
 		if (this.#shellHistoryLoad === "timed-out") {
@@ -1081,9 +1171,20 @@ export class ToolExecutionComponent extends Container {
 		const key = `${this.#resultVersion}|${this.#displayInputVersion}`;
 		if (this.#shellPresentation && key === this.#shellPresentationKey) return this.#shellPresentation;
 		const output = this.#result ? resultText(this.#result) : undefined;
-		let presentation = this.#fromShellHistory(source =>
-			readShellHistoryPresentation(source, this.#shellPreferences, output),
-		)?.value;
+		// A move that would reduce too much on the render thread waits for the prepared copy: the last presentation
+		// stays, named as waiting, and nothing is cached, so the next render asks again.
+		this.#shellHistoryWaiting = this.#shellHistoryMustWait();
+		if (this.#shellHistoryWaiting && this.#shellPresentation) {
+			const message = this.#shellMessage(undefined);
+			this.#shellPresentationKey = undefined;
+			return message === this.#shellPresentation.message
+				? this.#shellPresentation
+				: { ...this.#shellPresentation, message };
+		}
+		let presentation = this.#shellHistoryWaiting
+			? undefined
+			: this.#fromShellHistory(source => readShellHistoryPresentation(source, this.#shellPreferences, output))
+					?.value;
 		if (!presentation) {
 			const source = this.#shellTrace
 				? shellVisualization(this.#shellTrace)

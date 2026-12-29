@@ -179,13 +179,14 @@ fn viz_error(error: viz::VizError) -> Error {
 #[allow(clippy::use_self, reason = "napi return types must name the exported class")]
 impl ShellHistoryReplay {
 	/// Open a sealed trace artifact through its index, on the calling
-	/// thread. First a bounded read from the artifact's end rejects a
-	/// malformed trailer (an empty index never makes it read the events);
-	/// then every index record is checked: record 0 starts right after the
-	/// prefix, each next one a byte (the comma) after the one before ends,
-	/// `seq` never decreases (`t_ns` may), the last one ends where the trailer
-	/// starts. Reads the index and bounded windows of the artifact, no
-	/// event. Throws naming the damage.
+	/// thread. The trailer must start where the index's last record ends; it
+	/// is read forward from there (an empty index never makes it read the
+	/// events, and a second `history` field stops the read). Then every index
+	/// record is checked (record 0 starts right after the prefix, each next
+	/// one a byte, the comma, after the one before ends, `seq` never
+	/// decreases), and their digest must equal the trailer's `indexDigest`,
+	/// so a change to any field of the index is refused. Reads the index and
+	/// bounded windows of the artifact, no event. Throws naming the damage.
 	#[napi(constructor)]
 	pub fn new(history_path: String, index_path: String) -> Result<Self> {
 		Ok(Self {
@@ -202,19 +203,23 @@ impl ShellHistoryReplay {
 	/// `history` at any key position), one streaming pass over the artifact
 	/// rebuilds the index into an unlinked temporary file (bounded memory: a
 	/// read buffer and one event, never the history) and collects the trace's
-	/// other fields. Rejects only when the artifact is not one whole trace,
-	/// naming the damage.
+	/// other fields. Then, still off the JS thread, one pass reduces every
+	/// event and takes the replay's checkpoints (`prepared`), so no later
+	/// `present` (a first seek to the end included) reduces more than one
+	/// checkpoint stride. Rejects only when the artifact is not one whole
+	/// trace, naming the damage.
 	#[napi(ts_return_type = "Promise<ShellHistoryReplay>")]
 	pub fn open(
 		history_path: String,
 		index_path: Option<String>,
 	) -> task::Promise<ShellHistoryReplay> {
 		task::blocking("shell.history_replay.open", (), move |_| {
-			let replay = viz::HistoryReplay::open_rebuilding(
+			let mut replay = viz::HistoryReplay::open_rebuilding(
 				Path::new(&history_path),
 				index_path.as_deref().map(Path::new),
 			)
 			.map_err(viz_error)?;
+			replay.prepare().map_err(viz_error)?;
 			Ok(Self { inner: Some(replay) })
 		})
 	}
@@ -271,11 +276,14 @@ impl ShellHistoryReplay {
 
 	/// As `ShellVisualization.present`; `cursor` counts events of the whole
 	/// artifact. Reduces incrementally, reading events one page at a time: a
-	/// forward move applies only the events it passes; a backward one starts
-	/// from the nearest of at most 8 checkpoints at or before its cursor
-	/// (spaced length / 8 events apart, at least 4,096; together at most
-	/// 32 MiB), so it reduces at most one spacing. The presentation's
-	/// `output` is the newest 2 MiB (`HISTORY_OUTPUT_BYTES`).
+	/// forward move applies only the events it passes, from the current
+	/// state or a later checkpoint; a backward one starts from the newest
+	/// checkpoint at or before its cursor. Checkpoints are taken where the
+	/// events' weight (their JSON bytes plus 64 each) crosses a multiple of
+	/// 2 MiB, the stride doubling while they take more than 32 MiB, so a
+	/// backward move reduces at most one stride however long the artifact.
+	/// The presentation's `output` is the newest 2 MiB
+	/// (`HISTORY_OUTPUT_BYTES`).
 	#[napi]
 	pub fn present(&mut self, options: ShellVizOptions) -> Result<String> {
 		let options = options.try_into()?;
@@ -291,6 +299,23 @@ impl ShellHistoryReplay {
 	#[napi(getter)]
 	pub fn reduced(&self) -> Result<f64> {
 		Ok(self.replay()?.reduced() as f64)
+	}
+
+	/// Whether `open()` took every checkpoint off the JS thread: then no
+	/// `present` reduces more than one stride. False for the constructor.
+	#[napi(getter)]
+	pub fn prepared(&self) -> Result<bool> {
+		Ok(self.replay()?.prepared())
+	}
+
+	/// The weight of the events `present` at `cursor` would reduce now,
+	/// from the current state or the newest checkpoint at or before it: their
+	/// JSON bytes plus 64 each, the measure checkpoints are spaced by. Reads
+	/// two index records.
+	#[napi]
+	pub fn pending_weight(&self, cursor: f64) -> Result<f64> {
+		let cursor = whole(cursor, "cursor")?;
+		Ok(self.replay()?.pending_weight(cursor).map_err(viz_error)? as f64)
 	}
 
 	/// Drop file handles and buffers; later calls throw.

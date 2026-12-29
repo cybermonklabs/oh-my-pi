@@ -343,7 +343,9 @@ describe("trace journal spill", () => {
 			// half...
 			expect(headSize + uncapped[spilled].len + 33).toBeGreaterThan(half - 16);
 			// ...though a smaller later one would have: once the artifact refuses an event, its head takes none after it.
-			expect(uncapped.slice(spilled + 1).some(record => headSize + record.len + 33 + 16 <= half)).toBe(true);
+			// Sizes from this run's own tail: its clocks are no shorter than the gap's events', so an event of the gap of
+			// the same kind is no longer (the uncapped run's clocks may have fewer digits than this run's).
+			expect(index.slice(spilled).some(record => headSize + record.len + 33 <= half)).toBe(true);
 			// The gap leaves no bytes: the tail's first event follows the head's last after one comma.
 			expect(index[spilled].offset).toBe(last.offset + last.len + 1);
 			const replay = new natives.ShellHistoryReplay(capped.historyPath, capped.indexPath);

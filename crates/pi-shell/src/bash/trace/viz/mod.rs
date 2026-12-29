@@ -80,12 +80,14 @@ pub(super) fn live(inner: &Inner, options: &Options) -> Result<String, VizError>
 		inner.root_vpid,
 		inner.t_ns,
 		inner.journal.starts_late(),
+		inner.journal.lost(),
 	))?)
 }
 
 /// Present `history`, a journal held whole in memory, through the one
 /// reduction a paged replay ([`HistoryReplay`]) also applies. `truncated`:
-/// the journal starts after the run's first event.
+/// the journal starts after the run's first event; `lost`: an event was lost
+/// for good ([`runtime::Window::trimmed`]).
 pub(crate) fn present_history<'h, I>(
 	source: &impl VizSource,
 	history: I,
@@ -94,6 +96,7 @@ pub(crate) fn present_history<'h, I>(
 	root_vpid: Option<Vpid>,
 	t_ns: u64,
 	truncated: bool,
+	lost: bool,
 ) -> model::Presentation
 where
 	I: Iterator<Item = &'h HistoryEvent> + Clone + ExactSizeIterator,
@@ -127,7 +130,7 @@ where
 		duration_ns,
 		status,
 		t_ns,
-		truncated,
+		trimmed: lost,
 	};
 	let runtime = Runtime::finish(source, &analysis, &reducer, &window);
 	printer::render(source, &runtime, options)
@@ -191,11 +194,27 @@ struct StoredTrace {
 	t_ns:              u64,
 	#[serde(default, rename = "historyTruncated")]
 	history_truncated: bool,
-	/// Read only to reject a malformed count: exact decimal strings, or a
-	/// legacy number. The presentation names no drop; the host's replay
-	/// notice does.
+	/// Exact decimal strings, or a legacy number. The presentation names no
+	/// drop (the host's replay notice does); a drop means it was trimmed.
 	#[serde(default, rename = "historyDropped")]
-	_history_dropped:  Vec<HistoryDrop>,
+	history_dropped:   Vec<HistoryDrop>,
+	/// Read only for presence: events a live journal saved to its trace
+	/// artifact.
+	#[serde(default, rename = "historySpilled")]
+	history_spilled:   Option<serde::de::IgnoredAny>,
+	/// Read only for presence: events a settled preview left out.
+	#[serde(default, rename = "historyCut")]
+	history_cut:       Option<serde::de::IgnoredAny>,
+}
+
+impl StoredTrace {
+	/// Whether an event was lost for good: a counted drop, or a legacy
+	/// trace that starts mid-run and counts nothing. Events a trace artifact
+	/// holds (`historySpilled`) or a preview left out (`historyCut`) are not.
+	const fn lost(&self) -> bool {
+		!self.history_dropped.is_empty()
+			|| (self.history_truncated && self.history_spilled.is_none() && self.history_cut.is_none())
+	}
 }
 
 /// A persisted native trace, decoded once and sharing the same native renderer
@@ -319,6 +338,7 @@ impl StoredVisualization {
 			trace.root_vpid,
 			trace.t_ns,
 			trace.history_truncated,
+			trace.lost(),
 		))?)
 	}
 }

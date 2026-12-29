@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
 	ARG_ITEMS,
-	artifact::{ArtifactWriter, HistorySink, Refused},
+	artifact::{ArtifactWriter, HistorySink, Refused, SealPlan},
 	cut,
 };
 use crate::bash::{
@@ -477,15 +477,17 @@ impl Journal {
 	/// The entries lost for good so far, per limit that dropped them; empty
 	/// when none was.
 	pub fn drops(&self) -> Vec<HistoryDrop> {
-		self.drops_with(0)
+		self.drops_with(SealPlan::default())
 	}
 
-	/// [`Self::drops`] as they stand once a seal leaves out the `cut` oldest
-	/// retained entries, which count under [`HistoryLimit::ArtifactBytes`].
-	pub fn drops_with(&self, cut: u64) -> Vec<HistoryDrop> {
+	/// [`Self::drops`] as they stand once a seal follows `plan`: the `cut`
+	/// oldest retained entries and the `trim` newest entries of the
+	/// artifact's head count under [`HistoryLimit::ArtifactBytes`], and the
+	/// head ends `trim` entries earlier.
+	pub fn drops_with(&self, plan: SealPlan) -> Vec<HistoryDrop> {
 		let mut dropped = self.dropped;
 		let gap = &mut dropped[HistoryLimit::ArtifactBytes as usize];
-		*gap = gap.saturating_add(cut);
+		*gap = gap.saturating_add(plan.cut).saturating_add(plan.trim);
 		HistoryLimit::ALL
 			.into_iter()
 			.zip(dropped)
@@ -494,7 +496,8 @@ impl Journal {
 				limit,
 				max: self.limit_max(limit),
 				events,
-				after: (limit == HistoryLimit::ArtifactBytes).then(|| self.head()),
+				after: (limit == HistoryLimit::ArtifactBytes)
+					.then(|| self.head().saturating_sub(plan.trim)),
 			})
 			.collect()
 	}
@@ -544,41 +547,57 @@ impl Journal {
 		Some(self.artifact.as_ref()?.error()?.to_owned())
 	}
 
-	/// How many of the oldest retained entries a seal leaves out so the
-	/// trace artifact stays within its `max_bytes`
-	/// ([`ArtifactWriter::tail_cut`]; `trailer_len(cut)` is the trailer's
-	/// length after that cut).
-	pub fn seal_cut(&self, trailer_len: impl Fn(u64) -> u64) -> u64 {
+	/// Write the trace artifact's buffered bytes, before [`Self::seal_plan`]
+	/// reads its head's index records.
+	pub fn flush_artifact(&mut self) {
+		if let Some(artifact) = self.artifact.as_mut() {
+			artifact.flush();
+		}
+	}
+
+	/// What a seal leaves out so the trace artifact stays within its
+	/// `max_bytes` ([`ArtifactWriter::seal_plan`]; `trailer_len(cut, trim)` is
+	/// the trailer's length after that plan).
+	pub fn seal_plan(&self, trailer_len: impl Fn(u64, u64) -> u64) -> SealPlan {
 		self
 			.artifact
 			.as_ref()
-			.map_or(0, |artifact| artifact.tail_cut(&self.entries, trailer_len))
+			.map_or_else(SealPlan::default, |artifact| artifact.seal_plan(&self.entries, trailer_len))
 	}
 
-	/// Leave out the `cut` oldest retained entries, append the others and
+	/// Follow `plan`: cut its `trim` newest entries from the artifact's head,
+	/// leave out its `cut` oldest retained entries, append the others and
 	/// `trailer` (the snapshot object without `history`, as it stands after
-	/// the cut) to the trace artifact and close it. The entries left out
-	/// count under [`HistoryLimit::ArtifactBytes`]. `None` when no artifact
-	/// was configured; otherwise its event count, the same on each call.
+	/// the plan) to the trace artifact and close it. The entries cut and left
+	/// out count under [`HistoryLimit::ArtifactBytes`]. `None` when no
+	/// artifact was configured; otherwise its event count, the same on each
+	/// call.
 	///
 	/// # Errors
 	/// A write failed, now or before: the artifact cannot be read, the
 	/// entries it held count as dropped, and every retained entry stays.
-	pub fn seal(&mut self, cut: u64, trailer: &[u8]) -> Result<Option<u64>, String> {
+	pub fn seal(&mut self, plan: SealPlan, trailer: &[u8]) -> Result<Option<u64>, String> {
 		let Some(artifact) = self.artifact.as_mut() else {
 			return Ok(None);
 		};
-		let cut = usize::try_from(cut)
+		let cut = usize::try_from(plan.cut)
 			.unwrap_or(usize::MAX)
 			.min(self.entries.len());
-		match artifact.seal(self.entries.iter().skip(cut), trailer) {
+		match artifact.seal(self.entries.iter().skip(cut), trailer, plan) {
 			Ok(events) => {
 				for old in self.entries.drain(..cut) {
 					self.output_bytes -= old.data.output_len();
 					self.retained_bytes -= old.data.retained_bytes();
 				}
+				// The head's trimmed entries leave the artifact: no longer spilled.
+				let mut trimmed = plan.trim;
+				for spilled in &mut self.spilled {
+					let taken = trimmed.min(*spilled);
+					*spilled -= taken;
+					trimmed -= taken;
+				}
 				let gap = &mut self.dropped[HistoryLimit::ArtifactBytes as usize];
-				*gap = gap.saturating_add(cut as u64);
+				*gap = gap.saturating_add(cut as u64).saturating_add(plan.trim);
 				Ok(Some(events))
 			},
 			Err(error) => {

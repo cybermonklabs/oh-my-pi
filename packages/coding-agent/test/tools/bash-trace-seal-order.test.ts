@@ -180,7 +180,10 @@ interface ToolRun {
 	details: Details;
 	/** The last live frame's trace. */
 	live: ShellTrace | undefined;
-	/** The files of the trace artifact and its index the session allocated. */
+	/**
+	 * The trace journal's files: the trace artifact and its index the session allocated at the seal, or in `fail-index`
+	 * mode the two the journal writes beside the run's output artifact before it (whose seal fails, so no id is taken).
+	 */
 	traceFiles: string[];
 	/** The file of an `artifact://<id>` the session allocated. */
 	artifactPath: (url: string) => Promise<string | null>;
@@ -209,7 +212,12 @@ async function toolRun(command: string, mode: StoreMode): Promise<ToolRun> {
 			const file = path.join(cwd, `${id}.${kind}.log`);
 			paths.set(id, file);
 			if (kind === "bash-trace" || kind === "bash-trace-index") traceFiles.push(file);
-			if (mode === "fail-index" && kind === "bash-trace-index") await fs.symlink("/dev/full", file);
+			if (mode === "fail-index" && kind === "bash") {
+				// The journal writes its index here before the seal names an artifact: a write to it fails.
+				const partial = (suffix: string) => path.join(cwd, `.${id}.${kind}.log.${suffix}.partial`);
+				traceFiles.push(partial("trace"), partial("trace-index"));
+				await fs.symlink("/dev/full", partial("trace-index"));
+			}
 			return { id, path: file };
 		},
 	} as unknown as ToolSession;

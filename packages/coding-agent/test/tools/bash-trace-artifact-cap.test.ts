@@ -6,7 +6,8 @@
  * - once `sealHistory()` returns, the trace takes no more events: `snapshot()` is the sealed state;
  * - `maxBytes` bounds the artifact and its index together, trailer included: a head of at most half of it, then the
  *   newest retained events that fit (at least one), and the events between them counted once under `artifactBytes`
- *   with `after` = the head's event count.
+ *   with `after` = the head's event count. When not even the newest event fits after the head, the seal cuts the
+ *   head's end back until it does; only a trailer and newest event that alone exceed `maxBytes` pass it.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";

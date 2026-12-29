@@ -6,6 +6,7 @@ import {
 	WALL_TIME_NOTICE_MIN_MS,
 } from "@oh-my-pi/pi-tui/tools/bash";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import {
 	type AgentTool,
@@ -416,61 +417,93 @@ async function saveBashOriginalArtifact(session: ToolSession, originalText: stri
 	}
 }
 
-/** The session artifacts a run's trace journal writes: the trace artifact (`bash-trace`) and its seek index. */
+/** The session artifacts a sealed run's result names: the trace artifact (`bash-trace`) and its seek index. */
 interface BashTraceArtifacts {
 	traceId: string;
 	indexId: string;
+}
+
+/**
+ * Where a run's trace journal writes before the run seals: two files beside the run's output artifact, named after it
+ * (so no other run writes them), which the journal creates only at its first eviction. No artifact id is taken for
+ * them: a run that never spills reserves none and leaves no file.
+ */
+interface PendingBashTrace {
 	/** Their paths and the artifact's byte cap, as the executor hands them to the journal. */
 	history: RunTraceHistory;
 }
 
 /**
- * Allocate a run's trace artifact and its seek index before the run, both or neither: the journal appends each event
- * it evicts to them, so a replay of a result whose trace starts mid-run reads the whole run. Undefined when the
- * session has no artifact store (an in-memory session, a subagent without a session file); the journal then drops
+ * The trace journal's files for a run whose output artifact is at `outputPath` (both or neither): the journal appends
+ * each event it evicts to them, so a replay of a result whose trace starts mid-run reads the whole run. Undefined when
+ * the session has no artifact store (an in-memory session, a subagent without a session file); the journal then drops
  * what it evicts and counts it.
  */
-async function allocateBashTraceArtifacts(session: ToolSession): Promise<BashTraceArtifacts | undefined> {
-	try {
-		const trace = await session.allocateOutputArtifact?.("bash-trace");
-		if (!trace?.path || !trace.id) return undefined;
-		const index = await session.allocateOutputArtifact?.("bash-trace-index");
-		if (!index?.path || !index.id) return undefined;
-		return {
-			traceId: trace.id,
-			indexId: index.id,
-			history: {
-				historyPath: trace.path,
-				indexPath: index.path,
-				maxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
-			},
-		};
-	} catch (error) {
-		logger.warn("A bash run's trace artifacts could not be allocated; its trace journal drops what it evicts", {
-			error: error instanceof Error ? error.message : String(error),
-		});
-		return undefined;
-	}
+function pendingBashTrace(session: ToolSession, outputPath: string | undefined): PendingBashTrace | undefined {
+	if (!outputPath) return undefined;
+	const dir = path.dirname(outputPath);
+	const base = path.basename(outputPath);
+	return {
+		history: {
+			historyPath: path.join(dir, `.${base}.trace.partial`),
+			indexPath: path.join(dir, `.${base}.trace-index.partial`),
+			maxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
+		},
+	};
+}
+
+/** A settled run's trace artifacts ({@link settleBashTraceArtifacts}), or why its sealed trace could not be stored. */
+interface SettledBashTrace {
+	artifacts?: BashTraceArtifacts;
+	error?: string;
 }
 
 /**
- * The trace artifacts a settled run's result names: `artifacts`, once the run `sealed` them (`onTraceSealed`).
- * Otherwise (a trace kept whole, a failed seal, a run that threw) nothing names their files, so they are removed.
+ * The trace artifacts a settled run's result names. Once the run `sealed` its journal's files (`onTraceSealed`), they
+ * take two session artifact ids (`bash-trace`, `bash-trace-index`) and move to those artifacts' paths; when that fails,
+ * `error` says why and the result names none. Otherwise (a trace kept whole, a failed seal, a run that threw) nothing
+ * names them. Files nothing names are removed: only those the journal (or a move) created, so a run that created none
+ * removes nothing.
  */
 async function settleBashTraceArtifacts(
-	artifacts: BashTraceArtifacts | undefined,
+	session: ToolSession,
+	pending: PendingBashTrace | undefined,
 	sealed: boolean,
-): Promise<BashTraceArtifacts | undefined> {
-	if (!artifacts) return undefined;
-	if (sealed) return artifacts;
+): Promise<SettledBashTrace> {
+	if (!pending) return {};
+	const files = [pending.history.historyPath, pending.history.indexPath];
+	let error: string | undefined;
+	if (sealed) {
+		let stage = "trace artifact";
+		try {
+			const trace = await session.allocateOutputArtifact?.("bash-trace");
+			const index = trace?.path && trace.id ? await session.allocateOutputArtifact?.("bash-trace-index") : undefined;
+			if (trace?.path && trace.id && index?.path && index.id) {
+				await fs.promises.rename(pending.history.historyPath, trace.path);
+				files[0] = trace.path;
+				stage = "trace index";
+				await fs.promises.rename(pending.history.indexPath, index.path);
+				return { artifacts: { traceId: trace.id, indexId: index.id } };
+			}
+			error = "trace artifact: the session gave the sealed trace no artifact id";
+		} catch (caught) {
+			error = `${stage}: ${caught instanceof Error ? caught.message : String(caught)}`;
+		}
+		logger.warn("A bash run's sealed trace could not be stored; its result keeps the newest history", { error });
+	}
 	await Promise.all(
-		[artifacts.history.historyPath, artifacts.history.indexPath].map(file =>
-			fs.promises.rm(file, { force: true }).catch((error: unknown) => {
-				logger.debug("An unsealed bash trace artifact could not be removed", { file, error });
-			}),
-		),
+		files.map(async file => {
+			try {
+				await fs.promises.lstat(file);
+			} catch {
+				return; // The journal never created it.
+			}
+			await fs.promises.rm(file, { force: true }).catch((removeError: unknown) => {
+				logger.debug("An unnamed bash trace file could not be removed", { file, error: removeError });
+			});
+		}),
 	);
-	return undefined;
+	return error ? { error } : {};
 }
 
 /** The trace fields of a bash result's details ({@link bashTraceDetails}). */
@@ -479,7 +512,8 @@ type BashTraceDetails = Pick<BashToolDetails, "trace" | "traceArtifact" | "trace
 /**
  * The trace fields of a settled run's details: its bounded trace, the trace artifact and its seek index once the run
  * sealed them (`traceArtifacts`, from {@link settleBashTraceArtifacts}), or why the artifact could not be saved
- * (`traceArtifactError`, from the executor's `onTraceArtifactError`; nothing then names its files, which are removed).
+ * (`traceArtifactError`, from the executor's `onTraceArtifactError` or a failed store; nothing then names its files,
+ * which are removed).
  * A finished, timed-out or stopped run's result carries the same; a stopped run's rides on the error it throws
  * ({@link withToolErrorDetails}), so the agent loop gives it to the call's result.
  */
@@ -1228,8 +1262,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					await reported;
 				};
-				// The run's trace artifacts, allocated before it; settled (named or removed) once it returns.
-				let allocatedTrace: BashTraceArtifacts | undefined;
+				// The run's trace journal files; settled (named or removed) once it returns.
+				let allocatedTrace: PendingBashTrace | undefined;
 				let traceSealed = false;
 				let traceArtifactError: string | undefined;
 				let traceSettled = false;
@@ -1238,7 +1272,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const { path: artifactPath, id: artifactId } =
 						(await this.session.allocateOutputArtifact?.("bash")) ?? {};
 					const showTrace = cfgDisplayShellVisualization.get(this.session.settings);
-					allocatedTrace = showTrace ? await allocateBashTraceArtifacts(this.session) : undefined;
+					allocatedTrace = showTrace ? pendingBashTrace(this.session, artifactPath) : undefined;
 					const wallTimeStart = performance.now();
 					const result = await executeBash(options.command, {
 						cwd: options.commandCwd,
@@ -1290,7 +1324,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						liveTrace = undefined;
 						outputTap.close();
 					});
-					const traceArtifacts = await settleBashTraceArtifacts(allocatedTrace, traceSealed);
+					const settledTrace = await settleBashTraceArtifacts(this.session, allocatedTrace, traceSealed);
+					const traceArtifacts = settledTrace.artifacts;
+					traceArtifactError ??= settledTrace.error;
 					traceSettled = true;
 					if (result.artifactError) latestProgressDetails = { meta: { artifactError: result.artifactError } };
 					const wallTimeMs = performance.now() - wallTimeStart;
@@ -1328,7 +1364,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					return finalText;
 				} catch (error) {
-					if (!traceSettled) await settleBashTraceArtifacts(allocatedTrace, false);
+					if (!traceSettled) await settleBashTraceArtifacts(this.session, allocatedTrace, false);
 					const message = error instanceof Error ? error.message : String(error);
 					completion.resolve({ kind: "failed", error });
 					// A stopped run's last frame keeps what its error carries: the trace, its sealed artifact, or why it
@@ -2062,7 +2098,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// The embedded shell traces the run for the card, its journal spilling into the run's trace artifacts.
 		const showTrace =
 			!interactiveUi && emitFrame !== undefined && cfgDisplayShellVisualization.get(this.session.settings);
-		const allocatedTrace = showTrace ? await allocateBashTraceArtifacts(this.session) : undefined;
+		const allocatedTrace = showTrace ? pendingBashTrace(this.session, artifactPath) : undefined;
 		let traceSealed = false;
 		let traceArtifactError: string | undefined;
 		const wallTimeStart = performance.now();
@@ -2123,11 +2159,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						onSessionShellBusy: () => pendingNotices.push(SESSION_SHELL_BUSY_NOTICE),
 					});
 		} catch (error) {
-			await settleBashTraceArtifacts(allocatedTrace, false);
+			await settleBashTraceArtifacts(this.session, allocatedTrace, false);
 			throw error;
 		}
 		const wallTimeMs = performance.now() - wallTimeStart;
-		const traceArtifacts = await settleBashTraceArtifacts(allocatedTrace, traceSealed);
+		const settledTrace = await settleBashTraceArtifacts(this.session, allocatedTrace, traceSealed);
+		const traceArtifacts = settledTrace.artifacts;
+		traceArtifactError ??= settledTrace.error;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)
 			// or a user/system abort. Timeouts are handled by #buildCompletedResult

@@ -203,19 +203,52 @@ const TRACE_POLL_MS = 80;
  */
 export const SETTLED_TRACE_HISTORY_BYTES = 64 * 1024;
 
+/**
+ * Most bytes (as JSON) of compiled units a settled trace keeps, the first ones first (the script's own units come
+ * before those an `eval` compiles later). The native trace keeps at most 8 MiB of them; a settled trace rides in its
+ * tool result for the whole conversation, so it keeps less, and counts the rest in `unitsDropped`.
+ */
+export const SETTLED_TRACE_UNIT_BYTES = 1024 * 1024;
+
 /** The largest count a trace carries (2^64 - 1); a sum past it saturates there, as the native journal's do. */
 const MAX_TRACE_COUNT = (1n << 64n) - 1n;
+
+/** `count`, saturated at {@link MAX_TRACE_COUNT}, as a decimal string. */
+function traceCount(count: bigint): string {
+	return (count > MAX_TRACE_COUNT ? MAX_TRACE_COUNT : count).toString();
+}
+
+/**
+ * `trace` with only its first units whose JSON array fits {@link SETTLED_TRACE_UNIT_BYTES}; the units it leaves out add
+ * to `unitsDropped`. A history event of a unit left out draws without source, as one the native trace dropped.
+ */
+function boundSettledUnits(trace: ShellTrace): ShellTrace {
+	const units = trace.units;
+	// The array's brackets, then each unit with the comma before it (none before the first).
+	let bytes = 2;
+	let keep = 0;
+	while (keep < units.length) {
+		bytes += JSON.stringify(units[keep]).length + (keep === 0 ? 0 : 1);
+		if (bytes > SETTLED_TRACE_UNIT_BYTES) break;
+		keep++;
+	}
+	if (keep === units.length) return trace;
+	const unitsDropped = traceCount(BigInt(trace.unitsDropped ?? 0) + BigInt(units.length - keep));
+	return { ...trace, units: units.slice(0, keep), unitsDropped };
+}
 
 /**
  * A copy of `trace` with only the newest history entries whose JSON fits {@link SETTLED_TRACE_HISTORY_BYTES}, marked
  * `historyTruncated` as the native journal marks its own evictions (oldest first). Its `historyCut` counts every event
  * before its first one that the journal did not drop (`historyDropped` still counts those): the input's own
  * `historyCut`, the events a live journal saved to the trace artifact (`historySpilled`, which the copy never
- * carries) and the entries this copy leaves out. Drops plus cut are exactly the events before its first. Always a new
- * object, so no copy is the key a live run is bound under (`attachShellTrace`).
+ * carries) and the entries this copy leaves out. Drops plus cut are exactly the events before its first. Its units are
+ * bounded too ({@link SETTLED_TRACE_UNIT_BYTES}). Always a new object, so no copy is the key a live run is bound under
+ * (`attachShellTrace`).
  */
 export function boundSettledTrace(trace: ShellTrace): ShellTrace {
-	const { historySpilled, ...copy } = trace;
+	const { historySpilled, ...whole } = trace;
+	const copy = boundSettledUnits(whole);
 	const history = copy.history ?? [];
 	let bytes = 0;
 	let keep = history.length;
@@ -227,8 +260,7 @@ export function boundSettledTrace(trace: ShellTrace): ShellTrace {
 	}
 	const cut = BigInt(copy.historyCut ?? 0) + BigInt(historySpilled ?? 0) + BigInt(keep);
 	if (cut === 0n) return copy;
-	const historyCut = (cut > MAX_TRACE_COUNT ? MAX_TRACE_COUNT : cut).toString();
-	return { ...copy, history: history.slice(keep), historyTruncated: true, historyCut };
+	return { ...copy, history: history.slice(keep), historyTruncated: true, historyCut: traceCount(cut) };
 }
 
 /** What a settled run keeps of its trace ({@link settleRunTrace}): nothing for a run with no trace. */
@@ -259,13 +291,17 @@ export function settleRunTrace(
 ): SettledRunTrace {
 	if (!snapshot) return {};
 	const preview = boundSettledTrace(snapshot);
-	if (!seal || preview.historyCut === snapshot.historyCut) return { trace: preview };
+	// A preview that keeps every event and every unit replays whole without an artifact.
+	if (!seal || (preview.historyCut === snapshot.historyCut && preview.unitsDropped === snapshot.unitsDropped))
+		return { trace: preview };
 	let events: string | null = null;
 	let sealError: string | undefined;
 	try {
 		events = seal();
 	} catch (error) {
-		sealError = `trace artifact: ${error instanceof Error ? error.message : String(error)}`;
+		const message = error instanceof Error ? error.message : String(error);
+		// The native seal names the file it failed on ("trace artifact: ..." or "trace index: ...").
+		sealError = /^trace (artifact|index): /.test(message) ? message : `trace artifact: ${message}`;
 		logger.warn("A shell trace's artifact could not be sealed; its result keeps the newest history only", {
 			error: sealError,
 		});

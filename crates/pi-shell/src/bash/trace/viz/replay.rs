@@ -1,9 +1,11 @@
 //! Replay of a trace artifact read through its seek index.
 //!
 //! Events are read one bounded page at a time, through the same reduction as
-//! a journal held whole. A few reductions kept at evenly spaced cursors bound
-//! how many events any move, backward too, reduces again.
-use std::path::Path;
+//! a journal held whole. Reductions kept at cursors spaced by the bytes of
+//! event JSON between them (checkpoints) bound how much any move, backward
+//! too, reduces again. [`HistoryReplay::prepare`] takes every checkpoint in
+//! one pass, off the JS thread when the host opens the replay that way.
+use std::{collections::HashSet, path::Path};
 
 use super::{
 	Options, StoredVisualization, VizError, printer,
@@ -11,15 +13,18 @@ use super::{
 };
 use crate::bash::{
 	ids::Vpid,
-	trace::{artifact_read::ArtifactSource, history::HistoryData},
+	trace::{artifact::Record, artifact_read::ArtifactSource, history::HistoryData},
 };
 
-/// Most reduction checkpoints a replay keeps.
-pub const CHECKPOINTS: usize = 8;
-/// Fewest events between two checkpoints.
-pub const CHECKPOINT_SPACING: usize = 4096;
+/// The weight of the events between two checkpoints at first: each event
+/// weighs the bytes of its JSON (the parse a reduction does) plus
+/// [`EVENT_WEIGHT`].
+pub const CHECKPOINT_STRIDE: u64 = 2 * 1024 * 1024;
+/// What one event weighs besides its JSON bytes: the reduction's own work.
+pub const EVENT_WEIGHT: u64 = 64;
 /// Most heap bytes the checkpoints take together, as
-/// [`Reducer::heap_bytes`] estimates them.
+/// [`Reducer::heap_bytes`] estimates them; past it the stride doubles and
+/// every other checkpoint goes.
 pub const CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
 
 impl From<std::io::Error> for VizError {
@@ -38,65 +43,92 @@ enum RootVpid {
 	Resolved(Option<Vpid>),
 }
 
-/// Copies of the reduction at multiples of a spacing, taken as reductions
-/// pass them, so a move to any cursor reduces at most one spacing of events:
-/// from the newest checkpoint at or before it. The spacing is the
-/// artifact's length over [`CHECKPOINTS`], at least [`CHECKPOINT_SPACING`];
-/// past [`CHECKPOINT_BYTES`] it doubles and every other checkpoint goes.
+/// The weight of the events before cursor `cursor`, whose last event's
+/// record is `last` ([`CHECKPOINT_STRIDE`]): its end in the artifact plus
+/// [`EVENT_WEIGHT`] per event.
+const fn weight(cursor: usize, last: Option<Record>) -> u64 {
+	let end = match last {
+		Some(record) => record.end(),
+		None => 0,
+	};
+	end.saturating_add((cursor as u64).saturating_mul(EVENT_WEIGHT))
+}
+
+/// Copies of the reduction, taken as reductions pass them: at each cursor
+/// whose event crosses a multiple of the stride in weight ([`weight`]), so a
+/// move to any cursor reduces at most one stride of event weight from the
+/// newest checkpoint at or before it, however long the artifact. Past
+/// [`CHECKPOINT_BYTES`] the stride doubles and every other checkpoint goes.
 struct Checkpoints {
-	/// Events between two checkpoints.
-	spacing: usize,
-	/// The checkpoints, by cursor.
-	states:  Vec<Reducer>,
+	/// Weight between two checkpoints.
+	stride: u64,
+	/// The checkpoints, by cursor, each with the weight before its last
+	/// event and after it.
+	states: Vec<(u64, u64, Reducer)>,
 	/// Their heap bytes, estimated.
-	bytes:   usize,
+	bytes:  usize,
 }
 
 impl Checkpoints {
-	fn new(length: usize) -> Self {
-		Self {
-			spacing: length.div_ceil(CHECKPOINTS).max(CHECKPOINT_SPACING),
-			states:  Vec::new(),
-			bytes:   0,
-		}
+	const fn new() -> Self {
+		Self { stride: CHECKPOINT_STRIDE, states: Vec::new(), bytes: 0 }
 	}
 
 	/// The newest checkpoint at or before `cursor`.
 	fn at_or_before(&self, cursor: usize) -> Option<&Reducer> {
 		let after = self
 			.states
-			.partition_point(|state| state.applied() <= cursor);
-		after.checked_sub(1).map(|index| &self.states[index])
+			.partition_point(|(.., state)| state.applied() <= cursor);
+		after.checked_sub(1).map(|index| &self.states[index].2)
 	}
 
-	/// Keep a copy of `reducer` when it stands on a multiple of the spacing
-	/// that has no checkpoint yet.
-	fn offer(&mut self, reducer: &Reducer) {
+	/// Keep a copy of `reducer` when its last event, which took the weight
+	/// from `before` to `after`, crossed a multiple of the stride, and that
+	/// cursor has no checkpoint yet.
+	fn offer(&mut self, reducer: &Reducer, before: u64, after: u64) {
+		let stride = self.stride;
 		let applied = reducer.applied();
-		if applied == 0 || !applied.is_multiple_of(self.spacing) {
+		if applied == 0 || before / stride == after / stride {
 			return;
 		}
 		let at = self
 			.states
-			.partition_point(|state| state.applied() < applied);
+			.partition_point(|(.., state)| state.applied() < applied);
 		if self
 			.states
 			.get(at)
-			.is_some_and(|state| state.applied() == applied)
+			.is_some_and(|(.., state)| state.applied() == applied)
 		{
 			return;
 		}
-		let state = reducer.clone();
-		self.bytes += state.heap_bytes();
-		self.states.insert(at, state);
+		self.states.insert(at, (before, after, reducer.clone()));
+		self.bytes = self.measure();
 		while self.bytes > CHECKPOINT_BYTES {
-			self.spacing = self.spacing.saturating_mul(2);
-			let spacing = self.spacing;
+			self.stride = self.stride.saturating_mul(2);
+			let stride = self.stride;
 			self
 				.states
-				.retain(|state| state.applied().is_multiple_of(spacing));
-			self.bytes = self.states.iter().map(Reducer::heap_bytes).sum();
+				.retain(|(before, after, _)| before / stride != after / stride);
+			self.bytes = self.measure();
 		}
+	}
+
+	/// Heap bytes of the checkpoints: what each holds alone, and each chunk
+	/// they share (of output or of a table) once.
+	fn measure(&self) -> usize {
+		let mut seen = HashSet::new();
+		self
+			.states
+			.iter()
+			.map(|(.., state)| {
+				let shared: usize = state
+					.shared()
+					.filter(|&(at, _)| seen.insert(at))
+					.map(|(_, bytes)| bytes)
+					.sum();
+				state.heap_bytes() + shared
+			})
+			.sum()
 	}
 }
 
@@ -112,6 +144,8 @@ pub struct HistoryReplay {
 	checkpoints: Checkpoints,
 	/// Events the last presentation reduced.
 	reduced:     u64,
+	/// [`Self::prepare`] took every checkpoint.
+	prepared:    bool,
 	/// The root vproc, once resolved.
 	root_vpid:   RootVpid,
 }
@@ -153,13 +187,13 @@ impl HistoryReplay {
 				history_path.display()
 			))
 		})?;
-		let checkpoints = Checkpoints::new(usize::try_from(source.len()).unwrap_or(usize::MAX));
 		Ok(Self {
 			source,
 			stored,
 			reducer: None,
-			checkpoints,
+			checkpoints: Checkpoints::new(),
 			reduced: 0,
+			prepared: false,
 			root_vpid: RootVpid::Unresolved,
 		})
 	}
@@ -186,9 +220,95 @@ impl HistoryReplay {
 
 	/// Events the last presentation reduced: a move forward reduces the
 	/// events it passes, from the current reduction or a later checkpoint;
-	/// one backward, at most one checkpoint spacing.
+	/// one backward, at most one checkpoint stride.
 	pub const fn reduced(&self) -> u64 {
 		self.reduced
+	}
+
+	/// Whether [`Self::prepare`] took every checkpoint: then no move reduces
+	/// more than one stride.
+	pub const fn prepared(&self) -> bool {
+		self.prepared
+	}
+
+	/// The weight ([`weight`]) of the events a presentation at `cursor`
+	/// would reduce now: from the current reduction or the newest checkpoint
+	/// at or before it, whichever is nearer, else from the first event. Reads
+	/// two index records.
+	///
+	/// # Errors
+	/// An index record cannot be read.
+	pub fn pending_weight(&self, cursor: u64) -> Result<u64, VizError> {
+		let cursor = usize::try_from(cursor.min(self.source.len())).unwrap_or(usize::MAX);
+		let checkpoint = self
+			.checkpoints
+			.at_or_before(cursor)
+			.map_or(0, Reducer::applied);
+		let start = match &self.reducer {
+			Some(reducer) if reducer.applied() <= cursor => reducer.applied().max(checkpoint),
+			_ => checkpoint,
+		};
+		let weight_at = |count: usize| -> Result<u64, VizError> {
+			let last = count
+				.checked_sub(1)
+				.map(|index| self.source.record(index as u64))
+				.transpose()?;
+			Ok(weight(count, last))
+		};
+		Ok(weight_at(cursor)?.saturating_sub(weight_at(start)?))
+	}
+
+	/// Reduce from the current reduction to the artifact's end in one pass,
+	/// taking every checkpoint on the way, so no later move (backward or
+	/// forward) reduces more than one stride. The host runs it off the JS
+	/// thread when it opens the replay there.
+	///
+	/// # Errors
+	/// A read fails, or an event does not parse.
+	pub fn prepare(&mut self) -> Result<(), VizError> {
+		let length = usize::try_from(self.source.len())
+			.map_err(|_| VizError("trace artifact is too long for this platform".into()))?;
+		let root_vpid = self.root_vpid()?;
+		let analysis = printer::analyzed(&self.stored);
+		let mut reducer = match self.reducer.take() {
+			Some(reducer) if reducer.applied() <= length => reducer,
+			_ => Reducer::new(root_vpid),
+		};
+		let start = reducer.applied();
+		let mut last = start
+			.checked_sub(1)
+			.map(|index| self.source.record(index as u64))
+			.transpose()?;
+		let checkpoints = &mut self.checkpoints;
+		let stored = &self.stored;
+		self
+			.source
+			.visit(start as u64, length as u64, |event, record| {
+				let before = weight(reducer.applied(), last);
+				reducer.apply(stored, &analysis, &event);
+				last = Some(record);
+				checkpoints.offer(&reducer, before, weight(reducer.applied(), last));
+				true
+			})?;
+		self.reducer = Some(reducer);
+		self.prepared = true;
+		Ok(())
+	}
+
+	/// The replay's root vproc: the trace's, else (for a trace from its
+	/// first event) the first `RunStart`'s, found once.
+	fn root_vpid(&mut self) -> Result<Option<Vpid>, VizError> {
+		if let RootVpid::Resolved(root_vpid) = self.root_vpid {
+			return Ok(root_vpid);
+		}
+		let trace = &self.stored.trace;
+		let root_vpid = match trace.root_vpid {
+			Some(vpid) => Some(vpid),
+			None if !trace.history_truncated => self.first_run_start_vpid()?,
+			None => None,
+		};
+		self.root_vpid = RootVpid::Resolved(root_vpid);
+		Ok(root_vpid)
 	}
 
 	/// Measured ns since `RunStart` of event `index`.
@@ -257,19 +377,9 @@ impl HistoryReplay {
 	pub fn presentation_json(&mut self, options: &Options) -> Result<String, VizError> {
 		let length = usize::try_from(self.source.len())
 			.map_err(|_| VizError("trace artifact is too long for this platform".into()))?;
+		let root_vpid = self.root_vpid()?;
 		let trace = &self.stored.trace;
-		let (status, t_ns, truncated) = (trace.status, trace.t_ns, trace.history_truncated);
-		let root_vpid = if let RootVpid::Resolved(root_vpid) = self.root_vpid {
-			root_vpid
-		} else {
-			let root_vpid = match trace.root_vpid {
-				Some(vpid) => Some(vpid),
-				None if !truncated => self.first_run_start_vpid()?,
-				None => None,
-			};
-			self.root_vpid = RootVpid::Resolved(root_vpid);
-			root_vpid
-		};
+		let (status, t_ns, lost) = (trace.status, trace.t_ns, trace.lost());
 		let cursor = if let Some(seq) = options.cursor_seq {
 			self.count_through_seq(seq)? as usize
 		} else {
@@ -292,12 +402,20 @@ impl HistoryReplay {
 				.unwrap_or_else(|| Reducer::new(root_vpid)),
 		};
 		let start = reducer.applied();
+		let mut last = start
+			.checked_sub(1)
+			.map(|index| self.source.record(index as u64))
+			.transpose()?;
 		let stored = &self.stored;
-		self.source.visit(start as u64, cursor as u64, |event| {
-			reducer.apply(stored, &analysis, &event);
-			checkpoints.offer(&reducer);
-			true
-		})?;
+		self
+			.source
+			.visit(start as u64, cursor as u64, |event, record| {
+				let before = weight(reducer.applied(), last);
+				reducer.apply(stored, &analysis, &event);
+				last = Some(record);
+				checkpoints.offer(&reducer, before, weight(reducer.applied(), last));
+				true
+			})?;
 		self.reduced = (reducer.applied() - start) as u64;
 		if reducer.applied() != cursor {
 			return Err(VizError(format!(
@@ -312,7 +430,7 @@ impl HistoryReplay {
 			duration_ns,
 			status,
 			t_ns,
-			truncated,
+			trimmed: lost,
 		};
 		let json = {
 			let runtime = Runtime::finish(&self.stored, &analysis, &reducer, &window);
@@ -326,7 +444,7 @@ impl HistoryReplay {
 	/// when the trace names none.
 	fn first_run_start_vpid(&self) -> Result<Option<Vpid>, VizError> {
 		let mut found = None;
-		self.source.visit(0, self.source.len(), |event| {
+		self.source.visit(0, self.source.len(), |event, _| {
 			if matches!(event.data, HistoryData::RunStart) {
 				found = Some(event.vpid);
 				return false;

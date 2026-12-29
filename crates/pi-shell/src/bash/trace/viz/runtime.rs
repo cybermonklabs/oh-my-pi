@@ -3,6 +3,7 @@
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
 	hash::Hash,
+	sync::Arc,
 };
 
 use bstr::{BStr, BString, ByteSlice};
@@ -183,80 +184,266 @@ impl Observed {
 	}
 }
 
+/// Records a [`Fifo`] gathers before they freeze into a chunk its copies
+/// share.
+const FIFO_CHUNK: usize = 1024;
+
+/// A frozen chunk of a [`Fifo`]'s records: each key's newest record in the
+/// chunk, as its insertion ordinal and value; the largest ordinal; and the
+/// heap bytes the records weigh.
+struct FifoChunk<K, V> {
+	records: HashMap<K, (u64, V)>,
+	newest:  u64,
+	bytes:   usize,
+}
+
 /// A map that forgets its oldest key past [`HISTORY_EVENTS`] keys, so a
 /// table keyed by execution stays bounded however long the run. A journal
 /// held whole never has more keys than that.
+///
+/// Each key inserted while absent takes the next ordinal, and the keys
+/// present are those with the newest [`HISTORY_EVENTS`] ordinals: what a map
+/// with a queue of its keys keeps. Records freeze in chunks of
+/// [`FIFO_CHUNK`] that every copy shares, so a copy (a replay checkpoint)
+/// owns only its open records and one pointer per chunk. A key's newest
+/// record (the open ones first, then the newest chunk's) holds its value; a
+/// change to a key whose record is frozen writes an open record with the
+/// same ordinal.
 #[derive(Clone)]
 struct Fifo<K, V> {
-	map:   HashMap<K, V>,
-	order: VecDeque<K>,
+	/// Frozen chunks, oldest first.
+	frozen:   VecDeque<Arc<FifoChunk<K, V>>>,
+	/// Records since the last chunk froze.
+	open:     HashMap<K, (u64, V)>,
+	/// Ordinals taken.
+	inserted: u64,
+	/// Records held, the superseded and forgotten ones included.
+	records:  usize,
+	/// Heap bytes a record owns besides its slot.
+	weigh:    fn(&K, &V) -> usize,
 }
-impl<K: Clone + Eq + Hash, V> Default for Fifo<K, V> {
-	fn default() -> Self {
-		Self { map: HashMap::new(), order: VecDeque::new() }
+impl<K: Clone + Eq + Hash, V: Clone> Fifo<K, V> {
+	fn new(weigh: fn(&K, &V) -> usize) -> Self {
+		Self { frozen: VecDeque::new(), open: HashMap::new(), inserted: 0, records: 0, weigh }
 	}
-}
-impl<K: Clone + Eq + Hash, V> Fifo<K, V> {
+
+	/// The oldest ordinal still present.
+	const fn floor(&self) -> u64 {
+		self.inserted.saturating_sub(HISTORY_EVENTS as u64)
+	}
+
+	/// Heap bytes of one record: its slot and what it owns.
+	fn weight(&self, key: &K, value: &V) -> usize {
+		size_of::<(K, (u64, V))>() + (self.weigh)(key, value)
+	}
+
+	/// Every record, newest first: the open ones, then each chunk's from
+	/// the newest chunk.
+	fn newest_first(&self) -> impl Iterator<Item = (&K, &(u64, V))> {
+		self.open.iter().chain(
+			self
+				.frozen
+				.iter()
+				.rev()
+				.flat_map(|chunk| chunk.records.iter()),
+		)
+	}
+
+	/// `key`'s newest record, when `key` is present.
+	fn record(&self, key: &K) -> Option<&(u64, V)> {
+		let record = self.open.get(key).or_else(|| {
+			self
+				.frozen
+				.iter()
+				.rev()
+				.find_map(|chunk| chunk.records.get(key))
+		})?;
+		(record.0 >= self.floor()).then_some(record)
+	}
+
 	fn get(&self, key: &K) -> Option<&V> {
-		self.map.get(key)
+		self.record(key).map(|(_, value)| value)
 	}
 
 	fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-		self.map.get_mut(key)
+		match self.open.get(key) {
+			Some(&(ordinal, _)) if ordinal < self.floor() => return None,
+			Some(_) => {},
+			None => {
+				let (ordinal, value) = self.record(key)?.clone();
+				self.forget();
+				self.write(key.clone(), ordinal, value);
+			},
+		}
+		self.open.get_mut(key).map(|(_, value)| value)
 	}
 
 	fn insert(&mut self, key: K, value: V) {
-		if self.map.insert(key.clone(), value).is_none() {
-			self.order.push_back(key);
-			if self.order.len() > HISTORY_EVENTS
-				&& let Some(old) = self.order.pop_front()
-			{
-				self.map.remove(&old);
-			}
-		}
+		let ordinal = self
+			.record(&key)
+			.map(|&(ordinal, _)| ordinal)
+			.unwrap_or_else(|| {
+				self.inserted += 1;
+				self.inserted - 1
+			});
+		self.forget();
+		self.write(key, ordinal, value);
 	}
 
 	fn entry_or_default(&mut self, key: K) -> &mut V
 	where
 		V: Default,
 	{
-		if !self.map.contains_key(&key) {
+		if self.get_mut(&key).is_none() {
 			self.insert(key.clone(), V::default());
 		}
-		self.map.entry(key).or_default()
+		// The key is present and its record open: `get_mut` and `insert`
+		// write it last.
+		let ordinal = self.inserted.saturating_sub(1);
+		&mut self
+			.open
+			.entry(key)
+			.or_insert_with(|| (ordinal, V::default()))
+			.1
+	}
+
+	/// Put a record in the open map, freezing the open records first when
+	/// they fill a chunk and `key` is not among them.
+	fn write(&mut self, key: K, ordinal: u64, value: V) {
+		if self.open.len() >= FIFO_CHUNK && !self.open.contains_key(&key) {
+			let records = std::mem::take(&mut self.open);
+			let newest = records
+				.values()
+				.map(|&(ordinal, _)| ordinal)
+				.max()
+				.unwrap_or(0);
+			let bytes = records
+				.iter()
+				.map(|(key, (_, value))| self.weight(key, value))
+				.sum();
+			self
+				.frozen
+				.push_back(Arc::new(FifoChunk { records, newest, bytes }));
+		}
+		if self.open.insert(key, (ordinal, value)).is_none() {
+			self.records += 1;
+		}
+	}
+
+	/// Drop the chunks that hold only forgotten records; rebuild the records
+	/// once the superseded and forgotten ones outnumber the present ones.
+	fn forget(&mut self) {
+		let floor = self.floor();
+		while let Some(oldest) = self.frozen.front()
+			&& oldest.newest < floor
+		{
+			self.records -= oldest.records.len();
+			self.frozen.pop_front();
+		}
+		let present = usize::try_from(self.inserted - floor).unwrap_or(usize::MAX);
+		if self.records > present.saturating_mul(2).saturating_add(2 * FIFO_CHUNK) {
+			let mut seen = HashSet::new();
+			let mut live: Vec<(K, (u64, V))> = self
+				.newest_first()
+				.filter(|(key, _)| seen.insert(*key))
+				.filter(|(_, record)| record.0 >= floor)
+				.map(|(key, record)| (key.clone(), record.clone()))
+				.collect();
+			live.sort_by_key(|(_, (ordinal, _))| *ordinal);
+			self.frozen.clear();
+			self.open.clear();
+			self.records = 0;
+			for (key, (ordinal, value)) in live {
+				self.write(key, ordinal, value);
+			}
+		}
 	}
 
 	/// Values in the order their keys first arrived.
 	fn values(&self) -> impl Iterator<Item = &V> {
-		self.order.iter().filter_map(|key| self.map.get(key))
+		let floor = self.floor();
+		let mut seen = HashSet::new();
+		let mut live: Vec<&(u64, V)> = self
+			.newest_first()
+			.filter(|(key, _)| seen.insert(*key))
+			.map(|(_, record)| record)
+			.filter(|record| record.0 >= floor)
+			.collect();
+		live.sort_by_key(|record| record.0);
+		live.into_iter().map(|(_, value)| value)
+	}
+
+	/// Heap bytes a copy owns alone: its open records and a pointer per
+	/// chunk.
+	fn own_bytes(&self) -> usize {
+		self
+			.open
+			.iter()
+			.map(|(key, (_, value))| self.weight(key, value))
+			.sum::<usize>()
+			+ self.frozen.len() * size_of::<Arc<FifoChunk<K, V>>>()
+	}
+
+	/// The chunks this map shares with its copies, each as its address and
+	/// heap bytes.
+	fn shared(&self) -> impl Iterator<Item = (*const u8, usize)> {
+		self
+			.frozen
+			.iter()
+			.map(|chunk| (Arc::as_ptr(chunk).cast::<u8>(), chunk.bytes))
 	}
 }
 
+/// Output bytes a reduction gathers before they freeze into a chunk its
+/// copies share.
+const OUTPUT_CHUNK: usize = 64 * 1024;
+
 /// The newest output a reduction keeps: at most [`HISTORY_OUTPUT_BYTES`],
-/// cut on a character boundary. The buffer holds up to twice that between
-/// cuts, so appending stays linear.
-#[derive(Default)]
+/// cut on a character boundary. Older output is frozen in chunks that every
+/// copy shares, so a copy (a replay checkpoint) owns only its open chunk and
+/// one pointer per frozen one. A frozen chunk goes once the newer output
+/// holds [`HISTORY_OUTPUT_BYTES`] without it.
+#[derive(Clone, Default)]
 struct OutputTail {
-	text: String,
-}
-impl Clone for OutputTail {
-	/// The tail alone: [`Self::tail`] reads the same from the copy, now and
-	/// after any push.
-	fn clone(&self) -> Self {
-		Self { text: self.tail().to_owned() }
-	}
+	/// Frozen chunks, oldest first.
+	frozen:     VecDeque<Arc<str>>,
+	/// Bytes of the frozen chunks.
+	frozen_len: usize,
+	/// Output since the last chunk froze.
+	open:       String,
 }
 impl OutputTail {
 	fn push(&mut self, text: &str) {
-		self.text.push_str(text);
-		if self.text.len() > 2 * HISTORY_OUTPUT_BYTES {
-			let start = tail_start(&self.text);
-			self.text.drain(..start);
+		self.open.push_str(text);
+		if self.open.len() >= OUTPUT_CHUNK {
+			let chunk: Arc<str> = Arc::from(std::mem::take(&mut self.open));
+			self.frozen_len += chunk.len();
+			self.frozen.push_back(chunk);
+		}
+		while let Some(oldest) = self.frozen.front()
+			&& self.frozen_len - oldest.len() + self.open.len() >= HISTORY_OUTPUT_BYTES
+		{
+			self.frozen_len -= oldest.len();
+			self.frozen.pop_front();
 		}
 	}
 
-	fn tail(&self) -> &str {
-		&self.text[tail_start(&self.text)..]
+	/// The newest [`HISTORY_OUTPUT_BYTES`] of the output.
+	fn tail(&self) -> String {
+		let mut text = String::with_capacity(self.frozen_len + self.open.len());
+		for chunk in &self.frozen {
+			text.push_str(chunk);
+		}
+		text.push_str(&self.open);
+		let start = tail_start(&text);
+		text.drain(..start);
+		text
+	}
+
+	/// Heap bytes a copy owns alone: its open chunk and a pointer per frozen
+	/// one.
+	const fn own_bytes(&self) -> usize {
+		self.open.len() + self.frozen.len() * size_of::<Arc<str>>()
 	}
 }
 /// Where the newest [`HISTORY_OUTPUT_BYTES`] of `text` start, on a
@@ -309,10 +496,12 @@ impl Reducer {
 			elapsed_ns: 0,
 			observations: HashMap::new(),
 			branches: HashMap::new(),
-			setters: Fifo::default(),
-			producers: Fifo::default(),
-			frames: Fifo::default(),
-			next_arm: Fifo::default(),
+			setters: Fifo::new(|(_, name), setter| {
+				size_of::<Setter>() + name.len() + setter.name.len() + setter.value.len()
+			}),
+			producers: Fifo::new(|_, _| 0),
+			frames: Fifo::new(|_, stack| stack.len() * size_of::<u64>()),
+			next_arm: Fifo::new(|_, _| 0),
 			ended: false,
 			executing: None,
 			previous: None,
@@ -325,9 +514,9 @@ impl Reducer {
 		self.applied
 	}
 
-	/// Heap bytes this reduction holds, estimated from its tables' entries
-	/// and the text they own (not their spare capacity): what a copy of it
-	/// costs.
+	/// Heap bytes this reduction holds alone, estimated from its tables'
+	/// entries and the text they own (not their spare capacity): what a copy
+	/// of it costs, besides the chunks copies share ([`Self::shared`]).
 	pub fn heap_bytes(&self) -> usize {
 		let text = |items: &[BString]| {
 			items
@@ -351,41 +540,34 @@ impl Reducer {
 					+ observed.pipeline.len() * size_of::<i32>()
 			})
 			.sum();
-		let setters: usize = self
-			.setters
-			.map
-			.iter()
-			.map(|((_, name), setter)| {
-				2 * size_of::<(Binding, BString)>()
-					+ size_of::<Setter>()
-					+ 2 * name.len()
-					+ setter.name.len()
-					+ setter.value.len()
-			})
-			.sum();
-		let frames: usize = self
-			.frames
-			.map
-			.values()
-			.map(|stack| {
-				2 * size_of::<Vpid>() + size_of::<Vec<u64>>() + stack.len() * size_of::<u64>()
-			})
-			.sum();
 		let previous = self
 			.previous
 			.as_ref()
 			.and_then(|previous| previous.assign.as_ref())
 			.map_or(0, |(name, value)| name.len() + value.len());
-		self.output.text.len()
+		self.output.own_bytes()
 			+ observations
 			+ self.branches.len() * size_of::<(NodeKey, (bool, i32))>()
-			+ setters
-			+ self.producers.order.len() * (2 * size_of::<CmdTag>() + size_of::<NodeKey>())
-			+ frames
-			+ self.next_arm.order.len()
-				* 2
-				* size_of::<((Option<Vpid>, Option<u64>, NodeKey), usize)>()
+			+ self.setters.own_bytes()
+			+ self.producers.own_bytes()
+			+ self.frames.own_bytes()
+			+ self.next_arm.own_bytes()
 			+ previous
+	}
+
+	/// The frozen chunks this reduction shares with its copies (its output's
+	/// and its tables'), each as its address and heap bytes: a set of copies
+	/// holds each one once.
+	pub fn shared(&self) -> impl Iterator<Item = (*const u8, usize)> {
+		self
+			.output
+			.frozen
+			.iter()
+			.map(|chunk| (Arc::as_ptr(chunk).cast::<u8>(), chunk.len()))
+			.chain(self.setters.shared())
+			.chain(self.producers.shared())
+			.chain(self.frames.shared())
+			.chain(self.next_arm.shared())
 	}
 
 	/// Apply the next event.
@@ -594,8 +776,10 @@ pub(crate) struct Window {
 	pub status:      Option<i32>,
 	/// The trace's clock at its last folded event.
 	pub t_ns:        u64,
-	/// The journal starts after the run's first event.
-	pub truncated:   bool,
+	/// An event was lost for good (dropped at a limit, or a legacy trace's
+	/// uncounted loss): the presentation says its history was trimmed. Events
+	/// a trace artifact holds, or a preview left out, are not lost.
+	pub trimmed:     bool,
 }
 
 pub(crate) struct Runtime<'a> {
@@ -647,13 +831,13 @@ impl<'a> Runtime<'a> {
 			active:       HashSet::new(),
 			branches:     reducer.branches.clone(),
 			watches:      Vec::new(),
-			output:       reducer.output.tail().to_owned(),
+			output:       reducer.output.tail(),
 			timeline:     Timeline {
 				length:      window.length,
 				cursor:      window.cursor,
 				elapsed_ns:  reducer.elapsed_ns,
 				duration_ns: window.duration_ns,
-				trimmed:     window.truncated.then_some(true),
+				trimmed:     window.trimmed.then_some(true),
 			},
 			running:      false,
 			executing:    reducer.executing.unwrap_or_else(|| window.status.is_none()),
@@ -806,4 +990,102 @@ fn setter_range(
 	let unit = source.unit(key.unit as usize)?;
 	let span = *analysis.spans.get(&key)?;
 	super::printer::source_map(source, &unit).range(span)
+}
+
+#[cfg(test)]
+mod fifo_tests {
+	use std::collections::{HashMap, HashSet, VecDeque};
+
+	use super::{FIFO_CHUNK, Fifo, HISTORY_EVENTS};
+
+	/// The map with a queue of its keys that a [`Fifo`] keeps the same keys
+	/// and values as.
+	#[derive(Clone, Default)]
+	struct Model {
+		map:   HashMap<u32, u64>,
+		order: VecDeque<u32>,
+	}
+	impl Model {
+		fn insert(&mut self, key: u32, value: u64) {
+			if self.map.insert(key, value).is_none() {
+				self.order.push_back(key);
+				if self.order.len() > HISTORY_EVENTS
+					&& let Some(old) = self.order.pop_front()
+				{
+					self.map.remove(&old);
+				}
+			}
+		}
+
+		fn values(&self) -> Vec<u64> {
+			self
+				.order
+				.iter()
+				.filter_map(|key| self.map.get(key).copied())
+				.collect()
+		}
+	}
+
+	#[test]
+	fn fifo_keeps_what_a_map_with_a_queue_keeps_and_copies_share_chunks() {
+		let mut fifo: Fifo<u32, u64> = Fifo::new(|_, _| 0);
+		let mut model = Model::default();
+		let mut copies = Vec::new();
+		let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+		for step in 0..200_000_u64 {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			// Mostly new keys (a table keyed by execution); some recent or
+			// forgotten keys again; a few keys over and over.
+			let key = match seed % 8 {
+				0..=4 => step,
+				5 | 6 => step.saturating_sub(seed % 30_000),
+				_ => seed % 64,
+			} as u32;
+			match (seed >> 8) % 4 {
+				0 | 1 => {
+					fifo.insert(key, step);
+					model.insert(key, step);
+				},
+				2 => {
+					let ours = fifo.get_mut(&key).map(|value| {
+						*value += 1;
+						*value
+					});
+					let theirs = model.map.get_mut(&key).map(|value| {
+						*value += 1;
+						*value
+					});
+					assert_eq!(ours, theirs, "get_mut({key}) at step {step}");
+				},
+				_ => {
+					*fifo.entry_or_default(key) += 1;
+					if !model.map.contains_key(&key) {
+						model.insert(key, 0);
+					}
+					*model.map.entry(key).or_default() += 1;
+				},
+			}
+			assert_eq!(fifo.get(&key), model.map.get(&key), "get({key}) at step {step}");
+			assert!(fifo.records <= 2 * HISTORY_EVENTS + 3 * FIFO_CHUNK, "records at step {step}");
+			if step % 9_973 == 0 {
+				copies.push((fifo.clone(), model.clone()));
+			}
+		}
+		assert_eq!(fifo.values().copied().collect::<Vec<_>>(), model.values());
+		// A copy keeps the state it was taken at, however its source changed.
+		for (copy, model) in &copies {
+			assert_eq!(copy.values().copied().collect::<Vec<_>>(), model.values());
+		}
+		// Copies share their chunks: the distinct chunks are far fewer than
+		// the copies' chunks counted one by one.
+		let each: usize = copies.iter().map(|(copy, _)| copy.frozen.len()).sum();
+		let distinct = copies
+			.iter()
+			.flat_map(|(copy, _)| copy.shared().map(|(at, _)| at))
+			.collect::<HashSet<_>>()
+			.len();
+		assert!(distinct * 2 < each, "{distinct} distinct of {each} chunks");
+	}
 }

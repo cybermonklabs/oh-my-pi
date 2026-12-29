@@ -261,6 +261,11 @@ export interface ShellTrace {
 	 */
 	lineageDropped?: string;
 	/**
+	 * Decimal count of the compiled units the trace dropped past its bound on unit bytes (each `eval` of a new string
+	 * compiles one): it keeps no source or node table for them, so their commands replay without source. Absent when 0.
+	 */
+	unitsDropped?: string;
+	/**
 	 * The records the native journal lost for good, per limit that lost them: evicted with no trace artifact to save
 	 * them to, past the artifact's size, or not written; absent when it lost none. A replay names their count and limit
 	 * at its head ({@link shellTraceReplayNotice}).
@@ -551,6 +556,7 @@ export function isShellTrace(value: unknown): value is ShellTrace {
 		optional(value, "history", items => Array.isArray(items) && items.every(historyEntry)) &&
 		optional(value, "historyTruncated", boolean) &&
 		optional(value, "lineageDropped", decimalCount) &&
+		optional(value, "unitsDropped", decimalCount) &&
 		optional(value, "historyDropped", items => Array.isArray(items) && items.every(historyDrop)) &&
 		optional(value, "historyCut", decimalCount) &&
 		optional(value, "historySpilled", decimalCount)
@@ -672,6 +678,20 @@ interface HeadCuts {
  * Undefined when the trace starts at its first event and skips none.
  */
 export function shellTraceReplayNotice(trace: ShellTrace, options?: ShellTraceReplayNoticeOptions): string | undefined {
+	const parts = [historyReplayNotice(trace, options), unitsReplayNotice(trace)].filter(part => part !== undefined);
+	return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+/** The units {@link ShellTrace.unitsDropped} counts, named; undefined when it counts none (or is malformed). */
+function unitsReplayNotice(trace: ShellTrace): string | undefined {
+	const dropped = trace.unitsDropped === undefined ? undefined : countOf(trace.unitsDropped);
+	if (dropped === undefined || dropped === 0n) return undefined;
+	const units = `${countText(dropped)} compiled ${dropped === 1n ? "unit" : "units"}`;
+	return `Replay draws the commands of ${units} without source: the trace dropped them at its limit on unit bytes`;
+}
+
+/** What the replay of `trace` leaves out before its first event, and the gaps it skips ({@link shellTraceReplayNotice}). */
+function historyReplayNotice(trace: ShellTrace, options?: ShellTraceReplayNoticeOptions): string | undefined {
 	const fromStart = options?.fromStart === true;
 	// A sealed artifact holds the run from its first event: a loss it did not count (an artifact written before the
 	// counts, or a lineage table that overflowed before `lineageDropped`) is not a start mid-trace.

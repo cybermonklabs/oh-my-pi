@@ -119,6 +119,7 @@ impl Fixture {
 			Some(Vpid(1)),
 			events.last().map_or(0, |e| e.t_ns),
 			false,
+			false,
 		)
 	}
 }
