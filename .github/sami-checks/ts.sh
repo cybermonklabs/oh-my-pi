@@ -18,6 +18,19 @@ mkdir -p "$SC/res/logs"
 # The Chrome the browser tests launch: the pinned Chrome for Testing (bun.sh chrome), when set.
 chrome_env=()
 [ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ] && chrome_env=(PUPPETEER_EXECUTABLE_PATH="$PUPPETEER_EXECUTABLE_PATH")
+# The test servers' variables. `bunrun` builds the test process's environment with `env -i`, so a
+# variable not named here does not reach the tests: without them every server-backed case of 165
+# coding-agent files skips itself, which reads as a pass, and a file that reads a partner variable
+# (the admin URL beside the store URL) fails outright rather than skipping.
+# The names are the ones the servers step itself exported, read back from the file servers.sh wrote,
+# never a list kept here: a list kept here would lose a variable in the same breath as the check that
+# looks for it.
+server_vars=()
+[ -s "$SC/test-servers.vars" ] && mapfile -t server_vars < "$SC/test-servers.vars"
+server_env=()
+for v in "${server_vars[@]}"; do
+	[ -n "${!v:-}" ] && server_env+=("$v=${!v}")
+done
 # The per-test timeout the tree's own runner gives `bun test`: scripts/ci-test-ts.ts (testTimeoutMs,
 # applyChunkBudget) passes --timeout=OMP_TEST_TIMEOUT seconds, 30 when unset, and the tree's
 # .github/workflows/ci.yml sets OMP_TEST_TIMEOUT for its whole run (120 at 509a2d77). bun's own
@@ -58,12 +71,20 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 
 # HOME-backed tracked fixtures must stay outside temp roots, which product privacy excludes.
 # Keep each invocation's disposable HOME in job-owned $SC, outside uploaded $SC/res.
+# The environment every test process gets, built once: `bunrun` below and the ca row's scrub control
+# use this one array, so a variable dropped from it is dropped from both and the control fails rather
+# than passing over a test process that lost it.
+test_env=(
+	PATH="$(dirname "$bun"):/usr/bin:/bin"
+	OMP_TEST_TIMEOUT="$omp_timeout"
+	${chrome_env[@]+"${chrome_env[@]}"}
+	${server_env[@]+"${server_env[@]}"}
+)
 bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one `bun test`; returns its exit
 	local dir=$1 bound=$2 junit=$3 log=$4 home rc
 	shift 4
 	home=$(mktemp -d "$SC/home.XXXXXXXXXX")
-	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
+	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i "${test_env[@]}" HOME="$home" \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
 	rm -rf "${home:?}"
@@ -99,6 +120,23 @@ ca)
 	done
 	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files"
 	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file in this shard"; exit 1; }
+	# The control for the scrub: `bunrun`'s own environment array, `test_env`, run against a reader
+	# that prints each test-server variable the test process sees and ends 1 on an unset one. It is the
+	# array the tests get, not a second copy of it, so a variable dropped from the forwarding is
+	# dropped from the control too. The names it looks for come from the file the servers step wrote,
+	# which is that step's output and not this script's idea of it. A row with no such file at all is a
+	# row whose server cases would all skip.
+	[ -s "$SC/test-servers.vars" ] ||
+		{ echo "::error::the servers step named no variable ($SC/test-servers.vars is missing or empty), so every server-backed case of this row would skip"; exit 1; }
+	(cd "$SC_TREE/packages/coding-agent" && env -i "${test_env[@]}" HOME="$SC" \
+		SC_SERVER_VARS_FILE="$SC/test-servers.vars" "$bun" -e '
+			const file = process.env.SC_SERVER_VARS_FILE ?? "";
+			const names = (await Bun.file(file).text()).split("\n").map(n => n.trim()).filter(Boolean);
+			console.log("the test servers in the test process after the scrub: " +
+				names.map(n => `${n}=${process.env[n] ?? "(unset)"}`).join(" "));
+			process.exit(names.length === 0 || names.some(n => !process.env[n]) ? 1 : 0);
+		' < /dev/null) ||
+		{ echo "::error::a test server variable did not reach the test process (servers.sh starts the servers and names them; ts.sh forwards them through env -i)"; exit 1; }
 	one ts-ca "shard $shard/$SC_CA_SHARDS" packages/coding-agent 3000 --isolate "${mine[@]}"
 	;;
 checkts)
