@@ -14,7 +14,13 @@
  * ({@link SessionSender}): a ticket that no longer binds the conversation the session publishes is refused with
  * {@link StaleRequestError}, nothing is sent, and the send fails with that error ({@link sendStream},
  * {@link sendComplete}), so its caller can build once more from the committed conversation.
+ *
+ * Every send meets the same gates here, whoever makes it ({@link SendGates}): the ticket, the `/pause` hold, the
+ * cooldown of the model it goes to (pi-ai's model-call guards), the provider's in-flight caps and the session tree's
+ * cost gate. The cost gate is read as the send starts and again with the ticket in the step that sends, and the reply's
+ * cost is added to it here; no caller checks or meters a send of this module on its own.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { type AgentMessage, agentPauseGate, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
@@ -77,6 +83,7 @@ import {
 import type { AnthropicOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
 import {
 	assertModelCallAllowed,
+	currentModelCallScope,
 	guardedRequestUrl,
 	guardModelCall,
 	guardModelRequest,
@@ -87,10 +94,14 @@ import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-p
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { acquireProviderInFlightPermit } from "@oh-my-pi/pi-ai/stream";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import type { Settings } from "../config/settings";
+import { getProviderSemaphore } from "../task/provider-concurrency";
+import { CostCapError, type CostGateApi } from "./cost-gate";
 import {
 	NO_CONVERSATION_REQUESTS,
 	type NoConversationRequest,
@@ -102,6 +113,7 @@ import {
 	type SessionRequestTicket,
 	StaleRequestError,
 } from "./session-request-census";
+import { cfgProvidersMaxInFlightRequests, validateProviderMaxInFlightRequests } from "./settings";
 
 /** The ticket of a request that carries no conversation text ({@link noConversation}). */
 export interface NoConversationTicket {
@@ -162,6 +174,102 @@ export function noConversation(reason: NoConversationRequest): NoConversationTic
 	return ticket;
 }
 
+/**
+ * The gates a session tree puts every send under at the send point, beside the ticket, `/pause` and the model-call
+ * guards: its cost gate, and the settings its in-flight caps are read from (`providers.maxInFlightRequests` and a
+ * provider's own concurrency cap, `task/provider-concurrency.ts`). A send with a session's ticket meets its issuer's
+ * ({@link SessionSender}); a no-conversation send meets the gates it runs under ({@link withSendGates}), else those of
+ * the session whose model-call scope it runs in ({@link installSendGates}), else none: outside every session no tree's
+ * budget or caps apply, and pi-ai's process-wide in-flight limits still do.
+ */
+export interface SendGates {
+	/** The tree's cost gate now: a root's is replaced on `/new` and on a switch to another saved session. */
+	costGate(): CostGateApi | undefined;
+	/** The settings the in-flight caps are read from, per send; none leaves pi-ai's process-wide limits alone. */
+	settings(): Settings | undefined;
+}
+
+const scopedGates = new WeakMap<object, SendGates>();
+const runningGates = new AsyncLocalStorage<SendGates>();
+
+/** Puts every no-conversation send made in model-call `scope` (a session's) under `gates`. Returns the removal. */
+export function installSendGates(scope: object, gates: SendGates): () => void {
+	scopedGates.set(scope, gates);
+	return () => {
+		if (scopedGates.get(scope) === gates) scopedGates.delete(scope);
+	};
+}
+
+/**
+ * Runs `fn` with `gates` as the gates of every no-conversation send it makes, across its awaits: for work of a session
+ * tree that may run outside the session's model-call scope (a skill description compressed while the session is built).
+ */
+export function withSendGates<T>(gates: SendGates | undefined, fn: () => T): T {
+	return gates ? runningGates.run(gates, fn) : fn();
+}
+
+/** The gates of the session tree a tool's session belongs to: its cost gate and its settings, read per send. */
+export function sessionGates(session: { readonly costGate?: CostGateApi; readonly settings: Settings }): SendGates {
+	return { costGate: () => session.costGate, settings: () => session.settings };
+}
+
+/** The gates a send with `ticket` meets ({@link SendGates}), read where the send starts. */
+function gatesOf(ticket: SendTicket): SendGates | undefined {
+	if (!mintedNoConversation.has(ticket)) return issuers.get(ticket)?.gates;
+	const running = runningGates.getStore();
+	if (running) return running;
+	const scope = currentModelCallScope();
+	return scope === undefined ? undefined : scopedGates.get(scope);
+}
+
+/** The cost gate's refusal of the next model request under `gates`, thrown as {@link CostCapError}. */
+function admitCost(gates: SendGates | undefined): void {
+	const refusal = gates?.costGate()?.check();
+	if (refusal) throw new CostCapError(refusal);
+}
+
+/** `providers.maxInFlightRequests` of `gates`' settings; `undefined` leaves pi-ai's process-wide limits. */
+function inFlightLimits(gates: SendGates | undefined): Record<string, number> | undefined {
+	const settings = gates?.settings();
+	return settings ? validateProviderMaxInFlightRequests(cfgProvidersMaxInFlightRequests.get(settings)) : undefined;
+}
+
+/**
+ * Waits for the slots `gates`' in-flight caps give one request to `provider`, and returns their release: a slot of the
+ * provider's own concurrency cap (`task/provider-concurrency.ts`), and a `providers.maxInFlightRequests` slot unless
+ * pi-ai's chat dispatch takes that one itself (`chatDispatch`). `undefined`, with no await, when there is none to wait
+ * for. `signal` ends the wait.
+ */
+function inFlightSlots(
+	gates: SendGates | undefined,
+	provider: string,
+	signal: AbortSignal | null | undefined,
+	chatDispatch: boolean,
+): Promise<() => void> | undefined {
+	const settings = gates?.settings();
+	const semaphore = settings ? getProviderSemaphore(settings, provider) : undefined;
+	if (!semaphore && chatDispatch) return undefined;
+	return (async () => {
+		if (semaphore) await semaphore.acquire(signal ?? undefined);
+		let permit: (() => Promise<void>) | undefined;
+		try {
+			if (!chatDispatch) {
+				permit = await acquireProviderInFlightPermit(provider, inFlightLimits(gates), signal ?? undefined);
+			}
+		} catch (error) {
+			semaphore?.release();
+			throw error;
+		}
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			semaphore?.release();
+			void permit?.();
+		};
+	})();
+}
+
 /** The session that issued each request-builder ticket: its sender checks the ticket at the send. */
 const issuers = new WeakMap<object, SessionSender>();
 
@@ -175,8 +283,17 @@ export class SessionSender {
 	readonly #check: (ticket: SessionRequestTicket) => void;
 	readonly #refusals = new WeakMap<SessionRequestTicket, StaleRequestError>();
 
-	constructor(check: (ticket: SessionRequestTicket) => void) {
+	readonly #gates: SendGates | undefined;
+
+	/** `gates` are the session tree's: every send with a ticket this sender issued meets them. */
+	constructor(check: (ticket: SessionRequestTicket) => void, gates?: SendGates) {
 		this.#check = check;
+		this.#gates = gates;
+	}
+
+	/** The gates every send with a ticket of this sender meets ({@link SendGates}). */
+	get gates(): SendGates | undefined {
+		return this.#gates;
 	}
 
 	/** A ticket for one request of `path`, built from the conversation `binding` names. Only the request builder calls it. */
@@ -236,17 +353,21 @@ export function refusalOf(ticket: SendTicket): StaleRequestError | undefined {
  * `next` (the caller's own hold) answers, then the ticket is checked; a gate that closes again sends the request back
  * to wait, and the ticket is checked again after it. Its probe reads the gate, `signal`, `next`'s probe and the
  * ticket's check, and the transport reads it in the synchronous step that sends, after every payload hook: a check
- * that throws there fails the attempt with nothing sent. `onRefusal` hears of each refusal the check throws.
+ * that throws there fails the attempt with nothing sent. The cost gate of the send's `gates` is read in the same check
+ * ({@link CostCapError}), so a request that waited for a slot, for `/pause` or for a retry is refused when it would go
+ * out. `onRefusal` hears of each refusal the check throws.
  */
 function ticketHold(
 	ticket: SendTicket,
 	signal: AbortSignal | null | undefined,
 	next: DispatchHold | undefined,
 	onRefusal: ((error: unknown) => void) | undefined,
+	gates: SendGates | undefined = gatesOf(ticket),
 ): DispatchHold {
 	const check = (): void => {
 		try {
 			checkTicket(ticket);
+			admitCost(gates);
 		} catch (error) {
 			onRefusal?.(error);
 			throw error;
@@ -275,10 +396,16 @@ function ticketHold(
 /**
  * The dispatch hold that checks `ticket` as the last step before bytes leave, inside the `/pause` gate, for a
  * transport this module does not call itself (a judge, a compaction's own requests). `signal` ends its wait; `next`,
- * the caller's own hold, answers before the ticket is checked.
+ * the caller's own hold, answers before the ticket is checked. `gates` names the session tree whose cost gate the
+ * check reads, for a hold made outside the work that sends behind it; by default they are the ticket's.
  */
-export function sendHold(ticket: SendTicket, signal?: AbortSignal | null, next?: DispatchHold): DispatchHold {
-	return ticketHold(ticket, signal, next, undefined);
+export function sendHold(
+	ticket: SendTicket,
+	signal?: AbortSignal | null,
+	next?: DispatchHold,
+	gates?: SendGates,
+): DispatchHold {
+	return ticketHold(ticket, signal, next, undefined, gates ?? gatesOf(ticket));
 }
 
 /** One send's options with the ticket's hold in place, and the stale refusal its check met, if any. */
@@ -287,7 +414,11 @@ interface TicketedSend {
 	refusal: unknown;
 }
 
-function beginSend(ticket: SendTicket, options: SimpleStreamOptions | undefined): TicketedSend {
+function beginSend(
+	ticket: SendTicket,
+	options: SimpleStreamOptions | undefined,
+	gates: SendGates | undefined,
+): TicketedSend {
 	// A refusal ends the request: the provider's own retry loop would otherwise ask the hold again, and back off,
 	// for a request that can never go out.
 	const stop = new AbortController();
@@ -295,31 +426,45 @@ function beginSend(ticket: SendTicket, options: SimpleStreamOptions | undefined)
 		options: {},
 		refusal: undefined,
 	};
-	const hold = ticketHold(ticket, options?.signal, options?.beforeDispatch, error => {
-		if (send.refusal !== undefined) return;
-		send.refusal = error;
-		// Not in the probe's own step: the probe must change nothing while the transport reads it.
-		queueMicrotask(() => stop.abort(error));
-	});
+	const hold = ticketHold(
+		ticket,
+		options?.signal,
+		options?.beforeDispatch,
+		error => {
+			if (send.refusal !== undefined) return;
+			send.refusal = error;
+			// Not in the probe's own step: the probe must change nothing while the transport reads it.
+			queueMicrotask(() => stop.abort(error));
+		},
+		gates,
+	);
+	// The tree's `providers.maxInFlightRequests`, which pi-ai's chat dispatch applies; a caller's own wins.
+	const maxInFlightRequests = options?.maxInFlightRequests ?? inFlightLimits(gates);
 	send.options = {
 		...withoutCarriedTicket(options),
 		signal: options?.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal,
 		beforeDispatch: hold,
+		...(maxInFlightRequests ? { maxInFlightRequests } : {}),
 	};
 	return send;
 }
 
 /**
- * `inner`'s events, ending on the send's refusal when its check refused: the stream fails with that error (a
- * {@link StaleRequestError} names its cause), whatever failure the transport built from it.
+ * `opening`'s events once it is open, ending on the send's refusal when its check refused: the stream fails with that
+ * error (a {@link StaleRequestError} names its cause), whatever failure the transport built from it.
  */
-function endingOnRefusal(inner: AssistantMessageEventStream, send: TicketedSend): AssistantMessageEventStream {
+function endingOnRefusal(
+	opening: AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
+	send: TicketedSend | undefined,
+): AssistantMessageEventStream {
 	const outer = new AssistantMessageEventStream();
-	outer.forwardLocalWorkFrom(inner);
+	if (!(opening instanceof Promise)) outer.forwardLocalWorkFrom(opening);
 	void (async () => {
 		try {
+			const inner = opening instanceof Promise ? await opening : opening;
+			if (opening instanceof Promise) outer.forwardLocalWorkFrom(inner);
 			for await (const event of inner) {
-				if (event.type === "error" && send.refusal !== undefined) {
+				if (event.type === "error" && send?.refusal !== undefined) {
 					outer.fail(send.refusal);
 					return;
 				}
@@ -327,10 +472,10 @@ function endingOnRefusal(inner: AssistantMessageEventStream, send: TicketedSend)
 				if (event.type === "done" || event.type === "error") return;
 			}
 			const result = await inner.result();
-			if (send.refusal !== undefined && result.stopReason !== "stop") outer.fail(send.refusal);
+			if (send?.refusal !== undefined && result.stopReason !== "stop") outer.fail(send.refusal);
 			else outer.end(result);
 		} catch (error) {
-			outer.fail(send.refusal ?? error);
+			outer.fail(send?.refusal ?? error);
 		} finally {
 			outer.forwardLocalWorkFrom(undefined);
 		}
@@ -338,26 +483,63 @@ function endingOnRefusal(inner: AssistantMessageEventStream, send: TicketedSend)
 	return outer;
 }
 
-/** Stream one request to `model`, checking `ticket` as the last step before it leaves ({@link sendHold}). */
+/**
+ * `open`'s stream, opened once `gates`' in-flight caps for `provider` give it its slots ({@link inFlightSlots}), which it
+ * holds until it ends; opened at once, in this step, when there are none to wait for (a throw then is the caller's).
+ */
+function openWithinCaps(
+	gates: SendGates | undefined,
+	provider: string,
+	signal: AbortSignal | null | undefined,
+	chatDispatch: boolean,
+	open: () => AssistantMessageEventStream,
+): AssistantMessageEventStream | Promise<AssistantMessageEventStream> {
+	const slots = inFlightSlots(gates, provider, signal, chatDispatch);
+	if (!slots) return open();
+	return slots.then(release => {
+		let opened: AssistantMessageEventStream;
+		try {
+			opened = open();
+		} catch (error) {
+			release();
+			throw error;
+		}
+		opened.result().then(release, release);
+		return opened;
+	});
+}
+
+/**
+ * Stream one request to `model`, checking `ticket` as the last step before it leaves ({@link sendHold}), under the
+ * send's gates ({@link SendGates}): a cost gate that refuses throws {@link CostCapError} before anything is built, the
+ * in-flight caps hold the request until it has its slots, and the reply's cost is added to the gate.
+ */
 export function sendStream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: SimpleStreamOptions | undefined,
 	ticket: SendTicket,
 ): AssistantMessageEventStream {
-	const send = beginSend(ticket, options);
-	let inner: AssistantMessageEventStream;
+	const gates = gatesOf(ticket);
+	admitCost(gates);
+	const gate = gates?.costGate();
+	const send = beginSend(ticket, options, gates);
+	let opening: AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
 	try {
-		inner = streamSimple(model, context, send.options);
+		opening = openWithinCaps(gates, model.provider, send.options.signal, true, () =>
+			streamSimple(model, context, send.options),
+		);
 	} catch (error) {
 		throw send.refusal ?? error;
 	}
-	return endingOnRefusal(inner, send);
+	const stream = endingOnRefusal(opening, send);
+	return gate ? gate.meter(stream) : stream;
 }
 
 /**
- * Complete one request to `model`, checking `ticket` as the last step before it leaves ({@link sendHold}). A refused
- * send rejects with the refusal instead of returning a failed reply.
+ * Complete one request to `model`, checking `ticket` as the last step before it leaves ({@link sendHold}), under the
+ * send's gates as {@link sendStream} is: each attempt's cost is added to the cost gate, and the reply's when the
+ * transport reports no attempt. A refused send rejects with the refusal instead of returning a failed reply.
  */
 export async function sendComplete<TApi extends Api>(
 	model: Model<TApi>,
@@ -365,16 +547,30 @@ export async function sendComplete<TApi extends Api>(
 	options: (SimpleStreamOptions & { onAttempt?: (message: AssistantMessage) => void }) | undefined,
 	ticket: SendTicket,
 ): Promise<AssistantMessage> {
-	const send = beginSend(ticket, options);
+	const gates = gatesOf(ticket);
+	admitCost(gates);
+	const gate = gates?.costGate();
+	const send = beginSend(ticket, options, gates);
+	const onAttempt = options?.onAttempt;
+	let attempts = 0;
 	let reply: AssistantMessage;
+	const release = await inFlightSlots(gates, model.provider, send.options.signal, true);
 	try {
 		reply = await completeSimple(model, context, {
 			...send.options,
-			...(options?.onAttempt ? { onAttempt: options.onAttempt } : {}),
+			onAttempt: message => {
+				attempts++;
+				gate?.record(message.usage.cost.total);
+				onAttempt?.(message);
+			},
 		});
 	} catch (error) {
 		throw send.refusal ?? error;
+	} finally {
+		release?.();
 	}
+	// A transport that reports no attempt (a stub, a reply without usage) adds the reply's cost, if it has one.
+	if (attempts === 0) gate?.record(reply.usage?.cost?.total ?? 0);
 	if (send.refusal !== undefined && reply.stopReason !== "stop") throw send.refusal;
 	return reply;
 }
@@ -503,16 +699,53 @@ export function carriedSendTicket(options: object | undefined): SendTicket | und
  * ({@link dispatchWhenOpen}). For a POST to `model`, the model-call guards are read in that step too: a cooldown
  * recorded while the request was parked holds it, and the call rejects with `ModelCallRefusedError`. Any other method
  * (the GET of an image a generation already made) is no model call and reads no guard. A refused ticket fails the
- * call with the refusal, and nothing is sent.
+ * call with the refusal, and nothing is sent; so does the send's cost gate ({@link SendGates}), read in the same step.
+ * A POST to `model` also waits for the in-flight caps of the send's gates for the model's provider (its own
+ * concurrency cap and `providers.maxInFlightRequests`) before it waits out `/pause`, and holds their slots until the
+ * response arrives.
  */
 export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl = fetch, model?: Model<Api>): FetchImpl {
 	return (input, init) => {
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-		return dispatchWhenOpen(sendHold(ticket, signal ?? undefined), signal, () => {
-			if (model && method === "POST") assertModelCallAllowed(model);
-			return fetchImpl(input, init);
-		});
+		const gates = gatesOf(ticket);
+		const send = (called: Model<Api> | undefined): Promise<Response> =>
+			dispatchWhenOpen(ticketHold(ticket, signal, undefined, undefined, gates), signal, () => {
+				if (called) assertModelCallAllowed(called);
+				return fetchImpl(input, init);
+			});
+		if (!model || method !== "POST") return send(undefined);
+		const called = model;
+		return (async () => {
+			const release = await inFlightSlots(gates, called.provider, signal, false);
+			try {
+				return await send(called);
+			} finally {
+				release?.();
+			}
+		})();
+	};
+}
+
+/**
+ * `fetchImpl` within the in-flight caps of `gates` for `model`'s provider: a POST waits for their slots, and holds them
+ * until the response arrives; any other method is no model call and waits for none. For a transport that sends by its
+ * own fetch behind a {@link sendHold} (Mnemopi's remote completion and embedding): the hold reads the rest of the
+ * send's gates in the step that sends, and this fetch must wrap it, so the wait for a slot comes before that step.
+ */
+export function cappedFetch(model: Model<Api>, fetchImpl: FetchImpl, gates: SendGates | undefined): FetchImpl {
+	return (input, init) => {
+		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+		if (method !== "POST") return fetchImpl(input, init);
+		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+		return (async () => {
+			const release = await inFlightSlots(gates, model.provider, signal, false);
+			try {
+				return await fetchImpl(input, init);
+			} finally {
+				release?.();
+			}
+		})();
 	};
 }
 
@@ -537,10 +770,10 @@ export function sendSpeech(
 }
 
 /**
- * Transcribe audio with `model`; its request goes through {@link ticketedFetch}, as every model call through this
- * module waits out `/pause`: the request waits there, and the ticket is checked as the last step before it leaves.
- * No model is given to the fetch, so no model-call guard is read: `transcribeAudio` passes none, and a cooldown of
- * the transcription model does not keep a person from dictating.
+ * Transcribe audio with `model`; its request goes through {@link ticketedFetch} with `model`, as every model call
+ * through this module does: it waits for the in-flight caps and out `/pause`, and the ticket, the cost gate and the
+ * cooldown of `model` (the model-call guards, which `transcribeAudio` itself does not read) are checked as the last
+ * step before it leaves. A cooling transcription model holds dictation as it holds every other model call.
  *
  * The ticket's fetch wraps the fetch an `OPENAI_BASE_URL` gateway needs: `transcribeOpenAI` adds the
  * `NODE_EXTRA_CA_CERTS` CA only to a fetch of its own (`vendorRequestFetch`), and a caller's fetch, which the ticket's
@@ -553,7 +786,7 @@ export function sendTranscription(
 	ticket: SendTicket,
 ): Promise<TranscriptionResult> {
 	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(withOpenAIVendorBaseUrl(model)));
-	return transcribeAudio(model, request, { ...options, fetch: ticketedFetch(ticket, fetchImpl) });
+	return transcribeAudio(model, request, { ...options, fetch: ticketedFetch(ticket, fetchImpl, model) });
 }
 
 /** A warm-up `HEAD` to `model`'s host. A refused ticket skips it at the last step, as `options.skipIf` does. */
@@ -612,49 +845,60 @@ export function ticketedTransportFetch(ticket: SendTicket, model: Model<Api>, ho
 	return transportFetch(model, undefined, sendHold(ticket, undefined, hold));
 }
 
-/** Stream one OpenAI Responses request with the provider's own options, under the model-call guards. */
+/**
+ * One stream a provider's own function sends (`open`), under the model-call guards and the send's gates as
+ * {@link sendStream} has them: the cost gate read before anything is built, the in-flight caps (pi-ai's chat dispatch
+ * takes no slot for a provider's own function), the ticket's hold over the caller's, and the reply's cost metered.
+ */
+function sendProviderStream<TOptions extends { signal?: AbortSignal; beforeDispatch?: DispatchHold }>(
+	model: Model<Api>,
+	options: TOptions,
+	ticket: SendTicket,
+	open: (options: TOptions) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const gates = gatesOf(ticket);
+	admitCost(gates);
+	const gate = gates?.costGate();
+	const opening = openWithinCaps(gates, model.provider, options.signal, false, () =>
+		guardModelCall(model, () =>
+			open({
+				...options,
+				beforeDispatch: ticketHold(ticket, options.signal, options.beforeDispatch, undefined, gates),
+			}),
+		),
+	);
+	const stream = opening instanceof Promise ? endingOnRefusal(opening, undefined) : opening;
+	return gate ? gate.meter(stream) : stream;
+}
+
+/** Stream one OpenAI Responses request with the provider's own options ({@link sendProviderStream}). */
 export function sendOpenAIResponsesStream(
 	model: Model<"openai-responses">,
 	context: Context,
 	options: OpenAIResponsesOptions,
 	ticket: SendTicket,
 ): AssistantMessageEventStream {
-	return guardModelCall(model, () =>
-		streamOpenAIResponses(model, context, {
-			...options,
-			beforeDispatch: sendHold(ticket, options.signal, options.beforeDispatch),
-		}),
-	);
+	return sendProviderStream(model, options, ticket, sent => streamOpenAIResponses(model, context, sent));
 }
 
-/** Stream one OpenAI Chat Completions request with the provider's own options, under the model-call guards. */
+/** Stream one OpenAI Chat Completions request with the provider's own options ({@link sendProviderStream}). */
 export function sendOpenAICompletionsStream(
 	model: Model<"openai-completions">,
 	context: Context,
 	options: OpenAICompletionsOptions,
 	ticket: SendTicket,
 ): AssistantMessageEventStream {
-	return guardModelCall(model, () =>
-		streamOpenAICompletions(model, context, {
-			...options,
-			beforeDispatch: sendHold(ticket, options.signal, options.beforeDispatch),
-		}),
-	);
+	return sendProviderStream(model, options, ticket, sent => streamOpenAICompletions(model, context, sent));
 }
 
-/** Stream one Anthropic Messages request with the provider's own options, under the model-call guards. */
+/** Stream one Anthropic Messages request with the provider's own options ({@link sendProviderStream}). */
 export function sendAnthropicStream(
 	model: Model<"anthropic-messages">,
 	context: Context,
 	options: AnthropicOptions | undefined,
 	ticket: SendTicket,
 ): AssistantMessageEventStream {
-	return guardModelCall(model, () =>
-		streamAnthropic(model, context, {
-			...options,
-			beforeDispatch: sendHold(ticket, options?.signal, options?.beforeDispatch),
-		}),
-	);
+	return sendProviderStream(model, options ?? {}, ticket, sent => streamAnthropic(model, context, sent));
 }
 
 /** The auth gateway's HTTP server; every provider request its routes send goes through {@link ticketedFetch}. */

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Api, ApiKey, DispatchHold, Model } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKey, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 
 export type MnemopiLlmCompletionTask = {
 	kind: "memory-extraction";
@@ -94,6 +94,14 @@ export type MnemopiRemoteExtractionOutcome =
 /** A host's run of a remote fact extraction: it sends with `call.send`, once or more, and says how it ended. */
 export type MnemopiRemoteExtraction = (call: MnemopiRemoteExtractionCall) => Promise<MnemopiRemoteExtractionOutcome>;
 
+/**
+ * The host's send point for a remote request Mnemopi makes by fetch to `model` (a completion of `llm.baseUrl`, an
+ * embedding): it returns the fetch each attempt goes out by, given `fetchImpl`, which already waits on the dispatch
+ * hold and reads the model-call guards in the step that sends. A host applies its other per-request gates there, such
+ * as its in-flight caps for `model`'s provider.
+ */
+export type MnemopiSendFetch = (fetchImpl: FetchImpl, model: Model<Api>) => FetchImpl;
+
 export interface MnemopiRuntimeOptions {
 	embeddings?: false | MnemopiEmbeddingRuntimeOptions;
 	llm?: false | MnemopiLlmRuntimeOptions | Model<Api> | MnemopiLlmCompletion;
@@ -113,6 +121,8 @@ export interface MnemopiRuntimeOptions {
 	 * no longer current) builds it again and sends once more, and says what to fall back over.
 	 */
 	remoteExtraction?: MnemopiRemoteExtraction;
+	/** See {@link MnemopiSendFetch}. */
+	sendFetch?: MnemopiSendFetch;
 }
 
 export interface ResolvedMnemopiEmbeddingRuntimeOptions {
@@ -142,6 +152,7 @@ export interface ResolvedMnemopiRuntimeOptions {
 	debug?: boolean;
 	beforeDispatch?: DispatchHold;
 	remoteExtraction?: MnemopiRemoteExtraction;
+	sendFetch?: MnemopiSendFetch;
 }
 
 const runtimeOptionsStorage = new AsyncLocalStorage<ResolvedMnemopiRuntimeOptions>();
@@ -165,6 +176,11 @@ export function mnemopiDebugEnabled(): boolean {
 /** The active runtime scope's dispatch hold, if its instance was given one. */
 export function activeDispatchHold(): DispatchHold | undefined {
 	return runtimeOptionsStorage.getStore()?.beforeDispatch;
+}
+
+/** The active runtime scope's send point for a remote fetch ({@link MnemopiSendFetch}), if its instance was given one. */
+export function activeSendFetch(): MnemopiSendFetch | undefined {
+	return runtimeOptionsStorage.getStore()?.sendFetch;
 }
 
 /** The active runtime scope's remote fact extraction, if its instance was given one. */

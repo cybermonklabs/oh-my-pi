@@ -28,7 +28,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createMemoryCompletion } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore, MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
-import { CostGate, guardStreamFn } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import * as providerSend from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import type { SessionSend } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import { type SessionRequestTicket, StaleRequestError } from "@oh-my-pi/pi-coding-agent/session/session-request-census";
@@ -128,8 +128,11 @@ function sendPointCompletion() {
  * the sender calls it with the ticket at each send, and a refusal it throws refuses the send. A request's side stream is
  * the send point's stream at its core, which does not re-sample.
  */
-function requestBuilder(check: (ticket: SessionRequestTicket) => void = () => {}): () => SessionSend {
-	const sender = new providerSend.SessionSender(check);
+function requestBuilder(
+	check: (ticket: SessionRequestTicket) => void = () => {},
+	gates?: providerSend.SendGates,
+): () => SessionSend {
+	const sender = new providerSend.SessionSender(check, gates);
 	return () => {
 		const ticket = sender.issue("mnemopi-extract", { staleMarks: 0, generation: 0, leafId: null, branchVersion: 0 });
 		return {
@@ -373,14 +376,14 @@ describe("a retained turn's Mnemopi fact extraction", () => {
 		const manager = SessionManager.inMemory();
 		manager.appendMessage(user("Sam works at Globex."));
 		manager.appendMessage({ ...reply("Noted."), timestamp: Date.now() });
-		const built = requestBuilder()();
+		// The session's sender puts its tickets' sends under the session's gates.
+		const built = requestBuilder(undefined, { costGate: () => gate, settings: () => undefined })();
 		const gated: Context[] = [];
-		const sideStream = guardStreamFn(built.streamFn, () => gate);
 		const request: SessionSend = {
 			...built,
 			streamFn: (streamModel, context, options) => {
 				gated.push(context);
-				return sideStream(streamModel, context, options);
+				return built.streamFn(streamModel, context, options);
 			},
 		};
 		const sends = sendPointCompletion();
@@ -644,7 +647,12 @@ describe("a Mnemopi request that is not a retained turn's extraction", () => {
 		const sends = sendPointCompletion();
 		const sideStream = (ticket: providerSend.NoConversationTicket) => {
 			tickets.add(ticket);
-			return guardStreamFn(atSendPoint(ticket), () => gate);
+			const send = atSendPoint(ticket);
+			// The session's side stream runs its sends under the session's gates.
+			return ((streamModel, context, options) =>
+				providerSend.withSendGates({ costGate: () => gate, settings: () => undefined }, () =>
+					send(streamModel, context, options),
+				)) satisfies StreamFn;
 		};
 		const complete = createMemoryCompletion(
 			[{ model: mock, explicit: true }],

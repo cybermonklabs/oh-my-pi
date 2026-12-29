@@ -17,17 +17,22 @@ import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { streamedAnswer } from "../helpers/anthropic-gateway";
@@ -648,5 +653,103 @@ describe("the send point checks each request's ticket as the last step before it
 			if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
 			else Bun.env.PI_NO_TITLE = previousNoTitle;
 		}
+	});
+
+	// Mnemopi's remote fact extraction is a raw fetch on its own transport; the send point reads the session tree's
+	// cost gate for it as for every other model call. A session at its cap sends nothing; the control under it sends once.
+	it.each([0, 2])("Mnemopi remote fact extraction meets the session cost cap (spent %p)", async spent => {
+		using temp = TempDir.createSync("@omp-remote-memory-budget-");
+		const chat: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (input, init) => {
+				const url = new URL(String(input));
+				if (url.hostname !== "memory.test" || url.pathname !== "/v1/chat/completions") {
+					throw new Error(`unexpected request: ${url}`);
+				}
+				chat.push(requestBodyText(init) ?? "");
+				return Response.json({ choices: [{ message: { content: '{"facts":["The parser uses a tokenizer"]}' } }] });
+			}),
+		);
+		const session = await openSession(temp, {
+			settings: {
+				"autolearn.enabled": true,
+				"memory.backend": "mnemopi",
+				"mnemopi.scoping": "global",
+				"mnemopi.dbPath": temp.join("memory.db"),
+				"mnemopi.noEmbeddings": true,
+				"mnemopi.llmMode": "remote",
+				"mnemopi.llmBaseUrl": "http://memory.test/v1",
+				"mnemopi.llmApiKey": "fake",
+				"mnemopi.llmModel": "review-model",
+				"mnemopi.autoRetain": true,
+				"mnemopi.retainEveryNTurns": 1,
+				"mnemopi.proactiveLinking": false,
+				"session.maxCost": 1,
+			},
+		});
+		const state = getMnemopiSessionState(session);
+		if (!state) throw new Error("Mnemopi didn't start in the SDK session");
+		session.costGate.record(spent);
+		expect(session.costGate.check()?.spent).toBe(spent === 2 ? 2 : undefined);
+
+		await state.maybeRetainOnAgentEnd([]);
+		await state.memory.flushExtractions();
+
+		expect(chat.map(body => body.includes(TASK))).toEqual(spent === 2 ? [] : [true]);
+	});
+
+	// A tool's model call (here the image tool's generation) runs in the session's model-call scope, as the agent runs
+	// every tool, and the send point reads the session tree's cost gate for it. At the cap nothing is sent; the control
+	// under it sends once.
+	it.each([0, 2])("a tool's model call meets the session cost cap (spent %p)", async spent => {
+		using temp = TempDir.createSync("@omp-tool-budget-");
+		const session = await openSession(temp, { settings: { "session.maxCost": 1 } });
+		const image = buildModel({
+			id: "budget-image",
+			name: "deepinfra/budget-image",
+			api: "openai-images",
+			provider: "deepinfra",
+			baseUrl: "https://deepinfra.example/v1",
+			kind: "image",
+			reasoning: false,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		});
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("deepinfra", "key-deepinfra");
+		const registry = new ModelRegistry(authStorage, path.join(temp.path(), "tool-models.yml"));
+		registry.getAvailable = (kind = "chat") => (kind === "all" || modelKind(image) === kind ? [image] : []);
+		registry.getAll = () => [image];
+		registry.find = (provider, modelId) => (provider === image.provider && modelId === image.id ? image : undefined);
+		const posted: string[] = [];
+		const fetchImpl: ai.FetchImpl = async input => {
+			posted.push(String(input));
+			return Response.json({
+				data: [{ b64_json: Buffer.from("budget-image").toString("base64"), media_type: "image/png" }],
+			});
+		};
+		const ctx: CustomToolContext = {
+			fetch: fetchImpl,
+			sessionManager: SessionManager.inMemory(temp.path()),
+			modelRegistry: registry,
+			model: undefined,
+			settings: Settings.isolated({ modelRoles: { image: "deepinfra/budget-image" } }),
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+		session.costGate.record(spent);
+		expect(session.costGate.check()?.spent).toBe(spent === 2 ? 2 : undefined);
+
+		await ai
+			.runInModelCallScope(session.agent.modelCallScope, () =>
+				imageGenTool.execute("budget", { subject: "a lighthouse" }, undefined, ctx),
+			)
+			.catch(() => undefined);
+
+		expect(posted.length).toBe(spent === 2 ? 0 : 1);
 	});
 });

@@ -7,6 +7,7 @@ import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
+import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { STTController } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
@@ -129,6 +130,38 @@ describe("STTController cloud transcription", () => {
 
 	// The dictation's request is a model call through the send point: it waits out `/pause` like the side streams, and
 	// reaches the wire only after the resume.
+	// The send point puts dictation under the session tree's gates: a session at its cost cap sends no transcription.
+	it.each([
+		{ spent: 0, sent: 1 },
+		{ spent: 2, sent: 0 },
+	])("sends the cloud transcription only under the session's cost cap (spent $spent)", async ({ spent, sent }) => {
+		const model = getBundledModel("openai", "whisper-1");
+		settings.setModelRole("dictation", "openai/whisper-1");
+		const posted: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+			posted.push(input instanceof Request ? input.url : String(input));
+			return Response.json({ text: "budget transcript" });
+		}) as unknown as typeof fetch);
+		const gate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), spent, () => {});
+		let onAudio: ((error: Error | null, samples: Float32Array) => void) | undefined;
+		controller = new STTController(
+			callback => {
+				onAudio = callback;
+				return { stop: vi.fn() };
+			},
+			{ settings, registry: registryFor(model), getSessionId: () => "session-1", getCostGate: () => gate },
+		);
+		const editor = makeEditor();
+		const options = makeOptions();
+
+		await controller.toggle(editor, options);
+		onAudio?.(null, new Float32Array([0, 0.5]));
+		await controller.toggle(editor, options);
+
+		expect({ refused: gate.check() !== undefined, sent: posted.length }).toEqual({ refused: spent > 1, sent });
+		if (sent === 0) expect(options.showWarning).toHaveBeenCalledWith(expect.stringContaining("Cost cap reached"));
+	});
+
 	it("holds the cloud transcription request while /pause is engaged, and sends it on resume", async () => {
 		const model = getBundledModel("openai", "whisper-1");
 		settings.setModelRole("dictation", "openai/whisper-1");

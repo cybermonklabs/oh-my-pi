@@ -13,7 +13,8 @@ import { evaluateSubmitTrigger } from "./submit-trigger";
 import { encodePcm16Wav, floatToPcm16 } from "./wav";
 
 import { cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
-import { noConversation, sendTranscription } from "../session/provider-send";
+import type { CostGateApi } from "../session/cost-gate";
+import { noConversation, sendTranscription, withSendGates } from "../session/provider-send";
 
 export type SttState = "idle" | "recording" | "transcribing";
 
@@ -49,6 +50,8 @@ export interface STTControllerDependencies {
 	settings: Settings;
 	registry: SttRegistry;
 	getSessionId?: () => string;
+	/** The cost gate of the session tree the dictation is for: the send point reads it for each transcription. */
+	getCostGate?: () => CostGateApi | undefined;
 }
 
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
@@ -64,6 +67,7 @@ export class STTController {
 	readonly #settings: Settings;
 	readonly #registry: SttRegistry | undefined;
 	readonly #getSessionId: (() => string) | undefined;
+	readonly #getCostGate: (() => CostGateApi | undefined) | undefined;
 
 	// Live streaming capture.
 	#stream: SttStreamHandle | null = null;
@@ -94,11 +98,13 @@ export class STTController {
 			this.#settings = dependencies?.settings ?? settings;
 			this.#registry = dependencies?.registry;
 			this.#getSessionId = dependencies?.getSessionId;
+			this.#getCostGate = dependencies?.getCostGate;
 		} else {
 			this.#createCapture = onAudio => new AudioCapture(16_000, onAudio);
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
+			this.#getCostGate = createCaptureOrDependencies?.getCostGate;
 		}
 	}
 
@@ -337,20 +343,26 @@ export class STTController {
 		let finalText = "";
 		try {
 			const language = cfgSttLanguage.get(this.#settings);
-			const result = await sendTranscription(
-				model,
-				{
-					audio: encodePcm16Wav(this.#cloudAudio),
-					mimeType: "audio/wav",
-					fileName: "dictation.wav",
-					responseFormat: "json",
-					...(language && { language }),
-				},
-				{
-					apiKey: this.#registry.resolver(model, this.#getSessionId?.()),
-					signal: abort.signal,
-				},
-				noConversation("stt-dictation"),
+			const registry = this.#registry;
+			// The send point puts the transcription under the session tree's gates: a cost gate at its cap refuses it.
+			const result = await withSendGates(
+				{ costGate: () => this.#getCostGate?.(), settings: () => this.#settings },
+				() =>
+					sendTranscription(
+						model,
+						{
+							audio: encodePcm16Wav(this.#cloudAudio),
+							mimeType: "audio/wav",
+							fileName: "dictation.wav",
+							responseFormat: "json",
+							...(language && { language }),
+						},
+						{
+							apiKey: registry.resolver(model, this.#getSessionId?.()),
+							signal: abort.signal,
+						},
+						noConversation("stt-dictation"),
+					),
 			);
 			finalText = result.text.trim();
 		} catch (err) {

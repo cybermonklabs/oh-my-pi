@@ -437,6 +437,11 @@ export const NO_CONVERSATION_REQUESTS = {
 		reason:
 			"Mnemopi's requests other than a retained turn's extraction (consolidation of stored memories, a `retain` tool's text): stored memories and tool arguments, no live history",
 	},
+	"mnemopi-memory": {
+		file: "packages/coding-agent/src/mnemopi/turn-extraction.ts",
+		reason:
+			"a request a session's Mnemopi memory sends on its own transport outside a retained turn (a consolidation on its remote endpoint, an embedding of stored memories or tool arguments): no live history",
+	},
 	"sharpshooter-consolidate": {
 		file: "packages/coding-agent/src/sharpshooter/consolidate.ts",
 		reason: "sharpshooter's stored memory files; no conversation",

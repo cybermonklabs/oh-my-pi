@@ -593,6 +593,30 @@ async function acquireProviderInFlightSlot(
 	}
 }
 
+/**
+ * One of `provider`'s in-flight slots for a model request that does not pass {@link stream} (a transcription, an image,
+ * speech or embedding request, a provider's own stream, a host's own fetch), taken as the chat dispatch takes one: the
+ * limit is `limits[provider]`, else the process's ({@link configureProviderMaxInFlightRequests}). `signal` ends the wait.
+ * Returns the slot's release, which never rejects (a failed release is logged and stale cleanup reaps the lease), or
+ * `undefined` at once when the provider has no limit.
+ */
+export async function acquireProviderInFlightPermit(
+	provider: string,
+	limits: Record<string, number> | undefined,
+	signal: AbortSignal | undefined,
+): Promise<(() => Promise<void>) | undefined> {
+	const limit = resolveProviderInFlightLimit(provider, limits ? { maxInFlightRequests: limits } : undefined);
+	if (limit === undefined) return undefined;
+	const release = await acquireProviderInFlightSlot(provider, limit, signal);
+	let released: Promise<void> | undefined;
+	return () => {
+		released ??= release().catch(releaseError => {
+			logger.warn("Provider in-flight permit release failed", { provider, error: String(releaseError) });
+		});
+		return released;
+	};
+}
+
 export const __providerInFlightForTesting = {
 	setRoot(root: string | undefined): void {
 		providerInFlightRootOverride = root;

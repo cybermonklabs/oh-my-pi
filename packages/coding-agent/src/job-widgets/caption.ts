@@ -15,7 +15,7 @@ import systemPrompt from "../prompts/system/job-caption-system.md" with { type: 
 import userPrompt from "../prompts/system/job-caption-user.md" with { type: "text" };
 import { type ModelJobWidgetAuthorOptions, redactWidgetSample, resolveWidgetModel } from "./author";
 import type { JobWidgetBrief } from "./types";
-import { noConversation, ticketedCompleteImpl } from "../session/provider-send";
+import { noConversation, ticketedCompleteImpl, withSendGates } from "../session/provider-send";
 
 /**
  * Writes the caption of a command's job from its brief (command, intent,
@@ -71,8 +71,6 @@ export function createModelJobCaptionWriter(options: ModelJobWidgetAuthorOptions
 		const sessionId = options.sessionId();
 		const model = await resolveWidgetModel(options.settings, options.modelRegistry, sessionId, signal);
 		if (!model) return undefined;
-		const costGate = options.costGate?.();
-		costGate?.admit();
 		const obfuscate = options.obfuscate?.();
 		const redact = (text: string): string => redactWidgetSample(text, obfuscate);
 		const message: UserMessage = {
@@ -91,22 +89,26 @@ export function createModelJobCaptionWriter(options: ModelJobWidgetAuthorOptions
 		};
 		// The system prompt is the reusable prefix; the command never repeats.
 		markPerCallContextMessage(message);
-		const response = await instrumentedCompleteSimple(
-			model,
-			{ systemPrompt: [systemPrompt], messages: [message] },
-			{
-				apiKey: options.modelRegistry.resolver(model, sessionId),
-				signal,
-				disableReasoning: true,
-				maxTokens: MAX_CAPTION_TOKENS,
-			},
-			{
-				telemetry: resolveTelemetry(options.telemetry?.(), sessionId),
-				oneshotKind: "job_caption",
-				completeImpl: ticketedCompleteImpl(noConversation("job-widget-caption")),
-			},
+		// The send point puts the request under the session tree's gates: its cost gate refuses it, and adds its cost.
+		const response = await withSendGates(
+			{ costGate: () => options.costGate?.(), settings: () => options.settings },
+			() =>
+				instrumentedCompleteSimple(
+					model,
+					{ systemPrompt: [systemPrompt], messages: [message] },
+					{
+						apiKey: options.modelRegistry.resolver(model, sessionId),
+						signal,
+						disableReasoning: true,
+						maxTokens: MAX_CAPTION_TOKENS,
+					},
+					{
+						telemetry: resolveTelemetry(options.telemetry?.(), sessionId),
+						oneshotKind: "job_caption",
+						completeImpl: ticketedCompleteImpl(noConversation("job-widget-caption")),
+					},
+				),
 		);
-		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response);
 		if (response.stopReason === "error" || response.stopReason === "aborted") {
 			throw new Error(errorDisplayText(response) ?? `job caption request ${response.stopReason}`);

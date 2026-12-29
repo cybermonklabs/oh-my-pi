@@ -68,6 +68,11 @@ export function runInModelCallScope<T>(scope: object | undefined, fn: () => T): 
 	return scope === undefined ? fn() : scopeStorage.run(scope, fn);
 }
 
+/** The scope the current call runs in ({@link runInModelCallScope}), if any: a host reads its own state of a scope by it. */
+export function currentModelCallScope(): object | undefined {
+	return scopeStorage.getStore();
+}
+
 function applicable(): GuardEntry[] {
 	const scope = scopeStorage.getStore();
 	const entries = Array.from(guards);

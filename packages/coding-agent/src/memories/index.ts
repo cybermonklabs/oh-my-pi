@@ -88,7 +88,7 @@ import {
 	cfgMemoriesThreadScanLimit,
 } from "./settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { noConversation, sendComplete } from "../session/provider-send";
+import { noConversation, sendComplete, sessionGates, withSendGates } from "../session/provider-send";
 
 interface MemoryRuntimeConfig {
 	enabled: boolean;
@@ -176,7 +176,11 @@ export function startMemoryStartupTask(options: {
 	}
 
 	const signal = session.beginLocalMemoryStartup?.() ?? new AbortController().signal;
-	void runMemoryStartup({ session, settings, modelRegistry, agentDir, config: cfg, signal })
+	// The pipeline runs beside the session, outside its model-call scope: the send point puts its requests under this
+	// session tree's gates by name, so its cost gate refuses them at the cap and adds their cost.
+	void withSendGates(sessionGates(session), () =>
+		runMemoryStartup({ session, settings, modelRegistry, agentDir, config: cfg, signal }),
+	)
 		.catch(error => {
 			if (!signal.aborted) logger.warn("Memory startup failed", { error: String(error) });
 		})

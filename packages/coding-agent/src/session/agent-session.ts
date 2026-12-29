@@ -663,13 +663,16 @@ import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./ses
 import {
 	carriedTicketStreamFn,
 	carrySendTicket,
+	installSendGates,
 	noConversation,
 	type NoConversationTicket,
 	refusalOf,
+	type SendGates,
 	SessionSender,
 	type SendTicket,
 	type SessionSend,
 	sendHold,
+	withSendGates,
 } from "./provider-send";
 import {
 	SESSION_REQUEST_PATHS,
@@ -2793,7 +2796,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * This session's sender: it issues the request builder's tickets ({@link #requestConversation}) and checks each at
 	 * the send, as the last step before bytes leave ({@link #checkTicketBinding}).
 	 */
-	readonly #sender = new SessionSender(ticket => this.#checkTicketBinding(ticket));
+	/**
+	 * The gates every send of this session meets at the send point (`provider-send.ts`), with its own ticket or a
+	 * no-conversation one made in its model-call scope: the tree's cost gate and the settings of the in-flight caps.
+	 */
+	readonly #sendGates: SendGates = { costGate: () => this.#costGate, settings: () => this.settings };
+	readonly #sender = new SessionSender(ticket => this.#checkTicketBinding(ticket), this.#sendGates);
 	/** The ticket each run's latest model-call admission took, by run ordinal, for the provider call it admitted. */
 	readonly #modelCallTickets = new Map<number | undefined, SessionRequestTicket>();
 	/** The agent's newest run ordinal when the dispose began ({@link beginDispose}): a run up to it was already started. */
@@ -5672,6 +5680,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		// Refuse requests to routes cooling in the shared registry within this session's scope.
 		this.addDisposer(installModelCooldownGuard(this.#modelRegistry, this.#modelCallScope));
+		// A no-conversation send made in this session's scope (a tool's own model call) meets its gates.
+		this.addDisposer(installSendGates(this.#modelCallScope, this.#sendGates));
 		// Restore provider fallback state before conversion, independently of input preparation and recording.
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#providerFallbacks.sync()));
 		this.agent.setRouteHook(
@@ -14595,11 +14605,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The session's side stream for a request that carries no conversation text, sent with `ticket`, for code outside
-	 * the session that sends one (Mnemopi's consolidation): the route cooldown, the `/pause` hold the session's disposal
-	 * ends, the provider's in-flight cap and the session tree's cost gate apply before the send point checks the ticket.
+	 * the session that sends one (Mnemopi's consolidation): the route cooldown and the `/pause` hold the session's
+	 * disposal ends apply, and the send runs in the session's model-call scope, so the send point puts it under this
+	 * session's gates (its tree's cost gate and in-flight caps) as it checks the ticket.
 	 */
 	noConversationStreamFn(ticket: NoConversationTicket): StreamFn {
-		return (model, context, options) => this.#sideStreamFn(model, context, carrySendTicket(options, ticket));
+		return (model, context, options) =>
+			runInModelCallScope(this.#modelCallScope, () =>
+				this.#sideStreamFn(model, context, carrySendTicket(options, ticket)),
+			);
 	}
 
 	/**
@@ -21284,34 +21298,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Journal ownership follows the session manager, not the provider-side id
 		// titles request under (`sessionId` above is an isolated side identity).
 		const usageOwner = { sessionId: this.sessionManager.getSessionId(), parentId: this.sessionManager.getLeafId() };
-		// The tiny model is called directly, outside the session's metered stream, so its spend
-		// is charged here, to the gate of the session that started the request.
-		const costGate = this.#costGate;
 		const titleSignal = signal
 			? AbortSignal.any([signal, this.#titleGenerationAbortController.signal])
 			: this.#titleGenerationAbortController.signal;
-		// A capped session sends no further model requests, titles included.
-		if (titleSignal.aborted || costGate.check()) return null;
+		if (titleSignal.aborted) return null;
 		// The title request carries user text, so it follows this session's own credential
-		// redaction policy like its conversation requests (see `settingsAwareStreamFn`).
+		// redaction policy like its conversation requests (see `settingsAwareStreamFn`). The send point puts it under
+		// this session's gates, a host's title of passed-in text too: a capped session sends no title request, and each
+		// attempt's spend is charged to the gate of the session that started it.
 		const title = await withCredentialRedaction(cfgSecretsEnabled.get(this.settings), () =>
-			generateSessionTitle(
-				firstMessage,
-				// A title of the conversation carries the request builder's ticket; a host's title of text it passes in
-				// carries no conversation text.
-				ticket ?? noConversation("host-title"),
-				this.#modelRegistry,
-				this.settings,
-				sessionId,
-				this.model,
-				provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
-				customSystemPrompt ?? this.#titleSystemPrompt,
-				titleSignal,
-				parentSessionId,
-				message => {
-					costGate.record(message.usage.cost.total);
-					this.#reportTitleUsage(usageOwner, message);
-				},
+			withSendGates(this.#sendGates, () =>
+				generateSessionTitle(
+					firstMessage,
+					// A title of the conversation carries the request builder's ticket; a host's title of text it passes in
+					// carries no conversation text.
+					ticket ?? noConversation("host-title"),
+					this.#modelRegistry,
+					this.settings,
+					sessionId,
+					this.model,
+					provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
+					customSystemPrompt ?? this.#titleSystemPrompt,
+					titleSignal,
+					parentSessionId,
+					message => this.#reportTitleUsage(usageOwner, message),
+				),
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;

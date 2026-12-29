@@ -231,7 +231,7 @@ import {
 	loadEffectiveAuthAccountPolicyConfig,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
+import { CostCapError, type CostGateApi } from "./session/cost-gate";
 import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
 	formatCredentialDisabledNotice,
@@ -311,7 +311,6 @@ import {
 } from "./system-prompt";
 import type { AgentDefinition } from "./task/types";
 import { AgentOutputManager } from "./task/output-manager";
-import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
 import { spawnRootSessionId } from "./task/root-session";
 import { isScoutSpawnable } from "./task/spawn-policy";
@@ -5356,26 +5355,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// and side-channel requests (`/btw`, `/omfg`, IRC auto-replies, handoff).
 		// Keeps OpenRouter sticky-routing variants, antigravity endpoint routing,
 		// in-flight caps, and the loop guard consistent across every provider call
-		// the session drives. Wrapped in a per-provider concurrency limiter so
-		// each LLM HTTP request — not the whole subagent lifecycle — holds the
-		// slot, preventing the nested-spawn deadlock from issue #3749.
-		// Every attempt this session sends (primary, side-channel, advisor, cache warming,
-		// image-source retries) passes the session tree's cost gate once it holds its
-		// concurrency slot, and adds its cost to the gate before releasing the slot.
+		// the session drives. It ends at the send point, which puts every attempt
+		// (primary, side-channel, advisor, cache warming, image-source retries) under
+		// the session tree's gates as it puts every other send: the provider's
+		// concurrency slot for the one request alone, not the whole subagent
+		// lifecycle (the nested-spawn deadlock of issue #3749), and the cost gate,
+		// read when the attempt starts and when it goes out, and charged its cost.
 		const settingsBoundStreamFn = wrapStreamFnWithBlobUrlFallback(
-			wrapStreamFnWithProviderConcurrency(
-				settings,
-				guardStreamFn(
-					createSettingsAwareStreamFn(settings, undefined, {
-						canAutoAccept: streamModel =>
-							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
-						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
-						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
-					}),
-					currentCostGate,
-				),
-			),
+			createSettingsAwareStreamFn(settings, undefined, {
+				canAutoAccept: streamModel =>
+					anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
+				notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
+				onLane: lane => session?.noteAnthropicSlowModeLane(lane),
+				disableServerSideFallback: options.disableServerSideFallback,
+			}),
 			() => blobBroker.current,
 		);
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per

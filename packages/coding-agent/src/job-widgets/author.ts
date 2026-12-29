@@ -26,7 +26,7 @@ import type { CostGateApi } from "../session/cost-gate";
 import type { JobWidgetSourceSample } from "./runtime";
 import { JOB_WIDGET_SPEC_SCHEMA, type JobWidgetSpec } from "./spec";
 import type { JobWidgetBrief } from "./types";
-import { noConversation, ticketedCompleteImpl } from "../session/provider-send";
+import { noConversation, ticketedCompleteImpl, withSendGates } from "../session/provider-send";
 
 /** What the author is asked to write a spec for. */
 export interface JobWidgetAuthorRequest {
@@ -211,8 +211,6 @@ export function createModelJobWidgetAuthor(options: ModelJobWidgetAuthorOptions)
 		const sessionId = options.sessionId();
 		const model = await resolveWidgetModel(options.settings, options.modelRegistry, sessionId, signal);
 		if (!model) return undefined;
-		const costGate = options.costGate?.();
-		costGate?.admit();
 		const obfuscate = options.obfuscate?.();
 		const redact = (text: string): string => redactWidgetSample(text, obfuscate);
 		const message: UserMessage = {
@@ -223,38 +221,42 @@ export function createModelJobWidgetAuthor(options: ModelJobWidgetAuthorOptions)
 		// The system prompt and schema are the reusable prefix (cached by the provider). The job's
 		// samples never repeat, so a cache breakpoint on them would only bill a cache write.
 		markPerCallContextMessage(message);
-		const response = await instrumentedCompleteSimple(
-			model,
-			{
-				systemPrompt: [systemPrompt],
-				messages: [message],
-				tools: [
+		// The send point puts the request under the session tree's gates: its cost gate refuses it, and adds its cost.
+		const response = await withSendGates(
+			{ costGate: () => options.costGate?.(), settings: () => options.settings },
+			() =>
+				instrumentedCompleteSimple(
+					model,
 					{
-						name: RESPOND_TOOL,
-						description: "Install the widget spec for this job.",
-						parameters: JOB_WIDGET_SPEC_SCHEMA,
-						strict: false,
+						systemPrompt: [systemPrompt],
+						messages: [message],
+						tools: [
+							{
+								name: RESPOND_TOOL,
+								description: "Install the widget spec for this job.",
+								parameters: JOB_WIDGET_SPEC_SCHEMA,
+								strict: false,
+							},
+						],
 					},
-				],
-			},
-			{
-				apiKey: options.modelRegistry.resolver(model, sessionId),
-				signal,
-				// Spec writing is formatting work; a forced tool call also rules out thinking on some providers.
-				disableReasoning: true,
-				maxTokens: MAX_SPEC_TOKENS,
-				toolChoice: { type: "tool", name: RESPOND_TOOL },
-				// Widget specs are written beside the agent loop, for a running
-				// job: `/pause` holds the request here.
-				beforeDispatch: agentPauseGate.dispatchHold(signal),
-			},
-			{
-				telemetry: resolveTelemetry(options.telemetry?.(), sessionId),
-				oneshotKind: "job_widget",
-				completeImpl: ticketedCompleteImpl(noConversation("job-widget-author")),
-			},
+					{
+						apiKey: options.modelRegistry.resolver(model, sessionId),
+						signal,
+						// Spec writing is formatting work; a forced tool call also rules out thinking on some providers.
+						disableReasoning: true,
+						maxTokens: MAX_SPEC_TOKENS,
+						toolChoice: { type: "tool", name: RESPOND_TOOL },
+						// Widget specs are written beside the agent loop, for a running
+						// job: `/pause` holds the request here.
+						beforeDispatch: agentPauseGate.dispatchHold(signal),
+					},
+					{
+						telemetry: resolveTelemetry(options.telemetry?.(), sessionId),
+						oneshotKind: "job_widget",
+						completeImpl: ticketedCompleteImpl(noConversation("job-widget-author")),
+					},
+				),
 		);
-		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response);
 		if (response.stopReason === "error" || response.stopReason === "aborted") {
 			throw new Error(errorDisplayText(response) ?? `widget spec request ${response.stopReason}`);

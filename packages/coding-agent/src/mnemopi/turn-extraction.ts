@@ -19,7 +19,7 @@ import { logger, toError } from "@oh-my-pi/pi-utils";
 import { type HindsightMessage, prepareUserRetentionTranscript } from "../hindsight/content";
 import { messageEntryAt } from "../hindsight/transcript";
 import { redactMemorySecrets } from "../memory-backend/redact";
-import { type SessionSend, sendHold } from "../session/provider-send";
+import { noConversation, type SendGates, type SessionSend, sendHold } from "../session/provider-send";
 import {
 	SessionRequestCensusError,
 	type SessionRequestPath,
@@ -93,19 +93,23 @@ function noteRefusal(turn: RetainedTurn, error: unknown): void {
 /**
  * The dispatch hold of a session's Mnemopi memory: `base`, its `/pause` hold, and for a request started inside a
  * retained turn's store ({@link inRetainedTurn}), the turn's `mnemopi-extract` ticket, checked as the last step before
- * the request leaves (`sendHold`). Mnemopi's own transports send behind the memory's hold and read it in the step that
- * sends: the completion of `llmMode: remote` (and a pi-ai model Mnemopi calls itself), and a remote embedding of the
- * turn's text. So a request over the turn's text that a transition made stale is refused with nothing sent, and so is
+ * the request leaves (`sendHold`), with the cost gate of the session that issued it. Any other request the memory
+ * sends itself carries the `mnemopi-memory` ticket, under `gates`, the gates of the session that owns the memory: the
+ * send point reads their cost gate in the same last step. Mnemopi's own transports send behind the memory's hold and
+ * read it in the step that sends: the completion of `llmMode: remote` (and a pi-ai model Mnemopi calls itself), and a
+ * remote embedding of the turn's text. So a request over the turn's text that a transition made stale is refused with nothing sent, and so is
  * one of a turn the session gave no ticket. Mnemopi then goes on as after any failed remote call; it built the
  * request, so it is not built again. The backend's completion sends with the ticket itself, and a new one after a
  * stale refusal, so it waits on `base` alone ({@link withoutTurnTicket}).
  */
-export function retainedTurnHold(base: DispatchHold): DispatchHold {
+export function retainedTurnHold(base: DispatchHold, gates?: SendGates, lifetime?: AbortSignal): DispatchHold {
 	const byRequest = new WeakMap<SessionSend, DispatchHold>();
+	// `lifetime` ends the wait, as it ends `base`'s: a memory that closes fails its held requests with nothing sent.
+	const others = gates ? sendHold(noConversation("mnemopi-memory"), lifetime, base, gates) : base;
 	/** The hold of the request running now, and the retained turn it belongs to, if any. */
 	const current = (): { hold: DispatchHold; turn?: RetainedTurn } => {
 		const turn = carried.getStore();
-		if (!turn) return { hold: base };
+		if (!turn) return { hold: others };
 		const { request } = turn;
 		if (!request) {
 			const error = new SessionRequestCensusError(

@@ -1,6 +1,6 @@
 import { dirname } from "node:path";
 import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import type { DispatchHold } from "@oh-my-pi/pi-ai";
+import type { Api, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import type * as MnemopiNs from "@oh-my-pi/pi-mnemopi";
 import type {
 	MemoryFacadeStats,
@@ -40,6 +40,7 @@ import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/reda
 import type { Settings } from "../config/settings";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { cappedFetch, type SendGates, sessionGates } from "../session/provider-send";
 import memoryRecallChangesPrompt from "../prompts/system/memory-recall-changes.md" with { type: "text" };
 import mnemopiInstructions from "../prompts/system/mnemopi-instructions.md" with { type: "text" };
 import { type MnemopiBackendConfig, type MnemopiBankConfig, type MnemopiScoping, truncateApproxTokens } from "./config";
@@ -382,8 +383,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const lifetime = options.lifetime
 				? AbortSignal.any([this.#closing.signal, options.lifetime])
 				: this.#closing.signal;
-			// `/pause`, and a retained turn's ticket for a request Mnemopi sends over the turn's text itself.
-			this.#scoped = createScopedResources(options.config, retainedTurnHold(agentPauseGate.dispatchHold(lifetime)));
+			// `/pause`, and a retained turn's ticket for a request Mnemopi sends over the turn's text itself; the send point
+			// reads this session tree's cost gate and in-flight caps for every request the memory sends itself.
+			const gates = sessionGates(options.session);
+			this.#scoped = createScopedResources(
+				options.config,
+				retainedTurnHold(agentPauseGate.dispatchHold(lifetime), gates, lifetime),
+				gates,
+			);
 		}
 	}
 
@@ -1298,7 +1305,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 
 // `per-project-tagged` is implemented by opening both the project bank and the
 // shared bank, then merging recall results while keeping writes project-local by default.
-function createScopedResources(config: MnemopiBackendConfig, beforeDispatch: DispatchHold): MnemopiScopedResources {
+function createScopedResources(
+	config: MnemopiBackendConfig,
+	beforeDispatch: DispatchHold,
+	gates: SendGates,
+): MnemopiScopedResources {
 	// Recall feature flags are per memory instance (see `createMemory`) so concurrent
 	// sessions with different settings cannot clobber each other through process-wide
 	// defaults. MNEMOPI_POLYPHONIC_RECALL / MNEMOPI_ENHANCED_RECALL still override them.
@@ -1307,7 +1318,7 @@ function createScopedResources(config: MnemopiBackendConfig, beforeDispatch: Dis
 	const open = (bank: string): MnemopiScopedMemory => {
 		const existing = memories.get(bank);
 		if (existing) return existing;
-		const scoped = { bank, memory: createMemory(config, bank, beforeDispatch) };
+		const scoped = { bank, memory: createMemory(config, bank, beforeDispatch, gates) };
 		memories.set(bank, scoped);
 		return scoped;
 	};
@@ -1420,9 +1431,15 @@ function normalizeRecallQuery(query: string): string {
 /**
  * `beforeDispatch` holds every remote completion and embedding the memory makes for `/pause`, and checks a retained
  * turn's ticket for one started in the turn's store (`retainedTurnHold`). A retained turn's extraction on Mnemopi's
- * own endpoint that is refused as stale is built again and sent once more (`retainedTurnRemoteExtraction`).
+ * own endpoint that is refused as stale is built again and sent once more (`retainedTurnRemoteExtraction`). Each
+ * remote fetch the memory makes waits for `gates`' in-flight caps for its model's provider (`cappedFetch`).
  */
-function createMemory(config: MnemopiBackendConfig, bank: string, beforeDispatch: DispatchHold): Mnemopi {
+function createMemory(
+	config: MnemopiBackendConfig,
+	bank: string,
+	beforeDispatch: DispatchHold,
+	gates: SendGates,
+): Mnemopi {
 	const providerOptions = config.providerOptions as Record<string, unknown>;
 	const { Mnemopi } = requireMnemopi();
 	return new Mnemopi({
@@ -1435,6 +1452,7 @@ function createMemory(config: MnemopiBackendConfig, bank: string, beforeDispatch
 		...providerOptions,
 		beforeDispatch,
 		remoteExtraction: retainedTurnRemoteExtraction,
+		sendFetch: (fetchImpl: FetchImpl, model: Model<Api>) => cappedFetch(model, fetchImpl, gates),
 		proactiveLinking: config.proactiveLinking,
 		polyphonicRecall: config.polyphonicRecall,
 		enhancedRecall: config.enhancedRecall,
