@@ -1,23 +1,25 @@
-# Scratch, not for a merge (INFRA-8609): does a collection nobody waits for make the memory sampler test's two reads
-# differ, and does a full collection just before them prevent it.
-name: infra-8609 entry index bytes
+# Scratch, not for a merge (INFRA-8609, INFRA-9191): does a compaction's retry ask for more output than the refused call,
+# on the head with the old line's ports, on the line without them and on the published releases.
+name: infra-8609 compaction wire
 on:
   push:
-    branches: ["infra-8609/scratch-entry-index-*"]
+    branches: ["infra-8609/scratch-compaction-wire-*"]
 permissions:
   contents: read
   actions: read
 jobs:
   measure:
-    name: ${{ matrix.side }} ${{ matrix.mode }} ${{ matrix.part }}
+    name: ${{ matrix.side }}
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { side: repaired, mode: reads, part: 1, times: 4 }
-          - { side: repaired, mode: reads, part: 2, times: 4 }
+          - { side: head, commit: 839fae2f31e652002ad8497f604c557cefe22168 }
+          - { side: line, commit: d583b3ca0ec28d8e3f1026c7860ffec008acbb01 }
+          - { side: published, commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f }
+          - { side: published-before, commit: edb9d6efb0a4bf4d77db507927e9fab5f818ae03 }
     env:
       SC: ${{ github.workspace }}/sc
       SC_TREE: ${{ github.workspace }}/tree
@@ -35,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
-          ref: ${{ matrix.side == 'line' && '83c90bb62279a74fe449b0da2afcf4b44bcd1443' || 'ddfea0945afd6127142fdb4117f493b796631496' }}
+          ref: ${{ matrix.commit }}
           persist-credentials: false
       - name: bun 1.4.5
         run: bash tool/.github/sami-checks/bun.sh
@@ -51,10 +53,10 @@ jobs:
       - name: The only addon a workspace load reads
         run: bash tool/.github/sami-checks/bun.sh addon
       - name: Measure
-        run: bash tool/.github/infra-8609/run.sh "${{ matrix.mode }}" "${{ matrix.times }}"
+        run: bash tool/.github/infra-8609/run.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
-          name: entry-index-${{ matrix.side }}-${{ matrix.mode }}-${{ matrix.part }}
+          name: wire-${{ matrix.side }}
           path: ${{ github.workspace }}/out/
           retention-days: 14
