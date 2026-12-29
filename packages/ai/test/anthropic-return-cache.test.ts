@@ -788,7 +788,7 @@ describe("Anthropic cache breakpoints on return", () => {
 
 	it.each([
 		{ name: "restores position zero after the gateway's token was renewed", subject: "worker", marks: [0, 22] },
-		{ name: "leaves the tail markers when the gateway's token names another identity", subject: "other", marks: [21, 22] },
+		{ name: "leaves the tail markers when the token names another identity", subject: "other", marks: [21, 22] },
 	])("$name", async ({ subject, marks }) => {
 		const fixture = startFixture();
 		const { reply } = await fixture.sendMessages([user(prefix)], { apiKey: identityToken("worker", 1_800_000_000) });

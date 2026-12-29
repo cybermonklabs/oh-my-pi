@@ -3853,8 +3853,8 @@ type AnthropicCachePrefix = AnthropicCacheBoundary & {
 };
 
 /**
- * What a request's key adds to its cache route. A signed token counts as the identity it names, so a token renewed
- * within the cache's hour (a pod's gateway token) keeps the route. Any other key counts as itself.
+ * What a request's key adds to its cache route. A JWT counts as the identity it names, so a token renewed within the
+ * cache's hour (a pod's gateway token) keeps the route. Any other key counts as itself.
  */
 function cacheRouteCredential(apiKey: string): string {
 	const claims = decodeJwtPayload(apiKey);
