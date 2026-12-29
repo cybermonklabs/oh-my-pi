@@ -9,6 +9,7 @@
  * empties the saga's handed-back routes before it comes back to that route.
  */
 import { expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import { streamSimple } from "@oh-my-pi/pi-ai";
@@ -16,6 +17,12 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	ModelRouter,
+	type RouteAnswer,
+	type RouteCandidate,
+	type RouteRequest,
+} from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { withTimeout } from "@oh-my-pi/pi-utils";
@@ -68,6 +75,38 @@ function coolFor(route: string, ms: number) {
 
 function keepCold(route: string) {
 	return coolFor(route, wait);
+}
+
+const originalSchedulerWait = scheduler.wait.bind(scheduler);
+
+/**
+ * The row's clock: `Date.now` and `performance.now` stand still, and only a wait of the product on `scheduler.wait`
+ * (a retry's delay, a run's wait for a cooling route: `sleepLong`) moves them, by the time it asked for, rounded up
+ * to a whole millisecond; the wait then ends after one macrotask. A runner that stalls cannot age a cooldown the
+ * row set, as it can under `mockSchedulerWaitWithClock`, which adds the wall clock's own time. `onWait` hears each
+ * wait.
+ */
+function standStillClock(onWait: (ms: number) => void): void {
+	const wall = Date.now();
+	const ticks = Math.floor(performance.now());
+	let waited = 0;
+	vi.spyOn(Date, "now").mockImplementation(() => wall + waited);
+	vi.spyOn(performance, "now").mockImplementation(() => ticks + waited);
+	vi.spyOn(scheduler, "wait").mockImplementation((delayMs, options) => {
+		const ms = Math.ceil(delayMs);
+		waited += ms;
+		onWait(ms);
+		return originalSchedulerWait(0, options);
+	});
+}
+
+/** A router answer as a row compares it: `model <route>`, `wait <route> <ms left>ms` (or `blocked`), else its kind. */
+function answerText<T extends RouteCandidate>(answer: RouteAnswer<T>): string {
+	if (answer.kind === "model") return `model ${routeOf(answer.candidate.model)}`;
+	if (answer.kind === "wait" || answer.kind === "blocked") {
+		return `${answer.kind} ${answer.cooling.route} ${answer.cooling.untilMs - Date.now()}ms`;
+	}
+	return answer.kind;
 }
 
 function expectBudget(result: TerminalResult, tries: number) {
@@ -458,6 +497,23 @@ it("a walk that switches away and back revokes the original hand-back", async ()
 
 it("an await away from a handed-back route clears this saga's hand-back of the route it comes back to", async () => {
 	const third = routeOf(rows.model("anthropic", "claude-sonnet-4-5"));
+	// Each walk that started a retry, at the retry's notice: the router answer it decided on (the last one before
+	// the notice), then how far the row's clock moved before the next request went out.
+	const walks: { answer: string; waitedMs: number }[] = [];
+	let lastAnswer = "";
+	let waiting: (typeof walks)[number] | undefined;
+	standStillClock(ms => {
+		if (waiting) waiting.waitedMs += ms;
+	});
+	const choose = ModelRouter.prototype.choose;
+	vi.spyOn(ModelRouter.prototype, "choose").mockImplementation(async function <T extends RouteCandidate>(
+		this: ModelRouter,
+		request: RouteRequest<T>,
+	): Promise<RouteAnswer<T>> {
+		const answer = await (choose.call(this, request) as Promise<RouteAnswer<T>>);
+		lastAnswer = answerText(answer);
+		return answer;
+	});
 	let calls = 0;
 	let deadline = 0;
 	const { live, requests } = rows.session({
@@ -467,6 +523,7 @@ it("an await away from a handed-back route clears this saga's hand-back of the r
 		settings: { "retry.maxDelayMs": cap },
 		answer: () => {
 			calls++;
+			waiting = undefined;
 			// Call 1 finds both alternates cooling past the cap (set before the turn): walk 1 hands the requested
 			// route back.
 			if (calls === 1) return OVERLOADED;
@@ -483,10 +540,23 @@ it("an await away from a handed-back route clears this saga's hand-back of the r
 			return OVERLOADED;
 		},
 	});
+	live.subscribe(event => {
+		if (event.type !== "auto_retry_start") return;
+		waiting = { answer: lastAnswer, waitedMs: 0 };
+		walks.push(waiting);
+	});
 	keepCold(OPUS_ROUTE);
 	deadline = keepCold(third);
 	const result = await terminalTurn(live, "Hand the route back, wait away from it, come back to it, fail on it");
 	expect(routesOf(requests)).toEqual([SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE, SOL_ROUTE]);
+	// The row's own precondition: walks 2 and 3 answered `await`. With the attempts spent, each found the route it
+	// walked to cooling for the 300 ms the row set (the row's clock stood still meanwhile), within the cap: a walk
+	// answers that with `await` (`switch` needs a route that can serve now, `same` sends to the route that failed),
+	// and the run waited the cooldown out before it sent there. Cooldowns of 0 ms make both walks switch.
+	expect(walks.slice(1, 3)).toEqual([
+		{ answer: `wait ${OPUS_ROUTE} 300ms`, waitedMs: 300 },
+		{ answer: `wait ${SOL_ROUTE} 300ms`, waitedMs: 300 },
+	]);
 	// Walk 2 left the requested route by `await`, which empties the set as any answer but `same` does, so walk 4
 	// finds no usable route left and the third route's cooldown ends the turn.
 	expect(result.prompt.error?.code).toBe("model_cooldown");
