@@ -23,13 +23,13 @@ export default function seance(pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		if (ctx.agent?.name === "seance") {
-			// An artifact address in the old conversation means the source's artifact.
+			// An address of a stored output in the old conversation means the source's file: `artifact://N` up to 18.18, `local://<name>` since.
 			const input = event.input as any;
-			const at = /^artifact:\/\/(\d+)(.*)$/.exec(input.path ?? "");
+			const at = /^(artifact|local):\/\/([^:]+)(.*)$/.exec(input.path ?? "");
 			const source = at && (await loaded.get(ctx.sessionManager.getSessionId()));
 			if (!source) return;
-			const file = readdirSync(source.artifacts).find(name => name.startsWith(`${at[1]}.`));
-			return file ? { input: { ...input, path: `${source.artifacts}/${file}${at[2]}` } } : { block: true, reason: `the source has no artifact ${at[1]}` };
+			const file = at[1] === "local" ? `local/${at[2]}` : readdirSync(source.artifacts).find(name => name.startsWith(`${at[2]}.`));
+			return file ? { input: { ...input, path: `${source.artifacts}/${file}${at[3]}` } } : { block: true, reason: `the source has no artifact ${at[2]}` };
 		}
 		if (event.toolName !== "task") return;
 		const input = event.input as any;
