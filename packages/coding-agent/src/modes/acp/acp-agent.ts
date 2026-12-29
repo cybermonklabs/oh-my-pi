@@ -3499,7 +3499,7 @@ export class AcpAgent implements Agent {
 				},
 				navigateTree: async (targetId, options) => {
 					const result = await record.session.navigateTree(targetId, { summarize: options?.summarize });
-					return { cancelled: result.cancelled };
+					return { cancelled: result.cancelled, lostBashResult: result.lostBashResult };
 				},
 				switchSession: async sessionPath => {
 					const success = await record.session.switchSession(sessionPath);

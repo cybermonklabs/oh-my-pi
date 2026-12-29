@@ -2993,6 +2993,8 @@ type NavigateTreeResult struct {
 	Aborted *bool `json:"aborted,omitempty"`
 	// The target was a user message: its text, for the editor; the leaf moved to its parent.
 	EditorText *string `json:"editorText,omitempty"`
+	// Set on an aborted navigation whose Bash flush lost a queued result: its append failed and may have written, so it is not retried. The navigation is still cancelled; this names the result the session does not hold.
+	LostBashResult *LostBashResult `json:"lostBashResult,omitempty"`
 }
 
 func (v *NavigateTreeResult) UnmarshalJSON(data []byte) error {
@@ -3005,6 +3007,30 @@ func (v *NavigateTreeResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("cancelled", &out.Cancelled)
 	d.optional("aborted", &out.Aborted)
 	d.optional("editorText", &out.EditorText)
+	d.optional("lostBashResult", &out.LostBashResult)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// A queued Bash result a flush did not record.
+type LostBashResult struct {
+	Command string `json:"command"`
+	// The append's error message.
+	Error string `json:"error"`
+}
+
+func (v *LostBashResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LostBashResult", v.decodeFrom)
+}
+
+func (v *LostBashResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LostBashResult
+	d := fieldDecoder{raw: raw, owner: "LostBashResult"}
+	d.required("command", &out.Command)
+	d.required("error", &out.Error)
 	if d.err != nil {
 		return d.err
 	}

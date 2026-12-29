@@ -49,6 +49,11 @@ function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+/** What a person reads about a {@link LostBashResult}: the command, and why its result is not in the session. */
+export function describeLostBashResult(lost: LostBashResult): string {
+	return `The Bash result of \`${lost.command}\` was not saved to the session: ${lost.error}`;
+}
+
 export interface BashExecuteOptions {
 	excludeFromContext?: boolean;
 	useUserShell?: boolean;
@@ -213,11 +218,13 @@ export class BashRunner {
 	 * Flushes deferred bash results without changing their captured ownership. A `stop` that answers true before an
 	 * append ends the flush there: the results not yet appended stay queued, ahead of any queued since. An append
 	 * that throws ends it too, with the results after it queued the same way, so one failed write never drops a later
-	 * result, and the flush throws that append's error. The failed result itself:
+	 * result, and the flush throws. The failed result itself:
 	 * - the store refused it before writing any of it ({@link SessionEntryRefusedError}): it goes back to the front
-	 *   of the queue, and the next flush writes it ahead of the rest. A second refusal of it is a failure as below.
-	 * - any other failure may have written it, so it is not appended again: it is logged at error level as lost and
-	 *   handed to `onLost`, which a caller that will not throw the error (an aborted navigation) reports.
+	 *   of the queue, the next flush writes it ahead of the rest, and the flush throws the refusal. A second refusal
+	 *   of it is a failure as below.
+	 * - any other failure may have written it, so it is not appended again: it is logged at error level as lost,
+	 *   handed to `onLost`, which a caller that will not throw the error (an aborted navigation) reports, and the
+	 *   flush throws an error that names its command ({@link describeLostBashResult}), the append's error its cause.
 	 */
 	async flushPending(stop?: () => boolean, onLost?: (lost: LostBashResult) => void): Promise<void> {
 		if (this.#pendingMessages.length === 0) return;
@@ -237,7 +244,7 @@ export class BashRunner {
 				const lost = { command: queued.message.command, error: errorText(error) };
 				logger.error("Bash result may be lost: its append failed and is not retried", lost);
 				onLost?.(lost);
-				throw error;
+				throw new Error(describeLostBashResult(lost), { cause: error });
 			}
 			if (refusal) {
 				this.#pendingMessages = [
@@ -251,6 +258,28 @@ export class BashRunner {
 				});
 				throw refusal;
 			}
+		}
+	}
+
+	/**
+	 * Writes every deferred bash result before the session closes, in order, as {@link flushPending} writes them: a
+	 * result the store refused gets its one more try here too. Each result that cannot be written is logged at error
+	 * level and handed to `onLost`, so a close drops none unnamed. A result fails at most twice (a refusal, then any
+	 * failure), so the flushes end; a queue that outgrows that bound is named rather than left behind.
+	 */
+	async flushPendingForClose(onLost: (lost: LostBashResult) => void): Promise<void> {
+		for (let flushes = 2 * this.#pendingMessages.length + 1; this.#pendingMessages.length > 0; flushes--) {
+			if (flushes === 0) {
+				for (const queued of this.#pendingMessages.splice(0)) {
+					const lost = { command: queued.message.command, error: "the session closed before it was written" };
+					logger.error("Bash result lost: the session closed before it was written", lost);
+					onLost(lost);
+					await this.#releaseSessionTarget(queued.target);
+				}
+				return;
+			}
+			// A failed flush has already queued its refused result again, or logged and handed over its lost one.
+			await this.flushPending(undefined, onLost).catch(() => {});
 		}
 	}
 

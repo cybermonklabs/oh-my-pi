@@ -373,6 +373,11 @@ export interface RpcNavigateTreeResult {
 	aborted?: boolean;
 	/** The target was a user message: its text, for the editor (the leaf moved to its parent). */
 	editorText?: string;
+	/**
+	 * Set on an aborted navigation whose Bash flush lost a queued result: its append failed and may have written, so
+	 * it is not retried. The navigation is still cancelled; this names the result the session does not hold.
+	 */
+	lostBashResult?: { command: string; error: string };
 }
 
 /** `remove_queued_message` result. */

@@ -112,6 +112,7 @@ import type { ApprovalMode } from "../../tools/approval";
 import type { BashToolDetails } from "@oh-my-pi/pi-tui/tools/bash";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import type { EventBus } from "../../utils/event-bus";
+import type { NavigateTreeOutcome } from "../session-handler-types";
 import type {
 	AgentEndEvent,
 	AgentStartEvent,
@@ -1038,8 +1039,11 @@ export interface ExtensionCommandContext extends ExtensionContext {
 	/** Branch from a specific entry, creating a new session file. */
 	branch(entryId: string): Promise<{ cancelled: boolean }>;
 
-	/** Navigate to a different point in the session tree. */
-	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<{ cancelled: boolean }>;
+	/**
+	 * Navigate to a different point in the session tree. `lostBashResult` names a queued Bash result the navigation's
+	 * flush lost as its branch summary was aborted.
+	 */
+	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<NavigateTreeOutcome>;
 
 	/** Switch to a different session file. */
 	switchSession(sessionPath: string): Promise<{ cancelled: boolean }>;
@@ -2742,7 +2746,7 @@ export interface ExtensionCommandContextActions {
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 	}) => Promise<{ cancelled: boolean }>;
 	branch: (entryId: string) => Promise<{ cancelled: boolean }>;
-	navigateTree: (targetId: string, options?: { summarize?: boolean }) => Promise<{ cancelled: boolean }>;
+	navigateTree: (targetId: string, options?: { summarize?: boolean }) => Promise<NavigateTreeOutcome>;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	switchSession: (sessionPath: string) => Promise<{ cancelled: boolean }>;
 	reload: () => Promise<void>;

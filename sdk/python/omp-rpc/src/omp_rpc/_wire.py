@@ -820,6 +820,16 @@ class NavigateTreeResult:
     """Only ever `true`: `abort_branch_summary` stopped the summary; nothing moved."""
     editor_text: str | None = None
     """The target was a user message: its text, for the editor; the leaf moved to its parent."""
+    lost_bash_result: LostBashResult | None = None
+    """Set on an aborted navigation whose Bash flush lost a queued result: its append failed and may have written, so it is not retried. The navigation is still cancelled; this names the result the session does not hold."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LostBashResult:
+    """A queued Bash result a flush did not record."""
+    command: str
+    error: str
+    """The append's error message."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2239,6 +2249,15 @@ def parse_navigate_tree_result(value: object, path: str = "NavigateTreeResult") 
         cancelled=required(payload, "cancelled", decode_bool, path),
         aborted=optional(payload, "aborted", decode_bool, path),
         editor_text=optional(payload, "editorText", decode_str, path),
+        lost_bash_result=optional(payload, "lostBashResult", parse_lost_bash_result, path),
+    )
+
+
+def parse_lost_bash_result(value: object, path: str = "LostBashResult") -> LostBashResult:
+    payload = expect_object(value, path)
+    return LostBashResult(
+        command=required(payload, "command", decode_str, path),
+        error=required(payload, "error", decode_str, path),
     )
 
 
@@ -4166,6 +4185,7 @@ __all__ = [
     "LoginProvider",
     "LogoutAccount",
     "LogoutResult",
+    "LostBashResult",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
     "MessageContent",
@@ -4354,6 +4374,7 @@ __all__ = [
     "parse_login_provider",
     "parse_logout_account",
     "parse_logout_result",
+    "parse_lost_bash_result",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",
     "parse_message_end_event",

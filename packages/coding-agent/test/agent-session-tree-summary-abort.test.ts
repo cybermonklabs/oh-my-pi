@@ -1175,13 +1175,19 @@ describe("an abort that lands inside one step of the navigation", () => {
 		lostLogged: () => { command: string; error: string }[];
 		/** The commands of the Bash results in the agent's context. */
 		agentResults: () => string[];
+		/** The error notices the session emitted for its Bash results. */
+		notices: string[];
 	}
 
 	/**
 	 * Queues two real Bash results (recorded while the session streams) and navigates with a hook summary; `first`
 	 * says what happens as the first queued result is appended. The navigation's error, if any, is its result.
+	 * `reportsLostBashResult` is the caller's, as `/tree` and RPC `navigate_tree` pass it.
 	 */
-	async function flushTwoBashResults(first: FirstAppend): Promise<FlushedBash> {
+	async function flushTwoBashResults(
+		first: FirstAppend,
+		{ reportsLostBashResult }: { reportsLostBashResult?: boolean } = {},
+	): Promise<FlushedBash> {
 		ctx = await createTestSession({
 			inMemory: true,
 			extensionRunner: {
@@ -1249,8 +1255,12 @@ describe("an abort that lands inside one step of the navigation", () => {
 			}
 			return append(message);
 		});
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.level === "error" && event.source === "bash") notices.push(event.message);
+		});
 		const result = await session
-			.navigateTree(target, { summarize: true })
+			.navigateTree(target, { summarize: true, reportsLostBashResult })
 			.catch((error: unknown) => ({ threw: error instanceof Error ? error.message : error }));
 		if (!beforeWriting) {
 			expect(writes[0]?.command, "UNKNOWN: no queued Bash result was appended").toBe("first Bash command");
@@ -1269,6 +1279,7 @@ describe("an abort that lands inside one step of the navigation", () => {
 			oldLeaf,
 			lostLogged: () => errorLogs.mock.calls.flatMap(([, fields]) => (isLostResult(fields) ? [fields] : [])),
 			agentResults: () => bashCommandsIn(session.agent.state.messages),
+			notices,
 		};
 	}
 
@@ -1320,7 +1331,9 @@ describe("an abort that lands inside one step of the navigation", () => {
 
 	it("keeps the next Bash result queued when the first append throws with no abort, and shows the error", async () => {
 		const row = await flushTwoBashResults("the append throws");
-		expect(row.result).toEqual({ threw: "the append failed" });
+		expect(row.result).toEqual({
+			threw: "The Bash result of `first Bash command` was not saved to the session: the append failed",
+		});
 		await expectNextResultKeptOnce(row);
 	});
 
@@ -1363,6 +1376,28 @@ describe("an abort that lands inside one step of the navigation", () => {
 		expect(row.writes.map(write => write.command)).toEqual(["second Bash command"]);
 		expect(row.sessionManager.getEntry(row.writes[0].entry)?.parentId).toBe(row.oldLeaf);
 		expect(row.session.hasPendingBashMessages).toBe(false);
+	});
+
+	it("names a lost Bash result in an error notice for a caller that does not report it itself", async () => {
+		const row = await flushTwoBashResults("the abort lands and the append fails before writing");
+		expect(row.result).toMatchObject({ cancelled: true, aborted: true });
+		expect(row.notices).toEqual([expect.stringContaining("first Bash command")]);
+		expect(row.notices[0]).toContain("the append failed before writing");
+	});
+
+	it("emits no notice for a caller that reports the lost Bash result itself", async () => {
+		const row = await flushTwoBashResults("the abort lands and the append fails before writing", {
+			reportsLostBashResult: true,
+		});
+		const lost = { command: "first Bash command", error: "the append failed before writing" };
+		expect(row.result).toEqual({ cancelled: true, aborted: true, lostBashResult: lost });
+		expect(row.notices).toEqual([]);
+	});
+
+	it("control: a cancellation with no lost Bash result emits no notice", async () => {
+		const row = await flushTwoBashResults("the abort lands");
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expect(row.notices).toEqual([]);
 	});
 
 	/**
@@ -1718,7 +1753,11 @@ describe("a queued Bash result the store refuses before writing it", () => {
 
 	it("logs a result refused twice as lost, and writes the one after it at the next flush", async () => {
 		expect(await refuseFirst(2)).toEqual({
-			flushes: ["Entry missing-entry not found", "Entry missing-entry not found", "flushed"],
+			flushes: [
+				"Entry missing-entry not found",
+				"The Bash result of `first` was not saved to the session: Entry missing-entry not found",
+				"flushed",
+			],
 			queued: false,
 			leafStayed: true,
 			results: [["second", "old branch"]],

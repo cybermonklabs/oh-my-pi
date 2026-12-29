@@ -2459,7 +2459,9 @@ export class SessionMaintenance {
 				customInstructions,
 				signal: compactionAbortController.signal,
 			});
-			if (hook.kind === "aborted") {
+			// An abort a getter queued lands after the hooks' last check, before this resumes: it cancels too, so the
+			// `session.compacting` hook below never starts after the abort.
+			if (hook.kind === "aborted" || compactionAbortController.signal.aborted) {
 				throw new CompactionCancelledError(undefined, { cause: compactionAbortController.signal.reason });
 			}
 			if (hook.kind === "cancel") throw new CompactionCancelledError();
@@ -5126,21 +5128,23 @@ export class SessionMaintenance {
 	/**
 	 * Emits `session_before_compact` and reads the hooks' answer while the event's signal is live. The answer is
 	 * extension code (its fields can be getters), so once the abort lands, in a hook or in one of those getters, no
-	 * further field of it is read and the answer is `aborted`; a getter that throws after the abort is the abort's.
-	 * Each field is read once, `cancel` first, and a hook's compaction is copied field by field, so no later step reads
-	 * the hook's object.
+	 * further field of it is read and the answer is `aborted`. An error after the abort is the abort's, wherever it is
+	 * thrown (a getter maintenance reads here, or one the extension runner reads before it returns): the answer is
+	 * `aborted` and the error is logged as a warning. Each field is read once, `cancel` first, and a hook's compaction
+	 * is copied field by field, so no later step reads the hook's object. The caller checks the signal again once this
+	 * returns: an abort queued in a getter (a microtask) lands only after the last check here.
 	 */
 	async #askBeforeCompactHooks(event: Omit<SessionBeforeCompactEvent, "type">): Promise<BeforeCompactAnswer> {
 		const runner = this.#host.extensionRunner;
 		if (!runner?.hasHandlers("session_before_compact")) return { kind: "continue", compaction: undefined };
 		const { signal } = event;
-		const answer = (await runner.emit({
-			type: "session_before_compact",
-			...event,
-		})) as SessionBeforeCompactResult | undefined;
-		if (signal.aborted) return { kind: "aborted" };
-		if (!answer) return { kind: "continue", compaction: undefined };
 		try {
+			const answer = (await runner.emit({
+				type: "session_before_compact",
+				...event,
+			})) as SessionBeforeCompactResult | undefined;
+			if (signal.aborted) return { kind: "aborted" };
+			if (!answer) return { kind: "continue", compaction: undefined };
 			const cancel = answer.cancel;
 			if (signal.aborted) return { kind: "aborted" };
 			if (cancel) return { kind: "cancel" };
@@ -5154,8 +5158,11 @@ export class SessionMaintenance {
 			}
 			return { kind: "continue", compaction: compaction as unknown as CompactionResult };
 		} catch (error) {
-			if (signal.aborted) return { kind: "aborted" };
-			throw error;
+			if (!signal.aborted) throw error;
+			logger.warn("A session_before_compact hook's answer failed after the compaction's abort; it is cancelled", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return { kind: "aborted" };
 		}
 	}
 
@@ -7467,8 +7474,9 @@ export class SessionMaintenance {
 				customInstructions: undefined,
 				signal: autoCompactionSignal,
 			});
-			// A hook's cancel, or an abort that landed while the hooks ran or their answer was read.
-			if (hook.kind !== "continue") {
+			// A hook's cancel, or an abort that landed while the hooks ran or their answer was read, or one a getter
+			// queued, which lands after the hooks' last check: the `session.compacting` hook below never starts after it.
+			if (hook.kind !== "continue" || autoCompactionSignal.aborted) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",

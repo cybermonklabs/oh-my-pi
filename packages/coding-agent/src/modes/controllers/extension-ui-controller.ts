@@ -386,7 +386,7 @@ export class ExtensionUiController {
 			navigateTree: async (targetId, options) => {
 				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
 				if (result.cancelled) {
-					return { cancelled: true };
+					return { cancelled: true, lostBashResult: result.lostBashResult };
 				}
 
 				// Update UI
@@ -634,7 +634,7 @@ export class ExtensionUiController {
 			navigateTree: async (targetId, options) => {
 				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
 				if (result.cancelled) {
-					return { cancelled: true };
+					return { cancelled: true, lostBashResult: result.lostBashResult };
 				}
 
 				// Update UI

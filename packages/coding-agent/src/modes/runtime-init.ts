@@ -517,7 +517,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				wrapSessionChange(
 					async () => {
 						const result = await session.navigateTree(targetId, { summarize: navOptions?.summarize });
-						return { cancelled: result.cancelled };
+						return { cancelled: result.cancelled, lostBashResult: result.lostBashResult };
 					},
 					{ detachesRun: false },
 				),

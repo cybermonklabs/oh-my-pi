@@ -16,7 +16,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	type BeforeCompactAbortPoint,
 	beforeCompactAnswer,
@@ -131,6 +131,30 @@ describe("an abort of a manual compaction in its session_before_compact hook", (
 		expect(readsAfterTheAbort(row.reads)).toEqual([]);
 		expect(row).toMatchObject({ outcome: "cancelled", compactions: 0 });
 	});
+
+	it("control: with no abort, an answer with no compaction goes on to the session.compacting hook", async () => {
+		expect(await compactByHand("the empty compaction getter, which lands no abort")).toEqual({
+			outcome: "Error: the session.compacting hook ran",
+			compactions: 0,
+			reads: ["cancel", "compaction", "session.compacting"],
+		});
+	});
+
+	it("control: calls no session.compacting hook after an abort an empty answer's getter lands at once", async () => {
+		expect(await compactByHand("the empty compaction getter at once")).toEqual({
+			outcome: "cancelled",
+			compactions: 0,
+			reads: ["cancel", "compaction"],
+		});
+	});
+
+	it("calls no session.compacting hook after an abort an empty answer's getter queues in a microtask", async () => {
+		expect(await compactByHand("the empty compaction getter in a microtask")).toEqual({
+			outcome: "cancelled",
+			compactions: 0,
+			reads: ["cancel", "compaction"],
+		});
+	});
 });
 
 describe("an abort of an automatic compaction in its session_before_compact hook", () => {
@@ -183,14 +207,31 @@ describe("an abort of an automatic compaction in its session_before_compact hook
 			reads: [],
 		});
 	});
+
+	it("control: calls no session.compacting hook after an abort an empty answer's getter lands at once", async () => {
+		expect(await compactAfterTheTurn("the empty compaction getter at once")).toEqual({
+			ends: [{ aborted: true }],
+			compactions: 0,
+			reads: ["cancel", "compaction"],
+		});
+	});
+
+	it("calls no session.compacting hook after an abort an empty answer's getter queues in a microtask", async () => {
+		expect(await compactAfterTheTurn("the empty compaction getter in a microtask")).toEqual({
+			ends: [{ aborted: true }],
+			compactions: 0,
+			reads: ["cancel", "compaction"],
+		});
+	});
 });
 
 describe("an abort of a manual compaction in a real extension runner's hook", () => {
 	/**
 	 * Compacts by hand through a real runner over two extensions: the first one's hook answers with getters and lands
-	 * the abort at `abortAt`; the second one's hook only counts its calls.
+	 * the abort at `abortAt` (with `deliverAbort: false`, that point calls nothing); the second one's hook only counts
+	 * its calls.
 	 */
-	async function compactThroughTwoExtensions(abortAt: BeforeCompactAbortPoint) {
+	async function compactThroughTwoExtensions(abortAt: BeforeCompactAbortPoint, { deliverAbort = true } = {}) {
 		const tempDir = TempDir.createSync("@pi-compaction-hook-abort-");
 		tempDirs.push(tempDir);
 		const sessionManager = SessionManager.inMemory(tempDir.path());
@@ -226,7 +267,9 @@ describe("an abort of a manual compaction in a real extension runner's hook", ()
 		);
 		const runner = new ExtensionRunner([first, second], runtime, tempDir.path(), sessionManager, modelRegistry);
 		const { session } = sessionWithTwoTurns(runner, sessionManager);
-		abort = () => void session.abortCompaction("the extension's abort");
+		abort = () => {
+			if (deliverAbort) void session.abortCompaction("the extension's abort");
+		};
 		const outcome = await session.compact().then(
 			() => "committed",
 			(error: unknown) => (error instanceof CompactionCancelledError ? "cancelled" : String(error)),
@@ -248,6 +291,30 @@ describe("an abort of a manual compaction in a real extension runner's hook", ()
 			reads: ["cancel"],
 			secondHookCalls: 0,
 		});
+	});
+
+	it("control: with no abort, the real runner reports the error of a cancel getter that throws", async () => {
+		const row = await compactThroughTwoExtensions("the cancel getter, which then throws", { deliverAbort: false });
+		expect(row).toEqual({
+			outcome: "Error: the cancel getter failed",
+			compactions: 0,
+			reads: ["cancel"],
+			secondHookCalls: 0,
+		});
+	});
+
+	it("cancels, and logs the error as a warning, when a cancel getter the real runner reads lands the abort and then throws", async () => {
+		const warnings = vi.spyOn(logger, "warn");
+		expect(await compactThroughTwoExtensions("the cancel getter, which then throws")).toEqual({
+			outcome: "cancelled",
+			compactions: 0,
+			reads: ["cancel"],
+			secondHookCalls: 0,
+		});
+		const errors = warnings.mock.calls.flatMap(([, fields]) =>
+			typeof fields === "object" && fields !== null && "error" in fields ? [fields.error] : [],
+		);
+		expect(errors).toContain("the cancel getter failed");
 	});
 
 	it("reads no field of the answer of a hook that lands the abort, and calls no further hook", async () => {

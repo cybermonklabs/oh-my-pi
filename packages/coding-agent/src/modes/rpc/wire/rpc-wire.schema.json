@@ -3129,11 +3129,32 @@
 				"editorText": {
 					"type": "string",
 					"description": "The target was a user message: its text, for the editor; the leaf moved to its parent."
+				},
+				"lostBashResult": {
+					"$ref": "#/$defs/LostBashResult",
+					"description": "Set on an aborted navigation whose Bash flush lost a queued result: its append failed and may have written, so it is not retried. The navigation is still cancelled; this names the result the session does not hold."
 				}
 			},
 			"required": [
 				"cancelled"
 			]
+		},
+		"LostBashResult": {
+			"type": "object",
+			"properties": {
+				"command": {
+					"type": "string"
+				},
+				"error": {
+					"type": "string",
+					"description": "The append's error message."
+				}
+			},
+			"required": [
+				"command",
+				"error"
+			],
+			"description": "A queued Bash result a flush did not record."
 		},
 		"TokenUsage": {
 			"type": "object",

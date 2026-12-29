@@ -2575,6 +2575,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							requireIdle: true,
 							// An RPC client's request: input from outside the session.
 							origin: "outside",
+							// The response below names a Bash result an aborted navigation lost.
+							reportsLostBashResult: true,
 						});
 					} catch (err) {
 						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
@@ -2596,6 +2598,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						cancelled: result.cancelled,
 						aborted: result.aborted,
 						editorText: result.editorText,
+						lostBashResult: result.lostBashResult,
 					});
 				} finally {
 					releaseSettle();

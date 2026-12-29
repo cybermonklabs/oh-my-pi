@@ -428,7 +428,13 @@ import {
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
 } from "./async-job-delivery";
-import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type LostBashResult } from "./bash-runner";
+import {
+	type BashExecuteOptions,
+	BashRunner,
+	type BashRunnerHost,
+	describeLostBashResult,
+	type LostBashResult,
+} from "./bash-runner";
 import { semanticToolResult } from "./checkpoint-entries";
 import {
 	branchFactsReducer,
@@ -1148,7 +1154,9 @@ export interface NavigateTreeResult {
 	/**
 	 * Set on an aborted navigation whose Bash flush did not record a queued result: its append failed where it may
 	 * already have written, so it is not retried. The abort keeps the append's error from the caller; this names the
-	 * result instead (the flush also logs it at error level).
+	 * result instead (the flush also logs it at error level). The cancellation stays a cancellation: a caller that
+	 * sets `reportsLostBashResult` shows this to its person or client; for any other caller the session also emits an
+	 * error `notice` naming it.
 	 */
 	lostBashResult?: LostBashResult;
 }
@@ -12570,6 +12578,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Keep that wave alive through this session's process teardown, including
 		// commands that started under a session id this one has since replaced.
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
+		// Bash results still queued (one the store refused once, and the ones after it) go to the journal before it
+		// closes, in order, as an explicit flush writes them. A result the close cannot write is named before close
+		// returns, while the listeners are still attached: an error notice, which the terminal and an RPC client show.
+		await this.#bash
+			.flushPendingForClose(lost => this.emitNotice("error", describeLostBashResult(lost), "bash"))
+			.catch(error =>
+				logger.error("Session dispose: flushing queued Bash results failed", { error: String(error) }),
+			);
 		// Past the bounded drain no run's exit can settle an attempt any longer: the cancellation closes whatever is open.
 		this.#recovery.abortRetry({ cutOff: !stop, final: true });
 		// The agent has stopped, or is past the drain deadline, and forwarding detaches below: no
@@ -17379,7 +17395,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			navigateTree: async (targetId, options) => {
 				const result = await this.navigateTree(targetId, { summarize: options?.summarize });
-				return { cancelled: result.cancelled };
+				return { cancelled: result.cancelled, lostBashResult: result.lostBashResult };
 			},
 			compact: async instructionsOrOptions => {
 				const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
@@ -24624,6 +24640,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			requireIdle?: boolean;
 			/** `"outside"` when a person (`/tree`) or an RPC client asked for this move; see {@link InputOrigin}. */
 			origin?: InputOrigin;
+			/**
+			 * The caller shows a {@link NavigateTreeResult.lostBashResult} to its person or client itself (the `/tree`
+			 * selector, RPC `navigate_tree`). Without it, an aborted navigation that loses a Bash result also emits an
+			 * error `notice` naming it, so a caller that reads only `cancelled` (an extension's `ctx.navigateTree`)
+			 * drops no result unseen.
+			 */
+			reportsLostBashResult?: boolean;
 		} = {},
 	): Promise<NavigateTreeResult> {
 		// Public and called by hosts directly (ACP, RPC, an extension's context): its branch summary is this
@@ -24672,9 +24695,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#bash.flushPending(summaryAborted, onLost).catch(unlessAborted);
 		const oldLeafId = this.sessionManager.getLeafId();
 		if (summaryAborted()) {
-			return flushed.lost
-				? { cancelled: true, aborted: true, lostBashResult: flushed.lost }
-				: { cancelled: true, aborted: true };
+			const lost = flushed.lost;
+			if (!lost) return { cancelled: true, aborted: true };
+			if (options.reportsLostBashResult !== true) this.emitNotice("error", describeLostBashResult(lost), "bash");
+			return { cancelled: true, aborted: true, lostBashResult: lost };
 		}
 
 		const targetEntry = this.sessionManager.getEntry(targetId);
