@@ -12,8 +12,8 @@
 //! kernel kill the external and what it starts before the host when it
 //! picks one process to kill for lack of memory; it does not spare the host
 //! when a cgroup is killed as a whole (`memory.oom.group=1`). The nice
-//! value, 19, has the host's threads run first where the external's and
-//! theirs want the same CPU; the external still gets every CPU the host
+//! value, 10, gives the host's threads about nine times as much of a CPU
+//! that the external's want too; the external still gets every CPU the host
 //! leaves.
 //!
 //! On macOS, `posix_spawn` whenever it can express the spec: placement via
@@ -1595,7 +1595,9 @@ thread_local! {
 
 /// Tests: run `f` with the pid of the next program this thread launches (of a
 /// measured one, its helper's), once it has exec'd and before it gets the nice
-/// value of tool processes.
+/// value of tool processes. The exec of a vfork child may still be ending: the
+/// kernel lets the launcher go on a moment before the process has the new
+/// program, so its `/proc/<pid>/exe` can still name this one.
 #[cfg(all(test, target_os = "linux"))]
 fn after_exec(f: impl FnOnce(i32) + 'static) {
 	AFTER_EXEC.with(|b| *b.borrow_mut() = Some(Box::new(f)));
