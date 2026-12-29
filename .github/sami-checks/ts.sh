@@ -188,6 +188,9 @@ pg)
 	shard=$2
 	[ "${#pg_env[@]}" -gt 0 ] || { echo "::error::no OMP_TEST_SQL_POSTGRES_* URL is set, so every PostgreSQL case of this row would skip"; exit 1; }
 	mapfile -t mine < <(python3 "$tool/pg.py" files "$SC_TREE" "$shard" "$SC_PG_SHARDS")
+	# CONTROL: one file of the list is not run, while pg.py check still reads it in the list, so
+	# guard B must name it. Nothing else changes.
+	mine=($(printf '%s\n' "${mine[@]}" | grep -v sql-session-close-left.test.ts))
 	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file reaches a PostgreSQL URL in shard $shard/$SC_PG_SHARDS"; exit 1; }
 	for file in "${mine[@]}"; do
 		[ -f "$SC_TREE/packages/coding-agent/$file" ] || { echo "::error::packages/coding-agent/$file, which ts.sh pg runs, is not in the tree"; exit 1; }
