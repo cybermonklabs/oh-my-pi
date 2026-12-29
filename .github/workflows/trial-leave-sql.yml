@@ -78,6 +78,7 @@ jobs:
           OMP_TEST_SQL_POSTGRES_URL: postgres://postgres:tp@127.0.0.1:5432/postgres
           OMP_TEST_SQL_MYSQL_URL: mysql://root:sc@127.0.0.1:3306/sc
         run: |
+          set +e
           mkdir -p "$GITHUB_WORKSPACE/res"
           git -C tree rev-parse HEAD
           cd tree/packages/coding-agent
@@ -93,7 +94,7 @@ jobs:
           done
           cp "$GITHUB_WORKSPACE/tool/.github/trial/late-append.test.ts" test/session/zz-late-append.test.ts
           timeout 600 bun test --isolate ./test/session/zz-late-append.test.ts > "$GITHUB_WORKSPACE/res/probe.log" 2>&1
-          echo "PROBE exit $?"
+          p=$?; echo "PROBE exit $p"; [ "$p" = 0 ] || rc=1
           grep -E '^CASE|^   |error:|^\(fail\)' "$GITHUB_WORKSPACE/res/probe.log" | head -200
           exit $rc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
