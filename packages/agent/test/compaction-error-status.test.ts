@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, asksLegacyFoldOutputFit } from "@oh-my-pi/pi-agent-core";
 import {
 	type CompactionPreparation,
 	compact,
@@ -182,8 +182,12 @@ describe("compaction error-status propagation", () => {
 });
 
 describe("incomplete local summaries", () => {
-	test("compact rejects a full summary that hit the output limit without another call", async () => {
-		const completeImpl = vi.fn(async () => makeAssistantLength([{ type: "text", text: "The remaining work is to" }]));
+	test("compact rejects a full summary that hit the output limit after one replay of the legacy fold", async () => {
+		const legacy: boolean[] = [];
+		const completeImpl = vi.fn(async (_model: unknown, _context: unknown, options?: object) => {
+			legacy.push(asksLegacyFoldOutputFit(options));
+			return makeAssistantLength([{ type: "text", text: "The remaining work is to" }]);
+		});
 		const error = await compact(
 			makePreparation({ isSplitTurn: false, turnPrefixMessages: [] }),
 			getAnthropicModel(),
@@ -194,7 +198,9 @@ describe("incomplete local summaries", () => {
 		).catch((caught: unknown) => caught);
 
 		expectIncompleteSummaryError(error, "Summarization failed");
-		expect(completeImpl).toHaveBeenCalledTimes(1);
+		// A summary cut short is a budget failure, so the legacy fold ran once from the same input. Its call was cut short
+		// too, and neither fold sent a call after its own.
+		expect(legacy).toEqual([false, true]);
 	});
 
 	test("compact rejects a split-turn prefix summary that hit the output limit", async () => {

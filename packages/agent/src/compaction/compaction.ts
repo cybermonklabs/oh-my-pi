@@ -25,6 +25,7 @@ import {
 	type Usage,
 	withAuth,
 } from "@oh-my-pi/pi-ai";
+import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -47,6 +48,12 @@ import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import {
+	asksLegacyFoldOutputFit,
+	fitOutputTokensToContextWindow,
+	type LegacyFoldOutputFit,
+	MIN_FITTED_OUTPUT_TOKENS,
+} from "../output-budget";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
@@ -91,6 +98,7 @@ import autoHandoffThresholdFocusPrompt from "./prompts/auto-handoff-threshold-fo
 import compactionShortSummaryPrompt from "./prompts/compaction-short-summary.md" with { type: "text" };
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
+import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
 
@@ -604,6 +612,8 @@ export function findCutPoint(
 
 const SUMMARIZATION_PROMPT = prompt.render(compactionSummaryPrompt);
 
+const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt);
+
 const SHORT_SUMMARY_PROMPT = prompt.render(compactionShortSummaryPrompt);
 
 const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
@@ -678,10 +688,21 @@ function createSummarizationError(prefix: string, response: AssistantMessage): E
 	// The provider's text, not `errorDisplayText`: callers classify this error (auth,
 	// overflow, retry) from its message, and the display text holds local paths.
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus, { headers: AIError.errorRetryHeaders(response) });
+	const error =
+		response.errorStatus === undefined
+			? new Error(text)
+			: new AIError.ProviderHttpError(text, response.errorStatus, { headers: AIError.errorRetryHeaders(response) });
+	if (typeof response.errorId === "number") providerErrorIds.set(error, response.errorId);
+	return error;
 }
+
+/**
+ * The provider's classification (`errorId`) of the errors {@link createSummarizationError} built, read only by
+ * {@link classifySummaryFailure}: an overflow the provider names only there (an HTTP 400 `invalid_argument`, say) is a
+ * budget failure for the steps this file adds. The error itself is the one the parent and the release base throw, so
+ * the folds kept from them read it as they did (an opaque HTTP 403 the provider flags as an overflow still ends them).
+ */
+const providerErrorIds = new WeakMap<Error, number>();
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
 	if (response.errorStatus !== 400) return false;
@@ -898,7 +919,388 @@ function clampConversationToBudget(text: string, budgetTokens: number, tokens: n
 	return `${text.slice(0, keep)}\n\n[... ${text.length - keep} more characters truncated]`;
 }
 
+/**
+ * Summarize `currentMessages`, after `previousSummary` when there is one.
+ *
+ * The fold below runs first, its parent's fold, and sizes each call's output to the room the window leaves. Where it
+ * fails for that output budget ({@link classifySummaryFailure}), two attempts follow, each only on a budget failure of
+ * the one before. The held attempt ({@link foldHeldSummary}) runs the fold again from its start with one length extra
+ * and the hold. Then the legacy fold runs once from the same input, with nothing carried over: the update prompt, one
+ * fixed output cap, and its own window plan. So a summary the legacy fold writes is never lost to the budget, and the
+ * fold's own calls up to its failure are never changed. Any other failure ends the summary. Every attempt's requests go
+ * through one memo ({@link SummaryCallMemo}): a request the compaction already sent returns its outcome unsent, so no
+ * request goes out twice.
+ */
 export async function generateSummary(
+	currentMessages: AgentMessage[],
+	model: Model,
+	reserveTokens: number,
+	apiKey: ApiKey,
+	signal?: AbortSignal,
+	customInstructions?: string,
+	previousSummary?: string,
+	options?: SummaryOptions,
+): Promise<string> {
+	// Every attempt's requests go through this compaction's memo. The first attempt sends the parent's calls, a repeat
+	// included, and records them; the later attempts send no request the compaction already sent.
+	const memo = new SummaryCallMemo();
+	const firstOptions: MemoizedSummaryOptions = { ...options, [SUMMARY_CALL_MEMO]: { memo, replay: false } };
+	const attemptOptions: MemoizedSummaryOptions = { ...options, [SUMMARY_CALL_MEMO]: { memo, replay: true } };
+	let budgetError: unknown;
+	try {
+		return await foldSummary(
+			currentMessages,
+			model,
+			reserveTokens,
+			apiKey,
+			signal,
+			customInstructions,
+			previousSummary,
+			firstOptions,
+		);
+	} catch (error) {
+		if (classifySummaryFailure(error, signal).kind !== "budget") throw error;
+		budgetError = error;
+	}
+	// A remote endpoint has its own model and holds to no session window: no held attempt.
+	if (!options?.remoteEndpoint) {
+		logger.warn("Compaction summary failed for its output budget; running it again held", {
+			error: budgetError instanceof Error ? budgetError.message : String(budgetError),
+		});
+		try {
+			return await foldHeldSummary(
+				currentMessages,
+				model,
+				reserveTokens,
+				apiKey,
+				signal,
+				customInstructions,
+				previousSummary,
+				attemptOptions,
+			);
+		} catch (error) {
+			if (classifySummaryFailure(error, signal).kind !== "budget") throw error;
+			budgetError = error;
+		}
+	}
+	logger.warn("Compaction summary failed for its output budget; replaying the legacy fold", {
+		error: budgetError instanceof Error ? budgetError.message : String(budgetError),
+	});
+	return await foldLegacySummary(
+		currentMessages,
+		model,
+		reserveTokens,
+		apiKey,
+		signal,
+		customInstructions,
+		previousSummary,
+		attemptOptions,
+	);
+}
+
+/**
+ * Why a summary request or attempt failed, which decides what follows it. A budget failure is one the next attempt may
+ * answer: a refusal for the context's length (the fold's own error for a prompt that leaves no output room included),
+ * a summary cut short at its output limit (not a provider error worded alike), or a thinking budget the fold's lowered
+ * model limit put under the provider's 1,024-token minimum. A refused authorization, a cancellation and any other
+ * failure end the summary.
+ */
+type SummaryFailure =
+	| { kind: "budget"; cause: "overflow" | "length" | "thinking-budget" }
+	| { kind: "authorization" | "cancellation" | "other" };
+
+/**
+ * The class of a summary failure ({@link SummaryFailure}): every step this file adds that decides what follows a
+ * failure (entering the held attempt or the legacy fold, the held attempt's retry, what the memo keeps) reads it here,
+ * with the signal of the call or attempt that failed. It is read from the error (its HTTP status, its type, the
+ * provider's classification, the `errorId` {@link providerErrorIds} keeps included) and the signal. A cancellation comes
+ * first, whatever its cause reads as; a refused authorization comes before the budget, whatever its text reads as.
+ */
+function classifySummaryFailure(error: unknown, signal: AbortSignal | undefined): SummaryFailure {
+	// The tested flags lie above the HTTP status an id may also carry, so the provider's id merges as an attached one.
+	const id = AIError.classify(error) | ((error instanceof Error && providerErrorIds.get(error)) || 0);
+	if (
+		signal?.aborted ||
+		error instanceof AIError.AbortError ||
+		AIError.is(id, AIError.Flag.Abort) ||
+		AIError.is(id, AIError.Flag.UserInterrupt) ||
+		AIError.is(id, AIError.Flag.SilentAbort)
+	) {
+		return { kind: "cancellation" };
+	}
+	const status = AIError.status(error);
+	if (status === 401 || status === 403 || AIError.is(id, AIError.Flag.AuthFailed)) return { kind: "authorization" };
+	if (isIncompleteSummaryError(error)) return { kind: "budget", cause: "length" };
+	if (AIError.is(id, AIError.Flag.ContextOverflow)) return { kind: "budget", cause: "overflow" };
+	if (refusesThinkingBudgetUnderMinimum(error)) return { kind: "budget", cause: "thinking-budget" };
+	return { kind: "other" };
+}
+
+/**
+ * Whether `error` is an HTTP 400 in which a provider refuses a thinking budget under the 1,024-token minimum, as Bedrock
+ * and the Claude API word it: `thinking.enabled.budget_tokens: Input should be greater than or equal to 1024`. The
+ * status keeps out another refusal whose body quotes those words (an access denial, say).
+ */
+function refusesThinkingBudgetUnderMinimum(error: unknown): boolean {
+	if (AIError.status(error) !== 400) return false;
+	const message = error instanceof Error ? error.message : String(error);
+	return /\bbudget_tokens: Input should be greater than or equal to 1024\b/.test(message);
+}
+
+/** The errors summarization calls threw because their answer stopped at the output limit (`stopReason: "length"`). */
+const incompleteSummaries = new WeakSet<Error>();
+
+/** The error a summarization call throws when its answer stopped at the output limit. */
+function incompleteSummaryError(): Error {
+	const error = new Error(incompleteOutputError("Summarization failed"));
+	incompleteSummaries.add(error);
+	return error;
+}
+
+/**
+ * Whether `error` is one a summarization call threw because its answer stopped at the output limit. A provider error
+ * with the same text is not one.
+ */
+function isIncompleteSummaryError(error: unknown): boolean {
+	return error instanceof Error && incompleteSummaries.has(error);
+}
+
+/** A summary call the host refused for the context's length, which the fold's retry replaces. */
+interface RejectedSummaryCall {
+	error: unknown;
+	promptTokens: number;
+	maxTokens: number;
+	ceiling: number;
+}
+
+/** The output a held call asks for at most, while the fold is inside the messages a refused call covered. */
+interface SummaryHold {
+	end: number;
+	fitted: number;
+}
+
+/** The hold after the host refused a call over the messages up to `end` that was fitted to `fitted` output tokens. */
+function holdAfterRefusal(hold: SummaryHold | undefined, end: number, fitted: number): SummaryHold {
+	return { end: Math.max(hold?.end ?? end, end), fitted: Math.min(fitted, hold?.fitted ?? Number.POSITIVE_INFINITY) };
+}
+
+/** The outcome of one summary request: what it returned, or the refusal thrown for it. */
+type SummaryOutcome = { value: unknown } | { error: unknown };
+
+/** A kept outcome, as its request's own: the value it returned, or its refusal thrown again. */
+function replaySummaryOutcome<T>(outcome: SummaryOutcome): T {
+	if ("error" in outcome) throw outcome.error;
+	return outcome.value as T;
+}
+
+/** The memo of the compaction a summary request belongs to, carried in the options each attempt passes its calls. */
+const SUMMARY_CALL_MEMO = Symbol("summaryCallMemo");
+
+/**
+ * The compaction's {@link SummaryCallMemo} as one attempt uses it. The first attempt sends every call as the parent's
+ * fold does, a request it already sent included, and only records them (`replay: false`); the held attempt and the
+ * legacy fold also get a request the compaction already sent from it (`replay: true`).
+ */
+interface SummaryCallMemoUse {
+	readonly memo: SummaryCallMemo;
+	readonly replay: boolean;
+}
+
+/** {@link SummaryOptions} with the compaction's {@link SummaryCallMemo}, as {@link generateSummary} passes them. */
+type MemoizedSummaryOptions = SummaryOptions & { readonly [SUMMARY_CALL_MEMO]?: SummaryCallMemoUse };
+
+/**
+ * One compaction's summary requests, across all its attempts: in the held attempt and the legacy fold, a request the
+ * compaction already sent gets its outcome from here and is not sent again. A request is known by two keys:
+ *
+ * - its fields (the model and its output limit, the output asked for, the effort, the prompts, and the legacy fold's
+ *   fit where it can change what is sent): a request whose fields match one already sent gets its outcome without a
+ *   call, and nothing is reported for it (no chat span, no usage);
+ * - the body its provider builds for it, as the provider hands it to the payload hook (`onPayload`): requests with
+ *   other fields can build one body (a host's request fitter sizes two asks alike; a provider leaves the model's
+ *   output limit out of a request without thinking), so a request whose body matches one already sent is stopped
+ *   there, before it is sent, and gets that body's outcome; its chat span ends aborted, with no usage.
+ *
+ * Only a completed response and a budget refusal ({@link classifySummaryFailure}) are kept; anything the transport's
+ * retry may answer differently is sent again. Both keys are SHA-256 digests, so the memo holds no prompt.
+ */
+class SummaryCallMemo {
+	readonly #outcomes = new Map<string, SummaryOutcome>();
+
+	get(key: string): SummaryOutcome | undefined {
+		return this.#outcomes.get(key);
+	}
+
+	keep(keys: Iterable<string>, outcome: SummaryOutcome): void {
+		for (const key of keys) this.#outcomes.set(key, outcome);
+	}
+}
+
+/** The SHA-256 of `parts` as JSON text. */
+function summaryRequestDigest(parts: unknown[]): string {
+	return new Bun.CryptoHasher("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+/** Whether `value`, held in `holder`, is JSON data whose JSON text stands for it alone. */
+function isSummaryBodyData(value: unknown, holder: unknown): boolean {
+	switch (typeof value) {
+		case "string":
+		case "boolean":
+			return true;
+		case "number":
+			return Number.isFinite(value);
+		case "undefined":
+			// A property left out of the text, as from any JSON body; in an array it would read as null.
+			return !Array.isArray(holder);
+		case "object": {
+			if (value === null || Array.isArray(value)) return true;
+			const proto = Object.getPrototypeOf(value);
+			return proto === Object.prototype || proto === null;
+		}
+		default:
+			return false;
+	}
+}
+
+/**
+ * The JSON text of a provider's request body when all of it is JSON data (strings, finite numbers, booleans, null,
+ * arrays and plain objects), an `AbortSignal` left out: it rides along and is not sent. Undefined for a body with
+ * anything else in it (a bigint, a typed array, a `Map`, a class instance, a value with its own `toJSON`, a cycle),
+ * whose JSON text could stand for more than one body.
+ */
+function summaryBodyJson(body: unknown): string | undefined {
+	let data = true;
+	try {
+		const text = JSON.stringify(body, function (this: unknown, key: string, value: unknown) {
+			const raw = (this as Record<string, unknown>)[key];
+			if (raw instanceof AbortSignal) return undefined;
+			if (raw !== value || !isSummaryBodyData(raw, this)) data = false;
+			return value;
+		});
+		return data ? text : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * One summary request through `instrumentedCompleteSimple`, or from the compaction's memo when one of its attempts
+ * already sent it ({@link SummaryCallMemo}).
+ */
+async function completeSummaryRequest(
+	model: Model,
+	context: Context,
+	requestOptions: SimpleStreamOptions,
+	instrumentation: Parameters<typeof instrumentedCompleteSimple>[3],
+	options: SummaryOptions | undefined,
+): Promise<AssistantMessage> {
+	const use = (options as MemoizedSummaryOptions | undefined)?.[SUMMARY_CALL_MEMO];
+	if (!use) return await instrumentedCompleteSimple(model, context, requestOptions, instrumentation);
+	// The legacy fit changes what is sent only through a host's request path (`completeImpl`, where the coding agent's
+	// session fitter reads it), and only for an ask under the fitters' floor: for any other ask, and for a request with
+	// no ask and no model limit, both fitters forward the same output for the same request
+	// (`fitOutputTokensAsLegacyFold`), so such requests are one request.
+	const ask = requestOptions.maxTokens ?? model.maxTokens;
+	const fitDiffers =
+		asksLegacyFoldOutputFit(requestOptions) &&
+		options?.completeImpl !== undefined &&
+		!!ask &&
+		ask < MIN_FITTED_OUTPUT_TOKENS;
+	const keys = [
+		summaryRequestDigest([
+			"request",
+			model.provider,
+			model.api,
+			model.id,
+			model.maxTokens,
+			requestOptions.maxTokens,
+			requestOptions.reasoning,
+			fitDiffers,
+			context.systemPrompt,
+			context.messages.map(message => [message.role, message.content]),
+		]),
+	];
+	const known = use.replay ? use.memo.get(keys[0]) : undefined;
+	if (known) return replaySummaryOutcome(known);
+	// Each body the request builds is kept with it. An attempt that replays stops a request whose body went out
+	// before, as the provider builds it: it is never sent, and its signal ends it.
+	const stop = use.replay ? new AbortController() : undefined;
+	let built: SummaryOutcome | undefined;
+	const hook = requestOptions.onPayload;
+	const onPayload: NonNullable<SimpleStreamOptions["onPayload"]> = function (
+		this: unknown,
+		payload,
+		payloadModel,
+		payloadSignal,
+	) {
+		const json = summaryBodyJson(payload);
+		if (json !== undefined) {
+			const target = payloadModel ?? model;
+			const key = summaryRequestDigest(["body", target.provider, target.api, target.id, target.baseUrl, json]);
+			keys.push(key);
+			built = stop ? use.memo.get(key) : undefined;
+			if (stop && built) {
+				const reason = new AIError.AbortError("The compaction already sent this summary request");
+				stop.abort(reason);
+				throw reason;
+			}
+		}
+		return hook?.call(this, payload, payloadModel, payloadSignal);
+	};
+	const signal = stop
+		? requestOptions.signal
+			? AbortSignal.any([requestOptions.signal, stop.signal])
+			: stop.signal
+		: requestOptions.signal;
+	try {
+		const response = await instrumentedCompleteSimple(
+			model,
+			context,
+			{ ...requestOptions, onPayload, signal },
+			instrumentation,
+		);
+		if (built) return replaySummaryOutcome(built);
+		const kept =
+			response.stopReason === "error"
+				? classifySummaryFailure(createSummarizationError("", response), requestOptions.signal).kind === "budget"
+				: response.stopReason !== "aborted";
+		if (kept) use.memo.keep(keys, { value: response });
+		return response;
+	} catch (error) {
+		if (built) return replaySummaryOutcome(built);
+		if (classifySummaryFailure(error, requestOptions.signal).kind === "budget") use.memo.keep(keys, { error });
+		throw error;
+	}
+}
+
+/** One request to a custom remote summary endpoint, or from the compaction's memo ({@link SummaryCallMemo}). */
+async function remoteSummaryRequest(
+	endpoint: string,
+	request: { systemPrompt: string; prompt: string; maxTokens: number },
+	options: SummaryOptions | undefined,
+	signal: AbortSignal | undefined,
+	send: () => Promise<{ summary: string }>,
+): Promise<{ summary: string }> {
+	const use = (options as MemoizedSummaryOptions | undefined)?.[SUMMARY_CALL_MEMO];
+	if (!use) return await send();
+	const key = summaryRequestDigest(["remote", endpoint, request.systemPrompt, request.prompt, request.maxTokens]);
+	const known = use.replay ? use.memo.get(key) : undefined;
+	if (known) return replaySummaryOutcome(known);
+	try {
+		const value = await send();
+		use.memo.keep([key], { value });
+		return value;
+	} catch (error) {
+		if (classifySummaryFailure(error, signal).kind === "budget") use.memo.keep([key], { error });
+		throw error;
+	}
+}
+
+/**
+ * The summary fold: each window's output sized to the room the window leaves, an overflow retried smaller.
+ * {@link generateSummary} runs it first.
+ */
+async function foldSummary(
 	currentMessages: AgentMessage[],
 	model: Model,
 	reserveTokens: number,
@@ -1049,6 +1451,198 @@ export async function generateSummary(
 	}
 }
 
+/**
+ * The summary fold: each window's output sized to the room the window leaves, an overflow retried smaller, and a
+ * summary cut short at a limit the prompt's size lowered re-planned smaller once per attempt, with one call for the
+ * re-planned window; from the first context-overflow refusal it survives, each later call over the refused call's
+ * messages asks for no more output than the session fitter gave the refused call, and a later refusal lowers that hold
+ * and extends it ({@link holdAfterRefusal}). Only a budget failure ({@link classifySummaryFailure}) is answered here.
+ * The held attempt: {@link generateSummary} runs it from the start, after the first attempt's budget failure.
+ */
+async function foldHeldSummary(
+	currentMessages: AgentMessage[],
+	model: Model,
+	reserveTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	customInstructions: string | undefined,
+	previousSummary: string | undefined,
+	options: SummaryOptions | undefined,
+): Promise<string> {
+	const fallbackOutput = Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
+	// A custom remote endpoint runs its own model, so it keeps the fallback cap.
+	let outputLimit =
+		model.maxTokens && model.maxTokens > 0 && !options?.remoteEndpoint ? model.maxTokens : fallbackOutput;
+	const outputFloor = Math.min(outputLimit, fallbackOutput);
+	const contextWindow =
+		model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
+	// The call a retry replaces; a retry must ask for less.
+	let rejected: RejectedSummaryCall | undefined;
+	// One summary cut short at a limit the prompt's size lowered is re-planned smaller per attempt...
+	let lengthExtra = false;
+	// ...and the re-planned window gets one call: whatever ends that call ends the attempt.
+	let lengthRetry = false;
+
+	// Serialize conversation to text so model doesn't try to continue it
+	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
+	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
+	const dialect = preferredDialect(model.id);
+	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	const tokenizer = new Tokenizer(model);
+	const catalogBudget = summaryInputBudgetTokens(model, outputFloor);
+	let inputBudget = catalogBudget;
+	let carriedSummary = previousSummary;
+	let start = 0;
+	let windowFloor = minSummaryInputTokens(model);
+	let messageTokens: number[] | undefined;
+	// From the first refusal the fold survives: the output each later call over the refused messages is held to.
+	let hold: SummaryHold | undefined;
+	function nextWindow(budgetTokens: number) {
+		if (start === 0 && inputBudget === catalogBudget) {
+			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
+			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
+			if (budget.fits || llmMessages.length <= 1) return { text, budget, end: llmMessages.length };
+		}
+		messageTokens ??= [];
+		let tokens = 0;
+		let end = start;
+		while (end < llmMessages.length) {
+			const count = (messageTokens[end] ??= tokenizer.countTokens(
+				serializeConversationForSummary([llmMessages[end]], dialect, dropThinking),
+				"strict",
+			));
+			if (end > start && tokens + count > budgetTokens) break;
+			tokens += count;
+			end++;
+		}
+		for (;;) {
+			const text = serializeConversationForSummary(llmMessages.slice(start, end), dialect, dropThinking);
+			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
+			if (budget.fits || end <= start + 1) return { text, budget, end };
+			end--;
+		}
+	}
+	/** Re-plans a rejected or too-large window smaller; false when it cannot shrink. */
+	function shrinkInput(
+		planned: { text: string; budget: { tokens: number; exact: boolean }; end: number },
+		budgetTokens: number,
+		carriedTokens: number,
+		canDropMessage: boolean,
+	): boolean {
+		// Halve what was actually SENT, not the budget it was planned against:
+		// the rejection proves the plan was fiction, so converging on the real
+		// cap must not spend a call per level of an imaginary ladder. The cheap
+		// fit path never counted this window, so pay for the exact size here —
+		// one tokenization is nothing against the provider round trip already lost.
+		const windowTokens = planned.budget.exact ? planned.budget.tokens : tokenizer.countTokens(planned.text, "strict");
+		const sent = Math.min(budgetTokens, windowTokens);
+		if (sent > minSummaryInputTokens(model)) {
+			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+		} else if (canDropMessage && planned.end > start + 1) {
+			// Below the input floor, the retry drops at least the last whole message.
+			windowFloor = sent - 1;
+			inputBudget = carriedTokens + windowFloor;
+		} else {
+			return false;
+		}
+		return true;
+	}
+	for (;;) {
+		// Cancellation ends the fold: no window starts on an aborted signal.
+		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
+		const head = carriedSummary
+			? `<previous-summary>\nSummary of the earlier work in this conversation:\n\n${escapeSummaryBoundaryTags(carriedSummary)}\n</previous-summary>\n\n`
+			: "";
+		const carriedTokens = head ? tokenizer.countTokens(head, "strict") : 0;
+		const budgetTokens = Math.max(windowFloor, inputBudget - carriedTokens);
+		const planned = nextWindow(budgetTokens);
+		const { text, budget, end } = planned;
+		const sentTokens = carriedTokens + Math.min(budget.tokens, budgetTokens);
+		const promptText = summaryPromptText(
+			head + (budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens)),
+			customInstructions,
+			options,
+		);
+		const promptTokens = tokenizer.countTokens(`${SUMMARIZATION_SYSTEM_PROMPT}\n${promptText}`, "strict");
+		const retryCeiling = rejected ? rejected.ceiling - 1 : Number.POSITIVE_INFINITY;
+		// All output, thinking a provider adds on top included, stays inside the window; a remote endpoint has its own.
+		const ceiling = options?.remoteEndpoint
+			? retryCeiling
+			: Math.min(model.maxTokens || Number.POSITIVE_INFINITY, contextWindow - promptTokens, retryCeiling);
+		const most = Math.min(outputLimit, rejected?.maxTokens ?? Number.POSITIVE_INFINITY, retryCeiling);
+		const maxTokens = Math.min(most, ceiling, Math.max(1_024, summaryUsableTokens(model) - sentTokens));
+		// A remote endpoint adds no thinking, so its output is its maxTokens alone.
+		const notSmaller =
+			rejected !== undefined &&
+			(promptTokens + maxTokens >= rejected.promptTokens + rejected.maxTokens ||
+				(!options?.remoteEndpoint && promptTokens + ceiling >= rejected.promptTokens + rejected.ceiling));
+		// A retry no smaller than its rejected call, or too little room for a summary: shrink without a call.
+		if (notSmaller || maxTokens < Math.min(1_024, most)) {
+			if (shrinkInput(planned, budgetTokens, carriedTokens, true)) continue;
+			if (rejected && notSmaller) throw rejected.error;
+		}
+		if (ceiling < 1) {
+			throw AIError.attach(
+				new Error(
+					`Summarization prompt is too long: ${promptTokens} tokens leave no output room in the ${contextWindow}-token context window`,
+				),
+				AIError.create(AIError.Flag.ContextOverflow),
+			);
+		}
+		const callModel =
+			ceiling < (model.maxTokens || Number.POSITIVE_INFINITY) ? { ...model, maxTokens: ceiling } : model;
+		// The request as the session's request fitter sizes it (fitOutputTokensToContextWindow).
+		const fitContext: Context = {
+			systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
+			messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: 0 }],
+		};
+		if (hold && start >= hold.end) hold = undefined;
+		const fittedAsk = hold
+			? (fitOutputTokensToContextWindow(callModel, fitContext, maxTokens, tokenizer) ?? maxTokens)
+			: maxTokens;
+		// A held call asks for no more than the output the refused call over its messages was fitted to.
+		const sendTokens = hold && fittedAsk > hold.fitted ? hold.fitted : maxTokens;
+		try {
+			carriedSummary = await summarizeConversationWindow(promptText, callModel, sendTokens, apiKey, signal, options);
+		} catch (error) {
+			const failure = classifySummaryFailure(error, signal);
+			// Only a budget failure is the held attempt's to answer, and not on the one call after a summary cut short.
+			if (failure.kind !== "budget" || lengthRetry) throw error;
+			const overflow = failure.cause === "overflow";
+			const fitted = overflow
+				? (fitOutputTokensToContextWindow(callModel, fitContext, sendTokens, tokenizer) ?? sendTokens)
+				: sendTokens;
+			if (overflow) hold = holdAfterRefusal(hold, end, fitted);
+			// A summary cut short at a limit the prompt's size lowered: the window once more, re-planned smaller.
+			if (failure.cause === "length") {
+				const asked = fitOutputTokensToContextWindow(callModel, fitContext, maxTokens, tokenizer) ?? maxTokens;
+				const lowered = Math.min(maxTokens, asked) < most;
+				if (!lengthExtra && lowered && shrinkInput(planned, budgetTokens, carriedTokens, true)) {
+					lengthExtra = true;
+					lengthRetry = true;
+					continue;
+				}
+			}
+			// The catalog window can overstate what the provider actually accepts:
+			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
+			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
+			// Halve and re-plan rather than failing the whole compaction on a
+			// window size only the provider can tell us is wrong.
+			const outputCanShrink = outputLimit > outputFloor && maxTokens > outputFloor;
+			if (!overflow || !(shrinkInput(planned, budgetTokens, carriedTokens, !outputCanShrink) || outputCanShrink)) {
+				throw error;
+			}
+			outputLimit = outputFloor;
+			rejected = { error, promptTokens, maxTokens, ceiling };
+			continue;
+		}
+		rejected = undefined;
+		lengthRetry = false;
+		start = end;
+		if (start >= llmMessages.length) return carriedSummary ?? "";
+	}
+}
+
 /** The user prompt of one summarization call over a single conversation window. */
 function summaryPromptText(
 	conversationText: string,
@@ -1085,27 +1679,25 @@ async function summarizeConversationWindow(
 
 	if (options?.remoteEndpoint) {
 		const endpoint = options.remoteEndpoint;
-		const remote = await withAuth(
-			apiKey,
-			key =>
-				requestRemoteCompaction(
-					endpoint,
-					{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-					signal,
-					{
+		const request = { systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens };
+		const remote = await remoteSummaryRequest(endpoint, request, options, signal, () =>
+			withAuth(
+				apiKey,
+				key =>
+					requestRemoteCompaction(endpoint, request, signal, {
 						fetch: options.fetch,
 						model,
 						apiKey: key,
 						beforeDispatch: options.beforeDispatch,
 						onPayload: options.onPayload,
-					},
-				),
-			{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+					}),
+				{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+			),
 		);
 		return remote.summary;
 	}
 
-	const response = await instrumentedCompleteSimple(
+	const response = await completeSummaryRequest(
 		model,
 		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
 		{
@@ -1129,6 +1721,261 @@ async function summarizeConversationWindow(
 			completeImpl: options?.completeImpl,
 			retry: summaryOneshotRetry(options),
 		},
+		options,
+	);
+
+	// Providers report cancellation as a resolved message with partial output.
+	// It is no summary, and the next window would start on the same aborted signal.
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
+	}
+	if (response.stopReason === "error") {
+		throw createSummarizationError("Summarization failed", response);
+	}
+	if (response.stopReason === "length") {
+		throw incompleteSummaryError();
+	}
+
+	const textContent = response.content
+		.filter((c): c is { type: "text"; text: string } => c.type === "text")
+		.map(c => c.text)
+		.join("\n");
+
+	return textContent;
+}
+
+/** One planned call of the legacy fold: its messages and the budget they were packed for. */
+interface SummaryWindow {
+	messages: Message[];
+	budgetTokens: number;
+	/** Serialization reused from the fit check, so the common path serializes once. */
+	text?: string;
+}
+
+/**
+ * Partition a conversation into windows that each fit `budgetTokens`, splitting
+ * on message boundaries. Only called when the whole conversation does not fit —
+ * the common single-window path never pays this per-message sizing pass.
+ */
+function planSummaryWindows(
+	messages: Message[],
+	tokenizer: Tokenizer,
+	dialect: Dialect | undefined,
+	dropThinking: boolean,
+	budgetTokens: number,
+): Message[][] {
+	const windows: Message[][] = [];
+	let current: Message[] = [];
+	let currentTokens = 0;
+	for (const message of messages) {
+		const tokens = tokenizer.countTokens(serializeConversationForSummary([message], dialect, dropThinking));
+		if (currentTokens > 0 && currentTokens + tokens > budgetTokens) {
+			windows.push(current);
+			current = [];
+			currentTokens = 0;
+		}
+		current.push(message);
+		currentTokens += tokens;
+	}
+	if (current.length > 0) windows.push(current);
+	return windows;
+}
+
+/**
+ * Usable conversation input for ONE call of the legacy fold: the summarizer's window
+ * minus the summary it must emit, the previous summary it carries forward, and
+ * prompt scaffolding. Providers tokenize differently from the local cl100k
+ * estimate, so the window is discounted before the fixed reserves come off.
+ */
+function legacySummaryInputBudgetTokens(model: Model, maxTokens: number): number {
+	const window = model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
+	// 0.8, not "window minus reserves": provider tokenizers disagree with the
+	// local cl100k estimate by a few percent, and being wrong here is a hard
+	// 400 on the one call that is supposed to rescue an oversized session.
+	return Math.max(minSummaryInputTokens(model), Math.floor(window * 0.8) - maxTokens - MAX_SUMMARY_TOKENS);
+}
+
+/**
+ * The summary fold as it was before its output budget (the legacy fold), sending what it sent: one output cap,
+ * `min(floor(0.8 × reserveTokens), MAX_SUMMARY_TOKENS)`, on every call; windows packed against the input that cap
+ * leaves; a window refused for its length halved and re-planned; and a carried summary merged by the update prompt,
+ * after the conversation. {@link generateSummary} replays it once where the fold fails for its output budget.
+ */
+async function foldLegacySummary(
+	currentMessages: AgentMessage[],
+	model: Model,
+	reserveTokens: number,
+	apiKey: ApiKey,
+	signal?: AbortSignal,
+	customInstructions?: string,
+	previousSummary?: string,
+	options?: SummaryOptions,
+): Promise<string> {
+	const maxTokens = Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
+
+	// Serialize conversation to text so model doesn't try to continue it
+	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
+	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
+	const dialect = preferredDialect(model.id);
+	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	const tokenizer = new Tokenizer(model);
+	const wholeConversation = serializeConversationForSummary(llmMessages, dialect, dropThinking);
+	const budgetTokens = legacySummaryInputBudgetTokens(model, maxTokens);
+	// A span that outgrew the summarizer's window is summarized as a fold: each
+	// window updates the summary carried out of the previous one, which is the
+	// same contract the update prompt already implements for iterative
+	// compaction. The alternative is a hard provider rejection on a prompt no
+	// retry can shrink — the state a cross-provider compaction boundary
+	// (see `prepareCompaction`) puts a long session into. One window is the
+	// common case and costs exactly the one call it always did.
+	const pending: SummaryWindow[] = tokenizer.checkTokenBudget(wholeConversation, budgetTokens).fits
+		? [{ messages: llmMessages, budgetTokens, text: wholeConversation }]
+		: planSummaryWindows(llmMessages, tokenizer, dialect, dropThinking, budgetTokens).map(messages => ({
+				messages,
+				budgetTokens,
+			}));
+
+	let carriedSummary = previousSummary;
+	while (pending.length > 0) {
+		// Cancellation ends the fold: no window starts on an aborted signal.
+		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
+		const window = pending[0];
+		const text = window.text ?? serializeConversationForSummary(window.messages, dialect, dropThinking);
+		// A budget probe, not a raw count: a window whose bytes already fit needs
+		// neither an exact count nor the clamp, and the bust path hands back the
+		// exact count the proportional clamp needs as its denominator.
+		const budget = tokenizer.checkTokenBudget(text, window.budgetTokens);
+		try {
+			carriedSummary = await summarizeLegacyWindow(
+				budget.fits ? text : clampConversationToBudget(text, window.budgetTokens, budget.tokens),
+				carriedSummary,
+				model,
+				maxTokens,
+				apiKey,
+				signal,
+				customInstructions,
+				options,
+			);
+		} catch (error) {
+			// The catalog window can overstate what the provider actually accepts:
+			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
+			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
+			// Halve and re-plan rather than failing the whole compaction on a
+			// window size only the provider can tell us is wrong.
+			// Halve what was actually SENT, not the budget it was planned against:
+			// the rejection proves the plan was fiction, so converging on the real
+			// cap must not spend a call per level of an imaginary ladder. The cheap
+			// fit path never counted this window, so pay for the exact size here —
+			// one tokenization is nothing against the provider round trip already lost.
+			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
+			const halved = Math.floor(Math.min(window.budgetTokens, sentTokens) / 2);
+			if (
+				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
+				halved < minSummaryInputTokens(model)
+			) {
+				throw error;
+			}
+			pending.splice(
+				0,
+				1,
+				...planSummaryWindows(window.messages, tokenizer, dialect, dropThinking, halved).map(messages => ({
+					messages,
+					budgetTokens: halved,
+				})),
+			);
+			continue;
+		}
+		pending.shift();
+	}
+	return carriedSummary ?? "";
+}
+
+/**
+ * One call of the legacy fold over a single conversation window. Its request asks a request fitter to size it as
+ * the legacy fold's was ({@link LegacyFoldOutputFit}).
+ */
+async function summarizeLegacyWindow(
+	conversationText: string,
+	previousSummary: string | undefined,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	customInstructions: string | undefined,
+	options: SummaryOptions | undefined,
+): Promise<string> {
+	// Use update prompt if we have a previous summary, otherwise initial prompt
+	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	if (options?.promptOverride) {
+		basePrompt = options.promptOverride;
+	}
+	if (customInstructions) {
+		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	}
+
+	// Build the prompt with conversation wrapped in tags
+	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (previousSummary) {
+		promptText += `<previous-summary>\n${escapeSummaryBoundaryTags(previousSummary)}\n</previous-summary>\n\n`;
+	}
+	promptText += formatAdditionalContext(options?.extraContext);
+	promptText += basePrompt;
+
+	const summarizationMessages = [
+		{
+			role: "user" as const,
+			content: [{ type: "text" as const, text: promptText }],
+			timestamp: Date.now(),
+		},
+	];
+
+	if (options?.remoteEndpoint) {
+		const endpoint = options.remoteEndpoint;
+		const request = { systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens };
+		const remote = await remoteSummaryRequest(endpoint, request, options, signal, () =>
+			withAuth(
+				apiKey,
+				key =>
+					requestRemoteCompaction(endpoint, request, signal, {
+						fetch: options.fetch,
+						model,
+						apiKey: key,
+						beforeDispatch: options.beforeDispatch,
+						onPayload: options.onPayload,
+					}),
+				{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+			),
+		);
+		return remote.summary;
+	}
+
+	const requestOptions: SimpleStreamOptions & LegacyFoldOutputFit = {
+		maxTokens,
+		signal,
+		apiKey,
+		reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
+		initiatorOverride: options?.initiatorOverride,
+		metadata: options?.metadata,
+		fetch: options?.fetch,
+		sessionId: options?.sessionId,
+		promptCacheKey: options?.promptCacheKey,
+		providerSessionState: options?.providerSessionState,
+		codexCompaction: localCodexCompaction(options),
+		retryRateLimits: options?.retryRateLimits,
+		beforeDispatch: options?.beforeDispatch,
+		legacyFoldOutputFit: true,
+	};
+	const response = await completeSummaryRequest(
+		model,
+		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
+		requestOptions,
+		{
+			telemetry: options?.telemetry,
+			oneshotKind: "compaction_summary",
+			completeImpl: options?.completeImpl,
+			retry: summaryOneshotRetry(options),
+		},
+		options,
 	);
 
 	// Providers report cancellation as a resolved message with partial output.

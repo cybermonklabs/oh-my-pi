@@ -10,7 +10,13 @@
  * OpenRouter never saw `providers.openrouterVariant`, breaking sticky routing
  * and OpenRouter response-cache hits across advisor calls.
  */
-import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import {
+	asksLegacyFoldOutputFit,
+	fitOutputTokensAsLegacyFold,
+	fitOutputTokensToContextWindow,
+	type StreamFn,
+	Tokenizer,
+} from "@oh-my-pi/pi-agent-core";
 import { type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
@@ -241,7 +247,9 @@ export function createSettingsAwareStreamFn(
 			tokenizer = new Tokenizer(model, { nativeHistoryReplay });
 			tokenizers.set(tokenizerKey, tokenizer);
 		}
-		const maxTokens = fitOutputTokensToContextWindow(model, context, streamOptions?.maxTokens, tokenizer);
+		// A compaction summary's legacy replay is sized as the legacy fold's requests were (LegacyFoldOutputFit).
+		const fit = asksLegacyFoldOutputFit(streamOptions) ? fitOutputTokensAsLegacyFold : fitOutputTokensToContextWindow;
+		const maxTokens = fit(model, context, streamOptions?.maxTokens, tokenizer);
 		const merged: SimpleStreamOptions = {
 			...streamOptions,
 			maxTokens,

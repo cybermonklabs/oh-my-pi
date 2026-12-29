@@ -4,6 +4,8 @@ import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages"
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
+	asksLegacyFoldOutputFit,
+	fitOutputTokensAsLegacyFold,
 	fitOutputTokensToContextWindow,
 	MESSAGE_FRAMING_TOKENS,
 	MIN_FITTED_OUTPUT_TOKENS,
@@ -255,5 +257,37 @@ describe("fitOutputTokensToContextWindow", () => {
 		// worth of framing would 400. The headway applies on this branch too.
 		const context: Context = { messages: [reported(799_950, 1)] };
 		expect(fitOutputTokensToContextWindow(deepseek, context, 200_000, tokenizer)).toBe(199_986);
+	});
+});
+
+describe("fitOutputTokensAsLegacyFold", () => {
+	const tokenizer = new Tokenizer();
+
+	test("raises a cap under the floor that does not fit to the floor, as before summaries asked for less", () => {
+		expect(fitOutputTokensAsLegacyFold(deepseek, promptOf(990_000), 577, tokenizer)).toBe(MIN_FITTED_OUTPUT_TOKENS);
+		// The fitter of this revision keeps it.
+		expect(fitOutputTokensToContextWindow(deepseek, promptOf(990_000), 577, tokenizer)).toBe(577);
+	});
+
+	test("fits every other request as the fitter of this revision does", () => {
+		for (const [prompt, cap] of [
+			[100_000, 2_048],
+			[100_000, undefined],
+			[666_387, undefined],
+			[800_000, 200_000],
+			[990_000, undefined],
+			[10_000, 577],
+		] as const) {
+			expect(fitOutputTokensAsLegacyFold(deepseek, promptOf(prompt), cap, tokenizer)).toBe(
+				fitOutputTokensToContextWindow(deepseek, promptOf(prompt), cap, tokenizer),
+			);
+		}
+	});
+
+	test("is the fit a request asks for only with the legacy fold's option set", () => {
+		expect(asksLegacyFoldOutputFit({ maxTokens: 577, legacyFoldOutputFit: true })).toBe(true);
+		expect(asksLegacyFoldOutputFit({ maxTokens: 577, legacyFoldOutputFit: false })).toBe(false);
+		expect(asksLegacyFoldOutputFit({ maxTokens: 577 })).toBe(false);
+		expect(asksLegacyFoldOutputFit(undefined)).toBe(false);
 	});
 });
