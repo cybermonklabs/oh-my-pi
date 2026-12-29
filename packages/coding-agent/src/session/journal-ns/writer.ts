@@ -745,6 +745,15 @@ function spanHolds(fd: number, extent: WriteExtent, size: number): boolean {
 	}
 }
 
+/** After a rollback: the file is the predecessor's length again and ends in its confirmed last block. */
+function rolledBack(fd: number, offset: number, predecessor: ByteProof): boolean {
+	try {
+		return Number(fs.fstatSync(fd, { bigint: true }).size) === offset && readTail(fd, predecessor) !== undefined;
+	} catch {
+		return false;
+	}
+}
+
 type WriteOutcome =
 	| { readonly kind: "written" }
 	| { readonly kind: "short"; readonly written: number }
@@ -859,13 +868,14 @@ function appendUnderGate(gates: GateToken, state: WriterState, bytes: Uint8Array
 	}
 	if (outcome.kind === "failed") {
 		// Roll back only this append's own bytes, through its descriptor, under the same gate: every byte beyond the
-		// predecessor must be a prefix of them, else another writer's bytes are there and the slot needs recovery.
-		const beyond = Number(fs.fstatSync(fd, { bigint: true }).size) - offset;
-		const found = beyond >= 0 && beyond <= bytes.length ? readExtent(fd, offset, beyond) : undefined;
-		if (!found || !Buffer.from(found).equals(Buffer.from(bytes.subarray(0, beyond)))) {
-			return needsRecovery(family.path, "bytes beyond the failed append are not its own", checked.evidence);
-		}
+		// predecessor must be a prefix of them, else another writer's bytes are there and the slot needs recovery. A
+		// descriptor that fails here leaves the append pending: that is `needs-recovery` too, never an exception.
 		try {
+			const beyond = Number(fs.fstatSync(fd, { bigint: true }).size) - offset;
+			const found = beyond >= 0 && beyond <= bytes.length ? readExtent(fd, offset, beyond) : undefined;
+			if (!found || !Buffer.from(found).equals(Buffer.from(bytes.subarray(0, beyond)))) {
+				return needsRecovery(family.path, "bytes beyond the failed append are not its own", checked.evidence);
+			}
 			fs.ftruncateSync(fd, offset);
 			fs.fsyncSync(fd);
 		} catch (error) {
@@ -875,7 +885,7 @@ function appendUnderGate(gates: GateToken, state: WriterState, bytes: Uint8Array
 				checked.evidence,
 			);
 		}
-		if (Number(fs.fstatSync(fd, { bigint: true }).size) !== offset || !readTail(fd, predecessor)) {
+		if (!rolledBack(fd, offset, predecessor)) {
 			return needsRecovery(family.path, "the failed append's rollback could not be verified", checked.evidence);
 		}
 		return cancelWrite(state, checked, pending, intent) ?? ioRefusal(family.path, outcome.error);
@@ -1170,15 +1180,19 @@ export interface JournalSnapshot {
 	release(): void;
 }
 
+/** The first `length` bytes of `fd`, one whole proof block per chunk (a short read reads on; an early end throws). */
 async function* chunksOf(fd: number, length: number): AsyncGenerator<Uint8Array> {
 	let position = 0;
 	while (position < length) {
-		const want = Math.min(PROOF_BLOCK_BYTES, length - position);
-		const chunk = new Uint8Array(want);
-		const got = await readAt(fd, chunk, want, position);
-		if (got === 0) throw Object.assign(new Error("the snapshot ended early"), { code: "ESHORTREAD" });
-		position += got;
-		yield chunk.subarray(0, got);
+		const block = new Uint8Array(Math.min(PROOF_BLOCK_BYTES, length - position));
+		let filled = 0;
+		while (filled < block.length) {
+			const got = await readAt(fd, block.subarray(filled), block.length - filled, position + filled);
+			if (got === 0) throw Object.assign(new Error("the snapshot ended early"), { code: "ESHORTREAD" });
+			filled += got;
+		}
+		position += block.length;
+		yield block;
 	}
 }
 
@@ -1217,7 +1231,8 @@ export async function snapshot(writer: WriterBinding): Promise<JournalSnapshot |
 	let released = false;
 	return {
 		version: opened.version,
-		// The read proves the version as it streams, as snapshotReadOnly's does: a write after release is never read.
+		// The read proves the version before it yields a byte, as snapshotReadOnly's does: a write after release is
+		// never read, not even by a reader that stops early.
 		read: () => verifiedChunks(opened.fd, opened.version),
 		release() {
 			if (released) return;
@@ -1228,15 +1243,27 @@ export async function snapshot(writer: WriterBinding): Promise<JournalSnapshot |
 	};
 }
 
-/** Streams `length` bytes of `fd` and requires `version`'s proof at the end (the bytes moved otherwise). */
+/**
+ * Streams `version.length` bytes of `fd`, each block only once the version proves it: a first pass proves the whole
+ * version and keeps each block's SHA-256, and the second yields a block only while it hashes as it did then. A reader
+ * that stops early has read only the version's bytes; bytes that moved throw `ECHANGED` before any of them is yielded.
+ */
 async function* verifiedChunks(fd: number, version: ByteProof): AsyncGenerator<Uint8Array> {
 	const builder = ProofBuilder.start();
-	for await (const chunk of chunksOf(fd, version.length)) {
-		builder.push(chunk);
-		yield chunk;
+	const digests: string[] = [];
+	for await (const block of chunksOf(fd, version.length)) {
+		builder.push(block);
+		digests.push(sha256(block));
 	}
 	if (!sameProof(builder.finish(), version)) {
 		throw Object.assign(new Error("the journal's bytes moved during the snapshot read"), { code: "ECHANGED" });
+	}
+	let index = 0;
+	for await (const block of chunksOf(fd, version.length)) {
+		if (sha256(block) !== digests[index++]) {
+			throw Object.assign(new Error("the journal's bytes moved during the snapshot read"), { code: "ECHANGED" });
+		}
+		yield block;
 	}
 }
 

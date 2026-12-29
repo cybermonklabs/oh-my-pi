@@ -1,8 +1,9 @@
 /**
  * Append rollback (D.7): a failed append truncates only its own bytes; when another writer's bytes follow its partial
- * write the slot answers `needs-recovery` and keeps them.
+ * write the slot answers `needs-recovery` and keeps them. A descriptor that fails during the rollback answers
+ * `needs-recovery` too: the append stays pending, never an exception out of `appendOwned`.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -95,5 +96,64 @@ describe("journal-ns append rollback", () => {
 		expect(appendOwned(writer, Buffer.from(message(2)))).toMatchObject({ kind: "io", code: "EIO" });
 		__setJournalNsHooksForTests(undefined);
 		expect(fs.readFileSync(file, "utf8")).toBe(initial);
+	});
+
+	/**
+	 * Fail the append's write after 5 own bytes, then fail the `nth` call of `fs[method]` after it (counting from 1)
+	 * with `EIO`. Returns the append's answer (or the code it threw) and whether the fault fired.
+	 */
+	function appendWithFault(writer: WriterBinding, method: "fstatSync" | "readSync", nth: number) {
+		const real = fs[method];
+		let calls = -1;
+		let fired = false;
+		const spy = spyOn(fs, method).mockImplementation(((...args: unknown[]) => {
+			if (calls >= 0 && ++calls === nth) {
+				fired = true;
+				throw Object.assign(new Error(`${method}: injected EIO`), { code: "EIO" });
+			}
+			return Reflect.apply(real, fs, args);
+		}) as never);
+		__setJournalNsHooksForTests({
+			journalWrite: (fd, buffer, offset, _length, position) => {
+				fs.writeSync(fd, buffer, offset, 5, position);
+				calls = 0;
+				throw Object.assign(new Error("write: injected EIO"), { code: "EIO" });
+			},
+		});
+		let result: unknown;
+		try {
+			result = appendOwned(writer, Buffer.from(message(2)));
+		} catch (error) {
+			const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+			result = { threw: code ?? String(error) };
+		} finally {
+			spy.mockRestore();
+			__setJournalNsHooksForTests(undefined);
+		}
+		return { result, fired };
+	}
+
+	it("a descriptor whose fstat fails before the rollback answers needs-recovery", async () => {
+		const { file, writer } = await boundLive("fstat-before.jsonl");
+		expect(appendWithFault(writer, "fstatSync", 1)).toMatchObject({
+			fired: true,
+			result: { kind: "needs-recovery", path: file },
+		});
+	});
+
+	it("a descriptor whose read of the partial bytes fails answers needs-recovery", async () => {
+		const { file, writer } = await boundLive("read-before.jsonl");
+		expect(appendWithFault(writer, "readSync", 1)).toMatchObject({
+			fired: true,
+			result: { kind: "needs-recovery", path: file },
+		});
+	});
+
+	it("a descriptor whose fstat fails after the truncation answers needs-recovery", async () => {
+		const { file, writer } = await boundLive("fstat-after.jsonl");
+		expect(appendWithFault(writer, "fstatSync", 2)).toMatchObject({
+			fired: true,
+			result: { kind: "needs-recovery", path: file },
+		});
 	});
 });

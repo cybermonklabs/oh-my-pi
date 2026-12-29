@@ -5,7 +5,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { readDecision } from "./decision-record";
+import { type DecisionRecord, readDecision } from "./decision-record";
 import { readDomainUnderGate, sameIdentity } from "./domain";
 import { errorCode, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import { type GateToken, gateCovers, resolveDirectory } from "./gates";
@@ -25,9 +25,9 @@ export interface LiveEntry {
 /**
  * C3's `assertNoLiveTree` probe of `dir` under `gates`, which must cover it (else a usage error). Every allocated slot
  * lease and every stage owner lease is probed (never taken); every decision record is read for a pending create,
- * write, retirement or recovery and for a tree mark; `.omp-ns/tree-intents/` is listed. A lease a binding in
- * `exclude` holds is not live. An unreadable record, log or lease is an entry in state "unknown". A directory without
- * `.omp-ns` is idle.
+ * write, unfinished move, retirement or recovery and for a tree mark; `.omp-ns/tree-intents/` is listed. A lease a
+ * binding in `exclude` holds is not live. An unreadable record, log or lease is an entry in state "unknown". A
+ * directory without `.omp-ns` is idle.
  */
 export function probeLiveEntries(
 	gates: GateToken,
@@ -71,8 +71,8 @@ export function probeLiveEntries(
 			const pending =
 				record.intent?.operationId ??
 				record.write?.operationId ??
-				// A prepared move and an unsettled backup recovery are pending intents too (D.3).
-				(record.move?.phase === "prepared" ? record.move.operationId : undefined) ??
+				// An unfinished move and an unsettled backup recovery are pending intents too (D.3).
+				unfinishedMove(record) ??
 				record.recovery?.operationId ??
 				(record.disposition === "retire-pending" || record.disposition === "recovery-pending"
 					? record.operationId
@@ -85,6 +85,23 @@ export function probeLiveEntries(
 	entries.push(...stageOwners(abs, ref.dirIdentity));
 	entries.push(...treeIntents(abs));
 	return entries.length === 0 ? { kind: "idle" } : { kind: "live", entries };
+}
+
+/**
+ * The operation ID of a move this slot still owes a step to, else `undefined` (D.3). A record is a pending intent
+ * exactly while something is still owed on it, so a completed move leaves no directory live for ever. A `prepared`
+ * move owes its commit or its cancellation; an attempt left at `source-active` owes its retained snapshot, which a
+ * retry may still activate (design M.3). A `destination-active` record owes nothing at the destination, which the
+ * commit made authoritative. At the source it stays pending until the source is `retired` or the move kept it as a
+ * snapshot (`retained`): the commit alone does not end the move, its source cleanup is still owed.
+ */
+function unfinishedMove(record: DecisionRecord): string | undefined {
+	const move = record.move;
+	if (!move) return undefined;
+	const owesNothing =
+		move.phase === "destination-active" &&
+		(move.role === "destination" || record.disposition === "retired" || move.retained === true);
+	return owesNothing ? undefined : move.operationId;
 }
 
 /** Every stage of `dir` whose owner lease is held, or whose owner cannot be probed. */
