@@ -8,6 +8,9 @@
  * When no record holds the owner's name, the bus refuses the marked report (`Unknown agent`), and the result stays
  * readable: a later conversation under the owner's name reads the job at `proc://<child>`, and the child's
  * transcript keeps it at `history://<child>`.
+ *
+ * The same holds for a result whose report was lost: the notice tells the owner that a `wait` takes it, and a `wait`
+ * takes it on a worker's manager as on a local one.
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { MessageChannel } from "node:worker_threads";
@@ -33,6 +36,7 @@ import { type RpcFrame, RpcLink, type RpcServe } from "@oh-my-pi/pi-coding-agent
 import { asyncJobsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs";
 import { RemoteAsyncJobManager } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs-remote";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { JobManagerHostApi } from "../fixtures/remote-job-manager-host";
@@ -551,3 +555,54 @@ it("resolves each address of a result whose report failed for good to that resul
 		await expect(router.resolve("agent://NoSuchAgent", { session })).rejects.toThrow();
 	});
 });
+
+// A notice that the result is kept must be actionable by the conversation it reaches, on either manager: a
+// worker-backed `wait` reads the lost report's result as a local one does, whether or not the owner still holds
+// the asking entry the report was bound to.
+it.each([
+	{ kind: "local", holdsAsk: false },
+	{ kind: "remote", holdsAsk: true },
+	{ kind: "remote", holdsAsk: false },
+] as const)("a lost-report notice is actionable after a leaf move ($kind, holds ask: $holdsAsk)", async ({ kind, holdsAsk }) => {
+	const { manager, end } = await jobManager(kind);
+	const ownerId = "MovedOwner";
+	const lostAsk = "asking-entry-left-by-owner";
+	const payload = "WAKE-R18-REMOTE-LEAF-RESULT";
+	const registry = AgentRegistry.global();
+	const { live } = rows.session({ model: rows.sol, answer: () => ({ content: ["ok"] }) });
+	vi.spyOn(live, "holdsEntry").mockImplementation(entry => entry !== lostAsk || holdsAsk);
+	registry.register({ id: ownerId, kind: "main", displayName: ownerId, status: "idle", session: live });
+	const told = Promise.withResolvers<string>();
+	vi.spyOn(live, "deliverIrcMessage").mockImplementation(async message => {
+		if (message.body.includes("was lost before it was read")) told.resolve(message.body);
+		return "injected";
+	});
+	try {
+		// An unbound delivery dead-letters without starting an automatic report. The report's stored ask still
+		// goes through both the manager's wire serialization and the caller's local leaf check.
+		const jobId = manager.publishCompleted("task", "lost report", { text: payload }, {
+			id: "lost-remote-ask", ownerId, agentId: "Child", ownerConversation: { instanceId: live.instanceId, entryId: lostAsk },
+		});
+		const job = manager.getJob(jobId)!;
+		const ref = { id: jobId, registration: job.registration };
+		expect(job.ownerConversation?.entryId).toBe(lostAsk);
+		const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+		if (!claim.won) throw new Error(`could not start report: ${claim.reason}`);
+		claim.settle(false);
+		expect(await withTimeout(told.promise, 5_000, "the manager did not send the loss notice")).toContain(`Job ${jobId} keeps its result`);
+		expect(manager.resultClaimHolder(jobId, job.registration)).toBeUndefined();
+		const tool = new WaitTool({
+			cwd: rows.dir, hasUI: false, taskDepth: 0, settings: Settings.isolated({ "launch.enabled": false }),
+			getAgentId: () => ownerId, getAgentSession: () => live, getSessionFile: () => null,
+			asyncJobManager: manager, agentRegistry: registry,
+		} as unknown as ToolSession);
+		const viewer = { instanceId: live.instanceId, holdsEntry: live.holdsEntry.bind(live) };
+		const result = await tool.execute("wake-r18-leaf", {});
+		const text = result.content.map(item => item.type === "text" ? item.text : "").join("\n");
+		const open = manager.resultIsOpenTo(ref, viewer);
+		console.log(`wake leaf ${kind}, holds asking entry ${holdsAsk}, can read ${open}:`, text);
+		expect(text).toContain(payload);
+	} finally {
+		await end();
+	}
+}, 30_000);
