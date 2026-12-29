@@ -582,6 +582,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 ### Security
 
 - Recorded Hindsight scopes and model endpoint keys now strip credentials even when the URL is malformed or scheme-less; earlier releases could write them to the session file before a request was sent. For a value without a parsed host, everything after any leading `scheme://` through its last `@` is removed, then everything from the first remaining `?` or `#`; a value without `@` keeps its host, port and path. Malformed server identities can therefore differ when resuming an older transcript.
+- When omp hides secrets in a shared session, `/share` now masks secrets in every text it uploads except IDs, types and times. Before, it masked only the fields it knew, so a message quoted from another agent, an assistant's abort and recovery notes, the text of a tool result's safety check and the build label were uploaded as they stood. It also leaves out the resume record of a compaction, which can hold copies of entries that extensions wrote, and what a side request was sent and answered. Images are uploaded as they stand, as before.
 
 ## [19.4.8] - 2026-12-07
 

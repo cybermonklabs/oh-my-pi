@@ -361,7 +361,7 @@ function redactSessionDataBatch(
 ): SessionData {
 	const sharedRegexSecretValues = collectShareRegexSecretValues(o, data, argumentsContext);
 	if (argumentsContext) argumentsContext.sharedValues = sharedRegexSecretValues;
-	return {
+	const redacted: SessionData = {
 		...data,
 		header: redactShareHeader(o, data.header, sharedRegexSecretValues),
 		systemPrompt:
@@ -380,6 +380,98 @@ function redactSessionDataBatch(
 				)
 			: data.subSessions,
 	};
+	return maskEveryShareString(o, redacted, sharedRegexSecretValues, shareKeptWhole(redacted));
+}
+
+/**
+ * Keys whose value the transcript is linked by: masking one would break the share viewer's reading
+ * of the session, and none of them holds conversation text. `id`, `parentId`, `leafId`, `targetId`
+ * and `toolCallId` link entries to each other; `type`, `role` and `customType` choose how an entry
+ * is read; `agentId` and `parent` name a sub-session the viewer looks up by name; `timestamp` is a
+ * date.
+ */
+const SHARE_LINKING_KEYS: Record<string, true> = {
+	type: true,
+	role: true,
+	id: true,
+	parentId: true,
+	leafId: true,
+	targetId: true,
+	toolCallId: true,
+	timestamp: true,
+	customType: true,
+	agentId: true,
+	parent: true,
+};
+
+/**
+ * The image blocks and tool-call arguments that stand in the content of `value`, by identity:
+ * {@link maskEveryShareString} leaves exactly these alone, so a record elsewhere that only calls
+ * itself an image or a tool call is masked like any other text.
+ *
+ * A message holds its content under `message`; a `custom_message` entry holds its own, and both
+ * carry images the share uploads as they stand. Tool-call arguments are taken from message entries
+ * alone, because only an assistant's content holds a real tool call; elsewhere such a record is
+ * metadata, and the pass masks it.
+ */
+function shareKeptWhole(value: SessionData | SessionEntry): Set<object> {
+	const kept = new Set<object>();
+	const entries = "entries" in value ? value.entries : [value];
+	const subSessions = "subSessions" in value ? Object.values(value.subSessions ?? {}) : [];
+	for (const entry of [...entries, ...subSessions.flatMap(sub => sub.entries)]) {
+		const isMessage = entry.type === "message";
+		for (const block of shareContentBlocks(isMessage ? entry.message : entry)) {
+			if (block === null || typeof block !== "object" || !("type" in block)) continue;
+			if (block.type === "image") kept.add(block);
+			else if (isMessage && block.type === "toolCall" && "arguments" in block) {
+				const args = block.arguments;
+				if (args !== null && typeof args === "object") kept.add(args);
+			}
+		}
+	}
+	return kept;
+}
+
+/** Where content blocks stand: an entry's or message's content, a summary's blocks and images, a mention's image. */
+function* shareContentBlocks(holder: object): Generator<unknown> {
+	for (const field of ["content", "blocks", "images", "retainedPrompts", "files"]) {
+		const part = Reflect.get(holder, field);
+		if (!Array.isArray(part)) continue;
+		for (const item of part) {
+			if (field !== "files") yield item;
+			else if (item !== null && typeof item === "object" && "image" in item) yield item.image;
+		}
+	}
+}
+
+/**
+ * The last pass over everything a share uploads: every string value is masked, whatever field holds
+ * it, so a field no case above knows about cannot carry a secret out. The cases above still run:
+ * they drop whole records the viewer never reads, and they mask text this pass leaves standing.
+ * This runs on the redacted snapshot and on each entry the share prepares later (images resolved,
+ * tool arguments redacted); after it, `sealToFit` only shortens or removes what it produced, and
+ * nothing adds text. It walks with `mapJsonStrings`, which keeps its own stack, so a value nested
+ * as deep as `JSON.parse` reads is masked where a recursive walk would stop.
+ *
+ * Left standing: the keys the transcript is linked by, by their own name and not a name every
+ * object inherits; and `kept`, the image blocks whose bytes a share uploads as they stand, because
+ * a regex that matched inside base64 would break the picture, and the tool-call arguments that
+ * `obfuscateToolArguments` masks as the message is redacted above.
+ */
+function maskEveryShareString<T>(
+	o: SecretObfuscator,
+	value: T,
+	sharedRegexSecretValues: ReadonlySet<string>,
+	kept: ReadonlySet<object>,
+): T {
+	return mapJsonStrings(
+		value as JsonValue,
+		(text, key) =>
+			typeof key === "string" && Object.hasOwn(SHARE_LINKING_KEYS, key)
+				? text
+				: o.obfuscate(text, sharedRegexSecretValues),
+		container => kept.has(container),
+	) as unknown as T;
 }
 
 function redactShareSubSession(
@@ -411,6 +503,16 @@ function redactShareEntry(
 					entry.shortSummary === undefined ? undefined : o.obfuscate(entry.shortSummary, sharedRegexSecretValues),
 				details: undefined,
 				preserveData: undefined,
+				// Revival-only state; it can hold copies of entries extensions wrote and the reducers' states.
+				resume: undefined,
+			});
+		case "model_usage":
+			return withFields(entry, {
+				// What a side request was sent and answered; its usage stays.
+				completion: undefined,
+				judgment: undefined,
+				errorMessage:
+					entry.errorMessage === undefined ? undefined : o.obfuscate(entry.errorMessage, sharedRegexSecretValues),
 			});
 		case "branch_summary":
 			return withFields(entry, { summary: o.obfuscate(entry.summary, sharedRegexSecretValues), details: undefined });
@@ -663,9 +765,13 @@ export async function shareSession(sm: SessionManager, options?: ShareSessionOpt
 	const data = obfuscator ? redactSessionDataForShare(obfuscator, source, argumentsContext) : source;
 	const prepareEntry: ShareEntryPreparer = async entry => {
 		const [resolved] = await sm.resolveReadOnlyImages([entry]);
-		return obfuscator && argumentsContext
-			? redactResolvedShareArguments(obfuscator, entry, resolved!, argumentsContext.sharedValues)
-			: resolved!;
+		if (!obfuscator || !argumentsContext) return resolved!;
+		// The same last pass as the snapshot's: an image resolved here, and the arguments redacted
+		// with it, are the last text the upload gains.
+		return obfuscator.batch(() => {
+			const prepared = redactResolvedShareArguments(obfuscator, entry, resolved!, argumentsContext.sharedValues);
+			return maskEveryShareString(obfuscator, prepared, argumentsContext.sharedValues, shareKeptWhole(prepared));
+		});
 	};
 	const keyBytes = new Uint8Array(SHARE_KEY_BYTES);
 	crypto.getRandomValues(keyBytes);
