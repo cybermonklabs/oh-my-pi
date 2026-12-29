@@ -10,7 +10,7 @@
  * always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
  * `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -59,6 +59,13 @@ import { readFromCutInThisFile } from "../helpers/read-from-cut";
 
 // These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
 readFromCutInThisFile();
+
+// 30 s per case in this file, not bun's 5 s: these cases wait on a real database. The sqlite cases always run, and the
+// PostgreSQL and the MySQL cases each run when their own URL variable above names a server. The suite runs on a
+// shared box whose load average sits at 500-2,600 most of the day. Measured with a 60 s cap at load 155-194: cases
+// without their own limit reach 5.9 s at most, median well under 1 s; at load 409-1,541 the same cases timed out at
+// 5 s on this tree and on tree B 817a31e2, 7-9 cases a run. Cases that set their own limit keep it.
+setDefaultTimeout(30_000);
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
 // runs on the database clock and the store's own interval timer, which no

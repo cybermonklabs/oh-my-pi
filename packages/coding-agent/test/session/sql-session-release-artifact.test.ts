@@ -84,7 +84,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			expect(rows.map(row => String(row.path))).toEqual([artifact]);
 			// The lease row goes once the write it fenced committed.
 			expect((await db.leases(PARENT)).length).toBe(0);
-		});
+			// 30 s, not the 5 s default, for this case alone: the dwell at the `until` above is deliberate, 3,000 ms
+			// spent proving the close does NOT finish, so the case costs that much before any load. Measured over 8
+			// paired rounds at load average 177-359: mysql median 3,621-3,662 ms, max 5,135 ms; postgres median
+			// 3,310-3,386 ms. This box runs at 500-2,600, which ate the rest of a 5 s budget and failed the case on
+			// both this tree and the one the change comes from. The assertions above still require the artifact row and
+			// the released lease, so a write that never commits fails the case rather than passing; what the longer
+			// limit costs is the wait for that failure, now up to 30 s.
+		}, 30_000);
 
 		it("stops waiting once the same store claims the session again, and keeps the lease row", async () => {
 			// If this regresses, a release whose claim the same store took again keeps waiting for the writes of the new
@@ -134,7 +141,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await close;
 			revived();
 			await store.drain(parent);
-		});
+			// 20 s, not the 5 s default, for this case alone: it waits on a real drain and a real reclaim against a
+			// database server, so its cost follows the box's load. Measured over 8 paired rounds at load average
+			// 177-359: mysql median 590 ms, max 4,146 ms; postgres median 263 ms, max 435 ms. That maximum left 854 ms
+			// under the 5 s default, and the case timed out at load 1,659.
+		}, 20_000);
 
 		it("stops waiting when the same store claims the session again in the release's turn and writes its own file", async () => {
 			// If this regresses, the release waits for what is queued on the session's own file before it checks whether
@@ -181,6 +192,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await close;
 			revived();
 			await store.drain(parent);
-		});
+			// 20 s, as for the case above and for the same reason: a real drain and a real reclaim, measured mysql
+			// median 593 ms, max 1,175 ms, postgres median 279 ms, max 434 ms over 8 paired rounds at load 177-359.
+		}, 20_000);
 	});
 }
