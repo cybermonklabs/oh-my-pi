@@ -294,13 +294,24 @@ describe("the send point checks each request's ticket as the last step before it
 	});
 
 	// Row (e): while `/new` holds the conversation it staged and has not published, the request builder issues no
-	// ticket: a side turn started then fails with that cause, and nothing is sent.
+	// ticket: a side turn started then fails with that cause, and nothing is sent. The row has deadlines of its own: the
+	// side turn starts at most twice (once, and once more after a stale refusal), and a third start fails it with its
+	// own error; the transition is bounded too. So a send point that rebuilds with no bound fails the row with that
+	// message instead of hanging the file.
 	it("ephemeral: no request is built while a new session is staged and unpublished", async () => {
 		using tempDir = TempDir.createSync("@omp-send-point-staged-");
 		const session = await openSession(tempDir);
 		const sent = stubAnthropic();
 		const manager = session.sessionManager;
 		const newSession = manager.newSession.bind(manager);
+		const applyPendingPrompt = session.applyPendingPrompt.bind(session);
+		let sideStarts = 0;
+		spyOn(session, "applyPendingPrompt").mockImplementation(async (reason: string) => {
+			if (reason === "stored prompt ephemeral turn" && ++sideStarts > 2) {
+				throw new Error(`the side turn started ${sideStarts} times: its rebuild after a refusal has no bound`);
+			}
+			return applyPendingPrompt(reason);
+		});
 		let staged: { outcome: string; sent: number } | undefined;
 		spyOn(manager, "newSession").mockImplementation(async (...args: Parameters<typeof newSession>) => {
 			const result = await newSession(...args);
@@ -309,11 +320,14 @@ describe("the send point checks each request's ticket as the last step before it
 			return result;
 		});
 
-		await session.newSession();
+		const transition = await bounded(outcomeOf(session.newSession()), 15_000);
 
-		expect(staged).toEqual({
-			outcome: expect.stringContaining("a session transition has staged a conversation it has not published yet"),
-			sent: 0,
+		expect({ staged, transition: transition.slice(0, 4) }).toEqual({
+			staged: {
+				outcome: expect.stringContaining("a session transition has staged a conversation it has not published yet"),
+				sent: 0,
+			},
+			transition: "ran:",
 		});
 	});
 
