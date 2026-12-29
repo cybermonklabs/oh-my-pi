@@ -9,7 +9,11 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SessionAcquireOptions, SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type {
+	SessionAcquireOptions,
+	SessionStorageScope,
+	SessionStorageWriter,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
 	LEASE_BACKENDS,
@@ -1474,6 +1478,93 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a switch that waits for another holder's lease, on SQL storage (${adapter})`, () => {
+		for (const loads of [true, false]) {
+			it(`${loads ? "opens its target only once" : "refuses its target when"} the store ${loads ? "has loaded" : "cannot load"} the sibling a write moved the session to, and keeps that write`, async () => {
+				// If this regresses, the switch opens its target while the write still waits for the store to load the
+				// sibling's key: no session file ever holds the write, and `flushSyncThenConfirm` says that one does.
+				const OWED = "owed to the sibling";
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const base = await db.open({ lease: STILL, load: false });
+				const ownId = Bun.randomUUIDv7();
+				const own = fileOf(db, ownId);
+				const targetId = Bun.randomUUIDv7();
+				const target = fileOf(db, targetId);
+				await base.writeText(own, transcript(ownId, "the session it leaves"));
+				await base.writeText(target, transcript(targetId, "the session it switches to"));
+				await base.drain();
+				const targetAsked = Promise.withResolvers<void>();
+				const targetGate = Promise.withResolvers<void>();
+				const siblingAsked = Promise.withResolvers<void>();
+				const siblingGate = Promise.withResolvers<void>();
+				let sibling = "";
+				let held = true;
+				const store = new Proxy(slowLoad(base, target, targetGate.promise, targetAsked.resolve), {
+					get(t, property) {
+						const value: unknown = Reflect.get(t, property, t);
+						if (typeof value !== "function" || property !== "load") return value;
+						return async (scope?: SessionStorageScope) => {
+							if (held && sibling && scope?.paths?.includes(sibling)) {
+								siblingAsked.resolve();
+								await siblingGate.promise;
+								if (!loads) throw new Error("simulated: the load of the sibling failed");
+							}
+							return value(scope);
+						};
+					},
+				});
+				const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+				await manager.claimOpenedSession();
+				manager.onPersistenceNotice(notice => {
+					sibling = notice.to;
+				});
+				const outcome = (promise: Promise<void> | undefined): Promise<string> =>
+					Promise.resolve(promise).then(
+						() => "done",
+						(error: unknown) => String(error),
+					);
+				let settled = false;
+				const switching = outcome(manager.setSessionFile(target, { claim: { waitMs: 0 } })).finally(() => {
+					settled = true;
+				});
+				try {
+					await Promise.race([targetAsked.promise, switching]);
+					await db.sql(`UPDATE ${db.leaseTable} SET holder = @1 WHERE session_id = @2`, ["0".repeat(32), ownId]);
+					manager.appendMessage({ role: "user", content: OWED, timestamp: Date.now() });
+					const confirming = outcome(manager.flushSyncThenConfirm());
+					await Promise.race([siblingAsked.promise, confirming]);
+					targetGate.resolve();
+					// A switch that waits gives no signal: a real wait of up to 600 ms, which one that does not wait ends.
+					for (let waited = 0; waited < 600 && !settled; waited += 20) await Bun.sleep(20);
+					const settledWhileHeld = settled;
+					siblingGate.resolve();
+					const [switched, confirmed] = await Promise.all([switching, confirming]);
+					const id = manager.getSessionId();
+					held = false;
+					if (!loads) manager.appendMessage({ role: "user", content: "the next turn", timestamp: Date.now() });
+					await manager.flush();
+					const copies = async (file: string) => ((await db.row(file))?.content ?? "").split(OWED).length - 1;
+					expect({
+						settledWhileHeld,
+						switched,
+						confirmed,
+						atTarget: id === targetId,
+						copies: [await copies(own), await copies(sibling), await copies(target)],
+					}).toEqual({
+						settledWhileHeld: false,
+						switched: loads ? "done" : "Error: simulated: the load of the sibling failed",
+						confirmed: loads ? "done" : "Error: simulated: the load of the sibling failed",
+						atTarget: loads,
+						copies: [0, 1, 0],
+					});
+				} finally {
+					siblingGate.resolve();
+					targetGate.resolve();
+					await switching;
+					await manager.close();
+				}
+			}, 60_000);
+		}
+
 		it("records the sibling a lease loss moved the session to during the wait as left", async () => {
 			// If this regresses, the switch reads the session it leaves before its claim waits: a heartbeat that finds
 			// the session's lease taken over moves it to a sibling during the wait, the sibling is never recorded as

@@ -22311,6 +22311,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let cwdChangeTarget: string | undefined;
 		let previousSessionClaim: SessionClaimHandle | undefined;
+		// The claim the outgoing session took while the target loaded: that of a sibling it moved to, say.
+		let claimSinceTaken: SessionClaimHandle | undefined;
 		let claimTaken = false;
 		try {
 			if (switchingToDifferentSession) {
@@ -22342,6 +22344,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onLeave: () => {
 					previousSessionState = this.sessionManager.captureState();
 					leftSession = true;
+					// The manager lets its present claim go with this handoff, and a rollback returns to that session.
+					if (previousSessionClaim?.sessionId !== previousSessionState.sessionId) {
+						claimSinceTaken = this.sessionManager.takeSessionClaim();
+					}
 				},
 			});
 			this.#bash.markSessionTransition(bashTransition);
@@ -22623,7 +22629,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
-			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
+			if (claimTaken) {
+				this.sessionManager.commitSessionClaim(previousSessionClaim);
+				this.sessionManager.commitSessionClaim(claimSinceTaken);
+			}
 			// No rollback remains after the claim commits; outgoing records can no longer be restored, and a withdrawal
 			// must not find them in the rollback snapshot as input still queued.
 			this.#ircRollbackSnapshots.delete(previousIrcPending);
@@ -22635,7 +22644,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!(error instanceof SessionExclusiveStopError)) {
 				if (!leftSession) previousSessionState = this.sessionManager.captureState();
 				if (claimTaken) {
-					if (!leftSession && previousSessionClaim?.sessionId !== previousSessionState.sessionId) {
+					if (claimSinceTaken) {
+						this.sessionManager.commitSessionClaim(previousSessionClaim);
+						this.sessionManager.restoreSessionClaim(claimSinceTaken, previousSessionState.sessionFile);
+					} else if (!leftSession && previousSessionClaim?.sessionId !== previousSessionState.sessionId) {
 						// Recovery already owns the outgoing sibling; restoring the old claim would release that ownership.
 						this.sessionManager.commitSessionClaim(previousSessionClaim);
 					} else {

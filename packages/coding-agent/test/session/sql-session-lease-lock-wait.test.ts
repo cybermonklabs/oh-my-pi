@@ -50,6 +50,8 @@ const CLOSE_HOST = path.join(import.meta.dir, "../fixtures/sql-session-lock-wait
 const SHORT_WINDOW = { expiryMs: 8000, heartbeatMs: 3000 };
 /** The latest end of a wait that starts with a write: one expiry, the last send's 2 s at its fence, and slack. */
 const WINDOW_END_MS = SHORT_WINDOW.expiryMs + 5000;
+/** An expiry a test can wait out, whose claim stays proven through a batch's refused write and its repair's, 2 s each. */
+const BATCH_LEASE = { expiryMs: 8000, heartbeatMs: 1000 };
 const HOUR_MS = 60 * 60 * 1000;
 const LOCK_TIMEOUT = { cause: { errno: "55P03" } };
 const TEXT = "behind the lock";
@@ -508,39 +510,163 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 		await manager.close();
 	}, 90_000);
 
-	for (const refusedFirst of [true, false]) {
-		const start = refusedFirst
-			? "called while an earlier entry waits for the lock"
-			: "whose own publish meets the lock";
-		it(`settles an atomic append ${start} once a 5 s lock has gone, every entry stored once`, async () => {
-			await using db = await openLeaseDb("postgres", url ?? "");
-			const { file, manager, errors, notices } = await resumed(db);
-			const lock = await lockedFor(db, 5000);
-			let batch: unknown;
-			try {
-				if (refusedFirst) {
-					manager.appendMessage(userTurn(TEXT));
-					await refusedOnce(db);
-				}
-				batch = await settled(
-					manager.appendEntriesAtomically(() => manager.appendMessage(userTurn("staged in the batch"))),
-				);
-			} finally {
-				await lock.gone;
-			}
-			expect({
-				batch,
-				stored: await occurrences(db, file, TEXT),
-				staged: await occurrences(db, file, "staged in the batch"),
-				errors,
-				id: manager.getSessionId(),
-				notices,
-			}).toEqual({ batch: "done", stored: refusedFirst ? 1 : 0, staged: 1, errors: [], id: ID, notices: [] });
-			await manager.close();
-		}, 90_000);
-	}
+	it("settles an atomic append called while an earlier entry waits for the lock once a 5 s lock has gone, every entry stored once", async () => {
+		await using db = await openLeaseDb("postgres", url ?? "");
+		const { file, manager, errors, notices } = await resumed(db);
+		const lock = await lockedFor(db, 5000);
+		let batch: unknown;
+		try {
+			manager.appendMessage(userTurn(TEXT));
+			await refusedOnce(db);
+			batch = await settled(
+				manager.appendEntriesAtomically(() => manager.appendMessage(userTurn("staged in the batch"))),
+			);
+		} finally {
+			await lock.gone;
+		}
+		expect({
+			batch,
+			stored: await occurrences(db, file, TEXT),
+			staged: await occurrences(db, file, "staged in the batch"),
+			errors,
+			id: manager.getSessionId(),
+			notices,
+		}).toEqual({ batch: "done", stored: 1, staged: 1, errors: [], id: ID, notices: [] });
+		await manager.close();
+	}, 90_000);
 
-	it("rejects an atomic append with the lock's timeout after one lease expiry, rolls its entries back and keeps the earlier one", async () => {
+	it("sends an atomic append that a lock refused no second time, and reports it indeterminate when the lock keeps its repair out too", async () => {
+		// If this regresses, a batch whose caller was told that it failed lands once the lock has gone.
+		await using db = await openLeaseDb("postgres", url ?? "");
+		const checks = countLeaseChecks(db);
+		const { file, manager, errors, notices } = await resumed(db, BATCH_LEASE, checks.wrap);
+		const before = checks.sent();
+		const unlock = await db.lockLeaseRow(ID);
+		let batch: unknown;
+		try {
+			batch = await settled(
+				manager.appendEntriesAtomically(() => manager.appendMessage(userTurn("staged in the batch"))),
+			);
+		} finally {
+			await unlock();
+		}
+		// An ordinary entry would be sent again within 250 ms.
+		await Bun.sleep(1000);
+		expect(batch).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		expect(batch).toMatchObject({ operationError: LOCK_TIMEOUT });
+		// The batch's own write and the repair without it: each makes one lease check.
+		expect({
+			sent: checks.sent() - before,
+			stored: await occurrences(db, file, "staged in the batch"),
+			inMemory: JSON.stringify(manager.getEntries()).includes("staged in the batch"),
+			reported: errors.length,
+			id: manager.getSessionId(),
+			notices,
+		}).toEqual({ sent: 2, stored: 0, inMemory: false, reported: 1, id: ID, notices: [] });
+
+		manager.appendMessage(userTurn("after the lock"));
+		await manager.flush();
+		await manager.recoverPersistenceFromCurrentState();
+		expect({
+			staged: await occurrences(db, file, "staged in the batch"),
+			next: await occurrences(db, file, "after the lock"),
+			failure: manager.getPersistenceFailure(),
+		}).toEqual({ staged: 0, next: 1, failure: undefined });
+		await manager.close();
+	}, 60_000);
+
+	it("reports an atomic append indeterminate when its first pass is stored and a lock refuses the pass after it", async () => {
+		// If this regresses, the caller takes a batch that the session file still holds for one that wrote nothing.
+		// Vibe mode ends its workers on this error alone.
+		await using db = await openLeaseDb("postgres", url ?? "");
+		const { file, storage, manager } = await resumed(db, BATCH_LEASE);
+		const firstPass = Promise.withResolvers<void>();
+		const goOn = Promise.withResolvers<void>();
+		const write = storage.writeLinesAtomic.bind(storage);
+		let passes = 0;
+		storage.writeLinesAtomic = async (target, lines, options) => {
+			const pass = ++passes;
+			await write(target, lines, options);
+			if (pass > 1) return;
+			firstPass.resolve();
+			await goOn.promise;
+		};
+		const staged = settled(
+			manager.appendEntriesAtomically(() => manager.appendMessage(userTurn("staged in the batch"))),
+		);
+		await Promise.race([firstPass.promise, staged]);
+		const inFirstPass = await occurrences(db, file, "staged in the batch");
+		manager.appendMessage(userTurn(TEXT));
+		const unlock = await db.lockLeaseRow(ID);
+		let batch: unknown;
+		try {
+			goOn.resolve();
+			batch = await staged;
+		} finally {
+			await unlock();
+		}
+		expect(batch).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		const entries = JSON.stringify(manager.getEntries());
+		expect({
+			inFirstPass,
+			stillStored: await occurrences(db, file, "staged in the batch"),
+			staged: entries.includes("staged in the batch"),
+			kept: entries.includes(TEXT),
+		}).toEqual({ inFirstPass: 1, stillStored: 1, staged: false, kept: true });
+
+		await manager.recoverPersistenceFromCurrentState();
+		expect({
+			staged: await occurrences(db, file, "staged in the batch"),
+			stored: await occurrences(db, file, TEXT),
+			failure: manager.getPersistenceFailure(),
+		}).toEqual({ staged: 0, stored: 1, failure: undefined });
+		await manager.close();
+	}, 60_000);
+
+	it("announces an entry recorded during a refused atomic append in its own session, and not in the next one", async () => {
+		// If this regresses, the next session's collab guests get an entry of the session the host left.
+		await using db = await openLeaseDb("postgres", url ?? "");
+		const { file, storage, manager } = await resumed(db);
+		const announced: string[] = [];
+		manager.onEntryAppended = entry => announced.push(entry.id);
+		const started = Promise.withResolvers<void>();
+		const write = storage.writeLinesAtomic.bind(storage);
+		const unlock = await db.lockLeaseRow(ID);
+		let writes = 0;
+		storage.writeLinesAtomic = async (target, lines, options) => {
+			const first = ++writes === 1;
+			started.resolve();
+			try {
+				await write(target, lines, options);
+			} finally {
+				// The lock refuses the batch and is gone for the repair after it.
+				if (first) await unlock();
+			}
+		};
+		const staged = settled(
+			manager.appendEntriesAtomically(() => manager.appendMessage(userTurn("staged in the batch"))),
+		);
+		await Promise.race([started.promise, staged]);
+		const kept = manager.appendMessage(userTurn(TEXT));
+		const batch = await staged;
+		expect(batch).toMatchObject(LOCK_TIMEOUT);
+		expect(batch).not.toBeInstanceOf(SessionPersistenceIndeterminateError);
+		expect({
+			writes,
+			staged: await occurrences(db, file, "staged in the batch"),
+			stored: await occurrences(db, file, TEXT),
+			announced,
+		}).toEqual({ writes: 2, staged: 0, stored: 1, announced: [kept] });
+
+		await manager.newSession();
+		const announcedNext: string[] = [];
+		manager.onEntryAppended = entry => announcedNext.push(entry.id);
+		const next = await manager.appendEntriesAtomically(() => manager.appendMessage(userTurn("the next session's")));
+		expect({ announced, announcedNext }).toEqual({ announced: [kept], announcedNext: [next] });
+		await manager.close();
+	}, 60_000);
+
+	it("reports an atomic append indeterminate once the lock outlasts the earlier entry's one lease expiry, stages nothing of it and keeps that entry", async () => {
 		await using db = await openLeaseDb("postgres", url ?? "");
 		const { file, manager, errors, notices } = await resumed(db, SHORT_WINDOW);
 		const unlock = await db.lockLeaseRow(ID);
@@ -556,19 +682,19 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 		} finally {
 			await unlock();
 		}
-		expect(batch).toMatchObject(LOCK_TIMEOUT);
+		expect(batch).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		expect(batch).toMatchObject({ operationError: LOCK_TIMEOUT });
 		const entries = JSON.stringify(manager.getEntries());
 		expect({
 			afterOneExpiry: waitedMs >= SHORT_WINDOW.expiryMs,
-			withinOneWindow: waitedMs < WINDOW_END_MS,
-			indeterminate: batch instanceof SessionPersistenceIndeterminateError,
+			// The repair after the entry's last send waits 2 s more at its own lease check.
+			withinOneWindow: waitedMs < WINDOW_END_MS + 2000,
 			kept: entries.includes(TEXT),
 			staged: entries.includes("staged in the batch"),
 			reported: errors.length,
 		}).toEqual({
 			afterOneExpiry: true,
 			withinOneWindow: true,
-			indeterminate: false,
 			kept: true,
 			staged: false,
 			reported: 1,
@@ -579,10 +705,20 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 			stored: await occurrences(db, file, TEXT),
 			staged: await occurrences(db, file, "staged in the batch"),
 			next: await occurrences(db, file, "after the lock"),
-			failure: manager.getPersistenceFailure(),
 			id: manager.getSessionId(),
 			notices,
-		}).toEqual({ stored: 1, staged: 0, next: 1, failure: undefined, id: ID, notices: [] });
+		}).toEqual({ stored: 1, staged: 0, next: 1, id: ID, notices: [] });
+
+		// The refused batch leaves the earlier entry's ended wait to no later entry: this one is sent again by itself.
+		const lock = await lockedFor(db, 3000);
+		try {
+			manager.appendMessage(userTurn("behind a second lock"));
+		} finally {
+			await lock.gone;
+		}
+		await until(async () => (await occurrences(db, file, "behind a second lock")) > 0, 15_000);
+		await manager.recoverPersistenceFromCurrentState();
+		expect(manager.getPersistenceFailure()).toBeUndefined();
 		await manager.close();
 	}, 120_000);
 
@@ -645,40 +781,29 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 		}, 60_000);
 	}
 
-	it("rejects an atomic append with no other send once a whole rewrite has waited past the end of its retry", async () => {
+	it("keeps a refused atomic append out of a whole rewrite made behind the same lock, and stores that rewrite's edit without it", async () => {
 		await using db = await openLeaseDb("postgres", url ?? "");
-		const checks = countLeaseChecks(db);
-		const { file, storage, manager, errors, notices } = await resumed(db, ENDS_DURING_THE_NEXT_WRITE, checks.wrap);
-		const retry = retryStarted(storage);
-		const before = checks.sent();
+		const { file, manager, errors, notices } = await resumed(db, BATCH_LEASE);
 		const unlock = await db.lockLeaseRow(ID);
 		let batch: unknown;
-		let pastTheEnd = false;
 		try {
-			const staged = settled(
+			batch = await settled(
 				manager.appendEntriesAtomically(() => manager.appendMessage(userTurn("staged in the batch"))),
 			);
-			const end = await retry;
-			// The refusal has settled once the event loop turns. The batch sends again 250 ms after it.
-			await setImmediate();
 			editStoredTurn(manager, LATE);
-			void manager.rewriteEntries().catch(() => undefined);
-			batch = await staged;
-			pastTheEnd = performance.now() > end;
+			expect(await rejection(manager.rewriteEntries())).toBe(batch);
 		} finally {
 			await unlock();
 		}
-		expect(batch).toMatchObject(LOCK_TIMEOUT);
+		expect(batch).toBeInstanceOf(SessionPersistenceIndeterminateError);
 		expect({
-			pastTheEnd,
-			sent: checks.sent() - before,
-			indeterminate: batch instanceof SessionPersistenceIndeterminateError,
 			staged: JSON.stringify(manager.getEntries()).includes("staged in the batch"),
 			reported: errors.length,
-		}).toEqual({ pastTheEnd: true, sent: 2, indeterminate: false, staged: false, reported: 1 });
+		}).toEqual({ staged: false, reported: 1 });
 
 		manager.appendMessage(userTurn("after the lock"));
 		await manager.flush();
+		await manager.recoverPersistenceFromCurrentState();
 		expect({
 			staged: await occurrences(db, file, "staged in the batch"),
 			edited: await occurrences(db, file, LATE),

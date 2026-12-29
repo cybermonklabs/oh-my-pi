@@ -347,7 +347,7 @@ interface LeaseLockWait {
 	/** The first refusal's {@link SessionLeaseFenceTimeoutError.retryUntil}: no send starts later, and no later refusal moves it. */
 	readonly until: number;
 	refusals: number;
-	/** Settles once the background sends end; unset while an atomic batch or a close makes them, and past `until`. */
+	/** Settles once the background sends end; unset while a close makes them, and past `until`. */
 	sends: Promise<void> | undefined;
 	/** Aborted when the wait ends: the pause before a next send ends with it, and keeps no process alive. */
 	readonly ended: AbortController;
@@ -414,7 +414,7 @@ const OPEN_FILE_CLAIM_RETRY_MS = 100;
 /** How often `/new` saves again what was recorded while it saved, before it gives up with {@link SessionStillWrittenError}. */
 export const LEAVE_PASSES = 4;
 
-/** `/new` did not leave the session: something recorded more each time the session was saved. */
+/** A command did not leave the session: something recorded more each time the session was saved or its writes settled. */
 export class SessionStillWrittenError extends Error {
 	constructor() {
 		super("This session was not left, because it is still being written to. Repeat the command.");
@@ -1563,6 +1563,8 @@ interface SessionManagerStateSnapshot {
 	coldCutModel: Model | undefined;
 	/** The in-place changes of `entries`, which this snapshot shares with the manager that captured it. */
 	entryChanges: EntryChanges;
+	/** Entries of `entries` that wait to be announced until they are stored (see `#pendingDurabilityNotifications`). */
+	unannounced: readonly SessionEntry[];
 }
 
 /** {@link SessionManager.coldStoreStats}: how much of the session lives in its cold entry store. */
@@ -2524,7 +2526,10 @@ export class SessionManager {
 	readonly #notedLockTimeouts = new WeakSet<Error>();
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
-	/** Observer notifications withheld until their entries are proven durable. */
+	/**
+	 * Observer notifications withheld until their entries are proven durable. They belong to the session of those
+	 * entries: the observers of the next one never get them, and a rolled-back switch has them again.
+	 */
 	#pendingDurabilityNotifications: SessionEntry[] = [];
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
 	#diskEpoch = 0;
@@ -2820,13 +2825,13 @@ export class SessionManager {
 	/**
 	 * Whether a later send can still store what `error` kept out, so that it is not reported yet: a lock of the lease row
 	 * refused a write of this claimed session, and the deadline of the first such refusal has not passed. That first one
-	 * opens the {@link LeaseLockWait} and starts its sends; an atomic batch and a close send for themselves (see
-	 * {@link #untilLockGone}). Any other failure ends the wait.
+	 * opens the {@link LeaseLockWait} and starts its sends; a close sends for itself (see {@link #untilLockGone}). An
+	 * atomic batch is never sent again: its caller gets the refusal. Any other failure ends the wait.
 	 */
 	#awaitsLock(error: Error): boolean {
 		const file = this.#sessionFile;
 		if (!(error instanceof SessionLeaseFenceTimeoutError) || this.#lockWait?.file !== file) this.#endLockWait();
-		if (!(error instanceof SessionLeaseFenceTimeoutError) || !file) return false;
+		if (!(error instanceof SessionLeaseFenceTimeoutError) || !file || this.#atomicEntryBatch) return false;
 		const { retryUntil } = error;
 		if (!this.#lockWait) {
 			if (
@@ -2843,7 +2848,7 @@ export class SessionManager {
 		const wait = this.#lockWait;
 		wait.refusals++;
 		if (performance.now() >= wait.until) return false;
-		if (!wait.sends && !this.#atomicEntryBatch && this.#runningCloses === 0) {
+		if (!wait.sends && this.#runningCloses === 0) {
 			wait.sends = this.#sendBehindLock(wait).finally(() => {
 				wait.sends = undefined;
 			});
@@ -2922,20 +2927,16 @@ export class SessionManager {
 
 	/**
 	 * Run `send`, again while a lock of the lease row refuses it, until the deadline of the first refusal; then report
-	 * and reject. A repeated send gets `mayStart`, whether its write may still start.
+	 * and reject.
 	 */
-	async #untilLockGone(send: (mayStart?: () => boolean) => Promise<void>): Promise<void> {
-		let mayStart: (() => boolean) | undefined;
+	async #untilLockGone(send: () => Promise<void>): Promise<void> {
 		for (;;) {
 			try {
-				return await send(mayStart);
+				return await send();
 			} catch (error) {
 				const wait = this.#lockWait;
 				if (!wait || !(error instanceof SessionLeaseFenceTimeoutError)) throw error;
-				if (await this.#resendDue(wait)) {
-					mayStart = () => this.#mayWriteFor(wait);
-					continue;
-				}
+				if (await this.#resendDue(wait)) continue;
 				this.#reportDiskFailure(error);
 				throw error;
 			}
@@ -4514,6 +4515,17 @@ export class SessionManager {
 		}
 	}
 
+	/** Announce the withheld entries that storage has confirmed. An open atomic batch announces them itself, at its end. */
+	#notifyStoredEntries(): void {
+		const withheld = this.#pendingDurabilityNotifications;
+		if (withheld.length === 0 || this.#atomicEntryBatch) return;
+		const durable = this.#durable;
+		if (durable?.generation !== this.#entriesGeneration) return;
+		const waiting = withheld.findIndex(entry => this.#entries.lastIndexOf(entry) >= durable.confirmed);
+		const stored = withheld.splice(0, waiting === -1 ? withheld.length : waiting);
+		for (const entry of stored) this.#notifyEntryAppended(entry);
+	}
+
 	async #authoritativelyRewriteCurrentStateLocked(operationError: Error): Promise<void> {
 		if (this.#released) {
 			// Terminal seal: repair would reset the disk tail (escaping the
@@ -4825,6 +4837,7 @@ export class SessionManager {
 			// The body edit has landed even if appends that raced it still need confirmation.
 			if (allEntries) this.#clearDiskError();
 		}
+		this.#notifyStoredEntries();
 	}
 
 	/** Whether storage has accepted every entry: the durable frontier covers the live entry array. */
@@ -5670,6 +5683,8 @@ export class SessionManager {
 		} catch (err) {
 			this.#noteDiskFailure(err);
 		}
+		// Once every chunk is out: an observer can append an entry of its own.
+		this.#notifyStoredEntries();
 	}
 
 	/**
@@ -5730,6 +5745,7 @@ export class SessionManager {
 				if (durable.confirmed === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
 				SessionManager.#storeAccepted(this.#storage, this);
 				this.#parentLeaseRefusedFile = undefined;
+				this.#notifyStoredEntries();
 			},
 			err => {
 				// The store keeps every append queued before this one and
@@ -5874,6 +5890,7 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 
 		this.#entries = [];
+		this.#pendingDurabilityNotifications = [];
 		this.#entryIndexes = freshEntryIndexes(this.#entries);
 		this.#recooled = undefined;
 		this.#recoolCandidates.clear();
@@ -6334,6 +6351,7 @@ export class SessionManager {
 			// a rollback observe the move it is undoing.
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
+			unannounced: [...this.#pendingDurabilityNotifications],
 			entryChanges: this.#entryChanges,
 			leafId: this.#index.leafId(),
 			coldStore: this.#coldStore,
@@ -6437,6 +6455,7 @@ export class SessionManager {
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
+		this.#pendingDurabilityNotifications = [...snapshot.unannounced];
 		this.#entryChanges = snapshot.entryChanges;
 		this.#countedUsageEdits = this.#entryChanges.usageEdits;
 		// The leaf the snapshot had, not the newest entry the replay above leaves it on.
@@ -6989,13 +7008,6 @@ export class SessionManager {
 		},
 	): Promise<void> {
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
-		// A whole rewrite queued for the session left publishes it, or the sibling it moves to, before the switch reads
-		// anything.
-		await this.#pendingWholeRewrite;
-		// Entries that wait for the store to load the session file are written to it before the switch leaves it; when
-		// that load fails, the switch rejects with the failure, as flush() does, and changes nothing.
-		const loadFailure = await this.#writeEntriesWaitingForLoad();
-		if (loadFailure) throw loadFailure;
 		await this.#drainBeforeSwitch();
 		const switching = options?.switched !== undefined;
 		if (options?.switched) {
@@ -7105,11 +7117,15 @@ export class SessionManager {
 					);
 				}
 				// Writes and recoveries during the load still belong to the outgoing transcript: settle them,
-				// including conflict recovery, claim-loss recovery and a queued whole rewrite, before any target state is
-				// adopted.
+				// including conflict recovery, claim-loss recovery, the load of a sibling it moved to and a queued whole
+				// rewrite, before any target state is adopted.
 				await this.#drainBeforeSwitch();
 				// A close that held its transcript while the target loaded keeps this manager on it.
 				this.#refuseSwitchWhileHeld();
+				// Nothing but the sibling holds what a write moved there. Another caller's drain can have taken its refusal.
+				if (this.#sessionFile && this.#sessionFile !== priorSessionFile && this.#lacksEntries()) {
+					throw this.#diskFailure ?? new SessionStillWrittenError();
+				}
 			} catch (error) {
 				loaded.coldStore?.close();
 				throw error;
@@ -7154,6 +7170,7 @@ export class SessionManager {
 		this.#sessionFile = resolvedSessionFile;
 		this.#archiveLineage = archiveLineage;
 		this.#durable = undefined;
+		this.#pendingDurabilityNotifications = [];
 		// An adopted file starts with no refusal, its old path included: the load replaces what a refused write
 		// carried, and a refusal of a later write sets it again.
 		this.#parentLeaseRefusedFile = undefined;
@@ -7278,15 +7295,19 @@ export class SessionManager {
 	}
 
 	/**
-	 * Settle outgoing writes, a queued whole rewrite ({@link #pendingWholeRewrite}), also one a write during the drain
-	 * starts, and their bounded conflict recoveries, without releasing a stopped session's claim. At most
-	 * {@link MAX_WRITE_CONFLICT_RECOVERIES} further passes.
+	 * Settle outgoing writes: a queued whole rewrite ({@link #pendingWholeRewrite}), also one a write during the drain
+	 * starts, the entries that wait for the store to load the session file or the sibling a write moved to
+	 * ({@link #scopeLoad}), and their bounded conflict recoveries, without releasing a stopped session's claim. Rejects,
+	 * and the switch then changes nothing, with the failure of that load, as {@link flush} does, or when at most
+	 * {@link MAX_WRITE_CONFLICT_RECOVERIES} further passes leave a write unsettled: it would land in no session once the
+	 * target is adopted.
 	 */
 	async #drainBeforeSwitch(): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 		for (let pass = 0; pass <= MAX_WRITE_CONFLICT_RECOVERIES; pass++) {
-			// A whole rewrite queued for the session left belongs to it: let it land before the switch.
 			await this.#pendingWholeRewrite;
+			const loadFailure = await this.#writeEntriesWaitingForLoad();
+			if (loadFailure) throw loadFailure;
 			try {
 				await this.#drainAndCloseWriter();
 				await this.#storage.drain(this.#sessionFile);
@@ -7298,9 +7319,12 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 			// A write during the waits above adds its own confirmation, and the claim it was made under goes next.
-			const unconfirmed = this.#pendingAppendConfirmations.size > 0;
-			if (!unconfirmed && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) return;
+			const unconfirmed =
+				this.#pendingAppendConfirmations.size > 0 ||
+				(this.#unconfirmedPublishPath !== undefined && this.#unconfirmedPublishPath === this.#sessionFile);
+			if (!unconfirmed && !this.#scopeLoad && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) return;
 		}
+		throw new SessionStillWrittenError();
 	}
 
 	/**
@@ -8200,6 +8224,7 @@ export class SessionManager {
 		this.#archiveLineage = undefined;
 		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
+		this.#pendingDurabilityNotifications = [];
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#durable = undefined;
 		this.#expectedDiskSize = null;
@@ -8765,6 +8790,10 @@ export class SessionManager {
 	 * journal with one atomic replace. A failed publish removes only the staged
 	 * entries, preserves/reparents entries appended concurrently, restores the
 	 * prior durable file view, and clears the failed writer latch for retry.
+	 * The batch is never sent again by itself, also when a lock of the lease
+	 * row refused it. When the repair that takes it out cannot be proven, this
+	 * rejects with {@link SessionPersistenceIndeterminateError}: the file can
+	 * still hold the staged entries.
 	 *
 	 * The callback MUST be synchronous.
 	 */
@@ -8779,9 +8808,13 @@ export class SessionManager {
 			await this.ensureOnDisk();
 			await this.flush();
 		} catch (error) {
-			if (this.#lockWait && error instanceof SessionLeaseFenceTimeoutError) throw error;
 			const operationError = toError(error);
-			await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+			try {
+				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+			} finally {
+				// The earlier entries' wait bounds this repair too, and is over with it: a later entry opens its own.
+				this.#endLockWait();
+			}
 			this.#notifyDurableEntries();
 			throw error;
 		}
@@ -8802,7 +8835,7 @@ export class SessionManager {
 			} finally {
 				batch.collecting = false;
 			}
-			await this.#untilLockGone(mayStart => this.#rewriteAtomically(false, mayStart));
+			await this.#rewriteAtomically();
 			if (this.#hasUnsavedEntries()) {
 				throw new Error("Atomic session batch was superseded before commit.");
 			}
@@ -8813,27 +8846,18 @@ export class SessionManager {
 			batch.collecting = false;
 			const operationError = toError(error);
 			this.#rollbackAtomicEntryBatch(batch);
-			if (this.#lockWait && operationError instanceof SessionLeaseFenceTimeoutError) {
-				this.#atomicEntryBatch = undefined;
-				if (this.#hasUnsavedEntries()) {
-					this.#pendingDurabilityNotifications.push(
-						...batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id)),
-					);
-				} else if (!this.#rewriteRequired) this.#clearDiskError();
-				throw error;
-			}
 			try {
 				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 			} catch (repairError) {
-				const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
-				this.#pendingDurabilityNotifications.push(...retainedNotifications);
+				this.#pendingDurabilityNotifications.push(...batch.deferredNotifications.filter(this.#owns));
 				this.#atomicEntryBatch = undefined;
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				if (repairError instanceof SessionPersistenceIndeterminateError) throw repairError;
 				throw this.#latchIndeterminate(operationError, [toError(repairError)]);
 			}
-			const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
+			// Neither a staged entry, which the rollback took out, nor one of a session this manager left meanwhile.
+			const retainedNotifications = batch.deferredNotifications.filter(this.#owns);
 			this.#atomicEntryBatch = undefined;
 			this.#notifyDurableEntries(retainedNotifications);
 			throw error;
@@ -12114,6 +12138,7 @@ export class SessionManager {
 
 		this.#header = header;
 		this.#entries = [...entriesToKeep, ...labels, ...promptCopies];
+		this.#pendingDurabilityNotifications = [];
 		options?.onTranscriptReplaced?.();
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });

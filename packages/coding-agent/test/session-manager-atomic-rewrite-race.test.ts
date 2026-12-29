@@ -820,6 +820,81 @@ describe("SessionManager atomic entry batches", () => {
 		expect(await storage.readText(sessionFile)).not.toContain(custom("possibly-durable-terminal"));
 		await manager.close();
 	});
+
+	/** A session whose atomic batch and the repair after it both failed; `concurrentId`, recorded meanwhile, is unstored. */
+	async function indeterminateBatch() {
+		const { storage, manager, sessionFile } = await batchManager();
+		manager.appendMessage(assistant("seed response"));
+		await manager.flush();
+		const announced: string[] = [];
+		manager.onEntryAppended = entry => announced.push(entry.id);
+		const failure = storage.failNextGated(new Error("batch publish failed"));
+		storage.behaviors.push({ error: new Error("authoritative repair failed before commit") });
+		const commit = manager.appendEntriesAtomically(() => manager.appendCustomEntry("staged-terminal"));
+		await failure.started;
+		const concurrentId = manager.appendCustomEntry("concurrent-survivor");
+		failure.release();
+		await expect(commit).rejects.toBeInstanceOf(SessionPersistenceIndeterminateError);
+		expect(announced).toEqual([]);
+		return { storage, manager, sessionFile, announced, concurrentId };
+	}
+
+	it("announces an entry recorded during an indeterminate batch once a later append has stored it", async () => {
+		// If this regresses, a collab guest never gets an entry that the host's session file holds.
+		const { storage, manager, sessionFile, announced, concurrentId } = await indeterminateBatch();
+		const nextId = manager.appendCustomEntry("after-the-batch");
+		await manager.flush();
+
+		expect(await storage.readText(sessionFile)).toContain(custom("concurrent-survivor"));
+		expect(announced).toEqual([concurrentId, nextId]);
+		await manager.recoverPersistenceFromCurrentState();
+		expect(announced).toEqual([concurrentId, nextId]);
+		await manager.close();
+	});
+
+	it("announces an unstored entry of an abandoned session to no observer of the next one", async () => {
+		// If this regresses, the guests of the next session's room get an entry of the session the host left.
+		const { storage, manager, announced } = await indeterminateBatch();
+		const abandonedId = manager.getSessionId();
+		const refusedAppend = vi.spyOn(storage, "appendSync").mockImplementation(() => {
+			throw new Error("append refused");
+		});
+		try {
+			await expect(manager.newSession()).rejects.toThrow();
+			expect(manager.getSessionId()).toBe(abandonedId);
+			// The second call for the same unsaved state leaves it behind.
+			await manager.newSession();
+		} finally {
+			refusedAppend.mockRestore();
+		}
+		expect(manager.getSessionId()).not.toBe(abandonedId);
+
+		const announcedNext: string[] = [];
+		manager.onEntryAppended = entry => announcedNext.push(entry.id);
+		const committedId = await manager.appendEntriesAtomically(() => manager.appendCustomEntry("next-session"));
+		expect({ announced, announcedNext }).toEqual({ announced: [], announcedNext: [committedId] });
+		await manager.close();
+	});
+
+	it("announces an unstored entry only in its own session when a switch away from it is rolled back", async () => {
+		// If this regresses, the session switched to announces the entry, or the restored one never does.
+		const { storage, manager, announced, concurrentId } = await indeterminateBatch();
+		const other = SessionManager.create("/cwd", "/sessions", storage);
+		await other.ensureOnDisk();
+		const otherFile = fileOf(other);
+		await other.close();
+
+		const left = manager.captureState();
+		await manager.setSessionFile(otherFile);
+		const otherId = await manager.appendEntriesAtomically(() => manager.appendCustomEntry("other-session"));
+		expect(announced).toEqual([otherId]);
+
+		manager.restoreState(left);
+		const nextId = manager.appendCustomEntry("after-the-rollback");
+		await manager.flush();
+		expect(announced).toEqual([otherId, concurrentId, nextId]);
+		await manager.close();
+	});
 });
 
 /** Second writeFull commits then throws; readback of that failure waits until the third (newer) write lands. */

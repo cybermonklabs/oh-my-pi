@@ -177,10 +177,12 @@ describe("a session whose switch to another one fails", () => {
 		}
 		const targetContent = await content(target);
 		let loadedTarget = false;
+		const handoff: { check?: () => Promise<void> } = {};
 		const setSessionFile = manager.setSessionFile.bind(manager);
 		vi.spyOn(manager, "setSessionFile").mockImplementation(async (next, options) => {
 			await setSessionFile(next, options);
 			loadedTarget = true;
+			await handoff.check?.();
 		});
 		const live = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [] } }),
@@ -200,6 +202,8 @@ describe("a session whose switch to another one fails", () => {
 			answer,
 			content: (from = file) => content(from),
 			loadedTarget: () => loadedTarget,
+			/** `check` runs once the manager holds the target, before the switch goes on to fail. */
+			handoff,
 			refuse: (refused: boolean) => refuse(refused, file),
 			refusals,
 			heldAppend,
@@ -238,70 +242,92 @@ describe("a session whose switch to another one fails", () => {
 
 	for (const { store, url, missing } of STORES) {
 		const serverStore = store !== "file" && store !== "sqlite";
-		it.skipIf(missing)(
-			`keeps the recovered outgoing sibling claimed before any later append (${store}) when the target header is damaged`,
-			async () => {
-				const at = await opened(store, url, "its header is damaged");
-				const { manager, raw } = at;
-				const originalId = manager.getSessionId();
-				const notices: SessionPersistenceNotice[] = [];
-				manager.onPersistenceNotice(notice => notices.push(notice));
-				const replacement = transcript(Bun.randomUUIDv7(), "the replacement session", dir.path());
-				let record = "";
-				let sibling = "";
-				let siblingId = "";
-				await at.failToSwitch(async () => {
-					manager.appendCustomEntry("before-replacement", { loadedTarget: true });
-					await manager.flush();
-					const older = await at.unclaimed();
-					await older.writeText(at.file, replacement);
-					await older.drain();
-					record = manager.appendCustomEntry("relay-state", { resume: RECORD });
-					await manager.flush();
-					sibling = manager.getSessionFile() ?? "";
-					siblingId = manager.getSessionId();
-					expect(sibling).not.toBe(at.file);
-					expect(siblingId).not.toBe(originalId);
-					expect(notices).toMatchObject([{ reason: "replaced", from: at.file, to: sibling }]);
-				});
-				expect(at.loadedTarget()).toBe(false);
-				expect(manager.getSessionFile()).toBe(sibling);
-				expect(at.live.sessionId).toBe(siblingId);
-				expect(manager.getBranch().some(entry => entry.id === record)).toBe(true);
-				expect(
-					manager
-						.getEntries()
-						.some(
-							entry =>
-								entry.type === "message" &&
-								"content" in entry.message &&
-								entry.message.content === "another question",
-						),
-				).toBe(false);
-				// A manager flush or append here could hide the rollback gap by claiming the sibling again.
-				await raw.drain();
-				const claim = raw.acquireSessionClaim
-					? await raw.acquireSessionClaim(siblingId, sibling, { writer: true, waitMs: 0 })
-					: raw.claimSession?.(siblingId, sibling, { writer: true });
-				try {
-					expect(claim).toBeNull();
-				} finally {
-					claim?.();
-				}
-				if (store !== "file") {
-					await using contender = await LeaseProcess.start(at.probeConfig, dir.join("contender"));
-					const attempted = await contender.run({ op: "claim", sessionId: siblingId, path: sibling, waitMs: 0 });
-					expect(attempted.error).toBeUndefined();
-					expect(attempted.held).toBe(false);
-				}
-				expect(await at.content(at.file)).toBe(replacement);
-				const saved = await at.content(sibling);
-				expect(saved.split(RECORD).length - 1).toBe(1);
-				expect(saved).toContain("the first answer");
-				expect(saved).not.toContain("another question");
-				expect(saved).not.toContain("the replacement session");
-			},
-		);
+		for (const failure of FAILURES) {
+			const when =
+				failure === "its header is damaged"
+					? "the target header is damaged"
+					: "the target's model cannot be restored";
+			it.skipIf(missing)(
+				`keeps the recovered outgoing sibling claimed before any later append (${store}) when ${when}`,
+				async () => {
+					const at = await opened(store, url, failure);
+					const { manager, raw } = at;
+					const originalId = manager.getSessionId();
+					const notices: SessionPersistenceNotice[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice));
+					const replacement = transcript(Bun.randomUUIDv7(), "the replacement session", dir.path());
+					let record = "";
+					let sibling = "";
+					let siblingId = "";
+					const claimSibling = async () =>
+						raw.acquireSessionClaim
+							? await raw.acquireSessionClaim(siblingId, sibling, { writer: true, waitMs: 0 })
+							: raw.claimSession?.(siblingId, sibling, { writer: true });
+					// A sibling let go at the handoff can be taken there, and the rollback then has none to go back to.
+					let freeAtHandoff: boolean | undefined;
+					at.handoff.check = async () => {
+						const claim = await claimSibling();
+						freeAtHandoff = claim !== null;
+						claim?.();
+					};
+					await at.failToSwitch(async () => {
+						manager.appendCustomEntry("before-replacement", { loadedTarget: true });
+						await manager.flush();
+						const older = await at.unclaimed();
+						await older.writeText(at.file, replacement);
+						await older.drain();
+						record = manager.appendCustomEntry("relay-state", { resume: RECORD });
+						await manager.flush();
+						sibling = manager.getSessionFile() ?? "";
+						siblingId = manager.getSessionId();
+						expect(sibling).not.toBe(at.file);
+						expect(siblingId).not.toBe(originalId);
+						expect(notices).toMatchObject([{ reason: "replaced", from: at.file, to: sibling }]);
+					});
+					const handedOff = failure === "its model cannot be restored";
+					expect(at.loadedTarget()).toBe(handedOff);
+					expect(freeAtHandoff).toBe(handedOff ? false : undefined);
+					expect(manager.getSessionFile()).toBe(sibling);
+					expect(at.live.sessionId).toBe(siblingId);
+					expect(manager.getBranch().some(entry => entry.id === record)).toBe(true);
+					expect(
+						manager
+							.getEntries()
+							.some(
+								entry =>
+									entry.type === "message" &&
+									"content" in entry.message &&
+									entry.message.content === "another question",
+							),
+					).toBe(false);
+					// A manager flush or append here could hide the rollback gap by claiming the sibling again.
+					await raw.drain();
+					const claim = await claimSibling();
+					try {
+						expect(claim).toBeNull();
+					} finally {
+						claim?.();
+					}
+					if (store !== "file") {
+						await using contender = await LeaseProcess.start(at.probeConfig, dir.join("contender"));
+						const attempted = await contender.run({
+							op: "claim",
+							sessionId: siblingId,
+							path: sibling,
+							waitMs: 0,
+						});
+						expect(attempted.error).toBeUndefined();
+						expect(attempted.held).toBe(false);
+					}
+					expect(await at.content(at.file)).toBe(replacement);
+					const saved = await at.content(sibling);
+					expect(saved.split(RECORD).length - 1).toBe(1);
+					expect(saved).toContain("the first answer");
+					expect(saved).not.toContain("another question");
+					expect(saved).not.toContain("the replacement session");
+				},
+			);
+		}
 
 		if (serverStore) {
 			for (const change of ["no other change", "a title", "an entry patch"] as const) {
