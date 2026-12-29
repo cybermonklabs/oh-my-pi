@@ -141,10 +141,13 @@ fn a_pathext_change_empties_the_hash_table_on_windows() {
 /// directories holding the same name: `PATH=$B; p; f() { local PATH=$A;
 /// p; }; f; p` prints `b a b`, and a `hash -r` after the return changes
 /// nothing. zsh ties `path` to `PATH`, so a local `path` empties it too;
-/// in bash `path` is an ordinary name. On a Windows engine a local
-/// `PATHEXT` empties it as well. The controls: a local of another name
-/// keeps the entry, and on a Linux engine `PATHEXT` and `path` are
-/// ordinary names.
+/// in bash `path` is an ordinary name. A zsh local that hides the
+/// special (`local -h path`, `local -h PATH`) is an ordinary parameter
+/// and changes no search, so the entry stays, whether it was made before
+/// the call or inside it: zsh 5.9 runs the pinned file in both. On a
+/// Windows engine a local `PATHEXT` empties the table as well. The
+/// controls: a local of another name keeps the entry, and on a Linux
+/// engine `PATHEXT` and `path` are ordinary names.
 #[test]
 fn a_scope_that_restores_path_empties_the_hash_table() {
 	let bash = |decl: &str| {
@@ -201,6 +204,43 @@ fn a_scope_that_restores_path_empties_the_hash_table() {
 			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("PATHEXT=.COM"))),
 			kept,
 			"zsh local PATHEXT on {platform:?}"
+		);
+		for decl in ["-h path=(/q)", "-h PATH=/q"] {
+			assert_eq!(
+				zsh_seen(run_on(ModeId::Zsh, platform, &zsh(decl))),
+				1,
+				"zsh local {decl} on {platform:?}"
+			);
+		}
+	}
+}
+
+/// A zsh local that hides a search variable (`local -h`) keeps the
+/// command hash table, with the pin made before the call: an ordinary
+/// parameter of that name changes no search, and zsh 5.9 runs the pinned
+/// file after the function returns. The control in the same shape: a
+/// local of the tied `path` restores `PATH` and empties the table.
+#[test]
+fn a_hidden_zsh_local_keeps_a_pin_made_before_the_call() {
+	let zsh = |decl: &str| format!("hash a=/x/a.exe; f() {{ local {decl}; }}; f; hash");
+	let listed = |out: String| out.matches("/x/a.exe").count();
+	for platform in [Platform::Linux, Platform::Windows] {
+		for decl in ["-h path=(/q)", "-h PATH=/q", "FOO=1"] {
+			assert_eq!(
+				listed(run_on(ModeId::Zsh, platform, &zsh(decl))),
+				1,
+				"zsh local {decl} on {platform:?}"
+			);
+		}
+		assert_eq!(
+			listed(run_on(ModeId::Zsh, platform, &zsh("path=(/q)"))),
+			0,
+			"control: zsh local path on {platform:?}"
+		);
+		assert_eq!(
+			listed(run_on(ModeId::Zsh, platform, &zsh("PATH=/q"))),
+			0,
+			"control: zsh local PATH on {platform:?}"
 		);
 	}
 }

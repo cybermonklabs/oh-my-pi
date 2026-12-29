@@ -3206,7 +3206,11 @@ pub fn drop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -
 
 /// Whether scope `i` of `vp` binds a name that chooses the file a bare
 /// command runs: `PATH`, on a Windows engine `PATHEXT`, and in zsh the
-/// `path` array tied to `PATH`.
+/// `path` array tied to `PATH`. A zsh local that hides the special
+/// (`local -h path=(…)`, `Attrs::ZSH_HIDE`) is an ordinary parameter of
+/// that name, and the search keeps reading the value the scope never
+/// changed: zsh 5.9 still runs a `hash` pin after such a function, so
+/// that scope binds no search variable here.
 ///
 /// # Errors
 /// [`StoreError`] when the store cannot be read.
@@ -3219,15 +3223,22 @@ fn binds_search_var(
 	if !scope_may_bind(root, vp, i) {
 		return Ok(false);
 	}
-	if scope_binds(store, vp, i, b"PATH")? {
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let binds = |store: &mut dyn StateStore, name: &[u8]| -> Result<bool, StoreError> {
+		Ok(match scope_var(store, vp, i, name)? {
+			None => false,
+			Some(var) => {
+				!zsh || !var.is_some_and(|v| v.attrs.contains(crate::bash::store::Attrs::ZSH_HIDE))
+			},
+		})
+	};
+	if binds(store, b"PATH")? {
 		return Ok(true);
 	}
-	if root.platform() == crate::bash::ids::Platform::Windows
-		&& scope_binds(store, vp, i, b"PATHEXT")?
-	{
+	if root.platform() == crate::bash::ids::Platform::Windows && binds(store, b"PATHEXT")? {
 		return Ok(true);
 	}
-	Ok(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh && scope_binds(store, vp, i, b"path")?)
+	Ok(zsh && binds(store, b"path")?)
 }
 
 /// Pop `vp`'s innermost scope as the function call, trap or command that

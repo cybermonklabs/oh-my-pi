@@ -1889,11 +1889,18 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 /// zsh `arrfixenv`: a new `PATH` empties the command hash table. On
 /// Windows a new `PATHEXT` changes which file a bare name runs, so it
 /// empties it too. Both stores of a scalar call this: the general one
-/// ([`store_param_assignment`]) and [`store_direct`].
+/// ([`store_param_assignment`]) and [`store_direct`]. A local that
+/// hides the special (`typeset -h PATH`) is an ordinary parameter of
+/// that name, and the search still reads the special the scope never
+/// changed: zsh 5.9 keeps a `hash` entry made before such a store.
 fn search_var_changed(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
 	if name == b"PATH" || (ex.k.engine.config().platform == Platform::Windows && name == b"PATHEXT")
 	{
-		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+		let hidden = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
+			.is_some_and(|v| v.attrs.contains(Attrs::ZSH_HIDE));
+		if !hidden {
+			crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+		}
 	}
 	Ok(())
 }
