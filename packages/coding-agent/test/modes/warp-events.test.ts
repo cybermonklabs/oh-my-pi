@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import * as terminalCapabilities from "@oh-my-pi/pi-tui/terminal-capabilities";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import type { ModelRegistry } from "../../src/config/model-registry";
+import { ExtensionRuntime, loadExtensionFromFactory } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import type {
 	AgentEndEvent,
 	AgentStartEvent,
@@ -16,6 +19,8 @@ import type {
 } from "../../src/extensibility/extensions/types";
 import { createWarpEventBridgeExtension, createWarpEventEmitter } from "../../src/modes/warp-events";
 import { SILENT_ABORT_MARKER, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../src/session/messages";
+import { SessionManager } from "../../src/session/session-manager";
+import { EventBus } from "../../src/utils/event-bus";
 import { type ActiveTerminalHarness, startActiveTerminal } from "../helpers/active-terminal";
 
 const originalTerminalId = terminalCapabilities.TERMINAL.id;
@@ -224,6 +229,30 @@ describe("Warp CLI-agent events", () => {
 		process.env.WARP_CLI_AGENT_PROTOCOL_VERSION = "not-a-number";
 		expect(createWarpEventEmitter({ sessionId: "session-123" })).toBeUndefined();
 		expect(write).not.toHaveBeenCalled();
+	});
+
+	// If this regresses, the bridge's session hooks, which declare no session reducer, make an interactive resume that
+	// installs the bridge, of a session read from its newest compaction on, load the whole history at session_start,
+	// also outside Warp.
+	it("registers no handler without a negotiated protocol, so a resumed session start loads no history", async () => {
+		delete process.env.WARP_CLI_AGENT_PROTOCOL_VERSION;
+		const runtime = new ExtensionRuntime();
+		const bridge = await loadExtensionFromFactory(
+			createWarpEventBridgeExtension(),
+			process.cwd(),
+			new EventBus(),
+			runtime,
+			"<inline-0>",
+		);
+		const sessionManager = SessionManager.inMemory();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		const loadHistory = vi.spyOn(sessionManager, "loadHistory").mockResolvedValue(undefined);
+		const runner = new ExtensionRunner([bridge], runtime, process.cwd(), sessionManager, {} as ModelRegistry);
+
+		await runner.emit({ type: "session_start" });
+
+		expect(loadHistory).not.toHaveBeenCalled();
+		expect([...bridge.handlers.keys()]).toEqual([]);
 	});
 
 	it("uses session cwd for envelope cwd and project", () => {
