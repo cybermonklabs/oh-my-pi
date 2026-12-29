@@ -1698,11 +1698,9 @@ async function runLoopBody(
 	// abort sends dequeued input back to its host, this decides whether the run
 	// still makes the call that ends aborted.
 	let resumeTail = unpairedToolCallTail(currentContext.messages);
-	const owesModelCall = (): boolean => {
-		const lastMessage = currentContext.messages.at(-1);
-		return resumeTail !== undefined || (lastMessage !== undefined && lastMessage.role !== "assistant");
-	};
-	const lastMessage = currentContext.messages.at(-1);
+	let lastMessage = currentContext.messages.at(-1);
+	const owesModelCall = (): boolean =>
+		resumeTail !== undefined || (lastMessage !== undefined && lastMessage.role !== "assistant");
 	let modelCallOwed = owesModelCall();
 	const endAbortedBeforeModel = async (
 		messages: AgentMessage[],
@@ -1790,6 +1788,7 @@ async function runLoopBody(
 			} else if ("history" in route && route.history) {
 				currentContext.messages = [...route.history, ...newMessages];
 				resumeTail = unpairedToolCallTail(currentContext.messages);
+				lastMessage = currentContext.messages.at(-1);
 				modelCallOwed = owesModelCall();
 				// The installed route's request options replaced the run's (its cache key among them).
 				promptCacheKey = config.promptCacheKey;
