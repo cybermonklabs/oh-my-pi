@@ -3544,7 +3544,9 @@ export function childKeyName(resolvedDir: string, key: string, segments: number)
  * `path.resolve`d directory): the first segment of every key that sits at
  * least two levels inside it. Key-indexed storages hold no directory entries,
  * so a directory exists exactly while a key lives below it — which is what
- * makes a subagent tree walkable on those backends.
+ * makes a subagent tree walkable on those backends. A `.` or `..` in a key's
+ * spelling is no child: a walk that followed it would list the same directory
+ * again, or leave the tree it lists.
  */
 export function childDirNames(resolvedDir: string, keys: Iterable<string>): string[] {
 	const names = new Set<string>();
@@ -3555,7 +3557,7 @@ export function childDirNames(resolvedDir: string, keys: Iterable<string>): stri
 			if (parent === child) break;
 			const name = path.basename(child);
 			if (!name || name.includes("/") || name.includes("\\")) break;
-			if (path.resolve(parent) === resolvedDir) {
+			if (name !== "." && name !== ".." && path.resolve(parent) === resolvedDir) {
 				names.add(name);
 				break;
 			}

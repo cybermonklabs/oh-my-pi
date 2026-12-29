@@ -561,10 +561,10 @@ const PARENT_SEGMENT = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
  *
  * A relative key resolves from the working directory of each listing, so it is
  * linked again when that directory changes. A key spelled otherwise than its
- * normal form can name lexical children that resolution removes, such as a
- * child named `..`: the directories such a spelling reaches list as a scan of
- * every key does, cached until the key set or the working directory changes,
- * and every other directory keeps the index.
+ * normal form can name lexical children that resolution removes, such as `b`
+ * in `a` for `a/b/../../c/x.jsonl`: the directories such a spelling reaches
+ * list as a scan of every key does, cached until the key set or the working
+ * directory changes, and every other directory keeps the index.
  */
 class PathIndex {
 	readonly #entries = new Map<string, IndexEntry>();
@@ -733,10 +733,9 @@ class PathIndex {
 		if (!this.#spelledAncestors) {
 			const ancestors = new Set<string>();
 			for (const key of this.#spelledKeys) {
-				// A scan lists a spelled key from each directory its spelling passes through (a `..` child leads back
-				// out of the directory that spells it); the index also counts the key under every ancestor of its
-				// resolved directory, where a scan would not (a relative key's walk stops at the cwd), so those
-				// ancestors scan too.
+				// A scan can name a child for a spelled key in each directory its spelling passes through; the index
+				// also counts the key under every ancestor of its resolved directory, where a scan would not (a
+				// relative key's walk stops at the cwd), so those ancestors scan too.
 				let parent = path.dirname(key);
 				for (;;) {
 					ancestors.add(path.resolve(parent));
