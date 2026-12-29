@@ -839,8 +839,8 @@ enum TrackedStart {
 impl TrackedStart {
 	const ALL: [Self; 3] = [Self::Plain, Self::Measured, Self::Redirected];
 
-	/// Start `sp` so, reporting to `dir`, with fd `target` closed by the child
-	/// that opens redirections: how it ends.
+	/// Start `sp`, a `/bin/sh`, so, reporting to `dir`, with fd `target` closed
+	/// by the child that opens redirections: how it ends.
 	fn run(
 		self,
 		s: &NativeSpawner,
@@ -854,12 +854,16 @@ impl TrackedStart {
 				exec_diag: BString::from("test: /bin/sh: "),
 			});
 		}
-		if self == Self::Measured {
-			s.spawn_measured_tracked(sp, dir.sink())
+		let mut p = if self == Self::Measured {
+			let p = s.spawn_measured_tracked(sp, dir.sink())?;
+			// Where the helper cannot start, the spawner's child is the program.
+			let child = proc::info(p.pid() as i32).unwrap().name;
+			assert_ne!(child, "sh", "the program does not run under its helper");
+			p
 		} else {
-			s.spawn_tracked(sp, dir.sink())
-		}
-		.map(|mut p| wait(&mut p))
+			s.spawn_tracked(sp, dir.sink())?
+		};
+		Ok(wait(&mut p))
 	}
 }
 

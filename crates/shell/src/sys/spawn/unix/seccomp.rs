@@ -18,10 +18,13 @@
 //! memory, and the thread that started it waits for its exec, so the step
 //! makes system calls alone, on data prepared before the child. The filter,
 //! `PR_SET_NO_NEW_PRIVS` and the descriptors are the child's own: none of
-//! them reaches the host. After the install the child sends one message,
-//! which waits for nobody, closes two descriptors and execs; the filter
+//! them reaches the host. After the install the child sends one message, for
+//! which the socket has room, closes two descriptors and execs; the filter
 //! notifies of none of these calls ([`TRACED`]), so the child never waits
 //! for the supervisor while the host waits for the child.
+//!
+//! A host that has no free descriptor when the listener arrives loses it, and
+//! the program's calls that change files fail with `ENOSYS`.
 //!
 //! **Supervision.** For each notification the thread reads the call's paths
 //! from the caller's memory (`process_vm_readv`), resolves relative ones
@@ -718,7 +721,7 @@ impl ChildSetup {
 	/// # Safety
 	///
 	/// Call in the child, with a descriptor table of its own, as its last step
-	/// before `execve`: the filter traps every later call. The child must then
+	/// before `execve`: the filter judges every later call. The child must then
 	/// exec or `_exit` without dropping `self`, whose descriptor this closes.
 	pub(super) unsafe fn install_in_child(&self) {
 		let sock = self.sock.as_raw_fd();

@@ -141,7 +141,8 @@ const fn plain<'a>(argv: &'a [*const c_char], envp: &'a [*const c_char]) -> vfor
 /// lock. In the host that waits on whatever thread holds the allocator's
 /// lock while the spawning thread cannot go on, and a lock the child takes
 /// is the host's (a deadlock, or a heap changed under the host). Every step
-/// runs here, the exec succeeding, then failing.
+/// of the module runs here, the exec succeeding, then failing; the last step,
+/// which the spawner gives (file-change tracking), is a stand-in.
 #[test]
 fn spawns_neither_allocate_nor_lock() {
 	let null = File::open("/dev/null").unwrap();
