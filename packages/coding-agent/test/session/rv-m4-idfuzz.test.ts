@@ -5,6 +5,10 @@
  * `storedSessionId` of the stored bytes (no row where it gives none), as a full write of those bytes would.
  * Each case prints whether the store took the statement's own answer or its fallback (statements after
  * the append statement). Then a stale snapshot and a MultiXact on the session row, which must fall back.
+ *
+ * The two body-and-split cases use `OMP_TEST_SQL_POSTGRES_ADMIN_URL` when set and otherwise use
+ * `OMP_TEST_SQL_POSTGRES_URL`. The selected login must be allowed to set `max_stack_depth` on the
+ * store's PostgreSQL database. Each case checks that its store connection reports `100kB` before writing.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -12,9 +16,10 @@ import { storedSessionHeader, storedSessionId } from "@oh-my-pi/pi-coding-agent/
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-import { openRvRig, type RvRig } from "./rv-m4-helpers";
+import { expectSameDatabase, openRvRig, type RvCounts, type RvRig } from "./rv-m4-helpers";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL ?? "";
+const ADMIN_URL = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL ?? URL_ENV;
 const LABEL = process.env.RV_LABEL ?? "?";
 const ID = "01a1f600-0000-7000-8000-0000000000e1";
 const SLOT = serializeTitleSlot({ title: "Slot", source: "user", updatedAt: "2026-12-05T00:00:03.000Z" });
@@ -183,6 +188,29 @@ async function idRow(rig: RvRig, file: string): Promise<string | undefined | str
 	return rows[0] ? String(rows[0].session_id) : undefined;
 }
 
+/**
+ * The body-and-split rig on the admin URL, on the smallest stack PostgreSQL allows. A login that may not set
+ * `max_stack_depth` fails with the variable to set, the server's own error kept as the cause; any other error,
+ * another permission denial (42501) included, is thrown as it came.
+ */
+async function openFuzzRig(claims: boolean): Promise<RvRig> {
+	try {
+		return await openRvRig(ADMIN_URL, { claims, connection: { max_stack_depth: "100kB" } });
+	} catch (err) {
+		const stackDenied =
+			err instanceof Error &&
+			"errno" in err &&
+			err.errno === "42501" &&
+			err.message.includes('permission denied to set parameter "max_stack_depth"');
+		if (!stackDenied) throw err;
+		throw new Error(
+			"the fuzz rig's login may not set max_stack_depth: set OMP_TEST_SQL_POSTGRES_ADMIN_URL to a superuser " +
+				"login on the store's own database",
+			{ cause: err },
+		);
+	}
+}
+
 describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 	const original = getAgentDir();
 	let agentDir: TempDir | undefined;
@@ -197,8 +225,12 @@ describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 
 	for (const claims of [false, true]) {
 		it(`gives storedSessionId of the stored bytes for every body and split (claims ${claims})`, async () => {
-			// A server that parses JSON on the smallest stack PostgreSQL allows: no append may fail on it.
-			await using rig = await openRvRig(URL_ENV, { claims, connection: { max_stack_depth: "100kB" } });
+			// A server that parses JSON on the smallest stack PostgreSQL allows: no append may fail on it. The rig
+			// opens on the admin URL, which must reach the store's own database for the case to test that store.
+			await expectSameDatabase(ADMIN_URL, URL_ENV);
+			await using rig = await openFuzzRig(claims);
+			const [stack] = (await rig.client.unsafe("SHOW max_stack_depth")) as Array<Record<string, unknown>>;
+			expect(stack?.max_stack_depth).toBe("100kB");
 			let index = 0;
 			const mismatches: unknown[] = [];
 			const tally = { cases: 0, decided: 0, fallback: 0, errors: 0 };
@@ -276,10 +308,13 @@ describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 		const headerA = `${hdr({}, "aaaaaaaa-0000-7000-8000-000000000001")}\n`;
 		const headerB = `${hdr({}, "bbbbbbbb-0000-7000-8000-000000000002")}\n`;
 		// Another transaction grows the file with header A and holds the row, as another store's append would.
-		const other = new SQL(URL_ENV, { max: 1 });
+		await using other = new SQL(URL_ENV, { max: 1 });
 		const holding = Promise.withResolvers<void>();
 		const commit = Promise.withResolvers<void>();
+		let holderPid = 0;
 		const tx = other.begin(async t => {
+			const [me] = (await t.unsafe("SELECT pg_catalog.pg_backend_pid() AS pid")) as Array<{ pid: number }>;
+			holderPid = Number(me?.pid);
 			const len = Buffer.byteLength(headerA);
 			await t.unsafe(`UPDATE ${rig.db.table} SET byte_len = byte_len + $2 WHERE path = $1`, [file, len]);
 			await t.unsafe(`INSERT INTO ${rig.db.table}_parts (path, start_offset, content) VALUES ($1, $2, $3)`, [
@@ -294,23 +329,31 @@ describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 			holding.resolve();
 			await commit.promise;
 		});
-		await holding.promise;
-		rig.proxy.reset();
-		const appending = writer.append(headerB);
-		// Wait until the append statement waits for the session row's lock, then let the other writer commit.
-		for (let i = 0; i < 200; i++) {
-			const [w] = await rig.db.sql(
-				"SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'WITH size AS%'",
-			);
-			const [w2] = await rig.db.sql(
-				"SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO%'",
-			);
-			if (Number(w?.n) + Number(w2?.n) > 0) break;
-			await Bun.sleep(25);
+		// A holder that fails before it holds the row fails the case here, so the rig's disposal still runs.
+		tx.catch(err => holding.reject(err));
+		let appending: Promise<void> | undefined;
+		// Wait until a backend waits on this holder, which touched only this fixture's rows, so no other client's lock
+		// wait can count; then let the holder commit. It commits even when the wait is never seen.
+		let waited = false;
+		try {
+			await holding.promise;
+			rig.proxy.reset();
+			appending = writer.append(headerB);
+			// Its rejection is read below; this only keeps it from counting as unhandled if the holder throws first.
+			appending.catch(() => undefined);
+			for (let i = 0; i < 200 && !waited; i++) {
+				const [w] = await rig.db.sql(
+					"SELECT count(*) AS n FROM pg_catalog.pg_stat_activity WHERE @1::int = ANY(pg_catalog.pg_blocking_pids(pid))",
+					[holderPid],
+				);
+				waited = Number(w?.n) > 0;
+				// A real server's lock queue has no event to await: poll it at a short interval.
+				if (!waited) await Bun.sleep(25);
+			}
+		} finally {
+			commit.resolve();
+			await tx;
 		}
-		commit.resolve();
-		await tx;
-		await other.end();
 		let error: string | undefined;
 		try {
 			await appending;
@@ -328,8 +371,14 @@ describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 			want: storedSessionId(stored),
 			got: await idRow(rig, file),
 			stored: stored === SLOT + headerA + headerB,
+			waited,
 		};
 		console.log(`RVSTALE ${JSON.stringify(result)}`);
+		// Without the wait the append ran after the holder committed, and the case would pass on a fresh snapshot.
+		expect(result.waited).toBe(true);
+		// Header A alone carries the id the case expects, so the id checks below pass even when header B is refused.
+		expect(result.error).toBeUndefined();
+		expect(result.stored).toBe(true);
 		expect(result.got).toBe(result.want);
 		expect(result.got).toBe("aaaaaaaa-0000-7000-8000-000000000001");
 	}, 60_000);
@@ -339,7 +388,7 @@ describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 		const file = path.join(rig.db.dir.path(), "sessions", "-multi-", `2026-12-05T00-00-00-000Z_${ID}.jsonl`);
 		const writer = rig.storage.openWriter(file);
 		await writer.append(SLOT);
-		const other = new SQL(URL_ENV, { max: 1 });
+		await using other = new SQL(URL_ENV, { max: 1 });
 		const holding = Promise.withResolvers<void>();
 		const done = Promise.withResolvers<void>();
 		const tx = other.begin(async t => {
@@ -347,18 +396,23 @@ describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 			holding.resolve();
 			await done.promise;
 		});
-		await holding.promise;
-		rig.proxy.reset();
+		// A holder that fails before it holds the row fails the case here, so the rig's disposal still runs.
+		tx.catch(err => holding.reject(err));
 		let error: string | undefined;
+		let c: RvCounts;
 		try {
-			await writer.append(`${hdr()}\n`);
-		} catch (err) {
-			error = String(err);
+			await holding.promise;
+			rig.proxy.reset();
+			try {
+				await writer.append(`${hdr()}\n`);
+			} catch (err) {
+				error = String(err);
+			}
+			c = rig.proxy.counts();
+		} finally {
+			done.resolve();
+			await tx;
 		}
-		const c = rig.proxy.counts();
-		done.resolve();
-		await tx;
-		await other.end();
 		await writer.close();
 		const stored = (await rig.db.row(file))?.content ?? "";
 		const result = {
@@ -370,6 +424,9 @@ describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 			got: await idRow(rig, file),
 		};
 		console.log(`RVSTALE ${JSON.stringify(result)}`);
+		// The fallback reads the file back after the append statement (the fuzz cases count it the same way);
+		// without the holder's lock the statement decides alone, and the id checks below would pass all the same.
+		expect(result.statements.length).toBeGreaterThan(3);
 		expect(result.got).toBe(result.want);
 		expect(result.got).toBe(ID);
 	}, 60_000);

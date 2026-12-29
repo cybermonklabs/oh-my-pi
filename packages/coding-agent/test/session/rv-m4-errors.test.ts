@@ -2,16 +2,22 @@
  * Error cases of PostgreSQL appends, each printing one RVERR line labeled with RV_LABEL: the error's
  * class and message, whether the stored state changed, how many row writes the store attempted (a BEFORE ROW
  * trigger bumps a sequence, which does not roll back), and how long the call took; diff the lines of two builds.
+ *
+ * The read-only case creates a temporary superuser through `OMP_TEST_SQL_POSTGRES_ADMIN_URL`, which
+ * must reach the same PostgreSQL database as `OMP_TEST_SQL_POSTGRES_URL`. If the admin URL is unset,
+ * the store URL must use a superuser. The store endpoint must let the temporary login connect without a password.
  */
 import { afterEach, beforeEach, describe, it } from "bun:test";
 import * as path from "node:path";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { getAgentDir, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-import { armRowCounter, openRvRig, type RvRig, rowWrites, snapshotOf } from "./rv-m4-helpers";
+import { armRowCounter, expectSameDatabase, openRvRig, type RvRig, rowWrites, snapshotOf } from "./rv-m4-helpers";
 import { reserveWrapped, transcript } from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL ?? "";
+/** The login that makes and alters the read-only case's role: the admin URL's superuser, or the store's own. */
+const ADMIN_ENV = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL ?? URL_ENV;
 const LABEL = process.env.RV_LABEL ?? "?";
 const ID = "01a1f600-0000-7000-8000-0000000000c1";
 const OTHER = "01a1f600-0000-7000-8000-0000000000c2";
@@ -170,12 +176,15 @@ describe.skipIf(!URL_ENV)("rv-m4 error cases", () => {
 	}, 60_000);
 
 	it("a read-only default the store honours, and a session value it overrides", async () => {
-		const role = `rv_ro_${process.pid}`;
-		const admin = new SQL(URL_ENV, { max: 1 });
+		const role = `rv_ro_${crypto.randomUUID().replaceAll("-", "")}`;
+		// The role and its settings must land on the server the store uses; a name match cannot show that.
+		await expectSameDatabase(ADMIN_ENV, URL_ENV);
+		await using admin = new SQL(ADMIN_ENV, { max: 1 });
 		await admin.unsafe(`CREATE ROLE ${role} LOGIN SUPERUSER`);
 		try {
 			const url = new URL(URL_ENV);
 			url.username = role;
+			url.password = "";
 			{
 				await using rig = await openRvRig(url.href, { idleTimeout: 1 });
 				const s = await claimed(rig);
@@ -195,8 +204,9 @@ describe.skipIf(!URL_ENV)("rv-m4 error cases", () => {
 				print("read-only session value over an off default", r);
 			}
 		} finally {
-			await admin.unsafe(`DROP ROLE IF EXISTS ${role}`).catch(() => undefined);
-			await admin.end();
+			// Remove any objects the temporary role still owns after fixture teardown or a partial setup.
+			await admin.unsafe(`DROP OWNED BY ${role}`);
+			await admin.unsafe(`DROP ROLE ${role}`);
 		}
 	}, 60_000);
 
@@ -204,10 +214,10 @@ describe.skipIf(!URL_ENV)("rv-m4 error cases", () => {
 		await using rig = await openRvRig(URL_ENV);
 		const s = await claimed(rig);
 		await rig.db.sql(
-			`CREATE FUNCTION ${rig.db.table}_rvfail() RETURNS trigger LANGUAGE plpgsql AS $f$BEGIN IF NEW.content LIKE '%FAILME%' THEN RAISE EXCEPTION 'rv refuses this part' USING ERRCODE = 'P0001'; END IF; RETURN NEW; END$f$`,
+			`CREATE FUNCTION public.${rig.db.table}_rvfail() RETURNS trigger LANGUAGE plpgsql AS $f$BEGIN IF NEW.content LIKE '%FAILME%' THEN RAISE EXCEPTION 'rv refuses this part' USING ERRCODE = 'P0001'; END IF; RETURN NEW; END$f$`,
 		);
 		await rig.db.sql(
-			`CREATE TRIGGER ${rig.db.table}_rvfailtrig BEFORE INSERT ON ${rig.db.table}_parts FOR EACH ROW EXECUTE FUNCTION ${rig.db.table}_rvfail()`,
+			`CREATE TRIGGER ${rig.db.table}_rvfailtrig BEFORE INSERT ON ${rig.db.table}_parts FOR EACH ROW EXECUTE FUNCTION public.${rig.db.table}_rvfail()`,
 		);
 		await armRowCounter(rig.db);
 		print("failing statement append", await outcome(rig, s.file, () => s.writer.append(line("FAILME alone"))));
@@ -232,15 +242,20 @@ describe.skipIf(!URL_ENV)("rv-m4 error cases", () => {
 		const s2 = await claimed(rig2, OTHER);
 		await armRowCounter(rig2.db);
 		await rig2.db.sql(`ALTER TABLE ${rig2.db.leaseTable} RENAME TO ${rig2.db.table}_lgone`);
-		rig2.proxy.reset();
-		const r2 = await outcome(rig2, s2.file, () => s2.writer.append(line("no lease table")));
-		const c2 = rig2.proxy.counts();
-		await rig2.db.sql(`ALTER TABLE ${rig2.db.table}_lgone RENAME TO ${rig2.db.leaseTable}`);
-		print("fence statement fails (lease table missing)", {
-			...r2,
-			newConnections: c2.newConnections,
-			roundTrips: c2.roundTrips,
-		});
+		try {
+			rig2.proxy.reset();
+			const r2 = await outcome(rig2, s2.file, () => s2.writer.append(line("no lease table")));
+			const c2 = rig2.proxy.counts();
+			print("fence statement fails (lease table missing)", {
+				...r2,
+				newConnections: c2.newConnections,
+				roundTrips: c2.roundTrips,
+			});
+		} finally {
+			// Restored even when the measurement throws: the fixture's disposal drops the lease table by its own
+			// name and would leave `_lgone` on the shared server.
+			await rig2.db.sql(`ALTER TABLE ${rig2.db.table}_lgone RENAME TO ${rig2.db.leaseTable}`);
+		}
 	}, 60_000);
 
 	it("a blob a delete took after it landed: landed again, and the append succeeds with its reference", async () => {
