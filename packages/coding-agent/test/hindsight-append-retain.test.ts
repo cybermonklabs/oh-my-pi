@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BUILTIN_TOOLS, HIDDEN_TOOLS, MemoryRecallTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, type TempDir } from "@oh-my-pi/pi-utils";
 import recallSourceFactsFixture from "./fixtures/hindsight-1.2.0/recall_source_facts.json";
@@ -1282,6 +1283,35 @@ describe("Hindsight append retain", () => {
 		expect(bank.documents.size).toBe(1);
 		expectAppendDocumentId([...bank.documents.keys()][0], headerId);
 		expectEachOnce(bank, turn("one"));
+	});
+
+	// If this regresses, a turn the session took back while the retain waited for the bank still counts: the turns
+	// before it go out ahead of the cadence, and the next retain waits a whole cadence after them.
+	it("sends nothing when the turn that made the retain due is taken back while the bank is made", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(SessionManager.inMemory(), bank, appendConfig({ "hindsight.retainEveryNTurns": 2 }));
+		omp.userTurn("question one");
+		const before = omp.sessionManager.captureState();
+		omp.userTurn("question two");
+		const asked = Promise.withResolvers<void>();
+		const made = Promise.withResolvers<void>();
+		const createBank = bank.createBank.bind(bank);
+		vi.spyOn(bank, "createBank").mockImplementationOnce(async (bankId, options) => {
+			asked.resolve();
+			await made.promise;
+			return createBank(bankId, options);
+		});
+		const retained = omp.endTurn();
+		await asked.promise;
+		omp.sessionManager.restoreState(before);
+		made.resolve();
+		await retained;
+		expect(bank.requests).toEqual([]);
+
+		omp.userTurn("question three");
+		await omp.endTurn();
+		expect(bank.sent()).toEqual([[...turn("one"), ...turn("three")]]);
+		await omp.exit();
 	});
 
 	it("with the store mask on, an append stopped after its send is resent after the resume with the same request body and operation id", async () => {

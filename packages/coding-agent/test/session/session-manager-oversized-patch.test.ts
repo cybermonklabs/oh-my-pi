@@ -6,6 +6,7 @@
  * that resumed the file.
  */
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
@@ -18,11 +19,12 @@ import {
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { applyEntryPatches, ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
-import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { CURRENT_SESSION_VERSION, type FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { parseJsonlLenient, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "../collab/helpers/in-memory-relay";
 import { makeHostContext } from "../collab/helpers/throttled-host";
+import { assistantMsg } from "../utilities";
 
 const tempDirs: TempDir[] = [];
 
@@ -171,6 +173,71 @@ describe("SessionManager.patchEntries and the collab fetch cap", () => {
 					error: fetched.error,
 					toolResult: fetchedMessage(fetched.text, written.toolResultId),
 				}).toEqual({ error: undefined, toolResult: structuredClone(live.message) });
+			} finally {
+				await manager.close();
+			}
+		}, 60_000);
+	}
+
+	// A load takes an older build's resume record off the compaction, and the stored line keeps it. If this regresses,
+	// a patch leaves a line that reaches the cap only with its record whole on disk, and a guest never gets past it.
+	for (const [how, earlierPrompts, addedLater, spaces] of [
+		["read whole", 0, false, 0],
+		["streamed", 12, false, 0],
+		["added by another writer to the open file", 0, true, 0],
+		["added by another writer with spaces that no JSON of it holds", 0, true, 150_000],
+	] as const) {
+		it(`rewrites the file when an older build's resume record alone takes the line to the cap, ${how}`, async () => {
+			const dir = TempDir.createSync("@pi-oversized-patch-");
+			tempDirs.push(dir);
+			const sessionFile = dir.join("session.jsonl");
+			const timestamp = "2026-12-01T00:00:00.000Z";
+			const lines: object[] = [
+				{ type: "session", version: CURRENT_SESSION_VERSION, id: "old-record", timestamp, cwd: dir.path() },
+			];
+			let parentId: string | null = null;
+			for (let turn = 0; turn < earlierPrompts; turn++) {
+				const id = `prompt-${turn}`;
+				const message = { role: "user", content: TEXT_BLOCK, timestamp: turn };
+				lines.push({ type: "message", id, parentId, timestamp, message });
+				parentId = id;
+			}
+			lines.push({ type: "message", id: "reply", parentId, timestamp, message: assistantMsg("done") });
+			const plain = {
+				type: "compaction",
+				id: "compaction",
+				parentId: "reply",
+				timestamp,
+				summary: "the summary",
+				firstKeptEntryId: "reply",
+				tokensBefore: 100,
+				preserveData: { blocks: Array.from({ length: 9 }, () => TEXT_BLOCK) },
+			};
+			const stored = { ...plain, resume: { version: 9, states: { a: "Z".repeat(200_000 - spaces) } } };
+			const compactionText = `${JSON.stringify(stored).slice(0, -1)}${" ".repeat(spaces)}}`;
+			expect(Buffer.byteLength(JSON.stringify(plain))).toBeLessThan(TRANSCRIPT_READ_CAP);
+			expect(Buffer.byteLength(compactionText)).toBeGreaterThanOrEqual(TRANSCRIPT_READ_CAP);
+			const texts = lines.map(line => JSON.stringify(line));
+			if (!addedLater) texts.push(compactionText);
+			await Bun.write(sessionFile, texts.map(text => `${text}\n`).join(""));
+
+			const manager = await SessionManager.open(sessionFile, dir.path(), undefined, { suppressBreadcrumb: true });
+			try {
+				if (addedLater) {
+					await fs.appendFile(sessionFile, `${compactionText}\n`);
+					manager.appendMessage({ role: "user", content: "next", timestamp: 20 });
+					manager.flushSync();
+				}
+				expect(manager.getEntry("compaction")).not.toHaveProperty("resume");
+				await manager.patchEntries([{ entryId: "compaction", entry: { preserveData: {} } }]);
+				const after = await storedLine(sessionFile, "compaction");
+				expect({ records: after.records, lineUnderCap: after.lineBytes < TRANSCRIPT_READ_CAP }).toEqual({
+					records: 0,
+					lineUnderCap: true,
+				});
+				const fetched = await fetchAsCollabGuest(manager);
+				expect(fetched.error).toBeUndefined();
+				expect(fetched.text === (await Bun.file(sessionFile).text())).toBe(true);
 			} finally {
 				await manager.close();
 			}

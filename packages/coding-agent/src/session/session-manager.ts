@@ -28,7 +28,6 @@ import {
 	logger,
 	pathIsWithin,
 	stringifyDeepJson,
-	stringifyJson,
 	toError,
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
@@ -235,7 +234,8 @@ import {
 	type SessionEntryIndexKind,
 	sessionEntryIndexKinds,
 } from "./session-entry-indexes";
-import { dropOldResumeRecord } from "./old-resume-records";
+import { dropOldResumeRecord, holdsOldResumeRecord } from "./old-resume-records";
+import { isOversizedEntry, keepStoredSize } from "./oversized-lines";
 import { addEntryUsage, countedUsage, emptyUsageStatistics, entryUsage, taskUsageFrom } from "./session-usage";
 import {
 	computeDefaultSessionDir,
@@ -994,14 +994,14 @@ function targetsNoting(targets: EntryPatchTargets, looked: Set<SessionEntry>): E
  */
 export class SessionEntryIndex {
 	#entriesById = new Map<string, SessionEntry>();
+	/** Each origin's copies ({@link SessionManager.appendEntryCopies}), by its id. */
+	#copies = new Map<string, SessionEntry[]>();
 	#children = new Map<string | null, SessionEntry[]>();
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
 	/** The origins whose usage {@link #usage} counted ({@link addEntryUsage}). */
 	#usageOrigins: Record<string, true> = {};
-	/** An entry's values changed in place since {@link #usage} counted it: the next {@link usageSnapshot} counts again. */
-	#usageStale = false;
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
@@ -1023,13 +1023,13 @@ export class SessionEntryIndex {
 
 	clear(): void {
 		this.#entriesById.clear();
+		this.#copies.clear();
 		this.#children.clear();
 		this.#withUserTurn.clear();
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
 		this.#usageOrigins = {};
-		this.#usageStale = false;
 		this.#generation++;
 		this.#branchCache = undefined;
 	}
@@ -1057,6 +1057,12 @@ export class SessionEntryIndex {
 		const previousLeaf = this.#leaf;
 		const isNew = !this.#entriesById.has(entry.id);
 		this.#entriesById.set(entry.id, entry);
+		const { copyOf } = entry;
+		if (copyOf !== undefined) {
+			const copies = this.#copies.get(copyOf);
+			if (copies) copies.push(entry);
+			else this.#copies.set(copyOf, [entry]);
+		}
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
 		this.#leaf = nextLeaf;
@@ -1236,6 +1242,27 @@ export class SessionEntryIndex {
 	}
 
 	/**
+	 * Position on the active branch of the first entry a change of `changed` reached, the branch's length for none. An
+	 * entry and its copies can hold one message object, so a change inside it reaches each, on the branch or off it.
+	 */
+	firstReached(changed: readonly SessionEntry[]): number {
+		const { branch, positions } = this.#memo();
+		let first = branch.length;
+		const take = (entry: SessionEntry | undefined): void => {
+			if (!entry) return;
+			const position = positions.get(entry.id);
+			if (position !== undefined && position < first && branch[position] === entry) first = position;
+		};
+		for (const entry of changed) {
+			const origin = entry.copyOf ?? entry.id;
+			take(this.#entriesById.get(origin));
+			const copies = this.#copies.get(origin);
+			if (copies) for (const copy of copies) take(copy);
+		}
+		return first;
+	}
+
+	/**
 	 * The branches at the parent of `entry` that make it a fork: its own and each sibling whose subtree holds a user
 	 * turn; undefined for fewer than two.
 	 */
@@ -1299,18 +1326,17 @@ export class SessionEntryIndex {
 	}
 
 	usageSnapshot(): UsageStatistics {
-		if (this.#usageStale) {
-			this.#usageStale = false;
-			this.#usage = emptyUsageStatistics();
-			this.#usageOrigins = {};
-			for (const entry of this.#entriesById.values()) addEntryUsage(this.#usage, entry, this.#usageOrigins);
-		}
 		return { ...this.#usage };
 	}
 
-	/** Values of an entry changed in place, its usage perhaps among them. A run of such changes costs one count. */
-	noteUsageChanged(): void {
-		this.#usageStale = true;
+	/**
+	 * Count the usage of `entries`, every one of this index in file order, again after a change in place: of two that
+	 * share an id or an origin the first counts, as {@link insert} counted them.
+	 */
+	recountUsage(entries: readonly SessionEntry[]): void {
+		this.#usage = emptyUsageStatistics();
+		this.#usageOrigins = {};
+		for (const entry of entries) addEntryUsage(this.#usage, entry, this.#usageOrigins);
 	}
 
 	pathTo(id: string | null | undefined = this.#leaf): SessionEntry[] {
@@ -1925,46 +1951,6 @@ function* wholeText(readText: () => string): Generator<Uint8Array> {
 	yield Buffer.from(readText(), "utf8");
 }
 
-/**
- * Whether the JSON of `value` may hold `bytes` bytes or more. Over-estimates:
- * a string's UTF-16 unit counts 6 bytes (`\uXXXX`), any other scalar 24; stops
- * once the estimate reaches `bytes`.
- */
-function jsonMayReach(value: unknown, bytes: number): boolean {
-	let estimate = 0;
-	const pending: unknown[] = [value];
-	while (pending.length > 0) {
-		const next = pending.pop();
-		if (typeof next === "string") {
-			estimate += 2 + 6 * next.length;
-		} else if (Array.isArray(next)) {
-			estimate += 2 + next.length;
-			for (const item of next) pending.push(item);
-		} else if (isRecord(next)) {
-			estimate += 2;
-			for (const key in next) {
-				estimate += 4 + 6 * key.length;
-				pending.push(next[key]);
-			}
-		} else {
-			estimate += 24;
-		}
-		if (estimate >= bytes) return true;
-	}
-	return false;
-}
-
-/**
- * Whether `entry`, as read from its file before a migration, record or blob
- * changes it (so its JSON is its line), holds {@link TRANSCRIPT_READ_CAP}
- * bytes or more; only an entry whose JSON may reach that size is serialized
- * to measure it.
- */
-function isOversizedEntry(entry: FileEntry): boolean {
-	if (!jsonMayReach(entry, TRANSCRIPT_READ_CAP)) return false;
-	const json = stringifyJson(entry);
-	return json !== undefined && Buffer.byteLength(json, "utf8") >= TRANSCRIPT_READ_CAP;
-}
 /**
  * Compare the UTF-8 encoding of a generated JSONL body to the durable file's raw
  * bytes without materializing either transcript. Nothing is decoded, so no decoder
@@ -4002,6 +3988,7 @@ export class SessionManager {
 					return false;
 				}
 				if (!isAppendedEntry(record)) return false;
+				if (holdsOldResumeRecord(record)) keepStoredSize(record, Buffer.byteLength(line, "utf8"));
 				dropOldResumeRecord(record);
 				if (this.#index.has(record.id)) {
 					const own = this.#entries[shared];
@@ -7250,6 +7237,8 @@ export class SessionManager {
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		if (loaded.sanitized) this.#noteBodyChanged();
+		// The load counted the usage of every entry it now holds.
+		this.#countedUsageEdits = this.#entryChanges.usageEdits;
 		// Before the claim adoption below: a move off a session another process holds clears the notice.
 		this.#setArchiveRestoreNotice(archiveNotice);
 		// What the load changed in memory is derived from the stored rows: it is no edit that the file lacks.
@@ -10048,7 +10037,7 @@ export class SessionManager {
 		// An edit through this manager, or another of the same entries, changed what one counts.
 		if (this.#countedUsageEdits !== this.#entryChanges.usageEdits) {
 			this.#countedUsageEdits = this.#entryChanges.usageEdits;
-			this.#index.noteUsageChanged();
+			this.#index.recountUsage(this.#entries);
 		}
 		return this.#index.usageSnapshot();
 	}
@@ -10412,20 +10401,13 @@ export class SessionManager {
 
 	/**
 	 * Where on {@link getBranchView} the first entry lies that changed in place, by other than a prune, since
-	 * {@link changeCount} was `count`: the view's length when none on it did, 0 when that is not known. A reader that
-	 * keeps an answer drops what it read from there on, and reads on from there.
+	 * {@link changeCount} was `count`, a change of an entry reaching its copies and a change of a copy its original too:
+	 * the view's length when none on it did, 0 when that is not known. A reader that keeps an answer drops what it read
+	 * from there on, and reads on from there.
 	 */
 	firstChangedSince(count: number): number {
 		const changed = this.#entryChanges.since(count);
-		if (!changed) return 0;
-		const branch = this.#index.branchView();
-		const { positions } = this.#index.branchFacts();
-		let first = branch.length;
-		for (const entry of changed) {
-			const position = positions.get(entry.id);
-			if (position !== undefined && position < first && branch[position] === entry) first = position;
-		}
-		return first;
+		return changed ? this.#index.firstReached(changed) : 0;
 	}
 
 	/**
@@ -12472,6 +12454,7 @@ export class SessionManager {
 		manager.#loadRevision++;
 		if (loaded.sanitized) manager.#noteBodyChanged();
 		manager.#index = loaded.index;
+		manager.#countedUsageEdits = manager.#entryChanges.usageEdits;
 		manager.#entryIndexes = loaded.entryIndexes;
 		manager.#resetColdCut(loaded.coldStore, false);
 		if (options?.repairInterruptedTail) {

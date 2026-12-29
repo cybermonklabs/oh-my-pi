@@ -18,6 +18,7 @@ import {
 	structuredCloneDeep,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import { stripBom } from "../edit/normalize";
 import { Semaphore } from "../task/parallel";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
@@ -77,7 +78,8 @@ import {
 } from "./session-title-slot";
 import { applyEntryPatches } from "./entry-patches";
 import { applyToolResultPrunes } from "./tool-result-prunes";
-import { dropOldResumeRecord } from "./old-resume-records";
+import { dropOldResumeRecord, holdsOldResumeRecord } from "./old-resume-records";
+import { keepStoredSize } from "./oversized-lines";
 
 const LF = new Uint8Array([0x0a]);
 
@@ -261,6 +263,34 @@ function applyTitleSlot(entry: FileEntry | undefined, slot: SessionTitleUpdate |
 }
 
 /**
+ * Keep the stored size ({@link keepStoredSize}) of each compaction among `values` that holds an older build's resume
+ * record, before the record comes off. `values` are what `raw` parsed to up to `read`. Bun gives a parsed value no
+ * position, so a line of the cap or more, unless it is the first, is parsed again by itself: its id says whose it is.
+ * One that is no entry by itself, such as a line inside a pretty-printed entry, counts for each of them: to take a line
+ * for too long costs one whole write, and to miss one leaves a collab guest stuck before it.
+ */
+function keepOldRecordSizes(values: readonly unknown[], raw: string | Uint8Array, read: number): void {
+	const held = values.filter(
+		(value): value is Record<string, unknown> => isRecord(value) && holdsOldResumeRecord(value),
+	);
+	if (held.length === 0) return;
+	/** By the id of the line's entry, undefined for a line that is none. */
+	const longLines = new Map<unknown, number>();
+	for (let start = 0; start < read;) {
+		const newline = typeof raw === "string" ? raw.indexOf("\n", start) : raw.indexOf(0x0a, start);
+		const next = newline === -1 ? raw.length : newline + 1;
+		const line = typeof raw === "string" ? raw.slice(start, next) : raw.subarray(start, next);
+		const lineBytes = Buffer.byteLength(line) - (newline === -1 ? 0 : 1);
+		if (lineBytes >= TRANSCRIPT_READ_CAP) {
+			const own = start === 0 ? values[0] : Bun.JSONL.parseChunk(line).values[0];
+			longLines.set(isRecord(own) ? own.id : undefined, lineBytes);
+		}
+		start = next;
+	}
+	for (const entry of held) keepStoredSize(entry, longLines.get(entry.id) ?? longLines.get(undefined) ?? 0);
+}
+
+/**
  * Parse session JSONL while stripping and folding the optional fixed title slot. `title` is the title a storage
  * keeps beside `content`, its stored bytes, and lays over their head for display
  * ({@link readStoredText}): the session's title in place of the stored slot's, as a read of the
@@ -275,13 +305,15 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 			malformedRecords++;
 		},
 	}) as FileEntry[];
+	const sourceSize = Buffer.byteLength(content, "utf8");
+	if (sourceSize >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(entries, body, body.length);
 	for (const entry of entries) if (typeof entry === "object" && entry !== null) dropOldResumeRecord(entry);
 	applyTitleSlot(entries[0], slot);
 	return {
 		entries,
 		titleSlot: slot,
 		malformedRecords,
-		sourceSize: Buffer.byteLength(content, "utf8"),
+		sourceSize,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
@@ -694,6 +726,7 @@ class TranscriptRecordParser {
 				}
 				const partial = input.length < buffer.length;
 				const { values, error, read, done } = parseTranscriptInput(input);
+				if (input.length >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(values, input, read);
 				for (const value of values) {
 					if (this.recordsSeen >= this.#maxRecords) {
 						this.stopped = true;

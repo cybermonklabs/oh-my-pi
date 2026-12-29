@@ -188,7 +188,6 @@ export function reasoningBoundaries(
 	let scan = reasoningBoundaryScans.get(branch);
 	if (!scan || scan.editRevision !== editRevision) {
 		scan = { editRevision, scanned: branch.length, boundaries: new Map() };
-		reasoningBoundaryScans.set(branch, scan);
 		// Back from the end, so the walk takes each entry once and none from before the last `/clear`.
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
@@ -196,6 +195,8 @@ export function reasoningBoundaries(
 			const recorded = reasoningBoundaryOf(entry);
 			if (recorded && !scan.boundaries.has(recorded[0])) scan.boundaries.set(...recorded);
 		}
+		// Kept only now: a read that threw is made again by the next caller.
+		reasoningBoundaryScans.set(branch, scan);
 	}
 	for (; scan.scanned < branch.length; scan.scanned++) {
 		const entry = branch[scan.scanned];

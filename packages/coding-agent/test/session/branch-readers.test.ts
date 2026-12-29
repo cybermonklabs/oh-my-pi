@@ -298,4 +298,24 @@ describe("a session's branch", () => {
 		});
 		expect(answers()).toEqual({ promptDigest: "after", boundaries: [["model", { through: 2, epoch: "after" }]] });
 	});
+
+	// If this regresses, one failed read of a record leaves a model without its reasoning boundary until the next edit,
+	// and its requests replay the reasoning a replaced prompt ended.
+	it("reads the reasoning boundaries again after a read of them failed", () => {
+		const s = SessionManager.inMemory();
+		const record = s.getEntry(s.appendCustomEntry("system-prompt"));
+		if (record?.type !== "custom") throw new Error("Expected the prompt's record");
+		let failing = true;
+		Object.defineProperty(record, "data", {
+			configurable: true,
+			get: () => {
+				if (failing) throw new Error("the record cannot be read");
+				return { modelKey: "model", reasoningBoundary: { through: 1, epoch: "own" } };
+			},
+		});
+		expect(() => reasoningBoundaries(s)).toThrow("the record cannot be read");
+
+		failing = false;
+		expect([...reasoningBoundaries(s)]).toEqual([["model", { through: 1, epoch: "own" }]]);
+	});
 });

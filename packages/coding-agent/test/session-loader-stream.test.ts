@@ -2,6 +2,8 @@ import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { isOversizedEntry } from "@oh-my-pi/pi-coding-agent/session/oversized-lines";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
@@ -291,6 +293,46 @@ describe("visitEntriesFromFile", () => {
 		// A collecting load reads the tail before the first callback and would still visit every entry.
 		expect(visited).toBeLessThan(10);
 		expect(header).toMatchObject({ title: "Visitor", titleSource: "user" });
+	});
+});
+
+describe("a compaction that loses an older build's resume record", () => {
+	/** A line of `bytes` bytes, nearly all of them spaces, which no JSON of the parsed entry holds. */
+	const compactionLine = (id: string, bytes: number): string => {
+		const start = `{"type":"compaction","id":"${id}","parentId":"s1","timestamp":"${ISO}","summary":"é","resume":{"a":"copied"}`;
+		return `${start}${" ".repeat(bytes - Buffer.byteLength(start) - 1)}}`;
+	};
+	const content = [
+		HEADER_LINE,
+		msg("m1", "s1", "日本語"),
+		"{ malformed",
+		compactionLine("under", TRANSCRIPT_READ_CAP - 1),
+		msg("m2", "under", "between"),
+		compactionLine("at", TRANSCRIPT_READ_CAP),
+		msg("m3", "at", "after"),
+	].join("\n");
+
+	// If this regresses, a patch leaves a line that a collab guest cannot fetch whole on disk, or rewrites the file for
+	// one that it can.
+	it.each<[string, () => FileEntry[] | Promise<FileEntry[]>]>([
+		["the whole text", () => sessionLoader.parseSessionContent(content).entries],
+		["the file's chunks", async () => (await sessionLoader.loadEntriesFromFileStream(writeTemp(content))).entries],
+		[
+			"one chunk of all lines",
+			() => {
+				const visited: FileEntry[] = [];
+				const chunk = new TextEncoder().encode(content);
+				sessionLoader.visitEntriesFromChunksSync([chunk], entry => void visited.push(entry));
+				return visited;
+			},
+		],
+	])("is told by its raw line whether a guest can fetch it, parsed from %s", async (_name, parse) => {
+		const compactions = (await parse()).filter(entry => entry.type === "compaction");
+		expect(compactions.some(entry => "resume" in entry)).toBe(false);
+		expect(compactions.map(entry => [entry.id, isOversizedEntry(entry)])).toEqual([
+			["under", false],
+			["at", true],
+		]);
 	});
 });
 

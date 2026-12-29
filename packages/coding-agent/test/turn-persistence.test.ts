@@ -117,6 +117,75 @@ describe("TurnPersistenceIndex", () => {
 		expect(index.hasMessage(second)).toBe(false);
 	});
 
+	// A copy holds the message object of its original, so an edit of either is one of both. If this regresses, the
+	// branch's message at its new time is taken as not stored and written again, and one at the old time as stored.
+	describe("over a message an entry shares with its copy", () => {
+		const at = (timestamp: number): AgentMessage => ({ role: "user", content: "repeat", timestamp });
+		const moveTo = (session: SessionManager, id: string, timestamp: number) =>
+			session.updateEntryBody(id, entry => {
+				if (entry.type === "message") entry.message.timestamp = timestamp;
+			});
+		/** Copies the entry `id` onto a branch of its own from `root`; returns the copy's id. */
+		const copyOnto = (session: SessionManager, root: string, id: string): string => {
+			const original = session.getEntry(id);
+			if (!original) throw new Error(`Expected the entry ${id}`);
+			session.branch(root);
+			session.appendEntryCopies([original]);
+			const copy = session.getLeafId();
+			if (!copy) throw new Error("Expected the copy as the leaf");
+			return copy;
+		};
+
+		test("finds the one on the branch by its new time after an edit of the other, off the branch", () => {
+			const session = SessionManager.inMemory();
+			const root = session.appendMessage({ role: "user", content: "root", timestamp: TS });
+			const original = session.appendMessage(at(TS + 1));
+			const copy = copyOnto(session, root, original);
+			const index = new TurnPersistenceIndex();
+			const stored = (...times: number[]) => {
+				index.sync(session);
+				return times.map(time => [index.hasKey(at(time)), index.hasMessage(at(time))]);
+			};
+			expect(stored(TS + 1, TS + 2)).toEqual([
+				[true, true],
+				[false, false],
+			]);
+
+			moveTo(session, original, TS + 2);
+			expect(stored(TS + 1, TS + 2)).toEqual([
+				[false, false],
+				[true, true],
+			]);
+
+			session.branch(original);
+			expect(stored(TS + 2, TS + 3)).toEqual([
+				[true, true],
+				[false, false],
+			]);
+			moveTo(session, copy, TS + 3);
+			expect(stored(TS + 2, TS + 3)).toEqual([
+				[false, false],
+				[true, true],
+			]);
+		});
+
+		test("finds a clone's own copy by its new time after the owner edited the original", async () => {
+			const owner = SessionManager.inMemory();
+			const root = owner.appendMessage({ role: "user", content: "root", timestamp: TS });
+			const original = owner.appendMessage(at(TS + 1));
+			const clone = owner.cloneCurrentSession({ persist: false });
+			copyOnto(clone, root, original);
+			const index = new TurnPersistenceIndex();
+			index.sync(clone);
+			expect(index.hasMessage(at(TS + 1))).toBe(true);
+
+			moveTo(owner, original, TS + 2);
+			index.sync(clone);
+			expect([index.hasMessage(at(TS + 1)), index.hasMessage(at(TS + 2))]).toEqual([false, true]);
+			await clone.close();
+		});
+	});
+
 	test("indexes only new tail entries and distinguishes terminal error explanations", () => {
 		const session = SessionManager.inMemory();
 		const original = assistant({ content: [], stopReason: "error", errorMessage: "first attempt" });

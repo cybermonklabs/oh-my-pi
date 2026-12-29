@@ -9,6 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	findDeliveredRecallChanges,
+	findPersistedRecall,
 	MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
 	persistRecall,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
@@ -270,5 +271,23 @@ describe("the change reports a reused recall carries", () => {
 		expect(findDeliveredRecallChanges(branch, () => "scope-y").map(change => change.content)).toEqual(["y changed"]);
 		// A backend whose recall reads no recorded scope carries no report.
 		expect(findDeliveredRecallChanges(branch, () => undefined)).toEqual([]);
+	});
+
+	// If this regresses, a memory change whose report no later request carries counts as told: a resume does not report
+	// it, and the model goes on with the old memory.
+	it("leave a report with a list as its text out, and the recall's memories as they were before it", () => {
+		const sessionManager = SessionManager.inMemory();
+		const memories = [{ id: "m1", text: "The deploy host is alpha-7." }];
+		persistRecall(sessionManager, "scope", { text: "the recall", memories });
+		sessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+		sessionManager.appendCustomMessageEntry(
+			MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
+			[{ type: "text", text: "No longer in memory: m1" }],
+			false,
+			{ scope: "scope", memories: [] },
+		);
+
+		expect(findDeliveredRecallChanges(sessionManager.getBranchView(), () => "scope")).toEqual([]);
+		expect(findPersistedRecall(sessionManager, "scope")).toEqual({ text: "the recall", memories });
 	});
 });

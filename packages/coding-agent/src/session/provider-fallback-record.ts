@@ -26,7 +26,7 @@ const PROVIDER_FALLBACKS_ENTRY_TYPE = "provider-fallbacks";
 export interface ProviderFallbackRecordHost {
 	sessionManager: Pick<
 		SessionManager,
-		"getEntriesView" | "getSessionId" | "appendCustomEntry" | "loadRevision" | "bodyRevision"
+		"getEntriesView" | "getSessionId" | "appendCustomEntry" | "loadRevision" | "bodyRevision" | "editRevision"
 	>;
 	/** The session's provider state, which the providers' requests keep their fallbacks in. */
 	providerSessionState: Map<string, ProviderSessionState>;
@@ -46,6 +46,8 @@ interface NewestRecord {
 
 /** One entry list as far as it was walked for the newest record, and the fallbacks of the newest one in that part. */
 interface WalkedRecords {
+	/** {@link SessionManager.editRevision} at the walk: an entry edited in place since is read again. */
+	readonly editRevision: number;
 	readonly length: number;
 	readonly fallbacks: readonly unknown[];
 }
@@ -127,14 +129,17 @@ export class ProviderFallbackRecord {
 
 	/**
 	 * The fallbacks the newest record holds. A prune moves the body revision at the end of a turn, so the next request
-	 * asks again: of an entry list walked before only the entries appended since are read, as nothing changes a record
-	 * in place.
+	 * asks again: of an entry list walked before only the entries appended since are read, until an edit in place that
+	 * can reach a record.
 	 */
 	#recorded(): readonly unknown[] {
-		const entries = this.#host.sessionManager.getEntriesView();
-		const walked = this.#walked.get(entries);
+		const { sessionManager } = this.#host;
+		const entries = sessionManager.getEntriesView();
+		const { editRevision } = sessionManager;
+		const last = this.#walked.get(entries);
+		const walked = last?.editRevision === editRevision ? last : undefined;
 		const fallbacks = recordedProviderFallbacks(entries, walked?.length) ?? walked?.fallbacks ?? [];
-		this.#walked.set(entries, { length: entries.length, fallbacks });
+		this.#walked.set(entries, { editRevision, length: entries.length, fallbacks });
 		return fallbacks;
 	}
 

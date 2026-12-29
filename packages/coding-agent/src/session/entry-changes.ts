@@ -13,7 +13,7 @@ export class EntryChanges {
 	count = 0;
 	/** Bumped by each change that can reach any field: all but a patch's, which sets only the fields of `EntryPatch`. */
 	edits = 0;
-	/** Bumped by each edit that changed what an entry counts toward the usage totals. */
+	/** Bumped by each edit that changed what an entry counts toward the usage totals, and by one that names no entry. */
 	usageEdits = 0;
 	/** The newest changes, oldest first. Weak: a manager can outlive the session whose entries it changed. */
 	#remembered: { count: number; entries: WeakRef<SessionEntry>[] }[] = [];
@@ -35,6 +35,7 @@ export class EntryChanges {
 			return;
 		}
 		this.count++;
+		this.usageEdits++;
 		this.#unknown = this.count;
 		this.#remembered.length = 0;
 	}

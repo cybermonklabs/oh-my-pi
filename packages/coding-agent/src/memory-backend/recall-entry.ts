@@ -246,7 +246,13 @@ export function findPersistedRecall(
 		if (entry.type === "message") {
 			turnFollowed = true;
 		} else if (entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE) {
-			if (reported === undefined && isMemoryRecallChangesDetails(entry.details) && entry.details.scope === scope) {
+			// Only a report {@link findDeliveredRecallChanges} gives, which later requests carry again, counts as told.
+			if (
+				reported === undefined &&
+				typeof entry.content === "string" &&
+				isMemoryRecallChangesDetails(entry.details) &&
+				entry.details.scope === scope
+			) {
 				reported = entry.details.memories;
 			}
 		} else if (turnFollowed) {

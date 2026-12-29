@@ -1208,6 +1208,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				if (!this.#ownsSession(sessionManager, ownership)) return;
 				let entries = retentionEntries(sessionManager);
 				userTurns = countUserTurns(entries);
+				// The session can have taken turns back during a wait of this run (a failed switch, a rolled-back batch).
+				if (gateWaits(gate, userTurns)) return;
 				let state = findAppendState(entries, scope, documentId);
 				let window = nextAppendWindow(entries, scope, this.#windowTurns(kind, gate, userTurns), extract);
 				if (replaceAll) {
@@ -1252,6 +1254,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				if (fresh.lastOperationId !== state.lastOperationId) continue;
 				state = { ...fresh, openOperationIds: [], replaceNext: fresh.replaceNext || state.replaceNext };
 				userTurns = countUserTurns(entries);
+				if (gateWaits(gate, userTurns)) return;
 				window = nextAppendWindow(entries, scope, this.#windowTurns(kind, gate, userTurns), extract);
 				if (window.length === 0 && !(state.written && state.replaceNext)) break;
 				const replace = state.replaceNext || !state.written || !keepsText;

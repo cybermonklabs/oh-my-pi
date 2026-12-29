@@ -98,6 +98,33 @@ describe("a recorded strict-tools fallback of a model a wrapper transport sends 
 		expect(sessionManager.getEntries()).toHaveLength(21);
 		expect(providerFallbacks(providerSessionState)).toEqual([recorded]);
 	});
+
+	// If this regresses, the next process to resume the session sends strict tools again and takes the 400 once more.
+	it("is recorded again after an edit in place took it out of its record", () => {
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.push(() => authStorage.close());
+		const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/provider-fallback-record/models.yml");
+		const recorded: ProviderFallback = {
+			api: "anthropic-messages",
+			baseUrl: "https://gateway.test",
+			modelId: "claude-opus-5-5",
+			off: "strict-tools",
+		};
+		const sessionManager = SessionManager.inMemory();
+		const id = sessionManager.appendCustomEntry(PROVIDER_FALLBACKS, { version: 1, fallbacks: [recorded] });
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const record = new ProviderFallbackRecord({ sessionManager, providerSessionState, modelRegistry });
+		record.sync();
+		expect(sessionManager.getEntries()).toHaveLength(1);
+
+		sessionManager.updateEntryBody(id, entry => {
+			if (entry.type === "custom") entry.data = { version: 1, fallbacks: [] };
+		});
+		record.sync();
+		expect(sessionManager.getEntries().slice(1)).toMatchObject([
+			{ type: "custom", customType: PROVIDER_FALLBACKS, data: { version: 1, fallbacks: [recorded] } },
+		]);
+	});
 });
 
 describe("a cache_control fallback", () => {
