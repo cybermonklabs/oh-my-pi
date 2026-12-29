@@ -146,9 +146,9 @@ postgresTest(
  * rather than stopped. It therefore lands after the newer claim's row exists, and the only thing that keeps
  * it from removing that row is that it names the acquisition that sent it.
  */
-async function reclaimBeforeTheDeleteLands() {
+async function reclaimBeforeTheDeleteLands(lagMs = 0) {
 	await using db = await openLeaseDb("postgres", POSTGRES!);
-	const deleteGate = pauseBeforeLeaseDelete();
+	const deleteGate = pauseBeforeLeaseDelete(lagMs);
 	const { storage, manager, file } = await seededManager(db, deleteGate.wrap);
 	const id = manager.getSessionId();
 	const releasing = within(storage.releaseHeldClaims!(), 8000, "releaseHeldClaims to return");
@@ -156,13 +156,18 @@ async function reclaimBeforeTheDeleteLands() {
 	try {
 		const pid = await within(deleteGate.reached, 4000, "the statement before the lease DELETE");
 		// The release is past the point where the store forgets the claim, so this is a new acquisition and
-		// writes a holder of its own.
-		const again = await within(storage.acquireSessionClaim!(id, file), 4000, "the same store to claim again");
+		// writes a holder of its own. It waits for the release in flight (`LeaseClaim.after`), which the gate
+		// holds until the release's own bound stops it, about 2250 ms after it started; so the claim's 4000 ms
+		// start when the release ends, not at the gate, where they would leave the claim only what the release
+		// did not use.
+		const claiming = storage.acquireSessionClaim!(id, file);
+		await releasing;
+		const again = await within(claiming, 4000, "the same store to claim again");
 		const [row] = await db.leases(id);
-		// Inside the release bound, so the DELETE is sent and committed rather than stopped at the deadline.
+		// Whatever the earlier release's statement does once the gate opens, its transaction then ends.
 		deleteGate.open();
 		await until(async () => (await openTransactions(db, pid)) === 0, 10_000, {
-			what: "the earlier release's DELETE to commit and end its transaction",
+			what: "the earlier release's transaction to end",
 		});
 		await releasing;
 		const after = await db.leases(id);
@@ -193,20 +198,42 @@ postgresTest(
 	SLOW,
 );
 
+postgresTest(
+	"a same-store reclaim queued behind a held release still claims when the claim itself runs late",
+	async () => {
+		const { reclaimed, holderBefore, after } = await reclaimBeforeTheDeleteLands(2500);
+		// A refused or timed-out claim would mean the claim's budget was spent waiting for the release.
+		expect(reclaimed).toBe("function");
+		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
+	},
+	SLOW,
+);
+
 async function openTransactions(db: LeaseDb, pid: number): Promise<number> {
 	return (await db.sql("SELECT pid FROM pg_stat_activity WHERE pid = @1 AND xact_start IS NOT NULL", [pid])).length;
 }
 
-function pauseBeforeLeaseDelete() {
+/**
+ * Pause the first lease release at the statement before its DELETE until `open`. With `lagMs`, the first statement
+ * any reserved connection sends after the pause waits that long first: a loaded node, where the reclaim that
+ * follows the release runs late.
+ */
+function pauseBeforeLeaseDelete(lagMs = 0) {
 	const reached = Promise.withResolvers<number>();
 	const gate = Promise.withResolvers<void>();
 	let paused = false;
+	let lag = lagMs;
 	const wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
 		options: client.options,
 		unsafe: client.unsafe.bind(client),
 		transaction: client.transaction.bind(client),
 		...reserveWrapped(client, connection => ({
 			async unsafe(query, values) {
+				if (paused && lag > 0) {
+					const ms = lag;
+					lag = 0;
+					await Bun.sleep(ms);
+				}
 				if (paused || query !== RELEASE_SETTINGS) return connection.unsafe(query, values);
 				paused = true;
 				const [row] = (await connection.unsafe(BACKEND_PID)) as Array<{ pid: number }>;
