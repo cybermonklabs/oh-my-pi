@@ -1184,6 +1184,17 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		}
 	}
 
+	#boundOwnedBusyTimeout(timeoutMs: number): void {
+		// SQLite lock waits block the JS thread, so a Promise race cannot interrupt
+		// them. consolidate() flushes every owned bank, so bound each one — not just
+		// the retain bank — or a locked shared bank (per-project-tagged) still stalls
+		// teardown for Mnemopi's default 5s busy timeout (#7351 review).
+		withLoopPhase("mnemopi.close", () => {
+			const busyTimeoutMs = Math.max(1, Math.floor(timeoutMs));
+			for (const memory of this.#local().owned) memory.beam.db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+		});
+	}
+
 	/**
 	 * Release the per-session resources. Defaults to running a lighter
 	 * {@link consolidate} pass before closing handles: it retains the current
@@ -1198,28 +1209,20 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * (PR #2327 review). Cwd rebinding passes `{ retain: false }` to drain
 	 * existing extractions without capturing a transcript after its cwd changed.
 	 *
-	 * `timeoutMs` caps both synchronous SQLite lock waits during final retention
-	 * and the asynchronous consolidation drain (the user-visible `/quit`,
-	 * `/exit`, and print paths pass this so disposal stays within their shutdown
-	 * budget). When the cap is hit, dispose returns immediately and detaches the
-	 * still-in-flight consolidate; the SQLite handles are closed in the
-	 * background once the consolidate settles so writes never race a closed handle,
-	 * and any pending embeddings are SIGKILL'd along with the embed worker
-	 * (a tolerable loss — working memory rows are durable; only the
-	 * episodic promotion / embedding for the LAST few turns is skipped,
-	 * and `maybeRetainOnAgentEnd` has already retained earlier turns).
+	 * The user-visible `/quit`, `/exit`, and print paths pass `timeoutMs`. When
+	 * it is positive and dispose consolidates, dispose first sets each owned
+	 * bank's SQLite busy timeout to `timeoutMs` (rounded down, at least 1 ms)
+	 * instead of Mnemopi's default 5 s. When SQLite invokes its busy handler,
+	 * the timeout applies separately to each lock attempt and counts retry
+	 * sleep time; scheduling delays can extend the elapsed wait. The
+	 * asynchronous consolidation drain then races the time left. Lock waits and
+	 * other synchronous work block the JS thread, so the race settles only
+	 * after they finish, and consolidation can still win after the deadline.
+	 * When the timer wins, or the time is already spent before the race,
+	 * dispose returns and leaves consolidation running in the background; it
+	 * closes the SQLite handles when it settles, so writes never race a closed
+	 * handle. Process exit can interrupt work that is still pending.
 	 */
-	#boundOwnedBusyTimeout(timeoutMs: number): void {
-		// SQLite lock waits block the JS thread, so a Promise race cannot interrupt
-		// them. consolidate() flushes every owned bank, so bound each one — not just
-		// the retain bank — or a locked shared bank (per-project-tagged) still stalls
-		// teardown for Mnemopi's default 5s busy timeout (#7351 review).
-		withLoopPhase("mnemopi.close", () => {
-			const busyTimeoutMs = Math.max(1, Math.floor(timeoutMs));
-			for (const memory of this.#local().owned) memory.beam.db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
-		});
-	}
-
 	async dispose(options: { consolidate?: boolean; timeoutMs?: number; retain?: boolean } = {}): Promise<void> {
 		this.#recallGeneration++;
 		this.unsubscribe?.();
@@ -1257,10 +1260,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					timeoutMs,
 				});
 				// Defer close until the in-flight consolidate settles so SQLite
-				// writes don't race a closed handle. The process is on the way
-				// to `postmortem.quit(0)`; if it exits first, the OS reclaims
-				// the handles (and a still-pending embed() goes down with the
-				// embed worker the caller is about to SIGKILL).
+				// writes don't race a closed handle.
 				void consolidatePromise.finally(closeOwned);
 				return;
 			}
