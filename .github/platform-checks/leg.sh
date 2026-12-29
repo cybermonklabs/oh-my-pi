@@ -98,9 +98,10 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 	# and read "reaches"; and a program that ignores TERM held the probe past its 20 seconds,
 	# which the -k kill now ends. Anything else is no reading of the path and reads UNKNOWN: an
 	# archive of another crate carries no obash, and GitHub's runner user cannot write
-	# /proc/self/uid_map, so the user legs read UNKNOWN there. Such a leg does not pass: the
-	# tests that need the namespace return early on it, so pc.py reads this reach= line back out
-	# of meta.env and makes the leg UNKNOWN rather than count those early returns as passes.
+	# /proc/self/uid_map, so the user legs read UNKNOWN there. A leg that selected a test needing
+	# such a namespace does not pass on that reading: pc.py (NAMESPACE_TESTS) reads this reach=
+	# line back out of meta.env and reads the leg UNKNOWN, rather than count the early returns of
+	# those tests as passes. A leg that selected none of them is not failed for the probe.
 	bin=$CARGO_TARGET_DIR/debug/obash
 	d=$CARGO_TARGET_DIR/debug dirs=
 	while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done

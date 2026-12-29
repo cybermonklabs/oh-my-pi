@@ -300,23 +300,36 @@ def read_kv(path):
 
 # leg.sh's REACH probe writes `reach=` into a Linux leg's meta.env: "reaches <path>: <the version
 # line obash printed>" when this leg's user, as root of a user namespace of its own, ran obash
-# there. pi-shell's process_shell and zsh_mod_watch tests start their shells in such a namespace,
-# and return early where the host refuses one; nextest then reports them passed (run 52481667174:
-# the user leg's namespace was refused and its three namespace tests read PASS). So a leg whose
-# probe did not read the path says nothing about those tests, and reads UNKNOWN. The other
-# platforms have no namespace of this kind and write no line to require.
+# there. The tests below start their shells in such a namespace, and return early where the host
+# refuses one; nextest then reports them passed (run 52481667174: the user leg's namespace was
+# refused and these three read PASS). So a leg that selected one of them and whose probe did not
+# read the path says nothing about it, and reads UNKNOWN. A leg that selected none of them needs
+# no such reading, nor do the platforms that have no namespace of this kind. A test added to
+# pi-shell that needs the namespace belongs in this set: it is named here, not read from the
+# tree, because the report reads the artifacts of a run, not the source.
 LINUX_PLATFORMS = ("ubuntu",)
+NAMESPACE_TESTS = {
+    ("pi-shell::process_shell", "a_uid_without_a_password_entry_has_each_shells_defaults"),
+    ("pi-shell::process_shell", "a_login_shell_without_home_reads_the_profile_in_its_password_database_home"),
+    ("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh"),
+}
 
 
-def reach_refusal(meta):
-    """Why one leg's passes stand for nothing (its REACH line), or "" when they stand."""
+def reach_refusal(meta, runnable):
+    """Why one leg's passes stand for nothing (its REACH line), or "" when they stand.
+
+    meta: the leg's meta.env. runnable: the tests its filter selected, or None for no list."""
     if meta.get("platform") not in LINUX_PLATFORMS:
+        return ""
+    needs = sorted(NAMESPACE_TESTS & set(runnable or ()))
+    if not needs:
         return ""
     reach = meta.get("reach", "")
     if reach.startswith("reaches "):
         return ""
-    return ("the user namespace its tests need was not read, so a test that returns early without "
-            f"one still reads as a pass: REACH {reach or 'no reach line in its meta.env'}")
+    return (f"{len(needs)} test(s) of this leg need a user namespace ({', '.join(n for _, n in needs[:3])}) and it "
+            f"was not read, so a test that returns early without one still reads as a pass: "
+            f"REACH {reach or 'no reach line in its meta.env'}")
 
 
 def leg_results(d, offset, count):
@@ -350,7 +363,7 @@ def verdict(d):
     offset, count = int(meta.get("offset", "0")), int(meta.get("count", "1"))
     runnable, ignored, reports, cut, _ = leg_results(d, offset, count)
     line, tests = classify(runnable or set(), ignored or set(), {i - offset: r for i, r in reports.items()},
-                           count, runnable is not None, cut, reach_refusal(meta))
+                           count, runnable is not None, cut, reach_refusal(meta, runnable))
     print(line)
     for (binary, name), t in sorted(tests.items()):
         print(f"  {binary} {name} {t['verdict']} {t['passed']}/{t['of']}")
@@ -575,7 +588,7 @@ def report(results_dir, builds_dir, out_dir):
             cut = cut or leg_cut
             if note:
                 notes.append(f"leg {leg['leg']}: {note}")
-            gap = reach_refusal(meta)
+            gap = reach_refusal(meta, r)
             if gap and gap not in unread:
                 unread.append(gap)
             if r is None:
@@ -900,35 +913,46 @@ def classifier_selftest():
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass"), ("pi-shell", "z::ign", "skip")]), 1)))
         rows.append(("no test list (no archive, the leg did not run)", "UNKNOWN (no test list",
                      classify(set(), set(), {}, 1, listed=False)))
-        # The REACH reading of a Linux leg: the namespace tests return early where the host
-        # refuses a user namespace, and nextest reports them passed, so passes without that
-        # reading are no reading of them. The first row is the control: a probe that ran obash
-        # leaves the same passes a PASS.
+        # The REACH reading of a Linux leg that selected a test needing a user namespace: such a
+        # test returns early where the host refuses one, and nextest reports it passed, so passes
+        # without that reading are no reading of it. The first two rows are the controls: a probe
+        # that ran obash, and a leg that selected no such test, each leave the passes a PASS.
         passed = [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass")]
+        ns = set(NAMESPACE_TESTS)
         reached = {"platform": "ubuntu", "reach": "reaches /p/target/debug/obash: GNU bash, version 5.3.0-(x86_64-pc-linux-gnu)"}
         refused = {"platform": "ubuntu",
                    "reach": "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted"}
         rows.append(("a leg whose probe ran obash in the namespace passes", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
-                     classify(r, ig, reports(passed), 1, unread=reach_refusal(reached))))
+                     classify(r, ig, reports(passed), 1, unread=reach_refusal(reached, ns))))
+        rows.append(("a leg that selected no test needing a namespace passes without the reading",
+                     "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
+                     classify(r, ig, reports(passed), 1, unread=reach_refusal(refused, r))))
         rows.append(("a leg whose user namespace the host refused is UNKNOWN, not PASS",
-                     "UNKNOWN (the user namespace its tests need was not read, so a test that returns early "
-                     "without one still reads as a pass: REACH UNKNOWN, the probe did not run: unshare: write failed",
-                     classify(r, ig, reports(passed), 1, unread=reach_refusal(refused))))
+                     "UNKNOWN (3 test(s) of this leg need a user namespace",
+                     classify(r, ig, reports(passed), 1, unread=reach_refusal(refused, ns))))
+        rows.append(("the UNKNOWN names the probe's own reading",
+                     "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted)",
+                     (classify(r, ig, reports(passed), 1, unread=reach_refusal(refused, ns))[0].split("REACH ", 1)[1], None)))
         rows.append(("a probe that ran and did not reach obash is UNKNOWN too",
-                     "UNKNOWN (the user namespace its tests need was not read, so a test that returns early "
-                     "without one still reads as a pass: REACH does not reach /p/target/debug/obash: exit 126",
+                     "UNKNOWN (1 test(s) of this leg need a user namespace (zsh_mod_watch_log_matches_zsh) and it was not "
+                     "read, so a test that returns early without one still reads as a pass: REACH does not reach "
+                     "/p/target/debug/obash: exit 126",
                      classify(r, ig, reports(passed), 1,
                               unread=reach_refusal({"platform": "ubuntu",
-                                                    "reach": "does not reach /p/target/debug/obash: exit 126: Permission denied"}))))
+                                                    "reach": "does not reach /p/target/debug/obash: exit 126: Permission denied"},
+                                                   {("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh")}))))
         rows.append(("a Linux leg that wrote no REACH line at all is UNKNOWN",
-                     "UNKNOWN (the user namespace its tests need was not read, so a test that returns early "
-                     "without one still reads as a pass: REACH no reach line in its meta.env",
-                     classify(r, ig, reports(passed), 1, unread=reach_refusal({"platform": "ubuntu"}))))
+                     "UNKNOWN (3 test(s) of this leg need a user namespace",
+                     classify(r, ig, reports(passed), 1, unread=reach_refusal({"platform": "ubuntu"}, ns))))
+        rows.append(("  and says there was no line", "REACH no reach line in its meta.env)",
+                     (classify(r, ig, reports(passed), 1,
+                               unread=reach_refusal({"platform": "ubuntu"}, ns))[0].split("so a test that returns early "
+                                                                                         "without one still reads as a pass: ", 1)[1], None)))
         rows.append(("a platform with no such namespace needs no REACH line", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
-                     classify(r, ig, reports(passed), 1, unread=reach_refusal({"platform": "macos"}))))
+                     classify(r, ig, reports(passed), 1, unread=reach_refusal({"platform": "macos"}, ns))))
         rows.append(("a failure outranks the namespace the probe could not read", "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")]), 1,
-                              unread=reach_refusal(refused))))
+                              unread=reach_refusal(refused, ns))))
         # A leg the deadline stopped inside its second repeat: the stopped test (an abort, which
         # nextest writes as a failure) must not read FAIL, here or in the head-only list.
         leg = Path(d) / "cut"
