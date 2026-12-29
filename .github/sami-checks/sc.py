@@ -133,6 +133,9 @@ SET_SHARDS = 4
 SET_WHO = ("runner", "root")
 WORKSPACE_PARTS = 2
 CODING_AGENT_SHARDS = 10
+# The shards of the PostgreSQL row (ts.sh pg). Its 171 files hold the whole PostgreSQL side of the
+# session store, which no row ran before it: 8 shards keep each under about 25 minutes.
+PG_SHARDS = 8
 # The small TypeScript suites, run one after another in one job (ts.sh small reads this):
 # (unit, directory in the tree, bound in seconds, `bun test` arguments). A bound stops a hung unit:
 # a multiple of 300 s, about 10 times the unit's measured run or more. From omptype on they are
@@ -266,6 +269,8 @@ ROWS = (
     ("TypeScript native and integration suites (upstream test_ts_native), and upstream's TypeScript lists", "ts-native"),
     ("coding-agent --isolate", "ts-ca"),
     ("coding-agent --isolate, files that need a MySQL-family server (ts.sh sql), on a MariaDB service", "ts-sql"),
+    ("coding-agent --isolate, every file that reaches a PostgreSQL URL (ts.sh pg), on a PostgreSQL 16 service",
+     "ts-pg"),
     ("check:ts", "checkts"),
     ("macOS: omp-shell, platform checks", "macos"),
     ("clippy --tests, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt)", "clippy"),
@@ -327,7 +332,7 @@ SEED_CONTROL_EVERY = 5
 # skip prints row's run-time unit reads (sc.py skip-lines, passing_outputs). The gVisor set shards
 # also hold the gVisor lib and map-limit rows' logs.
 TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "ts-sql",
-                    "gv-set-uid1000", "gv-set-root", "gv-builtins-uid1000", "gv-builtins-root")
+                    "ts-pg", "gv-set-uid1000", "gv-set-root", "gv-builtins-uid1000", "gv-builtins-root")
 
 
 def set_matrix():
@@ -346,6 +351,10 @@ def ts_matrix():
     return [{"shard": s, "name": f"ts-ca-{s}"} for s in range(1, CODING_AGENT_SHARDS + 1)]
 
 
+def pg_matrix():
+    return [{"shard": s, "name": f"ts-pg-{s}"} for s in range(1, PG_SHARDS + 1)]
+
+
 def gvisor_matrix():
     m = []
     for w in GV_WHO:
@@ -356,7 +365,7 @@ def gvisor_matrix():
 
 def all_job_names():
     names = [m["name"] for m in set_matrix()] + [m["name"] for m in workspace_matrix()]
-    names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()]
+    names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()] + [m["name"] for m in pg_matrix()]
     # macos-bash is no job: it skips the macOS legs' Homebrew bash install (the platform checks'
     # skip_bash_install), whose check must then stop the legs, so the macOS row reads UNKNOWN.
     names += ["ts-small", "ts-native", "ts-sql", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
@@ -390,6 +399,7 @@ def row_work():
         "ts-native": one("ts-native"),
         "ts-ca": entries("ts-ca", ts_matrix()),
         "ts-sql": one("ts-sql"),
+        "ts-pg": entries("ts-pg", pg_matrix()),
         "checkts": one("checkts"),
         "clippy": one("clippy"),
         "docs": one("docs"),
@@ -532,6 +542,8 @@ def cmd_plan():
         "workspace_parts": WORKSPACE_PARTS,
         "ts": only("ts-ca", ts_matrix()),
         "ca_shards": CODING_AGENT_SHARDS,
+        "pg": only("ts-pg", pg_matrix()),
+        "pg_shards": PG_SHARDS,
         "platforms": ",".join(p for p in PLATFORMS if ("platforms", p) in planned),
         "platform_crates": PLATFORM_CRATES,
         "platform_partitions": PLATFORM_PARTITIONS,
@@ -1309,7 +1321,7 @@ def parse_plain(exit_code, secs, row, unit, log):
 # The rows whose units ts.sh's `one` runs, so whose JUnit reports bun writes, each unit's log beside its report:
 # `<row>-<unit>.log` and `.junit.xml`, a retry's `.retryN.log` and `.retryN.xml`. skip-lines finds a bun log by them
 # (bun_log_report), and a retry is read as bun's by them (retry_reading): `one` writes the first attempt and each retry.
-BUN_ROWS = ("ts-small", "ts-native", "ts-ca", "ts-sql")
+BUN_ROWS = ("ts-small", "ts-native", "ts-ca", "ts-sql", "ts-pg")
 # The bun rows whose every case must run: ts-sql's job gives its files the server they skip without, so a case that
 # skipped there found none (its URL's variable renamed in the tests, say).
 NO_SKIP_ROWS = ("ts-sql",)
@@ -2294,6 +2306,9 @@ def expected_units(build_dir):
     for s in range(1, CODING_AGENT_SHARDS + 1):
         exp.append(("ts-ca", f"shard {s}/{CODING_AGENT_SHARDS}", "runner"))
     exp.append(("ts-sql", "mysql", "runner"))
+    for s in range(1, PG_SHARDS + 1):
+        exp.append(("ts-pg", f"shard {s}/{PG_SHARDS}", "runner"))
+        exp.append(("ts-pg", f"guards {s}/{PG_SHARDS}", "runner"))
     exp.append(("checkts", "check:ts", "runner"))
     for p in PLATFORMS:
         exp.append((p, PLATFORM_CRATES, "runner"))
@@ -10215,10 +10230,11 @@ def selftest_in(d):
             ("rust_test_macos", "rust_test_macos", ["build", "seed-macos", "rust-test-macos"]),
             ("gv-orphan-root", "gv-set-uid1000,gv-set-root,gv-lib4-uid1000,gv-lib4-root,gv-orphan-uid1000,gv-orphan-root",
              ["tools", "build", "gvisor"]),
-            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-native,ts-ca,ts-sql,skipforms," + ",".join(
+            ("ts-pg", "ts-pg", ["natives", "ts-pg"]),
+            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-native,ts-ca,ts-sql,ts-pg,skipforms," + ",".join(
                 k for k in ROW_KEYS if k.startswith("gv-")),
-             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "ts-sql", "gvisor",
-              "skip-forms"]),
+             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-native", "ts-ca", "ts-sql", "ts-pg",
+              "gvisor", "skip-forms"]),
             ("macos", "macos", ["platforms"]),
             ("rustfmt", "rustfmt", ["rustfmt"]),
             ("membench", "membench", ["membench"]),

@@ -24,6 +24,9 @@
 #                         of them
 #   ts.sh sql             coding-agent --isolate, sql_files in one process, one after another, against
 #                         the server OMP_TEST_SQL_MYSQL_URL names
+#   ts.sh pg SHARD        coding-agent --isolate, every file that reaches a PostgreSQL URL (pg.py files,
+#                         found in the tree, sharded by sorted index), against this job's PostgreSQL
+#                         service, then pg.py check: no case may skip for a server this job sets
 #   ts.sh checkts         bun run check:ts
 # SC_PLANT=ts-small or ts-native (the row of `small` or `native`) first puts that row's control in the
 # tree (sc.py plant: a failing test for each bun unit, and for ts-native a package the drift unit must
@@ -40,6 +43,14 @@ chrome_env=()
 # The MySQL-family server ts.sh sql runs sql_files against (sami-checks.yml's ts-sql service), when set.
 sql_env=()
 [ -n "${OMP_TEST_SQL_MYSQL_URL:-}" ] && sql_env=(OMP_TEST_SQL_MYSQL_URL="$OMP_TEST_SQL_MYSQL_URL")
+# The PostgreSQL servers ts.sh pg runs its files against (sami-checks.yml's ts-pg service, the same
+# major version as the product's own instance, agents-postgres: POSTGRES_16). pg.py PROVIDED names
+# the same variables, and its guard A fails the row where a case skipped for one of them.
+pg_env=()
+for v in OMP_TEST_SQL_POSTGRES_URL OMP_TEST_SQL_POSTGRES_ADMIN_URL OMP_TEST_SQL_POSTGRES_C_URL \
+	OMP_TEST_SQL_POSTGRES_ASCII_URL OMP_TEST_SQL_POSTGRES_LATIN1_URL OMP_TEST_SQL_POSTGRES_NO_PLPGSQL_URL; do
+	[ -n "${!v:-}" ] && pg_env+=("$v=${!v}")
+done
 # The coding-agent files ts.sh sql runs. Every case of theirs needs that server and skips without its URL, so
 # ts.sh ca, whose job has no server, leaves them out.
 sql_files=(test/session/rv3-sql.test.ts test/session/rv4-rv3sql-trace.test.ts)
@@ -93,6 +104,7 @@ bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one 
 	home=$(mktemp -d "$SC/home.XXXXXXXXXX")
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
 		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} ${sql_env[@]+"${sql_env[@]}"} \
+		${pg_env[@]+"${pg_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
 	rm -rf "${home:?}"
@@ -168,6 +180,45 @@ sql)
 		[ -f "$SC_TREE/packages/coding-agent/$file" ] || { echo "::error::packages/coding-agent/$file, which ts.sh sql runs, is not in the tree"; exit 1; }
 	done
 	one ts-sql mysql packages/coding-agent 900 --isolate "${sql_files[@]/#/./}"
+	;;
+pg)
+	# The PostgreSQL side of the session store: every coding-agent file that reaches
+	# OMP_TEST_SQL_POSTGRES_URL (pg.py files, found in the tree), against this job's PostgreSQL
+	# service. Before this row no check ran one, and 1,476 of these cases skipped in every run.
+	shard=$2
+	[ "${#pg_env[@]}" -gt 0 ] || { echo "::error::no OMP_TEST_SQL_POSTGRES_* URL is set, so every PostgreSQL case of this row would skip"; exit 1; }
+	mapfile -t mine < <(python3 "$tool/pg.py" files "$SC_TREE" "$shard" "$SC_PG_SHARDS")
+	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file reaches a PostgreSQL URL in shard $shard/$SC_PG_SHARDS"; exit 1; }
+	for file in "${mine[@]}"; do
+		[ -f "$SC_TREE/packages/coding-agent/$file" ] || { echo "::error::packages/coding-agent/$file, which ts.sh pg runs, is not in the tree"; exit 1; }
+	done
+	# At most 10 files share a process, as ts.sh ca does it: under --isolate a process keeps the memory of
+	# every file it ran.
+	part_files=10
+	parts=$(((${#mine[@]} + part_files - 1) / part_files))
+	echo "SHARD coding-agent PostgreSQL $shard/$SC_PG_SHARDS: ${#mine[@]} files, in $parts processes"
+	unit="shard $shard/$SC_PG_SHARDS"
+	mkdir -p "$SC/pg-parts"
+	results=()
+	for ((p = 0; p < parts; p++)); do
+		part="$unit part $((p + 1))/$parts"
+		one ts-pg "$part" packages/coding-agent 3000 --isolate "${mine[@]:p*part_files:part_files}"
+		safe=$(printf '%s' "ts-pg-$part" | tr -c 'A-Za-z0-9_.-' '_')
+		mv "$SC/res/$safe.json" "$SC/pg-parts/$safe.json"
+		results+=("$SC/pg-parts/$safe.json")
+	done
+	safe=$(printf '%s' "ts-pg-$unit" | tr -c 'A-Za-z0-9_.-' '_')
+	python3 "$tool/sc.py" bun-parts ts-pg "$unit" "${results[@]}" > "$SC/res/$safe.json"
+	# The guards (pg.py check): a case that found no server, a file that ran nothing, a PostgreSQL case
+	# that skipped with no reason this row allows. Their unit is the row's, so the summary reads them,
+	# and a finding ends this script non-zero so the job is red whatever the summary says.
+	s=$(date +%s)
+	python3 "$tool/pg.py" check "$SC_TREE" "$SC/res" "$shard" "$SC_PG_SHARDS" > "$SC/res/logs/pg-guards-$shard.log" 2>&1
+	grc=$?
+	cat "$SC/res/logs/pg-guards-$shard.log"
+	python3 "$tool/sc.py" plain "$grc" "$(($(date +%s) - s))" ts-pg "guards $shard/$SC_PG_SHARDS" \
+		"$SC/res/logs/pg-guards-$shard.log" > "$SC/res/ts-pg-guards-$shard.json"
+	[ "$grc" = 0 ] || exit "$grc"
 	;;
 checkts)
 	s=$(date +%s)

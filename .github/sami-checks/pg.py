@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""The PostgreSQL row's file list and its guards (ts.sh pg, sami-checks.yml's ts-pg job).
+
+The session store of the product runs on PostgreSQL (`agents-postgres`, POSTGRES_16), and until this
+row no check ran one: ts.sh sql gives two files a MariaDB service, and every other file that needs a
+server skips its server cases in ts-ca, which has none. On 2026-12-29, in run 52495798230 of the
+closing head, 1,476 PostgreSQL cases skipped and 20 ran.
+
+  pg.py files <tree> [<shard> <shards>]   the row's files, one per line, under packages/coding-agent
+  pg.py check <tree> <res dir> <shard> <shards>   the guards, after the shard's `bun test` runs
+
+The list is found in the tree, not written here: a file is in the row when it names one of the
+variables this row sets (PROVIDED), or when it imports, at any depth, a file under test/ that names
+one. So a new test file joins the row by itself. `files` without a shard prints the whole list.
+
+The guards, each able to fail (see `pg.py selftest`):
+  A. a skip line of the output names a variable this row sets: the case found no server;
+  B. a file of this shard's list has no case that ran: it was not run, or every case of it skipped;
+  C. a skipped case whose name holds `postgres` (or `pg`), where ALLOWED does not say why.
+A run that reports no case at all is UNKNOWN, not a pass: the guards say so and fail.
+"""
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+# The variables sami-checks.yml's ts-pg job sets for its test step. A case that skips for one of
+# these found no server where this row gives one, which is guard A.
+PROVIDED = (
+    "OMP_TEST_SQL_POSTGRES_URL",
+    "OMP_TEST_SQL_POSTGRES_ADMIN_URL",
+    "OMP_TEST_SQL_POSTGRES_C_URL",
+    "OMP_TEST_SQL_POSTGRES_ASCII_URL",
+    "OMP_TEST_SQL_POSTGRES_LATIN1_URL",
+    "OMP_TEST_SQL_POSTGRES_NO_PLPGSQL_URL",
+)
+# The PostgreSQL-named cases this row may leave skipped, each with the reason it cannot run here.
+# A skipped case whose name holds postgres and matches none of these turns the row red (guard C),
+# so a case that stops running because its server went missing is seen the day it happens.
+ALLOWED = (
+    (re.compile(r"pgbouncer", re.I), "OMP_TEST_PGBOUNCER_DSN: no PgBouncer in this job"),
+    (re.compile(r"\bstandby\b|\breplica\b", re.I), "OMP_TEST_SQL_POSTGRES_STANDBY_URL: no standby in this job"),
+    (re.compile(r"pool(ed|er|4)?\b.*\b(limit|four|pooler)|pgbouncer", re.I),
+     "OMP_TEST_SQL_POSTGRES_POOL4_URL / _POOLER: no pooler in this job"),
+    (re.compile(r"mysql|maria", re.I), "the MySQL half of a pair: this job has no MySQL server"),
+    (re.compile(r"\bredis\b", re.I), "OMP_TEST_REDIS_URL: no Redis in this job"),
+)
+TEST_FILE = re.compile(r"\.test\.tsx?$")
+IMPORT = re.compile(r"""(?:from|import|require|import\s*\()\s*["'](\.[^"']+)["']""")
+SKIP_LINE = re.compile(r"\(skip\)|skipped:")
+PKG = "packages/coding-agent"
+
+
+def sources(tree):
+    out = {}
+    for dirpath, _, names in os.walk(os.path.join(tree, PKG, "test")):
+        for name in names:
+            if name.endswith((".ts", ".tsx")):
+                path = os.path.join(dirpath, name)
+                rel = os.path.relpath(path, os.path.join(tree, PKG))
+                try:
+                    out[rel] = open(path, encoding="utf-8", errors="replace").read()
+                except OSError as e:
+                    print(f"::error::{rel}: {e}")
+    return out
+
+
+def row_files(tree):
+    """The row's test files: those that name a PROVIDED variable, and those that reach one through
+    helper files they import, at any depth. Sorted, as the shards split them by index."""
+    src = sources(tree)
+    reach = {p for p, s in src.items() if any(v in s for v in PROVIDED)}
+    helpers = {p for p in reach if not TEST_FILE.search(p)}
+    while True:
+        grown = set()
+        for p, s in src.items():
+            if p in reach:
+                continue
+            base = os.path.dirname(p)
+            for m in IMPORT.finditer(s):
+                target = os.path.normpath(os.path.join(base, m.group(1)))
+                if any(c in helpers for c in (target, target + ".ts", target + ".tsx", target + "/index.ts")):
+                    grown.add(p)
+                    break
+        if not grown:
+            break
+        reach |= grown
+        helpers |= {p for p in grown if not TEST_FILE.search(p)}
+    return sorted(p for p in reach if TEST_FILE.search(p))
+
+
+def shard_of(files, shard, shards):
+    return [f for i, f in enumerate(files) if i % shards + 1 == shard]
+
+
+def cases(res_dir, shard, shards):
+    """Every case of this shard's reports: (file, full name, kind). A retry's report is left out:
+    the first attempt holds what ran."""
+    logs = os.path.join(res_dir, "logs")
+    mark = f"ts-pg-shard_{shard}_{shards}"
+    out, reports, unreadable = [], 0, []
+    for name in sorted(os.listdir(logs)) if os.path.isdir(logs) else []:
+        if not name.startswith(mark) or not name.endswith(".xml") or ".retry" in name:
+            continue
+        try:
+            root = ET.parse(os.path.join(logs, name)).getroot()
+        except ET.ParseError as e:
+            unreadable.append(f"{name}: {e}")
+            continue
+        reports += 1
+
+        def walk(node, parents):
+            for child in node:
+                if child.tag == "testsuite":
+                    yield from walk(child, parents + [child.get("name") or ""])
+                elif child.tag == "testcase":
+                    kind = ("skipped" if child.find("skipped") is not None else
+                            "failed" if child.find("failure") is not None else "ok")
+                    yield (child.get("file") or "", " > ".join(parents + [child.get("name") or ""]), kind)
+        out += list(walk(root, []))
+    return out, reports, unreadable
+
+
+def skip_lines(res_dir, shard, shards):
+    """The skip prints of this shard's `bun test` output: a case that found no server says so there."""
+    logs = os.path.join(res_dir, "logs")
+    mark = f"ts-pg-shard_{shard}_{shards}"
+    out = []
+    for name in sorted(os.listdir(logs)) if os.path.isdir(logs) else []:
+        if name.startswith(mark) and name.endswith(".log"):
+            for line in open(os.path.join(logs, name), encoding="utf-8", errors="replace"):
+                if SKIP_LINE.search(line):
+                    out.append(line.rstrip())
+    return out
+
+
+def allowed_for(name):
+    for pattern, why in ALLOWED:
+        if pattern.search(name):
+            return why
+    return None
+
+
+def check(tree, res_dir, shard, shards):
+    files = shard_of(row_files(tree), shard, shards)
+    found, reports, unreadable = cases(res_dir, shard, shards)
+    per = {f: {"ok": 0, "failed": 0, "skipped": 0} for f in files}
+    other = {}
+    for path, name, kind in found:
+        (per if path in per else other).setdefault(path, {"ok": 0, "failed": 0, "skipped": 0})[kind] += 1
+    bad = []
+    for line in unreadable:
+        bad.append(f"a report of this shard could not be read, so its cases are unknown: {line}")
+    # The instrument must say when it enumerated nothing, rather than read an empty set as a pass.
+    if not files:
+        bad.append(f"the file list of shard {shard}/{shards} is empty: the row ran nothing")
+    if reports == 0:
+        bad.append(f"no JUnit report of shard {shard}/{shards} is in {os.path.join(res_dir, 'logs')}: nothing was read")
+    if found and not any(k == "ok" for _, _, k in found):
+        bad.append(f"no case of shard {shard}/{shards} ran: {len(found)} cases, none of them a pass")
+    # A. a server this row sets was missing where a case looked for it.
+    for line in skip_lines(res_dir, shard, shards):
+        for var in PROVIDED:
+            if var in line:
+                bad.append(f"a case skipped for {var}, which this job sets: {line.strip()[:200]}")
+    # B. every file of the list must have run something.
+    for f in files:
+        counts = per[f]
+        if counts["ok"] + counts["failed"] == 0:
+            bad.append(f"{f}: {counts['skipped']} case(s), none of them ran "
+                       f"(the file was not run, or every case of it skipped)")
+    # C. a PostgreSQL case that skipped, with no reason this row allows.
+    for path, name, kind in found:
+        if kind != "skipped" or not re.search(r"postgres|\bpg\b", name, re.I):
+            continue
+        if allowed_for(name) is None:
+            bad.append(f"{path}: a PostgreSQL case skipped and nothing allows it: {name[:160]}")
+    ran = sum(c["ok"] + c["failed"] for c in per.values())
+    skipped = sum(c["skipped"] for c in per.values())
+    print(f"PG shard {shard}/{shards}: {len(files)} files, {reports} reports, {ran} case(s) ran, "
+          f"{sum(c['failed'] for c in per.values())} failed, {skipped} skipped")
+    with open(os.path.join(res_dir, f"pg-files-{shard}.tsv"), "w", encoding="utf-8") as out:
+        out.write("file\tran\tpassed\tfailed\tskipped\n")
+        for f in files:
+            c = per[f]
+            out.write(f"{f}\t{c['ok'] + c['failed']}\t{c['ok']}\t{c['failed']}\t{c['skipped']}\n")
+    for line in bad[:60]:
+        print(f"::error title=ts-pg::{line}")
+    if other:
+        print(f"NOTE {len(other)} file(s) of the reports are not in this shard's list (a helper's own cases, say)")
+    return 1 if bad else 0
+
+
+def selftest():
+    """Each guard is shown failing, and shown quiet on the case it must not fail on."""
+    import json
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp(prefix="pg-selftest.")
+    bad = []
+
+    def write(rel, body):
+        p = os.path.join(d, "tree", PKG, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w", encoding="utf-8").write(body)
+
+    def report(unit, rows):
+        p = os.path.join(d, "res", "logs", f"ts-pg-shard_1_1_{unit}.junit.xml")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        body = "".join(
+            f'<testcase name="{n}" classname="d" file="{f}" time="0.1">'
+            + {"skipped": "<skipped/>", "failed": "<failure/>"}.get(k, "") + "</testcase>"
+            for f, n, k in rows)
+        open(p, "w", encoding="utf-8").write(f'<testsuites name="bun test"><testsuite name="t">{body}</testsuite></testsuites>')
+
+    def run(label, want_rc, rows, log=""):
+        shutil.rmtree(os.path.join(d, "res"), ignore_errors=True)
+        report("part_1_1", rows)
+        if log:
+            open(os.path.join(d, "res", "logs", "ts-pg-shard_1_1_part_1_1.log"), "w", encoding="utf-8").write(log)
+        rc = check(os.path.join(d, "tree"), os.path.join(d, "res"), 1, 1)
+        if rc != want_rc:
+            bad.append(f"{label}: exit {rc}, want {want_rc}")
+
+    write("test/session/a.test.ts", 'const u = process.env.OMP_TEST_SQL_POSTGRES_URL;\n')
+    write("test/session/fixture.ts", 'export const u = process.env.OMP_TEST_SQL_POSTGRES_URL;\n')
+    write("test/session/b.test.ts", 'import { u } from "./fixture";\nconsole.log(u);\n')
+    files = row_files(os.path.join(d, "tree"))
+    if files != ["test/session/a.test.ts", "test/session/b.test.ts"]:
+        bad.append(f"the list reads {files}: a file that names the variable and one that imports a helper naming it")
+    green = [("test/session/a.test.ts", "the store on postgres keeps a row", "ok"),
+             ("test/session/b.test.ts", "the store on postgres keeps a row", "ok"),
+             ("test/session/b.test.ts", "the store on mysql keeps a row", "skipped")]
+    run("the control: every file ran, the MySQL half skipped", 0, green)
+    run("A: a case found no server", 1, green,
+        log="(skip) the store on postgres > skipped: OMP_TEST_SQL_POSTGRES_URL is not set\n")
+    run("B: a file of the list ran nothing", 1, green[:1] + [("test/session/b.test.ts", "x", "skipped")])
+    run("B: a file of the list is missing from the report", 1, green[:1])
+    run("C: a PostgreSQL case skipped with no reason", 1,
+        green[:2] + [("test/session/a.test.ts", "the store on postgres reconnects", "skipped")])
+    run("C: a PgBouncer case may skip", 0, green + [("test/session/a.test.ts", "postgres through PgBouncer", "skipped")])
+    shutil.rmtree(os.path.join(d, "res"), ignore_errors=True)
+    os.makedirs(os.path.join(d, "res", "logs"))
+    if check(os.path.join(d, "tree"), os.path.join(d, "res"), 1, 1) != 1:
+        bad.append("a run with no report at all read as a pass")
+    shutil.rmtree(d, ignore_errors=True)
+    print(json.dumps({"pg.py selftest": "FAIL" if bad else "PASS", "findings": bad}, indent=2))
+    return 1 if bad else 0
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "selftest":
+        return selftest()
+    if len(argv) >= 3 and argv[1] == "files":
+        files = row_files(argv[2])
+        if len(argv) >= 5:
+            files = shard_of(files, int(argv[3]), int(argv[4]))
+        print("\n".join(files))
+        return 0
+    if len(argv) == 6 and argv[1] == "check":
+        return check(argv[2], argv[3], int(argv[4]), int(argv[5]))
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
