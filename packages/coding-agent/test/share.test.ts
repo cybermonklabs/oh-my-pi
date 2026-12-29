@@ -393,6 +393,247 @@ describe("buildShareSnapshot", () => {
 		expect(init).toHaveProperty("workPoolYieldItems");
 	});
 
+	test("drops the resume record an older build stored on a compaction", async () => {
+		using tempDir = TempDir.createSync("@omp-share-old-record-");
+		const secret = "resumeleak-ABCDE";
+		const compaction = entry(
+			"c0",
+			{
+				type: "compaction",
+				summary: "what came before",
+				firstKeptEntryId: "u0",
+				tokensBefore: 100,
+				resume: {
+					version: 3,
+					sessionId: "t",
+					rules: "none",
+					storeMaskRules: "off",
+					reducers: {},
+					builtAt: 0,
+					entryCount: 1,
+					cutEntryId: "c0",
+					carried: [{ entry: messageEntry("u0", null, `the token is ${secret}`), onPath: true }],
+				},
+			},
+			"u0",
+		);
+		const { header, entries } = sessionData(
+			[messageEntry("u0", null, "before the cut"), compaction, messageEntry("u1", "c0", "after the cut")],
+			"u1",
+			{ cwd: tempDir.path() },
+		);
+		const file = tempDir.join("old.jsonl");
+		const stored = `${[header, ...entries].map(record => JSON.stringify(record)).join("\n")}\n`;
+		await Bun.write(file, stored);
+		const sm = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			const flat = JSON.stringify(buildShareSnapshot(sm, { obfuscator: redactor(secret) }));
+			expect(flat).not.toContain(secret);
+			expect(flat).not.toContain('"resume"');
+			expect(flat).toContain("what came before");
+			expect(await Bun.file(file).text()).toBe(stored);
+		} finally {
+			await sm.close();
+		}
+	});
+
+	test("drops what a side request of a usage entry was sent and answered, and keeps its usage", () => {
+		const secret = "usageleak-ABCDE";
+		const usage = entry("usage", {
+			type: "model_usage",
+			purpose: "title",
+			api: "openai-completions",
+			provider: "openrouter",
+			model: "google/gemini-3-pro-preview",
+			stopReason: "endTurn",
+			usage: { input: 11, output: 3 },
+			errorMessage: `refused: ${secret}`,
+			completion: { prompt: `name this: ${secret}`, reply: `about ${secret}` },
+			judgment: { state: "abc", answers: { q1: { answer: secret } } },
+		});
+		const flat = snapshot([messageEntry("u1", null, "hello"), usage], redactor(secret));
+		expect(flat).not.toContain(secret);
+		expect(flat).not.toContain('"completion"');
+		expect(flat).not.toContain('"judgment"');
+		expect(flat).toContain('"input":11');
+		expect(flat).toContain("refused:");
+		expect(usage).toHaveProperty("completion");
+	});
+
+	// Every field a reader of the share redaction found carrying conversation text, and one that
+	// nobody knows: the last pass masks the text of each, whatever the cases before it know.
+	test("masks the text of every field, named or not", () => {
+		const marks = {
+			fallbackReason: "fallbackleak-AAAAA",
+			richText: "richtextleak-BBBBB",
+			parentIrc: "ircleak-CCCCC",
+			stopDetails: "stopleak-DDDDD",
+			retryNote: "retryleak-EEEEE",
+			abortMessage: "abortleak-FFFFF",
+			inputTransform: "transformleak-GGGGG",
+			compactionWarning: "warningleak-HHHHH",
+			retainedPrompt: "retainedleak-IIIII",
+			toolMeta: "toolmetaleak-JJJJJ",
+			buildLabel: "buildlabelleak-KKKKK",
+			toolDescription: "tooldescleak-LLLLL",
+			unknownField: "unknownleak-MMMMM",
+			unknownArguments: "unknownargsleak-OOOOO",
+		};
+		const entries: SessionEntry[] = [
+			entry("mc", {
+				type: "model_change",
+				model: "anthropic/claude-sonnet-4-5",
+				fallback: { from: "openai/gpt-5", trigger: "request-error", reason: `429 from ${marks.fallbackReason}` },
+			}),
+			message("rich", { role: "user", content: [{ type: "text", text: "hi" }], richText: [marks.richText] }),
+			message("irc", { role: "user", content: [], parentIrc: { body: marks.parentIrc, from: "peer" } }),
+			assistant([], {
+				stopDetails: { explanation: marks.stopDetails },
+				retryRecovery: { note: marks.retryNote },
+				toolCallAbortMessages: { "call-1": marks.abortMessage },
+				inputTransformations: [{ note: marks.inputTransform }],
+			}),
+			entry("comp", { type: "compaction", summary: "kept", warning: marks.compactionWarning }),
+			message("summ", {
+				role: "compactionSummary",
+				summary: "kept",
+				retainedPrompts: [{ type: "text", text: marks.retainedPrompt }],
+			}),
+			message("tool", {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "computer",
+				isError: false,
+				content: [{ type: "text", text: "ok" }],
+				providerMetadata: { acknowledgedSafetyChecks: [{ id: "check-1", message: marks.toolMeta }] },
+			}),
+			message("dev", {
+				role: "developer",
+				content: "set up",
+				additionalTools: [{ name: "probe", description: marks.toolDescription, parameters: {} }],
+			}),
+			entry("labelled", { type: "reset_boundary", runtime: { version: "1", label: marks.buildLabel } }),
+			entry("odd", {
+				type: "an_entry_type_nobody_knows",
+				nest: { deeper: { note: marks.unknownField, arguments: { note: marks.unknownArguments } } },
+			}),
+		];
+		const flat = snapshot(entries, new SecretObfuscator(Object.values(marks).map(mark => plain(mark))));
+		const leaked = Object.entries(marks).flatMap(([field, mark]) => (flat.includes(mark) ? [field] : []));
+		expect(leaked).toEqual([]);
+		expect(flat).toContain('"id":"odd"');
+		expect(flat).toContain('"type":"an_entry_type_nobody_knows"');
+		expect(flat).toContain('"toolCallId":"call-1"');
+	});
+
+	// The keys the transcript is linked by are left standing wherever they are, so a secret written
+	// into a field of such a name, at any depth, is uploaded as it stands. The keys hold ids, a type,
+	// a role and a date, and nothing a session writes puts conversation text in one.
+	test("leaves a linking key standing, whatever holds it", () => {
+		const secret = "linkingkeyleak-NNNNN";
+		const odd = entry("odd", { type: "a_type_nobody_knows", nest: { id: secret, note: secret } });
+		const flat = snapshot([odd], redactor(secret));
+		expect(flat).toContain(`"id":"${secret}"`);
+		expect(flat).not.toContain(`"note":"${secret}"`);
+		// Tool arguments are masked where the message is redacted, so a key of a linking name inside
+		// them is masked there, not left standing by this list.
+		const call = assistant([{ type: "toolCall", id: "c1", name: "read", arguments: { id: secret, path: secret } }]);
+		expect(snapshot([call], redactor(secret))).not.toContain(secret);
+	});
+
+	// A reader of this change put secrets in an assistant's `inputTransformations`, whose records
+	// take any field and any `type`: a name every object inherits, and a record that only calls
+	// itself an image or a tool call, must not be read as the structure they imitate.
+	test("masks a field that imitates a linking name or a content block", () => {
+		const secret = "imitationleak-PPPPP";
+		const call = assistant(
+			[{ type: "toolCall", id: "c1", name: "read", arguments: { type: "image", note: secret } }],
+			{
+				inputTransformations: [
+					{ type: "rewrite", toString: secret, constructor: secret, hasOwnProperty: secret, reason: secret },
+					{ type: "image", reason: secret },
+					{ type: "toolCall", arguments: { note: secret } },
+				],
+			},
+		);
+		const flat = snapshot([messageEntry("u1", null, "hello"), call], redactor(secret));
+		expect(flat).not.toContain(secret);
+	});
+
+	test("keeps the bytes of an image block and the arguments of a tool call as they are", () => {
+		const secret = "keptbytesleak-QQQQQ";
+		const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=";
+		const picture = message("img", {
+			role: "user",
+			content: [
+				{ type: "image", data, mimeType: "image/png" },
+				{ type: "text", text: `about ${secret}` },
+			],
+		});
+		const flat = snapshot([picture], redactor(secret));
+		expect(flat).toContain(data);
+		expect(flat).not.toContain(secret);
+	});
+
+	// A `custom_message` entry holds its blocks in its own `content`, not under `message`. Its image
+	// bytes must leave the share as they are: a regex that matches inside base64 would break the
+	// picture, which the published release does not do.
+	test("keeps the bytes of an image in a custom_message entry", () => {
+		const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=";
+		const secret = "custompictureleak-SSSSS";
+		// A `custom_message` entry has no `message`; the helpers above build message entries only.
+		const entry = {
+			id: "cm1",
+			parentId: null,
+			timestamp: "2026-06-12T00:00:00.000Z",
+			type: "custom_message",
+			customType: "note",
+			display: true,
+			content: [
+				{ type: "image", data, mimeType: "image/png" },
+				{ type: "text", text: `about ${secret}` },
+			],
+		} satisfies Record<string, unknown> as unknown as SessionEntry;
+		const obfuscator = new SecretObfuscator([
+			plain(secret),
+			{ type: "regex" as const, content: "[A-Za-z0-9+/]{24,}" },
+		]);
+		const flat = snapshot([entry], obfuscator);
+		expect(flat).toContain(data);
+		expect(flat).not.toContain(secret);
+	});
+
+	test("masks already masked text to itself, for every kind of secret", () => {
+		const obfuscator = new SecretObfuscator([
+			plain("plainsecret-ABCDE"),
+			plain("namedsecret-FGHIJ", "FRIENDLY"),
+			{ type: "plain", content: "replacedsecret-KLMNO", mode: "replace" },
+			{ type: "regex", content: "tok_[a-z0-9]+" },
+		]);
+		const text = "plainsecret-ABCDE, namedsecret-FGHIJ, replacedsecret-KLMNO, tok_abc123";
+		const fallback = { from: "n", trigger: "request-error", reason: text };
+		const once = snapshot(
+			[messageEntry("u1", null, text), entry("mc", { type: "model_change", model: "m", fallback }, "u1")],
+			obfuscator,
+		);
+		for (const secret of text.split(", ")) expect(once).not.toContain(secret);
+		expect(JSON.stringify(buildShareSnapshot(manager(JSON.parse(once) as SessionData), { obfuscator }))).toBe(once);
+	});
+
+	test("leaves unlisted fields without a secret as they are, and a share with no secret to hide", () => {
+		const fallback = { from: "n", trigger: "request-error", reason: "429 Too Many Requests" };
+		const entries = [
+			messageEntry("u1", null, "nothing to hide"),
+			entry("mc", { type: "model_change", model: "m", fallback }, "u1"),
+		];
+		const untouched = snapshot(entries);
+		expect(untouched).toContain("429 Too Many Requests");
+		expect(snapshot(entries, new SecretObfuscator([]))).toBe(untouched);
+		expect(snapshot(entries, redactor("a-secret-nobody-wrote"))).toBe(untouched);
+	});
+
 	test("drops private revival recipes and source paths from a shared session_init", () => {
 		const contextMarker = "spawncontext-QWERTY";
 		const planMarker = "spawnplan-ASDFG";

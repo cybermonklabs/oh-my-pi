@@ -18,7 +18,7 @@ This release moves the fork from upstream Oh My Pi 18.18.6 to 19.4.8. The most i
 - The download is about 221 MB (176 MB before), and the installed program about 396 MB (296 MB before).
 - Windows is not supported.
 
-All changes and known limits: [release notes](https://github.com/cybermonklabs/oh-my-pi/blob/557ffe7a054ca5dd0af5ff1f0e8749a49c722a96/.github/sami/release-notes.md).
+All changes and known limits: [release notes](https://github.com/cybermonklabs/oh-my-pi/blob/00a7a00a1b7e07734c06eecdf9506c2efc4e8eac/.github/sami/release-notes.md).
 
 ## Approved partial-content changes
 
