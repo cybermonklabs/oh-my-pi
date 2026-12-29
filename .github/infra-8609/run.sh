@@ -12,6 +12,17 @@ cd "$SC_TREE" || exit 1
 case "$mode" in mut-*) MUTATE=${mode#mut-} python3 -I "$here/mutate.py" || exit 1 && git diff --stat ;; esac
 cd packages/coding-agent || exit 1
 mkdir -p "$OUT"
+# The supposed cause put in on purpose: a full collection is asked for, and nobody waits for it.
+if [ "$mode" = sampler-requested ]; then
+	python3 -I - test/memory-sampler.test.ts <<'P' || exit 1
+import sys
+text = open(sys.argv[1]).read()
+old = "		const keep = Buffer.alloc(8 * 1024 * 1024, 1);\n"
+assert text.count(old) == 1
+open(sys.argv[1], "w").write(text.replace(old, "		Bun.gc(false);\n" + old))
+P
+	git diff | cat
+fi
 case "$mode" in
 sampler*)
 	want="reports JSC's extra memory as"

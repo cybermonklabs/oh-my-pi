@@ -1,5 +1,5 @@
-# Scratch, not for a merge (INFRA-8609): the two heap tests after their repair, behind the files that ran before them in
-# the failed runs, 60 times each; the sampler test on the line too; and both tests' faults put in on purpose.
+# Scratch, not for a merge (INFRA-8609): does a collection nobody waits for make the memory sampler test's two reads
+# differ, and does a full collection just before them prevent it.
 name: infra-8609 entry index bytes
 on:
   push:
@@ -15,18 +15,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [repaired]
-        mode: [lists, sampler]
-        part: [1, 2, 3]
-        times: [20]
         include:
-          - { side: line, mode: sampler, part: 1, times: 20 }
-          - { side: line, mode: sampler, part: 2, times: 20 }
-          - { side: line, mode: sampler, part: 3, times: 20 }
-          - { side: repaired, mode: probe, part: 1, times: 20 }
-          - { side: repaired, mode: reads, part: 1, times: 3 }
-          - { side: repaired, mode: mut-tool-facts, part: 1, times: 5 }
-          - { side: repaired, mode: mut-cold-marks, part: 1, times: 5 }
+          - { side: line, mode: sampler-requested, part: 1, times: 20 }
+          - { side: repaired, mode: sampler-requested, part: 1, times: 20 }
+          - { side: repaired, mode: reads, part: 1, times: 5 }
     env:
       SC: ${{ github.workspace }}/sc
       SC_TREE: ${{ github.workspace }}/tree
