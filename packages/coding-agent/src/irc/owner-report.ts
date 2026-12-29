@@ -223,12 +223,22 @@ export function sendLostOwnerReportNotice(
 	ownerId: string,
 	jobId: string,
 	conversation?: OwnerConversation,
-	options: { resultGone?: boolean; noticeFate?: (reached: boolean) => void } = {},
+	options: { resultGone?: boolean; noticeEnded?: () => void } = {},
 ): void {
+	// The notice stops waiting to be read once, whichever way it stops: a reader took it, no mailbox kept it, or
+	// the copy a mailbox kept went unread. Its sender is told once.
+	let ended = false;
+	const end = (): void => {
+		if (ended) return;
+		ended = true;
+		options.noticeEnded?.();
+	};
 	queueMicrotask(() => {
-		void deliverLostOwnerReportNotice(agentId, ownerId, jobId, conversation, options.resultGone === true, () =>
-			options.noticeFate?.(false),
-		).then(reached => options.noticeFate?.(reached));
+		void deliverLostOwnerReportNotice(agentId, ownerId, jobId, conversation, options.resultGone === true, end).then(
+			fate => {
+				if (fate !== "kept") end();
+			},
+		);
 	});
 }
 
@@ -237,6 +247,10 @@ export function sendLostOwnerReportNotice(
  * the first place (a change of conversation), so the notice waits for that change to end and goes again, under the
  * report's own bound ({@link REFUSED_REPORT_RESENDS}). A notice that reaches no one, or that runs out of those
  * sends, is logged. A copy the bus keeps is delivered by the owner's next read, so it is done here.
+ *
+ * What it answers is where the notice stands: `read` where a reader or a session of the owner's took it, `kept`
+ * where a mailbox holds it for a later read (`onEnded` then says when that read, or a drop, ends the wait), and
+ * `gone` where nobody can read it.
  */
 async function deliverLostOwnerReportNotice(
 	agentId: string,
@@ -244,22 +258,31 @@ async function deliverLostOwnerReportNotice(
 	jobId: string,
 	conversation: OwnerConversation | undefined,
 	resultGone: boolean,
-	onGone?: () => void,
-): Promise<boolean> {
+	onEnded?: () => void,
+): Promise<"read" | "kept" | "gone"> {
 	const body = lostOwnerReportBody(agentId, jobId, conversation, resultGone);
 	try {
 		for (let resends = 0; ; resends++) {
-			// A mailbox that drops its copy unread (a bus the owner left, a full mailbox) ends the read with it, and
-			// with it whatever the notice promised.
+			// The fate of a copy a mailbox keeps: the owner's read takes it, and a bus the owner left or a full
+			// mailbox drops it unread. Either way the notice stops waiting, and whatever it promised ends with it.
+			// A copy settled before this send answers is reported once the answer names it as kept.
+			let kept = false;
+			let settledEarly = false;
 			const receipt = await IrcBus.global().send(
 				{ from: agentId, to: ownerId, body, wakeRelay: true },
 				undefined,
-				read => {
-					if (!read) onGone?.();
+				() => {
+					if (kept) onEnded?.();
+					else settledEarly = true;
 				},
 			);
-			// The owner can read this notice: a session took it, or a mailbox kept it for a later read.
-			if (receipt.outcome !== "failed" || receipt.kept) return true;
+			// A session of the owner's took the notice: it is read, and it waits for nothing.
+			if (receipt.outcome !== "failed") return "read";
+			if (receipt.kept) {
+				kept = true;
+				if (settledEarly) onEnded?.();
+				return "kept";
+			}
 			if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
 				logger.warn("Lost owner report notice not delivered", {
 					from: agentId,
@@ -268,7 +291,7 @@ async function deliverLostOwnerReportNotice(
 					error: receipt.error,
 					resends,
 				});
-				return false;
+				return "gone";
 			}
 			await admissionOf(receipt.to);
 		}
@@ -279,7 +302,7 @@ async function deliverLostOwnerReportNotice(
 			jobId,
 			error: error instanceof Error ? error.message : String(error),
 		});
-		return false;
+		return "gone";
 	}
 }
 
