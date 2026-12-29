@@ -5625,6 +5625,430 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 	run_sent_raced(cases, &raced);
 }
 
+/// The variable that makes this test binary, started again by
+/// [`a_process_reads_as_blocked_only_once_each_thread_of_it_is`] or by
+/// [`start_again`], the process it reads: what its threads do (`spins` or
+/// `parks`, its second thread; else a mode of [`thread_fixture`]).
+const THREAD_MODE: &str = "PI_SHELL_THREAD_MODE";
+
+/// [`pty_support::wait_blocked`] reads a process as blocked only once each
+/// thread of it is. obash spawns each external from a thread of its own
+/// while its first thread waits for the spawn, and a reading of the first
+/// thread alone took such a spawn, before its child existed, for a shell
+/// that waits: in
+/// [`bash_acts_on_int_only_once_its_foreground_command_died_of_it`] the group's
+/// `INT` reached `{ … } | cat` before `cat` existed (1 of 12 set-root runs at
+/// `0e1148e6`). This test binary again, whose first thread blocks while a
+/// second spins, reads as running at each look; with the second parked, it
+/// reads as blocked. The child makes `$F` once its second thread has started,
+/// and ends at the end of its standard input.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_reads_as_blocked_only_once_each_thread_of_it_is() {
+	use std::io::Read as _;
+	const NAME: &str = "a_process_reads_as_blocked_only_once_each_thread_of_it_is";
+	if let Some(mode) = std::env::var_os(THREAD_MODE) {
+		let spins = mode == "spins";
+		let _second = std::thread::spawn(move || {
+			loop {
+				if spins {
+					std::hint::spin_loop();
+				} else {
+					std::thread::park();
+				}
+			}
+		});
+		fs::File::create(std::env::var_os("F").expect("F")).expect("make $F");
+		let _ = io::stdin().read(&mut [0; 1]);
+		std::process::exit(0);
+	}
+	let this = std::env::current_exe().expect("this test binary");
+	for spins in [true, false] {
+		let mode = if spins { "spins" } else { "parks" };
+		let dir = tempfile::tempdir().expect("a directory for the start file");
+		let started = dir.path().join("started");
+		let mut child = std::process::Command::new(&this)
+			.args(["--exact", NAME, "--test-threads", "1"])
+			.env(THREAD_MODE, mode)
+			.env("F", &started)
+			.stdin(std::process::Stdio::piped())
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.spawn()
+			.expect("start this test binary again");
+		let pid = libc::pid_t::try_from(child.id()).expect("a pid");
+		let deadline = Instant::now() + TIMEOUT;
+		while !started.exists() {
+			let ended = child.try_wait().expect("look at the child");
+			assert!(ended.is_none(), "{mode}: the child ended ({ended:?}) before its thread started");
+			assert!(Instant::now() < deadline, "{mode}: no second thread after {TIMEOUT:?}");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		if spins {
+			for look in 0..40 {
+				let running = pty_support::running_now(pid);
+				assert!(
+					running
+						.iter()
+						.any(|(p, state, _)| *p == pid && state == "R"),
+					"look {look}: a thread of {pid} spins, and it reads as blocked: {running:?}"
+				);
+				std::thread::sleep(Duration::from_millis(5));
+			}
+		} else {
+			pty_support::wait_blocked(pid);
+		}
+		drop(child.stdin.take());
+		let status = child.wait().expect("wait for the child");
+		assert!(status.success(), "{mode}: {status}");
+	}
+}
+
+/// The program file name by which
+/// [`a_thread_reads_as_running_whatever_its_name`] starts this test binary,
+/// which its process then has as its name; and the name its spinning thread
+/// gives itself. Neither is UTF-8, and each holds `(`, `)` and spaces, as a
+/// COMM of `/proc/PID/stat` may.
+#[cfg(target_os = "linux")]
+const PROGRAM_NAME: &[u8] = b"p\xff) a (b";
+/// See [`PROGRAM_NAME`].
+#[cfg(target_os = "linux")]
+const THREAD_NAME: &[u8] = b"t\xfe) c (d";
+
+/// This test binary started again to run test `name` alone, with
+/// [`THREAD_MODE`] `mode` and its standard input piped, by the program file
+/// name `program` when given (a link to the binary in a new directory; its
+/// `argv[0]` is UTF-8 all the same, which libtest's arguments must be): the
+/// child, its pid, and the two threads [`thread_fixture`] names in `$F`
+/// once they are set, its test thread and its second thread.
+#[cfg(target_os = "linux")]
+fn start_again(
+	name: &str,
+	mode: &str,
+	program: Option<&[u8]>,
+) -> (std::process::Child, libc::pid_t, [libc::pid_t; 2]) {
+	use std::os::unix::process::CommandExt as _;
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let this = std::env::current_exe().expect("this test binary");
+	let program = match program {
+		None => this,
+		Some(program) => {
+			let link = dir.path().join(OsStr::from_bytes(program));
+			std::os::unix::fs::symlink(this, &link).expect("link this test binary");
+			link
+		},
+	};
+	let started = dir.path().join("started");
+	let mut child = std::process::Command::new(program)
+		.arg0("process_signals")
+		.args(["--exact", name, "--test-threads", "1"])
+		.env(THREAD_MODE, mode)
+		.env("F", &started)
+		.stdin(std::process::Stdio::piped())
+		.stdout(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.spawn()
+		.expect("start this test binary again");
+	let pid = libc::pid_t::try_from(child.id()).expect("a pid");
+	let deadline = Instant::now() + TIMEOUT;
+	let threads = loop {
+		if let Ok(threads) = fs::read_to_string(&started) {
+			break threads;
+		}
+		let ended = child.try_wait().expect("look at the child");
+		assert!(ended.is_none(), "{mode}: the child ended ({ended:?}) before its threads were set");
+		assert!(Instant::now() < deadline, "{mode}: its threads were not set after {TIMEOUT:?}");
+		std::thread::sleep(Duration::from_millis(5));
+	};
+	let threads: Vec<libc::pid_t> = threads
+		.split_whitespace()
+		.map(|tid| tid.parse().expect("a thread id"))
+		.collect();
+	(child, pid, threads.try_into().expect("two thread ids"))
+}
+
+/// The process [`start_again`] starts, by its [`THREAD_MODE`]: it writes
+/// the ids of its test thread and of its second thread into `$F` once they
+/// are set, and never returns.
+/// - `handoff`: the second thread spins while the test thread waits for a byte
+///   on its standard input; then the test thread spins, and the second parks.
+/// - `pingpong`: the two hand a turn back and forth without end, each asleep
+///   until the other hands the turn back ([`pass_the_turn`]).
+/// - `named`: the second thread names itself [`THREAD_NAME`] and spins; the
+///   process ends at the end of its standard input.
+#[cfg(target_os = "linux")]
+fn thread_fixture(mode: &OsStr) -> ! {
+	use std::{
+		io::Read as _,
+		sync::{
+			Arc, Condvar, Mutex,
+			atomic::{AtomicBool, Ordering},
+			mpsc,
+		},
+	};
+	static HANDED: AtomicBool = AtomicBool::new(false);
+	let turn = Arc::new((Mutex::new(false), Condvar::new()));
+	let (send, second) = mpsc::channel();
+	std::thread::spawn({
+		let (mode, turn) = (mode.to_owned(), Arc::clone(&turn));
+		move || {
+			if mode == "named" {
+				let name = [THREAD_NAME, b"\0"].concat();
+				// SAFETY: `name` ends in its NUL, within the 16 bytes of a
+				// thread's name.
+				let named = unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
+				assert_eq!(named, 0, "name the second thread: {}", io::Error::last_os_error());
+			}
+			// SAFETY: gettid takes nothing and cannot fail.
+			send
+				.send(unsafe { libc::gettid() })
+				.expect("send the second thread's id");
+			match mode.to_str() {
+				Some("handoff") => {
+					while !HANDED.load(Ordering::Acquire) {
+						std::hint::spin_loop();
+					}
+					loop {
+						std::thread::park();
+					}
+				},
+				Some("pingpong") => pass_the_turn(&turn, true),
+				_ => loop {
+					std::hint::spin_loop();
+				},
+			}
+		}
+	});
+	let second = second.recv().expect("the second thread's id");
+	let started = std::path::PathBuf::from(std::env::var_os("F").expect("F"));
+	let part = started.with_extension("part");
+	// SAFETY: gettid takes nothing and cannot fail.
+	fs::write(&part, format!("{} {second}", unsafe { libc::gettid() })).expect("write $F");
+	fs::rename(part, started).expect("make $F");
+	match mode.to_str() {
+		Some("handoff") => {
+			let _ = io::stdin().read(&mut [0; 1]);
+			HANDED.store(true, Ordering::Release);
+			loop {
+				std::hint::spin_loop();
+			}
+		},
+		Some("pingpong") => pass_the_turn(&turn, false),
+		Some("named") => {
+			let _ = io::stdin().read_to_end(&mut Vec::new());
+			std::process::exit(0)
+		},
+		_ => panic!("{THREAD_MODE} {}: no such mode", mode.display()),
+	}
+}
+
+/// Take the turn whenever it is `mine`, and hand it to the other thread,
+/// without end ([`thread_fixture`]'s `pingpong`).
+#[cfg(target_os = "linux")]
+fn pass_the_turn(turn: &(std::sync::Mutex<bool>, std::sync::Condvar), mine: bool) -> ! {
+	let (whose, handed) = turn;
+	let mut now = whose.lock().expect("the turn");
+	loop {
+		now = handed
+			.wait_while(now, |now| *now != mine)
+			.expect("the turn");
+		*now = !mine;
+		handed.notify_one();
+	}
+}
+
+/// The state in a `stat` file of `/proc`: the first field after the last
+/// `)`.
+#[cfg(target_os = "linux")]
+fn state_of(stat: &[u8]) -> Option<char> {
+	let close = stat.iter().rposition(|&b| b == b')')?;
+	stat[close + 1..]
+		.iter()
+		.find(|b| !b.is_ascii_whitespace())
+		.map(|&b| char::from(b))
+}
+
+/// Wait until each thread of `pid` in `want` has its state there, all at
+/// one look; bounded as every wait ([`TIMEOUT`]).
+#[cfg(target_os = "linux")]
+fn wait_states(pid: libc::pid_t, want: &[(libc::pid_t, char)]) {
+	let deadline = Instant::now() + TIMEOUT;
+	loop {
+		let now: Vec<Option<char>> = want
+			.iter()
+			.map(|(tid, _)| state_of(&fs::read(format!("/proc/{pid}/task/{tid}/stat")).ok()?))
+			.collect();
+		if now
+			.iter()
+			.zip(want)
+			.all(|(now, (_, want))| *now == Some(*want))
+		{
+			return;
+		}
+		assert!(Instant::now() < deadline, "threads of {pid}: want {want:?}, read {now:?}");
+		std::thread::yield_now();
+	}
+}
+
+/// [`pty_support::blocked_now`] does not take work handed from one thread
+/// to another for a process that waits. One look reads thread after
+/// thread, so it can read a thread asleep just before that thread takes
+/// work from another, and read the other once it has handed the work on
+/// and slept. Here the look reads this test binary again, whose test
+/// thread waits for a byte while its second thread spins
+/// ([`thread_fixture`]'s `handoff`); once the look has read the test thread
+/// asleep, the byte comes, the test thread spins, and the second thread
+/// parks before the look reads it. That look reads each thread asleep; the
+/// second look reads the test thread running.
+#[cfg(target_os = "linux")]
+#[test]
+fn work_handed_between_threads_does_not_read_as_blocked() {
+	const NAME: &str = "work_handed_between_threads_does_not_read_as_blocked";
+	if let Some(mode) = std::env::var_os(THREAD_MODE) {
+		thread_fixture(&mode);
+	}
+	let (mut child, pid, [taker, giver]) = start_again(NAME, "handoff", None);
+	wait_states(pid, &[(taker, 'S'), (giver, 'R')]);
+	let mut stdin = child.stdin.take().expect("its standard input");
+	let taker_stat = std::path::PathBuf::from(format!("/proc/{pid}/task/{taker}/stat"));
+	let mut handed = false;
+	let read = pty_support::blocked_now_reading(pid, &mut |path| {
+		let stat = fs::read(path).ok()?;
+		if path == taker_stat.as_path() && !handed {
+			assert_eq!(
+				state_of(&stat),
+				Some('S'),
+				"the test thread {taker} of {pid} was read running"
+			);
+			stdin
+				.write_all(b"+")
+				.expect("hand the work to the test thread");
+			wait_states(pid, &[(taker, 'R'), (giver, 'S')]);
+			handed = true;
+		}
+		Some(stat)
+	});
+	child.kill().expect("end the child");
+	child.wait().expect("wait for the child");
+	assert!(handed, "the look never read the test thread {taker} of {pid}");
+	assert!(
+		read.is_err(),
+		"the test thread {taker} of {pid}, read asleep, took the work, the thread {giver} parked \
+		 before it was read, and {pid} read as blocked"
+	);
+}
+
+/// [`pty_support::blocked_now`] does not take threads that hand work back
+/// and forth for a process that waits, even when each look reads each of
+/// them asleep: by their context switches, its two looks see that a thread
+/// ran between them. Here the test thread and the second thread of this
+/// test binary again hand a turn back and forth without end, each asleep
+/// until the other hands it back ([`thread_fixture`]'s `pingpong`), so that
+/// one of them runs at every moment, and each reading of either here is
+/// one taken while it sleeps. Where `/proc` counts no switch when a thread
+/// sleeps (`gVisor`), the test says so (`UNCOMPARED:`) and checks nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn threads_handing_work_back_and_forth_do_not_read_as_blocked() {
+	const NAME: &str = "threads_handing_work_back_and_forth_do_not_read_as_blocked";
+	if let Some(mode) = std::env::var_os(THREAD_MODE) {
+		thread_fixture(&mode);
+	}
+	let (mut child, pid, threads) = start_again(NAME, "pingpong", None);
+	let switches = || {
+		let status = fs::read_to_string(format!("/proc/{pid}/task/{}/status", threads[1])).ok()?;
+		status
+			.lines()
+			.find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+			.map(|count| count.trim().to_owned())
+	};
+	let before = switches();
+	std::thread::sleep(Duration::from_millis(50));
+	let after = switches();
+	if before.is_none() || before == after {
+		zsh_oracle::uncompared(&format!(
+			"/proc counts no switch when a thread sleeps here: voluntary_ctxt_switches {before:?}, \
+			 then {after:?} 50 ms later, of a thread that slept meanwhile"
+		));
+		child.kill().expect("end the child");
+		child.wait().expect("wait for the child");
+		return;
+	}
+	let paths: Vec<std::path::PathBuf> = threads
+		.iter()
+		.map(|tid| format!("/proc/{pid}/task/{tid}/stat").into())
+		.collect();
+	let mut asleep = 0;
+	let read = pty_support::blocked_now_reading(pid, &mut |path| {
+		if !paths.iter().any(|stat| stat.as_path() == path) {
+			return fs::read(path).ok();
+		}
+		let deadline = Instant::now() + TIMEOUT;
+		loop {
+			let stat = fs::read(path).ok()?;
+			if state_of(&stat) == Some('S') {
+				asleep += 1;
+				return Some(stat);
+			}
+			assert!(Instant::now() < deadline, "{} was never read asleep", path.display());
+			std::thread::yield_now();
+		}
+	});
+	child.kill().expect("end the child");
+	child.wait().expect("wait for the child");
+	assert!(
+		read.is_err(),
+		"the threads {threads:?} of {pid} hand a turn back and forth, and it read as blocked"
+	);
+	assert_eq!(asleep, 4, "each look reads each of the threads {threads:?} asleep once");
+}
+
+/// [`pty_support::running_now`] reads a thread whatever name it and its
+/// process have: a COMM of `/proc/PID/stat` can be any bytes but NUL, with
+/// `(`, `)` and spaces among them, and not UTF-8. This test binary again,
+/// whose second thread names itself [`THREAD_NAME`] and spins
+/// ([`thread_fixture`]'s `named`), reads as running at each look, by that
+/// name; and so it does started by the program file name
+/// [`PROGRAM_NAME`], which its process then has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_thread_reads_as_running_whatever_its_name() {
+	const NAME: &str = "a_thread_reads_as_running_whatever_its_name";
+	if let Some(mode) = std::env::var_os(THREAD_MODE) {
+		thread_fixture(&mode);
+	}
+	let lossy = |name: &[u8]| String::from_utf8_lossy(name).into_owned();
+	for program in [None, Some(PROGRAM_NAME)] {
+		let (mut child, pid, [_, spinner]) = start_again(NAME, "named", program);
+		// The names `/proc` gives are these: what the looks below must read.
+		for (tid, name) in std::iter::once((spinner, THREAD_NAME)).chain(program.map(|p| (pid, p))) {
+			let stat = fs::read(format!("/proc/{pid}/task/{tid}/stat")).expect("read its stat");
+			assert!(
+				stat.windows(name.len()).any(|bytes| bytes == name),
+				"thread {tid} of {pid} is not named {name:?}: {stat:?}"
+			);
+		}
+		let thread = format!("thread {spinner} {}", lossy(THREAD_NAME));
+		for look in 0..40 {
+			let running = pty_support::running_now(pid);
+			assert!(
+				running.iter().any(|(p, state, who)| {
+					*p == pid
+						&& state == "R"
+						&& who.ends_with(&thread)
+						&& program.is_none_or(|program| who.starts_with(&lossy(program)))
+				}),
+				"{program:?}, look {look}: the thread {spinner} of {pid} spins, and it reads as \
+				 blocked: {running:?}"
+			);
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		drop(child.stdin.take());
+		let status = child.wait().expect("wait for the child");
+		assert!(status.success(), "{program:?}: {status}");
+	}
+}
+
 /// A command that must die of the group's `INT` only after shell work of its
 /// own: its `/bin/sh` traps the `INT`, and its trap forks and waits for a
 /// `/bin/sleep 0.2`, resets `INT` and sends it to itself, so it dies of the

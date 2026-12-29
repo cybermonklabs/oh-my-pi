@@ -148,10 +148,8 @@ fn a_resize_is_seen_by_both() -> io::Result<()> {
 /// A resize that comes while each shell waits in `read` reaches the child
 /// that runs after it. The resize waits for that state, not for a time:
 /// the first `stty` has printed and been reaped (the shell has no child
-/// left) and the shell is blocked, which past that point only the `read`
-/// can be. Both waits read `/proc` here, in the test, so that this file
-/// needs nothing beyond its own harness; `blocked` reads the state that
-/// `pty_support::wait_blocked` reads where a tree has that helper.
+/// left) and the shell is blocked ([`pty_support::wait_blocked`]), which
+/// past that point only the `read` can be.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_resize_while_the_shell_waits_in_read_is_seen_by_both() -> io::Result<()> {
@@ -169,17 +167,6 @@ fn a_resize_while_the_shell_waits_in_read_is_seen_by_both() -> io::Result<()> {
 					.is_ok_and(|c| !c.trim().is_empty())
 			})
 	}
-	/// Whether `pid` is blocked, stopped or gone: not running and not in an
-	/// uninterruptible wait (state `R` or `D` in `/proc/PID/stat`).
-	fn blocked(pid: i32) -> bool {
-		let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-			return true;
-		};
-		let state = stat
-			.rfind(')')
-			.and_then(|close| stat[close + 1..].split_whitespace().next());
-		!matches!(state, Some("R" | "D"))
-	}
 	let script = "stty size; read x; stty size";
 	let (obash, zsh) = differential(
 		Spawn::zsh().args(["-f", "-c", script]),
@@ -191,10 +178,7 @@ fn a_resize_while_the_shell_waits_in_read_is_seen_by_both() -> io::Result<()> {
 				assert!(std::time::Instant::now() < deadline, "the first stty was never reaped");
 				std::thread::sleep(Duration::from_millis(5));
 			}
-			while !blocked(pty.pid()) {
-				assert!(std::time::Instant::now() < deadline, "the shell never blocked in its read");
-				std::thread::sleep(Duration::from_millis(5));
-			}
+			pty_support::wait_blocked(pty.pid());
 			pty.resize(30, 100)?;
 			pty.write("\r")?;
 			pty.read_until("30 100", TIMEOUT)?;
