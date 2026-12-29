@@ -35,7 +35,6 @@ import type {
 	CodexCompactionContext,
 	Judge,
 	Context,
-	DispatchHold,
 	Message,
 	Model,
 	ProviderSessionState,
@@ -596,8 +595,6 @@ export interface SessionAdvisorsHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	yieldQueue: YieldQueue;
-	/** Session dispatch hold composing process pause and confirmed-message durability. */
-	dispatchHold?: (signal?: AbortSignal, inner?: DispatchHold) => DispatchHold;
 	obfuscator(): SecretObfuscator | undefined;
 	/** Input-image descriptions; an advisor model that cannot see images reads them in its transcript. */
 	imageDescriptions: ImageDescriptions | undefined;
@@ -1610,9 +1607,6 @@ export class SessionAdvisors {
 				// Read per request so transport setting changes reach existing advisors.
 				const options = {
 					...streamOptions,
-					beforeDispatch:
-						this.#host.dispatchHold?.(streamOptions?.signal, streamOptions?.beforeDispatch) ??
-						streamOptions?.beforeDispatch,
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 					...(takeRateLimit ? { retryRateLimits: false } : {}),
 				};
@@ -3227,9 +3221,7 @@ export class SessionAdvisors {
 						onRemoteUsage: journal,
 						// The advisor's loop holds its own turns at `/pause`, but this
 						// one-shot bypasses it: hold every request the pass sends.
-						beforeDispatch: this.#host.dispatchHold
-							? this.#host.dispatchHold(signal)
-							: agentPauseGate.dispatchHold(signal),
+						beforeDispatch: agentPauseGate.dispatchHold(signal),
 					},
 				);
 				break;

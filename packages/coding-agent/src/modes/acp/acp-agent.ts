@@ -92,7 +92,6 @@ import { computeSessionContextBreakdownWithSavings } from "../../session/context
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
-import { MessageWithdrawnError } from "../../session/confirmed-messages";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
@@ -3608,25 +3607,6 @@ export class AcpAgent implements Agent {
 				appendEntry: (customType, data) => {
 					record.session.sessionManager.appendCustomEntry(customType, data);
 				},
-				appendEntryConfirmed: record.session.sessionManager.confirmsRows
-					? (binding, customType, data) =>
-							record.session.sessionManager.appendEntryConfirmed(binding, customType, data)
-					: undefined,
-				sendMessageConfirmed: record.session.sessionManager.confirmsRows
-					? (message, options) => {
-							const report = (error: unknown): void =>
-								logger.warn("ACP extension sendMessageConfirmed failed", { error });
-							const receipt = record.session.sendCustomMessageConfirmed(message, options, send => {
-								const task = extensionRunner.sends.dispatch(send);
-								task.catch(report);
-								return task;
-							});
-							receipt.durable.catch(error => {
-								if (!(error instanceof MessageWithdrawnError)) report(error);
-							});
-							return receipt;
-						}
-					: undefined,
 				...createExtensionAgentActions({
 					scopeAgentId,
 					getScopeSessionFile: () => record.session.sessionManager?.getSessionFile?.() ?? null,

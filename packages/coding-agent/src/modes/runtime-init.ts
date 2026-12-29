@@ -29,7 +29,6 @@ import {
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
-import { MessageWithdrawnError } from "../session/confirmed-messages";
 import { ModelCooldownError } from "../session/model-router";
 import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
@@ -362,41 +361,6 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		slashCommandHost,
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
-	const trackCustomSend = (
-		sendTask: Promise<boolean>,
-		sendOptions: { triggerTurn?: boolean; deliverAs?: string } | undefined,
-	): void => {
-		trackExtensionSend?.(sendTask);
-		if (!sendOptions?.triggerTurn && sendOptions?.deliverAs !== "aside") return;
-		// sendCustomMessage resolves `false` for outcomes that provably start no turn
-		// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
-		// result should mark this send as agent-invoking, so downstream trackers (RPC's
-		// hasAgentMessageTask) don't wait on agent events that will never arrive.
-		// A turn no route could serve did invoke the agent: its `agent_end` carries the stop (RPC's result
-		// reports it as retryable); the rejection itself reaches `reportSendError`.
-		const invokingTask = sendTask.then(
-			started => {
-				if (!started) throw new Error("send did not invoke the agent");
-			},
-			error => {
-				if (!(error instanceof ModelCooldownError)) throw error;
-			},
-		);
-		// A send that starts no turn (idle steer superseded by a concurrent turn,
-		// plan-mode fold, deferred ACP turn) is a normal outcome, not a process error.
-		// `trackAgentInvokingMessage` only attaches a handler while a prompt scope is
-		// active (RpcExtensionUserMessageTracker); outside that window this rejection
-		// would otherwise be unobserved and fatal the process. Mark it handled up front.
-		invokingTask.catch(() => {});
-		if (trackAgentInvokingMessage) {
-			trackAgentInvokingMessage(invokingTask);
-		} else {
-			invokingTask.then(
-				() => markAgentInvokingMessage?.(),
-				() => {},
-			);
-		}
-	};
 
 	// resources_discover and session_start handlers share this action context, so
 	// a handler calling sendMessage/sendUserMessage starts an async session send.
@@ -409,7 +373,37 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			sendMessage: (message, sendOptions) => {
 				const held = runner.sends.holding;
 				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
-				trackCustomSend(sendTask, sendOptions);
+				trackExtensionSend?.(sendTask);
+				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
+					// sendCustomMessage resolves `false` for outcomes that provably start no turn
+					// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
+					// result should mark this send as agent-invoking, so downstream trackers (RPC's
+					// hasAgentMessageTask) don't wait on agent events that will never arrive.
+					// A turn no route could serve did invoke the agent: its `agent_end` carries the stop (RPC's result
+					// reports it as retryable); the rejection itself reaches `reportSendError` below.
+					const invokingTask = sendTask.then(
+						started => {
+							if (!started) throw new Error("send did not invoke the agent");
+						},
+						error => {
+							if (!(error instanceof ModelCooldownError)) throw error;
+						},
+					);
+					// A send that starts no turn (idle steer superseded by a concurrent turn,
+					// plan-mode fold, deferred ACP turn) is a normal outcome, not a process error.
+					// `trackAgentInvokingMessage` only attaches a handler while a prompt scope is
+					// active (RpcExtensionUserMessageTracker); outside that window this rejection
+					// would otherwise be unobserved and fatal the process. Mark it handled up front.
+					invokingTask.catch(() => {});
+					if (trackAgentInvokingMessage) {
+						trackAgentInvokingMessage(invokingTask);
+					} else {
+						invokingTask.then(
+							() => markAgentInvokingMessage?.(),
+							() => {},
+						);
+					}
+				}
 				const trackedSend = sendTask.catch(e => {
 					reportSendError("extension_send", toError(e));
 				});
@@ -456,24 +450,6 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			appendEntry: (customType, data) => {
 				session.sessionManager.appendCustomEntry(customType, data);
 			},
-			appendEntryConfirmed: session.sessionManager.confirmsRows
-				? (binding, customType, data) => session.sessionManager.appendEntryConfirmed(binding, customType, data)
-				: undefined,
-			sendMessageConfirmed: session.sessionManager.confirmsRows
-				? (message, sendOptions) => {
-						const report = (e: unknown): void => reportSendError("extension_send", toError(e));
-						const receipt = session.sendCustomMessageConfirmed(message, sendOptions, send => {
-							const sendTask = runner.sends.dispatch(send);
-							trackCustomSend(sendTask, sendOptions);
-							runner.sends.track(sendTask.catch(report));
-							return sendTask;
-						});
-						receipt.durable.catch(e => {
-							if (!(e instanceof MessageWithdrawnError)) report(e);
-						});
-						return receipt;
-					}
-				: undefined,
 			...createExtensionAgentActions({
 				...agentActionsScope,
 				scopeAgentId: session.getAgentId() ?? MAIN_AGENT_ID,

@@ -19,7 +19,6 @@ import { type InitializeExtensionsOptions, initializeExtensions } from "../src/m
 import { type AgentSession, type AgentSessionEvent, PromptDroppedError } from "../src/session/agent-session";
 import type { CostCapRefusal } from "../src/session/cost-gate";
 import { USER_INTERRUPT_LABEL } from "../src/session/messages";
-import { SessionManager } from "../src/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { fakeSettleSession } from "./helpers/settle-session";
 import { createTestSession, disposeTestSessions, holdApiKey, onDispose } from "./helpers/t-agent-session-7";
@@ -83,7 +82,6 @@ async function extensionActions(
 			sends: new ExtensionSendQueue(),
 		},
 		discoverStartupSkillPaths: async () => {},
-		sessionManager: SessionManager.inMemory(),
 		...members,
 	} as unknown as AgentSession;
 	await initializeExtensions(session, {
