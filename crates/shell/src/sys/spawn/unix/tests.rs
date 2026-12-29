@@ -73,6 +73,11 @@ fn until(_what: &str, mut cond: impl FnMut() -> bool) {
 	}
 }
 
+/// The start of the image a measured spawn's helper runs: its sealed memfd
+/// (`measure.rs`, `memfd_create(c"time", ..)`). A child the helper forked but
+/// has not exec'd yet reads as this.
+const MEASURE_IMAGE: &str = "/memfd:time";
+
 fn argv(words: &[&str]) -> Vec<BString> {
 	words.iter().map(|w| BString::from(*w)).collect()
 }
@@ -650,8 +655,6 @@ fn check_tool_nice(
 	// A child that installs redirections is not waited for.
 	let waited = redirs.is_none();
 	sp.redirs = redirs;
-	// The measured path reads a pipe that the end of the exec closes.
-	let vforked = !measured;
 	let at_exec = Rc::new(Cell::new(None));
 	super::after_exec({
 		let at_exec = Rc::clone(&at_exec);
@@ -662,10 +665,16 @@ fn check_tool_nice(
 			// SAFETY: no pointers.
 			let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, program.cast_unsigned()) };
 			let runs = || std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
-			if vforked {
-				let own = std::fs::read_link("/proc/self/exe").unwrap();
-				until("the process has the new program", || runs() != own);
-			}
+			// The hook runs when this process reads the end of the exec, but
+			// the program may not have reached it: a vforked child still reads
+			// as omp's own image, and a measured child, forked by the helper,
+			// as the helper's sealed memfd. Reading then gives the image the
+			// program replaces, so wait for the program itself.
+			let own = std::fs::read_link("/proc/self/exe").unwrap();
+			until("the process has the new program", || {
+				let runs = runs();
+				runs != own && !runs.to_string_lossy().starts_with(MEASURE_IMAGE)
+			});
 			at_exec.set(Some((runs(), nice)));
 		}
 	});
@@ -878,7 +887,7 @@ impl TrackedStart {
 						assert!(Instant::now() < deadline, "fds {own:?}: no exec yet, still {name}");
 						thread::sleep(Duration::from_millis(5));
 					},
-					Ok(exe) => break !exe.to_string_lossy().starts_with("/memfd:time"),
+					Ok(exe) => break !exe.to_string_lossy().starts_with(MEASURE_IMAGE),
 					// It has ended, unreaped, with the name its exec gave it.
 					Err(e) => {
 						assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
@@ -888,7 +897,7 @@ impl TrackedStart {
 			};
 			let image = own.iter().any(|fd| {
 				std::fs::read_link(format!("/proc/self/fd/{fd}"))
-					.is_ok_and(|image| image.to_string_lossy().starts_with("/memfd:time"))
+					.is_ok_and(|image| image.to_string_lossy().starts_with(MEASURE_IMAGE))
 			});
 			assert_eq!(
 				direct, image,
