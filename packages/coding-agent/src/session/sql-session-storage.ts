@@ -1115,6 +1115,13 @@ interface LeaseQueries {
 	/** The holder of `@sid`'s lease and whether its heartbeat expired. */
 	probe: Statement;
 	/**
+	 * MySQL and MariaDB: `probe`, which the server ends once it has run `ms` (rounded up to a whole millisecond), a
+	 * wait for a lock on the lease table included: MySQL 8's `MAX_EXECUTION_TIME` hint, MariaDB's `SET STATEMENT
+	 * max_statement_time = … FOR`. An acquire's holder lookup runs inside what is left of its wait. Unset on PostgreSQL,
+	 * whose lookup sets `statement_timeout` in its own read transaction.
+	 */
+	probeWithin: Record<MysqlLockForm, (ms: number) => Statement> | undefined;
+	/**
 	 * The sweep of expired leases' marker row `@sid` ({@link LEASE_SWEEP_MARKER}), taken for `@holder`:
 	 * on PostgreSQL inserted, or taken over only when its heartbeat is over {@link LEASE_SWEEP_INTERVAL_MS}
 	 * old (or that far ahead of the database clock), returning a row when this store won the sweep; on
@@ -3811,6 +3818,8 @@ function buildLeaseQueries(
 	const lockRow = `SELECT holder, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale FROM ${leases} WHERE session_id = @sid`;
 	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder = @holder`;
 	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND NOT ${mine("holder")} AND NOT ${stale("heartbeat_at")}`;
+	// The lease holder lookup's columns and table, after its SELECT (MySQL 8 puts its optimizer hint between them).
+	const probeRow = `host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale FROM ${leases} WHERE session_id = @sid`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
 	const heldFence = `${heldRow} FOR SHARE`;
 	// The heartbeat's statements, with the session ids and each claim's own holder token either bound (`@sid0 …`,
@@ -3957,10 +3966,14 @@ function buildLeaseQueries(
 							`INSERT INTO ${leases} (${columns}) VALUES (${values})`,
 					)
 			: undefined,
-		probe: sql(
-			`SELECT host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale ` +
-				`FROM ${leases} WHERE session_id = @sid`,
-		),
+		probe: sql(`SELECT ${probeRow}`),
+		probeWithin: mysql
+			? {
+					mysql: ms => sql(`SELECT /*+ MAX_EXECUTION_TIME(${Math.max(1, Math.ceil(ms))}) */ ${probeRow}`),
+					mariadb: ms =>
+						sql(`SET STATEMENT max_statement_time = ${Math.max(1, Math.ceil(ms)) / 1000} FOR SELECT ${probeRow}`),
+				}
+			: undefined,
 		sweepMarker: mysql
 			? sql(
 					`SELECT CASE WHEN ${sweepDue("heartbeat_at")} THEN 1 ELSE 0 END AS due FROM ${leases} ` +
@@ -5180,7 +5193,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * hearing the holder once, and the session claimed then, all within
 	 * `waitMs`: while another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
-	 * its bound has passed. A claim statement that fails for another reason (the
+	 * its bound has passed. The read of the holder's lease is inside `waitMs`
+	 * too: none once it has passed, and the server ends one that waits for a
+	 * lock on the lease table when it passes, which refuses the claim. A claim statement that fails for another reason (the
 	 * database is unreachable) counts as held, as a file claim that cannot be
 	 * probed does: it never refuses a session, and the first write under it
 	 * runs the statement again.
@@ -5218,9 +5233,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.release(claim, file, options.onLost, settle);
 			await this.#releases.get(claim.sessionId);
 			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return null;
+			// The holder lookup is part of the wait: none once the wait is over, and the server ends one that is
+			// still waiting (behind a lock on the lease table) when what was left of the wait runs out.
+			if (deadline - performance.now() <= 0) return null;
 			let holder: LeaseProbeRow | undefined;
 			try {
-				holder = (await this.#probeLease(claim.sessionId))[0];
+				holder = (await this.#probeLease(claim.sessionId, deadline))[0];
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not read a session lease", {
 					sessionId,
@@ -6100,10 +6118,33 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return lease.nowait[this.#mysqlLocks];
 	}
 
-	#probeLease(sessionId: string): Promise<LeaseProbeRow[]> {
+	/**
+	 * The holder of `sessionId`'s lease. With `deadline` (a `performance.now()` time), the server ends the read when it
+	 * runs past it, waiting for a lock on the lease table included, and it rejects: on PostgreSQL `SET LOCAL
+	 * statement_timeout` in the read's own transaction, set to what is left after the connection was reserved; on
+	 * MySQL and MariaDB the statement's own bound ({@link LeaseQueries.probeWithin}).
+	 */
+	#probeLease(sessionId: string, deadline?: number): Promise<LeaseProbeRow[]> {
 		const lease = this.#q.lease;
 		if (!lease) return Promise.resolve([]);
-		return this.#readOne("claimHolder", lease.probe, { sid: sessionId }) as Promise<LeaseProbeRow[]>;
+		const values = { sid: sessionId };
+		if (deadline === undefined) return this.#readOne("claimHolder", lease.probe, values) as Promise<LeaseProbeRow[]>;
+		if (this.#adapter === "postgres") {
+			return this.#postgres("claimHolder", "read", async transaction => {
+				// Read after the connection was reserved: the wait for one counts against the bound.
+				await transaction.unsafe(
+					`SET LOCAL statement_timeout = ${Math.max(1, Math.ceil(deadline - performance.now()))}`,
+				);
+				return run(transaction, lease.probe, values);
+			}) as Promise<LeaseProbeRow[]>;
+		}
+		if (!this.#mysqlLocks || !lease.probeWithin) {
+			throw new StoreError(
+				"SqlSessionStorage: a MySQL lease lookup before start-up found how the server bounds one",
+			);
+		}
+		const within = lease.probeWithin[this.#mysqlLocks](Math.max(1, Math.ceil(deadline - performance.now())));
+		return run(this.#client, within, values) as Promise<LeaseProbeRow[]>;
 	}
 
 	/**
