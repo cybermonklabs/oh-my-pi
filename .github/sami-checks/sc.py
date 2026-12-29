@@ -2502,6 +2502,11 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     # result whose own absence records could not be read lends nothing at all.
     passed_as = {}
     for r in results:
+        if (r["row"], r["unit"], r["who"]) in dup:
+            # A unit two jobs reported is rejected below, so neither of its records lends a pass to
+            # a peer: with a duplicate uid1000 pass beside a self-skip, the pass covered root's own
+            # self-skip and root read PASS while uid1000 read UNKNOWN.
+            continue
         if r.get("absent_unread"):
             continue
         bad = (set(r["failures"]) | set(r.get("self_skipped", [])) | set(r.get("printed_absent", []))
@@ -5407,6 +5412,45 @@ def selftest():
         json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
         check(f"a self-skip is covered only by a peer that read the test (peer printed {printed})",
               f"| pi-builtins, nextest default profile, gVisor (uid 1000) | {want} |" in summary()[1], True)
+    # READER PROBE (CFO-6r5, Anthropic): the two other parts of the pass index, each with its control.
+    for label, field, value, want in (("recorded an absence", "absent_lines", {"ro": [ab_line]}, "**UNKNOWN**"),
+                                      ("records unread", "absent_unread", "the absence records x cannot be listed", "**UNKNOWN**"),
+                                      ("control: neither", None, None, "**PASS**")):
+        for f in os.listdir(res):
+            path = os.path.join(res, f)
+            if json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+                os.remove(path)
+        peer = result("gv-builtins-root", "pi-builtins", "root", "PASS", 0, 1, passed=2, tests=[("a", 1.0), ("ro", 1.0)])
+        if field:
+            peer[field] = value
+        json.dump(peer, open(os.path.join(res, "ab-root.json"), "w"))
+        json.dump(gnx("uid1000", ["ro"], ["a"]), open(os.path.join(res, "ab-uid1000.json"), "w"))
+        json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
+        out = summary()[1]
+        got = [l for l in out.splitlines() if "| pi-builtins, nextest default profile, gVisor (uid 1000) |" in l]
+        print("READER PROBE", label, "->", (got[0][:160] if got else "NO ROW"))
+        check(f"READER PROBE a self-skip is not covered by a peer that {label}",
+              f"| pi-builtins, nextest default profile, gVisor (uid 1000) | {want} |" in out, True)
+    # A unit two jobs reported is rejected, and neither of its records lends a pass: with a
+    # uid 1000 pass beside a uid 1000 self-skip of the same test, the pass used to cover root's
+    # own self-skip, so root read PASS while uid 1000 read UNKNOWN (the reader's duplicate case).
+    for f in os.listdir(res):
+        path = os.path.join(res, f)
+        if json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+            os.remove(path)
+    json.dump(gnx("root", ["ro"], ["a"]), open(os.path.join(res, "ab-root.json"), "w"))
+    json.dump(gnx("uid1000", ["ro"], ["a"]), open(os.path.join(res, "ab-uid1000.json"), "w"))
+    json.dump(result("gv-builtins-uid1000", "pi-builtins", "uid1000", "PASS", 0, 1, passed=2,
+                     tests=[("a", 1.0), ("ro", 1.0)]), open(os.path.join(res, "ab-uid1000-dup.json"), "w"))
+    json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
+    out = summary()[1]
+    check("a unit two jobs reported covers no peer's self-skip",
+          (all(f"| pi-builtins, nextest default profile, gVisor ({u}) | **UNKNOWN** |" in out for u in ("root", "uid 1000")),
+           "two jobs reported this unit" in out), (True, True))
+    for f in os.listdir(res):
+        path = os.path.join(res, f)
+        if json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+            os.remove(path)
     # `printed_absent` (both parsers write it) names each test whose output held an absence line. A line
     # SKIP_MARKER does not select (text before the marker) makes the test a plain pass to every other
     # rule, so its unit would read PASS on a test that says itself it checked less than its name. It
