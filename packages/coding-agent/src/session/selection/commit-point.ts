@@ -11,12 +11,26 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
 import type { AgentSessionEvent } from "../agent-session-events";
+import type { ThinkingSnapshot } from "../model-controls";
 import type { RouteCandidate } from "../model-router";
 import type { SessionManager, SessionManagerStateSnapshot } from "../session-manager";
-import { type CommitTarget, commitSelection, type HeldForCommit, type PassCause } from "./commit";
+import {
+	type CommitTarget,
+	commitSelection,
+	type HeldForCommit,
+	type PassCause,
+	validate,
+	type Validation,
+} from "./commit";
 import { ConversationEdits } from "./conversation";
 import { captureDependencies } from "./dependencies";
-import { type PrepareInputs, prepareRestoreNow, prepareSelection, prepareSelectionNow } from "./prepare";
+import {
+	type PrepareInputs,
+	prepareRestoreNow,
+	prepareSelection,
+	prepareSelectionNow,
+	readSnapshotRouteContext,
+} from "./prepare";
 import { PublishedSelectionCell } from "./snapshot";
 import { mintTicket, ticketMatches } from "./ticket";
 import type {
@@ -233,9 +247,29 @@ export interface TransitionHold extends Disposable {
 	readonly state: "held" | "published" | "restored";
 	/** The conversation readers are given until the transition publishes: found, or rebuilt by a selection since. */
 	readonly found: readonly AgentMessage[];
+	/** The journal the hold found, as readers are given it while it is held: its leaf and the session's name. */
+	readonly foundBinding: { readonly leafId: string | null; readonly sessionName: string | undefined };
 	readonly steps: TransitionSteps;
-	/** Stages the transition's adoption: the agent takes its route and context; it publishes nothing, notifies nobody. */
-	stageAdoption(prepared: PreparedSelection): void;
+	/**
+	 * The parts of a selection committed during the hold, which a transition's adoption yields to (the later choice):
+	 * `model` once one named a model, `effort` once one chose an effort.
+	 */
+	chosenDuringHold(): { readonly model: boolean; readonly effort: boolean };
+	/**
+	 * The conversation found, built for `route` from the checkpoint's manager state (design section 3, "A hold open"):
+	 * a selection committed during the hold prepares for this destination too. Throws when the checkpoint cannot give
+	 * it (its journal is not whole and `route` reads before its cut), which answers the selection `failed`.
+	 */
+	readFound(route: Model): RouteContext;
+	/**
+	 * Stages the transition's adoption: the agent takes its route, its effort and the context prepared for the
+	 * conversation staged; it publishes nothing and notifies nobody until the transition publishes
+	 * ({@link publish}). Validated as a commit validates a decided choice: `superseded`, with nothing written, when a
+	 * selection committed since the ticket it was prepared at (`basis`), the later choice; `changed`, with nothing
+	 * written, when a value the preparation captured moved. Either way the caller prepares again with the parts the
+	 * selections committed during the hold left it ({@link chosenDuringHold}).
+	 */
+	stageAdoption(prepared: PreparedSelection): "staged" | "superseded" | "changed";
 	/** Adds to the records the transition owes the journal it moves to, written once it publishes. */
 	owe(records: OwedSwitchRecords): void;
 	/**
@@ -243,10 +277,12 @@ export interface TransitionHold extends Disposable {
 	 * ({@link HoldSession.published}), then `steps.commit()`, then the owed records as steps after the commit (the
 	 * transition's, then each selection committed during the hold in generation order), then the published selection
 	 * moves to the one the agent holds; an adoption the hold staged is announced (`model_changed`) only here. `found`
-	 * puts the conversation found back in the agent first. Returns what the session's observers threw once told:
-	 * failures after the commit. Only `install` can make it throw.
+	 * puts the conversation found back in the agent first. `install`, once it committed, may call `writeOwed` to write
+	 * the transition's owed records in its own step, before what it writes after them (a reload's kept events, which
+	 * go to the same journal); otherwise they are written after the binding. Returns what the session's observers
+	 * threw once told: failures after the commit. Only `install` can make it throw.
 	 */
-	publish(kind: "conversation" | "path" | "found", install?: () => void): readonly unknown[];
+	publish(kind: "conversation" | "path" | "found", install?: (writeOwed: () => void) => void): readonly unknown[];
 	/**
 	 * Roll back, without awaiting: the checkpoint's manager state (unless `manager: false`, for a switch an exclusive
 	 * stop refused) and the conversation found as last published; the route and effort a selection committed during
@@ -256,11 +292,19 @@ export interface TransitionHold extends Disposable {
 	restore(options?: { manager?: boolean }): void;
 }
 
-/** The route state a rollback puts back: the last selection's route and effort. */
-interface KeptRoute {
-	readonly model: Model | undefined;
+/** The model part of a selection a rollback puts back: the route it served and the model it requested. */
+interface KeptModel {
+	readonly route: Model | undefined;
+	readonly requested: Model | undefined;
+	readonly apiChosen: boolean | undefined;
+	readonly routePending: boolean;
+}
+
+/** The effort part of a selection a rollback puts back: the agent's effort and the session's effort state. */
+interface KeptEffort {
 	readonly effort: Agent["state"]["thinkingLevel"];
 	readonly disableReasoning: boolean;
+	readonly effortState: ThinkingSnapshot;
 }
 
 export class SessionCommitPoint {
@@ -311,10 +355,10 @@ export class SessionCommitPoint {
 	}
 
 	/**
-	 * A selection the session committed and announced outside {@link select} (its ModelControls and
-	 * `#commitModelSelection` paths, a switch's adoption among them, until phases P4a and P5 move them here) while a
-	 * hold is held: the published selection moves to the one the session holds now, as a selection commit moves it, so
-	 * the announcement's readers read the selection it announces. Nothing while no hold is held.
+	 * A selection the session announced outside {@link select} (its route publishes between runs, until phase P6c
+	 * moves them here) while a hold is held: the published selection moves to the one the session holds now, as a
+	 * selection commit moves it, so the announcement's readers read the selection it announces. Nothing while no hold
+	 * is held.
 	 */
 	publishSessionSelection(): void {
 		if (this.#heldHold()) this.#published.set(this.#liveSelection());
@@ -392,6 +436,30 @@ export class SessionCommitPoint {
 				failuresAfterCommit: steps.failures,
 			};
 		}
+	}
+
+	/**
+	 * Prepare a transition's adoption of the model its target names, for {@link TransitionHold.stageAdoption}: the
+	 * same preparation as {@link select}'s, for an intent the transition stages instead of committing, since the
+	 * transition's own commit publishes it (design section 3, "A hold open"). The session cannot prepare it itself:
+	 * the values a preparation reads are this point's. Throws as a preparation does (no credential, metadata or
+	 * history unreadable, the resolver refuses), which rolls the transition back.
+	 */
+	prepareAdoption(intent: SelectionIntent): Promise<PreparedSelection> {
+		const hold = this.#heldHold();
+		if (!hold) throw new Error("An adoption is prepared while a transition holds the session's conversation");
+		return prepareSelection(
+			{
+				host: this.#host,
+				selectionGeneration: this.#selectionGeneration,
+				explicitGeneration: this.#explicitGeneration,
+				conversationGeneration: this.#conversationGeneration,
+				hold: { identity: hold.identity, foundRevision: hold.foundRevision, adoption: true },
+				effortNow: () => this.#writers.effortState.fields,
+				requestedNow: () => this.#writers.requested.model,
+			},
+			intent,
+		);
 	}
 
 	/**
@@ -515,15 +583,6 @@ export class SessionCommitPoint {
 		}
 	}
 
-	/**
-	 * A selection the session committed outside {@link select} (the paths phases P5 and P6c move here: a switch's
-	 * adoption, a route publish): it moves the selection generation as a commit does, so a decided choice
-	 * prepared before it answers `superseded`, and a named one prepares again. Returns the new generation.
-	 */
-	noteSelectionOutsideCommit(): number {
-		return ++this.#selectionGeneration;
-	}
-
 	#writeSettingsFirst(intent: SelectionIntent, error: unknown): SelectionOutcome {
 		const settings = this.#host.settings;
 		const hold = settings.holdChangeListeners();
@@ -610,6 +669,15 @@ export class SessionCommitPoint {
 			// The live list can grow while a hook runs. Readers and rollback take the same snapshot.
 			messages: [...host.agent.state.messages],
 			revision: host.sessionManager.journalRevision(),
+			selection: {
+				route: host.agent.state.model,
+				effort: host.agent.state.thinkingLevel,
+				disableReasoning: host.agent.state.disableReasoning === true,
+				requested: this.#writers.requested.model,
+				apiChosen: this.#writers.requested.apiChosen,
+				routePending: this.#writers.requested.routePending,
+				effortState: this.#writers.effortState.snapshot(),
+			},
 		};
 		this.#published.set(this.#liveSelection());
 		// The hold reaches this point only through these, and only while it is the open one.
@@ -623,6 +691,14 @@ export class SessionCommitPoint {
 			},
 			published: () => this.#published.value,
 			publishLive: () => this.#published.set(this.#liveSelection()),
+			validate: prepared =>
+				validate(prepared, this.#currentDependencies(prepared), ticket =>
+					ticketMatches(ticket, this, this.#selectionGeneration),
+				),
+			advance: () => ++this.#selectionGeneration,
+			contextInstalled: () => {
+				this.#conversationGeneration++;
+			},
 		};
 		const hold = new Hold(access, checkpoint);
 		this.#hold = hold;
@@ -665,11 +741,15 @@ export class SessionCommitPoint {
 	}
 }
 
+/** The selection a hold found: what its rollback puts back where no selection committed during the hold chose. */
+interface FoundSelection extends KeptModel, KeptEffort {}
+
 /** The checkpoint a hold took: what its rollback puts back. */
 interface Checkpoint {
 	readonly manager: SessionManagerStateSnapshot;
 	readonly messages: readonly AgentMessage[];
 	readonly revision: JournalRevision;
+	readonly selection: FoundSelection;
 }
 
 class Hold implements TransitionHold, HeldForCommit {
@@ -682,8 +762,10 @@ class Hold implements TransitionHold, HeldForCommit {
 	readonly #access: HoldAccess;
 	readonly #checkpoint: Checkpoint;
 	#found: readonly AgentMessage[];
-	/** The route and effort the last selection committed during the hold; a rollback puts them back. */
-	#kept: KeptRoute | undefined;
+	/** The model part of the last selection committed during the hold that named a model; a rollback keeps it. */
+	#keptModel: KeptModel | undefined;
+	/** The effort of the last selection committed during the hold that chose one; a rollback keeps it. */
+	#keptEffort: KeptEffort | undefined;
 	/** The transition staged its adoption: the publish announces the route it installed. */
 	#staged = false;
 	#state: "held" | "published" | "restored" = "held";
@@ -704,6 +786,11 @@ class Hold implements TransitionHold, HeldForCommit {
 		return this.#found;
 	}
 
+	get foundBinding(): { readonly leafId: string | null; readonly sessionName: string | undefined } {
+		const { leafId, sessionName } = this.#checkpoint.manager;
+		return { leafId, sessionName };
+	}
+
 	/** The found conversation's journal revision: the checkpoint's, which nothing moves. */
 	get foundRevision(): JournalRevision {
 		return this.#checkpoint.revision;
@@ -720,6 +807,21 @@ class Hold implements TransitionHold, HeldForCommit {
 		return access;
 	}
 
+	readFound(route: Model): RouteContext {
+		const { host } = this.#held();
+		return readSnapshotRouteContext(this.#checkpoint.manager, route, this.#checkpoint.revision, data =>
+			host.sessionManager.resolveFrameData(data),
+		);
+	}
+
+	published(): PublishedSelection {
+		return this.#held().published();
+	}
+
+	chosenDuringHold(): { readonly model: boolean; readonly effort: boolean } {
+		return { model: this.#keptModel !== undefined, effort: this.#keptEffort !== undefined };
+	}
+
 	replaceFound(messages: readonly AgentMessage[]): void {
 		this.#found = messages;
 	}
@@ -728,30 +830,64 @@ class Hold implements TransitionHold, HeldForCommit {
 		this.#owedSelections.push({ generation, records });
 	}
 
-	keepRoute(model: Model | undefined): void {
-		const { host } = this.#held();
-		this.#kept = {
-			model,
-			effort: host.agent.state.thinkingLevel,
-			disableReasoning: host.agent.state.disableReasoning === true,
-		};
+	keepRoute(route: Model | undefined, kept: { readonly model: boolean; readonly effort: boolean }): void {
+		const { host, writers } = this.#held();
+		if (kept.model) {
+			this.#keptModel = {
+				route,
+				requested: writers.requested.model,
+				apiChosen: writers.requested.apiChosen,
+				routePending: writers.requested.routePending,
+			};
+		}
+		if (kept.effort) {
+			this.#keptEffort = {
+				effort: host.agent.state.thinkingLevel,
+				disableReasoning: host.agent.state.disableReasoning === true,
+				effortState: writers.effortState.snapshot(),
+			};
+		}
 	}
 
-	stageAdoption(prepared: PreparedSelection): void {
+	stageAdoption(prepared: PreparedSelection): "staged" | "superseded" | "changed" {
 		if (this.#state !== "held") throw new Error("A session transition staged an adoption it no longer holds");
-		const { writers } = this.#held();
+		const access = this.#held();
+		const verdict = access.validate(prepared);
+		if (verdict.kind === "superseded" || verdict.kind === "cancelled") return "superseded";
+		if (verdict.kind === "changed") return "changed";
+		const { host, writers } = access;
 		this.#staged = true;
-		if (prepared.route) writers.installPrepared(prepared.route);
-		if (prepared.contexts.staged) writers.installContext(prepared.contexts.staged);
-		if (prepared.requested) writers.requested.set(prepared.requested.model, prepared.requested.apiChosen);
-		if (prepared.effort !== "keep") writers.setRouteEffort(prepared.effort.level, prepared.effort.disableReasoning);
+		const { requested, route, deferred } = prepared;
+		const installs = route !== undefined && deferred === undefined;
+		if (requested) {
+			writers.requested.set(requested.model, requested.apiChosen);
+			writers.requested.setRoutePending(deferred !== undefined);
+			host.requestedModelChanged?.(host.agent.state.isStreaming);
+		}
+		if (installs) writers.installPrepared(route);
+		const effort = prepared.effort;
+		if (effort !== "keep") {
+			const choice = prepared.intent.effort;
+			if (choice?.kind === "snapshot") writers.effortState.restore(choice.snapshot);
+			else writers.effortState.choose(effort.configured, effort.disableReasoning ? "off" : effort.level);
+			writers.setRouteEffort(effort.level, effort.disableReasoning);
+		}
+		const context = prepared.contexts.staged;
+		if (installs && context) {
+			writers.installContext(context);
+			host.sessionManager.adoptColdCutModel(context.route);
+			access.contextInstalled();
+		}
+		// A decided choice prepared before the adoption is older than it: it answers `superseded`.
+		access.advance();
+		return "staged";
 	}
 
 	owe(records: OwedSwitchRecords): void {
 		this.#owedSwitch = { ...this.#owedSwitch, ...records };
 	}
 
-	publish(kind: "conversation" | "path" | "found", install?: () => void): readonly unknown[] {
+	publish(kind: "conversation" | "path" | "found", install?: (writeOwed: () => void) => void): readonly unknown[] {
 		const access = this.#open();
 		if (!access || this.#state !== "held") {
 			throw new Error("A session transition published a conversation it no longer holds");
@@ -760,23 +896,10 @@ class Hold implements TransitionHold, HeldForCommit {
 		if (kind === "found") host.agent.replaceMessages([...this.#found]);
 		// The conversation the transition staged is the session's from here: a request built before it is refused.
 		host.countTransitionCommit();
-		install?.();
+		install?.(() => this.#writeOwedSwitch(access));
 		this.#state = "published";
 		const observerFailures = [...session.published(kind)];
-		this.steps.commit();
-		const { modelChange, interruptedTurnAbort, evalStateTail } = this.#owedSwitch;
-		if (modelChange !== undefined) {
-			this.steps.run(() => {
-				// The requested model, not the route serving it: a fallback that serves the switch's model keeps it the
-				// session's selection. A selection made since recorded its own change, and is the newer one.
-				const requested = writers.requested.model ?? host.agent.state.model;
-				if (requested && `${requested.provider}/${requested.id}` === modelChange) {
-					writers.records.appendModelChange(modelChange);
-				}
-			});
-		}
-		if (interruptedTurnAbort) this.steps.run(() => host.sessionManager.appendMessage(interruptedTurnAbort));
-		if (evalStateTail) this.steps.run(() => host.persistEvalStateTail(evalStateTail));
+		this.#writeOwedSwitch(access);
 		this.#writeOwedSelections(writers);
 		const before = access.published().route;
 		access.publishLive();
@@ -791,6 +914,30 @@ class Hold implements TransitionHold, HeldForCommit {
 		return observerFailures;
 	}
 
+	/**
+	 * The transition's owed records, once, as steps after the commit ({@link steps}), in the order the agent holds
+	 * them: the model change (only while the session still requests that model), the interrupted turn's abort, then
+	 * the rebuilt eval state after them.
+	 */
+	#writeOwedSwitch(access: HoldAccess): void {
+		const { host, writers } = access;
+		this.steps.commit();
+		const { modelChange, interruptedTurnAbort, evalStateTail } = this.#owedSwitch;
+		this.#owedSwitch = {};
+		if (modelChange !== undefined) {
+			this.steps.run(() => {
+				// The requested model, not the route serving it: a fallback that serves the switch's model keeps it the
+				// session's selection. A selection made since recorded its own change, and is the newer one.
+				const requested = writers.requested.model ?? host.agent.state.model;
+				if (requested && `${requested.provider}/${requested.id}` === modelChange) {
+					writers.records.appendModelChange(modelChange);
+				}
+			});
+		}
+		if (interruptedTurnAbort) this.steps.run(() => host.sessionManager.appendMessage(interruptedTurnAbort));
+		if (evalStateTail) this.steps.run(() => host.persistEvalStateTail(evalStateTail));
+	}
+
 	#writeOwedSelections(writers: SelectionWriters): void {
 		const owed = [...this.#owedSelections].sort((a, b) => a.generation - b.generation);
 		this.#owedSelections.length = 0;
@@ -801,24 +948,62 @@ class Hold implements TransitionHold, HeldForCommit {
 		const access = this.#open();
 		if (!access || this.#state === "restored") return;
 		const republish = this.#state === "published";
+		// Readers were given the published selection while the hold was held, which the rollback puts back as it is;
+		// once the transition published, they were given its route, which the rollback takes back from them.
+		const announced = republish ? access.host.agent.state.model : undefined;
 		this.#putBack(access, options?.manager !== false);
 		// The rollback of a published conversation moves it again: a request built on it is refused.
 		if (republish) access.host.countTransitionCommit();
 		access.session.restored(republish);
+		if (republish && announced !== access.host.agent.state.model) {
+			try {
+				access.host.emit({ type: "model_changed" });
+			} catch (error) {
+				logger.warn("A model_changed observer failed after a session transition rolled back", {
+					error: String(error),
+				});
+			}
+		}
 	}
 
+	/**
+	 * One synchronous step: the checkpoint's manager state (with `restoreManager`), the selection the hold found or
+	 * the one a selection committed during the hold kept (its model part and its effort each), and the conversation
+	 * found as last published, already built for the kept route. The adoption is dropped with what it wrote. Then the
+	 * kept selections' records are written to the restored journal.
+	 */
 	#putBack(access: HoldAccess, restoreManager: boolean): void {
 		const { host, writers, session } = access;
 		// Also for a session disposed meanwhile: its closed manager then names the journal the session ended on.
 		if (restoreManager) host.sessionManager.restoreState(this.#checkpoint.manager);
 		// The agent of a disposed session takes nothing back.
 		if (session.putBack(restoreManager)) {
-			const kept = this.#kept;
-			if (kept) {
-				if (kept.model && host.agent.state.model !== kept.model) {
-					writers.installPrepared(host.agent.prepareModel(kept.model, { resolved: true }));
-				}
-				writers.setRouteEffort(kept.effort, kept.disableReasoning);
+			const model = this.#keptModel ?? this.#checkpoint.selection;
+			const effort = this.#keptEffort ?? this.#checkpoint.selection;
+			if (writers.requested.model !== model.requested || writers.requested.apiChosen !== model.apiChosen) {
+				writers.requested.set(model.requested, model.apiChosen);
+			}
+			writers.requested.setRoutePending(model.routePending);
+			if (model.route && host.agent.state.model !== model.route) {
+				writers.installPrepared(host.agent.prepareModel(model.route, { resolved: true }));
+			}
+			const now = writers.effortState.snapshot();
+			const kept = effort.effortState;
+			// Written only when it moved: a restore drops the turn's pending classification.
+			if (
+				now.level !== kept.level ||
+				now.auto !== kept.auto ||
+				now.resolved !== kept.resolved ||
+				now.baseLevel !== kept.baseLevel ||
+				now.baseLevelReleased !== kept.baseLevelReleased
+			) {
+				writers.effortState.restore(kept);
+			}
+			if (
+				host.agent.state.thinkingLevel !== effort.effort ||
+				(host.agent.state.disableReasoning === true) !== effort.disableReasoning
+			) {
+				writers.setRouteEffort(effort.effort, effort.disableReasoning);
 			}
 			if (host.agent.state.messages !== this.#found) host.agent.replaceMessages([...this.#found]);
 		}
@@ -853,6 +1038,12 @@ interface HoldAccess {
 	published(): PublishedSelection;
 	/** Publishes the selection the agent holds now. */
 	publishLive(): void;
+	/** Validates a prepared adoption as a commit validates a selection (`validate`, `commit.ts`). */
+	validate(prepared: PreparedSelection): Validation;
+	/** Moves the selection generation for a staged adoption; returns the new one. */
+	advance(): number;
+	/** Moves the conversation generation: the adoption installed a context. */
+	contextInstalled(): void;
 }
 
 /**

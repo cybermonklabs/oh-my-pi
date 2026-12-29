@@ -28,8 +28,13 @@ export interface HeldForCommit {
 	replaceFound(messages: readonly AgentMessage[]): void;
 	/** The committed selection's records, owed to the hold: written when it publishes or restores. */
 	oweSelection(generation: number, records: SelectionRecordDraft): void;
-	/** The route the hold keeps on a rollback: the committed one. */
-	keepRoute(route: Model | undefined): void;
+	/**
+	 * The selection a rollback keeps: the committed route with the model it requested (`model`, a selection that named
+	 * one) and the effort it runs at (`effort`, a selection that chose or fitted one).
+	 */
+	keepRoute(route: Model | undefined, kept: { readonly model: boolean; readonly effort: boolean }): void;
+	/** The selection readers are given while the hold is held, which only a selection commit moves. */
+	published(): PublishedSelection;
 }
 
 /** What a commit reads and moves of its commit point. */
@@ -184,16 +189,20 @@ export function commitSelection(
 		// An explicit choice ends the prewalk hand-off: after the route install, never before it.
 		if (prepared.releasesHandoff) steps.run(() => writers.releaseHandoff());
 		generation = target.advance(prepared.intent.selection !== "automatic");
+		// During a hold, a selection that names no model publishes no model: the model readers are given stays the one
+		// last published, never a route or a requested model a transition's staged adoption wrote.
+		const shown = hold && !requested ? hold.published() : undefined;
 		if (hold) {
 			const owed = prepared.records;
+			const keptEffort = prepared.effort !== "keep" || installs;
 			steps.run(() => {
 				hold.oweSelection(generation, owed);
-				hold.keepRoute(host.agent.state.model);
+				hold.keepRoute(host.agent.state.model, { model: requested !== undefined, effort: keptEffort });
 			});
 		}
 		target.publish({
-			requestedModel: writers.requested.model,
-			route: installs ? host.agent.state.model : (route?.resolved ?? host.agent.state.model),
+			requestedModel: shown ? shown.requestedModel : writers.requested.model,
+			route: shown ? shown.route : installs ? host.agent.state.model : (route?.resolved ?? host.agent.state.model),
 			effort: host.agent.state.thinkingLevel,
 			configured: writers.effortState.configured,
 			generation,

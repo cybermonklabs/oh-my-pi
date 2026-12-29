@@ -542,10 +542,13 @@ export class SessionPublisher {
 		const followUp = session.agent.peekFollowUpQueue().filter(isUserAuthoredQueuedMessage);
 		return {
 			providerSessionId: session.sessionId,
-			sessionName: manager.getSessionName(),
+			// The journal and the selection this session publishes, never a transition's provisional ones: while a
+			// transition holds the conversation, main's view keeps the leaf, the name and the effort of the
+			// conversation its readers are given, and the transition's publish sends them with its messages.
+			sessionName: session.publishedSessionName,
 			seanceSourceArtifactsDir: manager.getSeanceSourceArtifactsDir(),
-			leafId: manager.getLeafId(),
-			agentEffort: session.agent.state.thinkingLevel,
+			leafId: session.publishedLeafId,
+			agentEffort: session.publishedSelection.effort,
 			tools,
 			toolNames: previous && reuse("toolNames") ? previous.toolNames : [...sources.toolNames],
 			builtInTools:

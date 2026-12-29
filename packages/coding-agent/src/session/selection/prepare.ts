@@ -19,7 +19,14 @@ import {
 	toReasoningEffort,
 } from "@oh-my-pi/pi-tui/thinking";
 import { formatModelString, formatModelStringWithRouting } from "../../config/model-resolver";
-import type { SessionManager } from "../session-manager";
+import {
+	type BuildSessionContextOptions,
+	buildSessionContext,
+	type ModelContextState,
+	modelContextReducer,
+} from "../session-context";
+import { branchPath } from "../session-entries";
+import type { SessionManager, SessionManagerStateSnapshot } from "../session-manager";
 import type { CommitPointHost } from "./commit-point";
 import { captureDependencies } from "./dependencies";
 import type {
@@ -39,8 +46,14 @@ export interface PrepareInputs {
 	readonly selectionGeneration: number;
 	readonly explicitGeneration: number;
 	readonly conversationGeneration: number;
-	/** The open transition hold, when one holds the session's conversation. */
-	readonly hold: { readonly identity: object; readonly foundRevision: JournalRevision } | undefined;
+	/**
+	 * The open transition hold, when one holds the session's conversation. `adoption`: the transition's own adoption,
+	 * which it stages into the conversation it moves to and never commits into the one found, so it is prepared for
+	 * that destination alone.
+	 */
+	readonly hold:
+		| { readonly identity: object; readonly foundRevision: JournalRevision; readonly adoption?: boolean }
+		| undefined;
 	/** The session's effort state as it stands when read: a `reapply` effort reads it in the preparation's last step. */
 	readonly effortNow: () => EffortStateFields;
 	/** The model the session requests as it stands when read: the model a choice of effort alone is fitted to. */
@@ -54,6 +67,34 @@ export interface PrepareInputs {
 export function readRouteContext(manager: SessionManager, route: Model): RouteContext {
 	const context = manager.buildSessionContext({ model: route, measureOnly: true });
 	return { route, messages: context.messages, builtFrom: manager.journalRevision() };
+}
+
+/**
+ * The context of a manager state snapshot's journal for `route`, built read-only: the conversation a transition hold
+ * found, as a selection committed during the hold needs it (design section 3, "A hold open"). The snapshot's entries
+ * and leaf are the journal as the hold found it, so nothing a selection or the transition wrote since is in it, and
+ * the build writes nothing. Of a journal that is not whole (a session read from its newest compaction on), the build
+ * reads the entries from the cut on, bounded there as the manager's own read is: it throws when `route` reads an
+ * entry before the cut, which the snapshot never read and cannot read.
+ */
+export function readSnapshotRouteContext(
+	snapshot: SessionManagerStateSnapshot,
+	route: Model,
+	revision: JournalRevision,
+	resolveFrameData: NonNullable<BuildSessionContextOptions["resolveFrameData"]>,
+): RouteContext {
+	const options: BuildSessionContextOptions = { model: route, journal: snapshot.journal, resolveFrameData };
+	if (snapshot.history === undefined) {
+		const context = buildSessionContext(snapshot.entries, snapshot.leafId, undefined, options);
+		return { route, messages: context.messages, builtFrom: revision };
+	}
+	// Every entry the snapshot holds is whole, and none from before the cut is among them: a bound at 0.
+	const byId = new Map(snapshot.entries.map(entry => [entry.id, entry]));
+	const leaf = snapshot.leafId === null ? undefined : byId.get(snapshot.leafId);
+	const state: ModelContextState = { path: [], bound: 0 };
+	for (const entry of leaf ? branchPath(leaf, byId) : []) modelContextReducer.step(state, entry, { onPath: true });
+	const context = modelContextReducer.read(state, Date.now(), options);
+	return { route, messages: context.messages, builtFrom: revision };
 }
 
 /**
@@ -235,7 +276,7 @@ function finishPreparation(
 			? hold
 				? {
 						staged: host.buildRouteContext(route.resolved, "staged"),
-						found: host.buildRouteContext(route.resolved, "found"),
+						...(hold.adoption ? {} : { found: host.buildRouteContext(route.resolved, "found") }),
 					}
 				: { live: host.buildRouteContext(route.resolved, "live") }
 			: {};

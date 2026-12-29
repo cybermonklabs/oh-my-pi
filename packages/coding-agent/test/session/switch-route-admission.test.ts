@@ -593,7 +593,9 @@ it("holds a side request during the switch's reconciliation off a route the targ
 				| { model: string | undefined; target: boolean; shared: boolean; outcome: string; guarded: string }
 				| undefined;
 			live.setSessionSwitchReconciler(async () => {
-				const model = live.model?.id;
+				// The route the agent serves the target with: readers are given the selection published before the
+				// switch until it commits (design section 3, "A hold open").
+				const model = live.agent.state.model?.id;
 				const target = live.sessionManager.getSessionFile() === file;
 				const shared = registry.selectorSuppressedUntil(gpt) !== undefined;
 				let guarded = "sent";
@@ -809,16 +811,17 @@ it("a switch whose model adoption fails leaves the next selection comparing with
 it("a rebuild of the context while a switch adopts its model is compared as the serving route's", async () => {
 	using dir = TempDir.createSync("@switch-route-admission-rebuild-");
 	await withSwitch(dir, { saved: gpt, chain: true, departing: OPUS }, async ({ file, live, registry, until }) => {
-		// gpt-5.4 cools, so the adoption reads the history for its fallback first: it waits there.
+		// gpt-5.4 cools, so the adoption reads the history for its fallback, after gpt-5.4's own read (which needs none
+		// before the cut): it waits once that read loaded the history.
 		registry.suppressSelector(gpt, until, "a sibling's cooldown");
 		const manager = live.sessionManager;
 		const withHistory = manager.withHistory.bind(manager);
 		const held = gate();
 		let paused = false;
 		const pause = spyOn(manager, "withHistory").mockImplementation(async read => {
-			const adoption = !paused && holdsTarget(live);
+			const adoption = !paused && holdsTarget(live) && !manager.isHistoryLoaded();
 			const answer = await withHistory(read);
-			if (adoption) {
+			if (adoption && manager.isHistoryLoaded()) {
 				paused = true;
 				await held.pause();
 			}
@@ -1459,6 +1462,188 @@ for (const failRouteResolution of [false, true]) {
 		});
 	}, 45_000);
 }
+
+// If this regresses, a switch writes its own record of an explicit model apart from its adoption's commit. The record is
+// prepared before the adoption and written at the commit, after the route is installed: an adoption whose route the
+// agent's model resolver refuses throws there, the switch rolls back, and the target's journal must hold no record of a
+// model the session never served. The control: an adoption that commits writes that record, once.
+
+/** The models a journal's text records, in order. */
+function modelRecords(text: string): string[] {
+	return text
+		.split("\n")
+		.filter(Boolean)
+		.map(line => JSON.parse(line))
+		.filter(entry => entry.type === "model_change")
+		.map(entry => entry.model);
+}
+
+for (const adoption of ["commits", "fails"] as const) {
+	it(`a switch's record of its explicit model lands with its adoption's commit: the adoption ${adoption}`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-explicit-record-");
+		await withSwitch(dir, { plain: true, saved: gpt, departing: GPT }, async ({ file, departingFile, live }) => {
+			const before = await Bun.file(file).text();
+			const faults: Array<string | undefined> = [];
+			// The target names gpt-5.4, so the switch records the claude-sonnet-4-5 it is given. The adoption's stage
+			// writes the requested model, then installs its route: the resolver refuses it there, in the same step.
+			live.agent.setModelResolver(model => {
+				if (adoption === "fails" && model.id === CLAUDE.id) {
+					faults.push(CLAUDE.id);
+					throw new Error("the host could not resolve the route");
+				}
+				return model;
+			});
+			try {
+				const settled = await live.switchSession(file, { model: CLAUDE }).catch(error => String(error));
+				await live.sessionManager.flush();
+				const after = await Bun.file(file).text();
+				expect({
+					settled,
+					faults,
+					unchanged: after === before,
+					added: modelRecords(after).slice(modelRecords(before).length),
+					session:
+						live.sessionFile === file ? "target" : live.sessionFile === departingFile ? "departing" : "other",
+					requested: live.requestedModel?.id,
+					serving: live.model?.id,
+				}).toEqual(
+					adoption === "commits"
+						? {
+								settled: true,
+								faults: [],
+								unchanged: false,
+								added: [claude],
+								session: "target",
+								requested: CLAUDE.id,
+								serving: CLAUDE.id,
+							}
+						: {
+								settled: "Error: the host could not resolve the route",
+								faults: [CLAUDE.id],
+								unchanged: true,
+								added: [],
+								session: "departing",
+								requested: GPT.id,
+								serving: GPT.id,
+							},
+				);
+			} finally {
+				live.agent.setModelResolver(undefined);
+			}
+		});
+	}, 45_000);
+}
+
+// If this regresses, a switch's own record of its explicit model is written twice (once by its adoption, once by the
+// records it owes its target's journal), so the journal names the same change more than the agent made it.
+it("a committed adoption records its model once", async () => {
+	using dir = TempDir.createSync("@switch-route-admission-record-once-");
+	await withSwitch(dir, { plain: true, saved: gpt, departing: GPT }, async ({ file, live }) => {
+		const before = modelRecords(await Bun.file(file).text()).length;
+		expect(await live.switchSession(file, { model: CLAUDE })).toBe(true);
+		await live.sessionManager.flush();
+		expect(modelRecords(await Bun.file(file).text()).slice(before)).toEqual([claude]);
+	});
+}, 45_000);
+
+// If this regresses, a reader during a switch's hold is given the conversation found built for the departing route
+// while a selection committed during the hold serves another one: the selection prepares for both destinations
+// (design section 3, "A hold open"), so the conversation readers hold is built for the route it serves.
+it("a reader during a switch's hold sees the conversation found, built for the route a selection committed during the hold", async () => {
+	using dir = TempDir.createSync("@switch-route-admission-hold-found-");
+	await withSwitch(dir, { saved: gpt, departing: GPT }, async ({ file, live }) => {
+		// The departing session is the generated one, served by gpt-5.4: its context leaves out the older compaction's
+		// summary, which a context built for claude-opus-4-5 (before the cut) holds.
+		expect(await live.switchSession(file)).toBe(true);
+		const target = await plainTarget(dir, gpt);
+		const inHold = gate();
+		const reset = SessionMemory.prototype.resetContextForNewTranscript;
+		let once = true;
+		const memory = spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementation(
+			async function (this: SessionMemory) {
+				if (once) {
+					once = false;
+					await inHold.pause();
+				}
+				return reset.call(this);
+			},
+		);
+		const switching = live.switchSession(target).catch(error => String(error));
+		try {
+			await reached(inHold.entered, switching, "the switch's hold");
+			const before = {
+				file: live.publishedSessionFile === file,
+				olderSummary: JSON.stringify(live.messages).includes(OLDER_SUMMARY),
+				target: JSON.stringify(live.messages).includes(PLAIN_TEXT),
+			};
+			const selected = await live.setModel(OPUS);
+			const after = {
+				file: live.publishedSessionFile === file,
+				olderSummary: JSON.stringify(live.messages).includes(OLDER_SUMMARY),
+				target: JSON.stringify(live.messages).includes(PLAIN_TEXT),
+				published: live.publishedSelection.route?.id,
+			};
+			inHold.release();
+			expect({ before, selected, after, settled: await switching, serving: live.model?.id }).toEqual({
+				before: { file: true, olderSummary: false, target: false },
+				selected: { switched: true },
+				after: { file: true, olderSummary: true, target: false, published: OPUS.id },
+				settled: true,
+				serving: OPUS.id,
+			});
+		} finally {
+			inHold.release();
+			await switching;
+			memory.mockRestore();
+		}
+	});
+}, 45_000);
+
+// If this regresses, a target's recorded cooldowns keep holding this session's requests once its switch settled: the
+// registry every session shares holds them from the commit on, and its `clearSuppressedSelectors` must end them for this
+// session as for every other one. While the hold is open, the records hold the route before the registry does.
+
+/** Whether the session's send guard lets a request to `model` go out now: "sent", or what it refused with. */
+function guardAnswer(live: AgentSession, model: Model): string {
+	try {
+		runInModelCallScope(live.agent.modelCallScope, () => assertModelCallAllowed(model));
+		return "sent";
+	} catch (error) {
+		return String(error).includes("cooling") ? "cooling" : String(error);
+	}
+}
+
+it("a target's recorded cooldowns hold requests only while the switch's hold is open", async () => {
+	using dir = TempDir.createSync("@switch-route-admission-cooldown-span-");
+	await withSwitch(dir, { plain: true, saved: gpt, cooled: claude }, async ({ file, live, registry }) => {
+		const manager = live.sessionManager;
+		const read = manager.getSessionModels.bind(manager);
+		let during: { shared: boolean; guard: string } | undefined;
+		const targetRead = spyOn(manager, "getSessionModels").mockImplementation(() => {
+			if (!during && manager.getSessionFile() === file) {
+				during = {
+					shared: registry.selectorSuppressedUntil(claude) !== undefined,
+					guard: guardAnswer(live, CLAUDE),
+				};
+			}
+			return read();
+		});
+		try {
+			const before = guardAnswer(live, CLAUDE);
+			expect(await live.switchSession(file)).toBe(true);
+			const committed = guardAnswer(live, CLAUDE);
+			registry.clearSuppressedSelectors();
+			expect({ before, during, committed, cleared: guardAnswer(live, CLAUDE) }).toEqual({
+				before: "sent",
+				during: { shared: false, guard: "cooling" },
+				committed: "cooling",
+				cleared: "sent",
+			});
+		} finally {
+			targetRead.mockRestore();
+		}
+	});
+}, 45_000);
 
 // If this regresses, a selection made while a switch runs loses its effort or its record to the switch's rollback,
 // or `/model <selector>:<level>` writes its effort after its commit, over a newer selection's.

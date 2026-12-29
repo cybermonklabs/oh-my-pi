@@ -852,6 +852,30 @@ describe("a session transition commits at one step", () => {
 			});
 		});
 
+		// If this regresses, a switch that names its model adopts it but leaves B's journal without its record (or with it
+		// only where a resume does not read it), so B resumes on the model it named before the switch.
+		it("a switch that names its model resumes with that model's role", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-switch-role-");
+			const { b, session } = await runA(tempDir);
+			const named = otherModel(session);
+
+			const outcome = await outcomeOf(session.switchSession(b, { model: named }));
+			await session.sessionManager.flush();
+			const disk = await SessionManager.open(b, tempDir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			try {
+				const roles = await disk.withHistory(() => disk.getSessionModels());
+				expect({ outcome, live: session.requestedModel?.id, resumed: roles.default }).toEqual({
+					outcome: "ran: true",
+					live: named.id,
+					resumed: `${named.provider}/${named.id}`,
+				});
+			} finally {
+				await disk.close();
+			}
+		});
+
 		it("a switch into an interrupted turn whose target's model cools serves the fallback with the fallback's context and the abort", async () => {
 			expect(await switchIntoInterruptedTurnWhileTargetCools()).toEqual({
 				switched: "ran: true",
