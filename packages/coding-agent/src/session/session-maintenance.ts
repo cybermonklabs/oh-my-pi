@@ -491,6 +491,9 @@ const PRUNE_CACHE_WARM_SUFFIX_TOKENS = 8_000;
  */
 const PRUNE_IDLE_FLUSH_MS = 90 * 60_000;
 
+/** The longest Anthropic prompt-cache lifetime ("long" retention). */
+const CLAUDE_CACHE_TTL_MS = 60 * 60_000;
+
 /** Share of the room under the compaction trigger a snapcompact archive may fill; the rest is left for new turns. */
 const SNAPCOMPACT_ARCHIVE_SHARE = 0.5;
 
@@ -1397,9 +1400,34 @@ export class SessionMaintenance {
 			start = compactionContextStart(branch, compaction, compactionIndex, payload);
 		}
 		const entries = start === 0 ? branch : branch.slice(start);
-		// The replay range is already sliced, so no additional boundary is needed. Resolving the compaction again
-		// could skip replayed entries when its snapshot lies outside this range.
-		return { entries, keepBoundaryId: undefined };
+		// The replay range is already sliced, so the compaction needs no boundary. Resolving it again could skip
+		// replayed entries when its snapshot lies outside this range.
+		const cut = Math.max(compactionIndex, resetIndex);
+		return { entries, keepBoundaryId: this.#warmClaudeReplyId(branch, cut, model) };
+	}
+
+	/**
+	 * The newest reply after `branch[cut]` that came over the Anthropic Messages API from a model other than `model` (by
+	 * provider and id), read or wrote the prompt cache, and is less than {@link CLAUDE_CACHE_TTL_MS} old. Its model can
+	 * still read the prompt it cached, and a session that fell back to `model` returns to it: a result blanked before
+	 * the reply would make the return write the conversation to the cache again. Replies up to the cut do not count: the
+	 * compaction or `/clear` there replaced the prompt they cached.
+	 */
+	#warmClaudeReplyId(branch: readonly SessionEntry[], cut: number, model: Model | undefined): string | undefined {
+		for (let index = branch.length - 1; index > cut; index--) {
+			const entry = branch[index];
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const { api, provider, model: id, usage, timestamp } = entry.message;
+			if (
+				api === "anthropic-messages" &&
+				(provider !== model?.provider || id !== model.id) &&
+				usage.cacheRead + usage.cacheWrite > 0 &&
+				Date.now() - timestamp < CLAUDE_CACHE_TTL_MS
+			) {
+				return entry.id;
+			}
+		}
+		return undefined;
 	}
 
 	#pruneToolOutputs(): { prunedCount: number; tokensSaved: number } | undefined {
