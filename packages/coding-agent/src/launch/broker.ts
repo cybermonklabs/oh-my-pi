@@ -24,9 +24,10 @@ import {
 	readStoredDaemonRecord,
 	writeDaemonScopeMeta,
 } from "./paths";
-import type { DaemonReadySpec, DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonReadySpec, DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import { daemonProcessDomain, hasLiveDaemonProjectPresence, pruneDeadDaemonRuntimeDirs } from "./presence";
 import {
+	type BrokerDaemonSpec,
 	DAEMON_IDLE_GRACE_ENV,
 	DAEMON_PROJECT_DIR_ENV,
 	DAEMON_PTY_COLUMNS,
@@ -103,7 +104,7 @@ interface ManagedProcess {
 }
 
 interface ManagedDaemon {
-	spec: DaemonSpec;
+	spec: BrokerDaemonSpec;
 	snapshot: DaemonSnapshot;
 	dir: string;
 	log?: DaemonLog;
@@ -922,7 +923,7 @@ class DaemonBroker {
 	): Promise<DaemonRpcResult> {
 		switch (operation.op) {
 			case "ping":
-				return { op: "ping", projectDir: this.#projectDir };
+				return { op: "ping", projectDir: this.#projectDir, completeEnv: true };
 			case "start":
 				return this.#start(operation.spec, operation.owner, operation.replace, operation.awaitReady);
 			case "open":
@@ -1148,7 +1149,7 @@ class DaemonBroker {
 	}
 
 	async #start(
-		spec: DaemonSpec,
+		spec: BrokerDaemonSpec,
 		owner?: string,
 		replace = false,
 		awaitReady = true,
@@ -1296,7 +1297,7 @@ class DaemonBroker {
 		record.pty = session;
 		const options = {
 			cwd: record.spec.cwd,
-			env: managedDaemonEnv({ TERM: "xterm-256color", ...record.spec.env }),
+			env: managedDaemonEnv({ TERM: "xterm-256color", ...record.spec.env }, record.spec.envMode === "complete"),
 			cols: DAEMON_PTY_COLUMNS,
 			rows: DAEMON_PTY_ROWS,
 		};
@@ -1378,7 +1379,7 @@ class DaemonBroker {
 	#launchPipe(record: ManagedDaemon, generation: number): void {
 		const process = Bun.spawn([record.spec.application, ...record.spec.args], {
 			cwd: record.spec.cwd,
-			env: managedDaemonEnv(record.spec.env),
+			env: managedDaemonEnv(record.spec.env, record.spec.envMode === "complete"),
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -1404,7 +1405,7 @@ class DaemonBroker {
 		try {
 			const process = Bun.spawn([record.spec.application, ...record.spec.args], {
 				cwd: record.spec.cwd,
-				env: managedDaemonEnv(record.spec.env),
+				env: managedDaemonEnv(record.spec.env, record.spec.envMode === "complete"),
 				stdio: ["ignore", output.fd, output.fd],
 				...DAEMON_SPAWN_OPTIONS,
 			});

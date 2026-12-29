@@ -10,7 +10,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { acquireFileLock, type FileLockHandle, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { acquireFileLock, type FileLockHandle, logger, startupChildShellEnv, withTimeout } from "@oh-my-pi/pi-utils";
 import { type DaemonBrokerClient, daemonClientForProject, DaemonBrokerRejectedError } from "../../launch/client";
 import { describeDaemon } from "../../launch/ensure";
 import { daemonRuntimeDir } from "../../launch/paths";
@@ -241,7 +241,8 @@ async function adoptOrStart(
 			name,
 			application: launch.executablePath,
 			args: launch.args,
-			env: {},
+			env: { ...startupChildShellEnv },
+			envMode: "complete",
 			cwd: client.projectDir,
 			pty: false,
 			ready: { log: READY_LOG_PATTERN, timeoutMs: READY_TIMEOUT_MS },

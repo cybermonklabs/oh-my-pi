@@ -7,7 +7,7 @@ import {
 	NATIVES_DIR_HANDOFF_ENV_KEY,
 	startedWithNativesDirHandoff,
 } from "@oh-my-pi/pi-natives/natives-dir";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { getAgentDir, getConfigRootDir, getProjectDir, getPuppeteerDir, refreshDirsFromEnv } from "./dirs";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -466,6 +466,18 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 // it now from the updated env. `getAgentDir()` already located the `.env` from
 // the profile name + home, so this re-reads only the directory vars.
 refreshDirsFromEnv();
+
+/** Environment after startup dotenv loading, for workers shared across processes. */
+export const startupEnv: Readonly<Record<string, string | undefined>> = Object.freeze(
+	process.platform === "win32"
+		? Object.fromEntries(Object.entries(Bun.env).map(([name, value]) => [name.toUpperCase(), value]))
+		: { ...Bun.env },
+);
+
+// Capture while the live env still matches startup so the filter can use launch provenance.
+export const startupChildShellEnv: Readonly<Record<string, string>> = Object.freeze(filterChildShellEnv(Bun.env));
+export const startupHomeDir = os.homedir();
+export const startupPuppeteerDir = getPuppeteerDir();
 
 /**
  * Intentional re-export of Bun.env.

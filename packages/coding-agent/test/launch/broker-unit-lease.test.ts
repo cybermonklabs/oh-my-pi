@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { IpcConnection, IpcServer, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import type { DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
 import { daemonBrokerEndpoint } from "../../src/launch/paths";
 import {
@@ -200,6 +200,48 @@ async function withProxy(
 }
 
 describe("connection-owned browser leases on the Sami broker", () => {
+	it.each([
+		["legacy", false],
+		["current", true],
+	] as const)(
+		"starts a complete-environment request through a %s broker",
+		async (_label, completeEnv) => {
+			const warn = spyOn(logger, "warn");
+			try {
+				await withBroker(async (broker, _other, project, runtime) => {
+					const modes: (string | undefined)[] = [];
+					await withProxy(
+						project,
+						runtime,
+						async operation => {
+							if (operation.op === "ping") {
+								return { op: "ping", projectDir: project, ...(completeEnv ? { completeEnv } : {}) };
+							}
+							if (operation.op === "start" || operation.op === "open") {
+								modes.push(operation.spec.envMode);
+								expect(Object.hasOwn(operation.spec, "envMode")).toBe(completeEnv);
+							}
+							return broker.request(operation);
+						},
+						async client => {
+							const spec = { ...browserSpec(project), envMode: "complete" } as const;
+							const started = await client.request({ op: "start", spec: { ...spec, name: "compat-start" } });
+							expect(started.op === "start" && started.daemon.readyAt).toBeGreaterThan(0);
+							const opened = await client.request({ op: "open", spec, policy: POLICY });
+							expect(opened.op === "open" && opened.created && opened.daemon.readyAt).toBeGreaterThan(0);
+						},
+					);
+					expect(modes).toEqual(completeEnv ? ["complete", "complete"] : [undefined, undefined]);
+				});
+				const warnings = warn.mock.calls.filter(([message]) => message.includes("complete-environment support"));
+				expect(warnings).toHaveLength(completeEnv ? 0 : 1);
+			} finally {
+				warn.mockRestore();
+			}
+		},
+		20_000,
+	);
+
 	it("converges concurrent opens, rejects another socket's release, and stops only after the last owned lease", async () => {
 		await withBroker(async (client, other, project) => {
 			const spec = browserSpec(project);

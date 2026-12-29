@@ -5,12 +5,18 @@ import {
 	$which,
 	getPuppeteerDir,
 	isEnoent,
+	isCompiledBinary,
 	isRecord,
 	logger,
 	removeWithRetries,
+	startupEnv,
+	startupHomeDir,
+	startupPuppeteerDir,
 	toError,
 	untilAborted,
 	withTimeout,
+	WhichCachePolicy,
+	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
 import type * as BrowsersNs from "@oh-my-pi/pi-utils/browsers";
 import type { BunFile } from "bun";
@@ -234,9 +240,9 @@ async function loadPuppeteerImport(safeDir: string, prepareSafeDir: boolean): Pr
 	}
 }
 
-export async function loadPuppeteer(): Promise<typeof Puppeteer> {
+export async function loadPuppeteer(safeDir = getPuppeteerDir()): Promise<typeof Puppeteer> {
 	if (puppeteerModule) return puppeteerModule;
-	const loaded = await loadPuppeteerImport(getPuppeteerDir(), true);
+	const loaded = await loadPuppeteerImport(safeDir, true);
 	puppeteerModule = loaded;
 	return loaded;
 }
@@ -323,6 +329,23 @@ async function loadBrowsers(): Promise<typeof BrowsersNs> {
 	return browsersModule;
 }
 
+type ChromiumEnvironment = Readonly<Record<string, string | undefined>>;
+
+interface ChromiumLookup {
+	env?: ChromiumEnvironment;
+	cacheDir(): string;
+	executable?: Promise<string | undefined>;
+	managed?: Promise<string | undefined>;
+	system?: string | null;
+}
+
+const localChromium: ChromiumLookup = { cacheDir: getPuppeteerDir };
+const sharedChromium: ChromiumLookup = { env: startupEnv, cacheDir: () => startupPuppeteerDir };
+
+export function usesSharedChromium(): boolean {
+	return isCompiledBinary() || workerHostEntry() !== null;
+}
+
 /**
  * Resolve the Chromium executable puppeteer will launch.
  *
@@ -341,24 +364,31 @@ async function loadBrowsers(): Promise<typeof BrowsersNs> {
  * Exported so real-browser tests can probe launchability and skip on hosts
  * missing Chrome's system libraries.
  */
-let chromiumExecutablePromise: Promise<string | undefined> | undefined;
-export async function ensureChromiumExecutable(): Promise<string | undefined> {
-	const envPath = process.env.PUPPETEER_EXECUTABLE_PATH;
+export function ensureChromiumExecutable(): Promise<string | undefined> {
+	return resolveChromiumExecutable(localChromium);
+}
+
+export function ensureSharedChromiumExecutable(): Promise<string | undefined> {
+	return resolveChromiumExecutable(sharedChromium);
+}
+
+async function resolveChromiumExecutable(lookup: ChromiumLookup): Promise<string | undefined> {
+	const envPath = (lookup.env ?? process.env).PUPPETEER_EXECUTABLE_PATH;
 	if (envPath) return envPath;
 	// macOS: never route a background daemon through the user's GUI Chrome
 	// bundle; prefer the isolated Chrome for Testing binary instead (#8673).
 	const preferManagedChromium = process.platform === "darwin";
 	if (!preferManagedChromium) {
-		const sysChrome = await resolveSystemChromium();
+		const sysChrome = await resolveSystemChromium(lookup);
 		if (sysChrome) return sysChrome;
 	}
 
-	chromiumExecutablePromise ??= ensureManagedChromium().catch(async err => {
+	lookup.executable ??= ensureManagedChromium(lookup).catch(async err => {
 		// Cache a successful fallback too: the open preflight and the actual
 		// launch both resolve the executable. Otherwise an unavailable download
 		// is retried inside the open deadline immediately after preflight.
 		if (preferManagedChromium) {
-			const sysChrome = await resolveSystemChromium();
+			const sysChrome = await resolveSystemChromium(lookup);
 			if (sysChrome) {
 				logger.warn(
 					"Chrome for Testing unavailable; falling back to the system Chrome bundle. On macOS this can let the " +
@@ -369,14 +399,14 @@ export async function ensureChromiumExecutable(): Promise<string | undefined> {
 				return sysChrome;
 			}
 		}
-		chromiumExecutablePromise = undefined;
+		lookup.executable = undefined;
 		throw new ToolError(
 			`Failed to install Chromium for puppeteer: ${(err as Error).message}. ` +
 				"Set PUPPETEER_EXECUTABLE_PATH to use an existing Chrome/Chromium binary, or install one manually.",
 		);
 	});
 
-	return await chromiumExecutablePromise;
+	return await lookup.executable;
 }
 
 /**
@@ -391,7 +421,7 @@ export async function ensureSignInChromiumExecutable(): Promise<string | undefin
 	const executablePath = await ensureChromiumExecutable();
 	if (!isMicrosoftEdgeExecutable(executablePath)) return executablePath;
 	try {
-		return await ensureManagedChromium();
+		return await ensureManagedChromium(localChromium);
 	} catch (err) {
 		throw new Error(
 			`Browser sign-in cannot use Microsoft Edge and Chrome for Testing is unavailable: ${(err as Error).message}. ` +
@@ -400,17 +430,16 @@ export async function ensureSignInChromiumExecutable(): Promise<string | undefin
 	}
 }
 
-let managedChromiumPromise: Promise<string | undefined> | undefined;
 /** Chrome for Testing under ~/.omp/puppeteer, downloaded on first use; undefined when platform detection fails. */
-function ensureManagedChromium(): Promise<string | undefined> {
-	managedChromiumPromise ??= (async () => {
+function ensureManagedChromium(lookup: ChromiumLookup): Promise<string | undefined> {
+	lookup.managed ??= (async () => {
 		const browsers = await loadBrowsers();
 		const platform = browsers.detectBrowserPlatform();
 		if (!platform) {
 			logger.warn("Could not detect browser platform; relying on puppeteer default resolution");
 			return undefined;
 		}
-		const cacheDir = getPuppeteerDir();
+		const cacheDir = lookup.cacheDir();
 		const { PUPPETEER_REVISIONS } = await import("puppeteer-core/internal/revisions.js");
 		const buildId = PUPPETEER_REVISIONS.chrome;
 		const executablePath = browsers.computeExecutablePath({
@@ -446,13 +475,11 @@ function ensureManagedChromium(): Promise<string | undefined> {
 		);
 		return executablePath;
 	})().catch(err => {
-		managedChromiumPromise = undefined;
+		lookup.managed = undefined;
 		throw err;
 	});
-	return managedChromiumPromise;
+	return lookup.managed;
 }
-
-let resolvedChromium: string | null | undefined; // undefined = unchecked; null = not found
 
 function isExecutableFile(p: string): boolean {
 	try {
@@ -466,7 +493,7 @@ function isExecutableFile(p: string): boolean {
 	}
 }
 
-async function isChromiumExecutable(p: string): Promise<boolean> {
+async function isChromiumExecutable(p: string, env?: ChromiumEnvironment): Promise<boolean> {
 	if (!isExecutableFile(p)) return false;
 	// The version probe below launches the candidate. It exists to reject
 	// non-Chromium `chrome`/`chromium` wrapper scripts that appear on a Linux
@@ -480,6 +507,7 @@ async function isChromiumExecutable(p: string): Promise<boolean> {
 	try {
 		const probeTimeoutMs = 3000;
 		const proc = Bun.spawn([p, "--version"], {
+			env,
 			stdout: "pipe",
 			stderr: "ignore",
 			signal: AbortSignal.timeout(probeTimeoutMs),
@@ -504,6 +532,7 @@ function systemChromiumCandidates(
 	platform: NodeJS.Platform = process.platform,
 	home = os.homedir(),
 	which: (name: string) => string | null | undefined = $which,
+	env: ChromiumEnvironment = process.env,
 ): string[] {
 	const candidates: string[] = [];
 	switch (platform) {
@@ -558,9 +587,9 @@ function systemChromiumCandidates(
 			break;
 		}
 		case "win32": {
-			const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
-			const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
-			const localAppData = process.env.LOCALAPPDATA ?? path.join(home, "AppData\\Local");
+			const programFiles = env.ProgramFiles ?? env.PROGRAMFILES ?? "C:\\Program Files";
+			const programFilesX86 = env["ProgramFiles(x86)"] ?? env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)";
+			const localAppData = env.LOCALAPPDATA ?? path.join(home, "AppData\\Local");
 			candidates.push(
 				path.join(programFiles, "Google\\Chrome\\Application\\chrome.exe"),
 				path.join(programFilesX86, "Google\\Chrome\\Application\\chrome.exe"),
@@ -576,19 +605,28 @@ function systemChromiumCandidates(
 	return candidates;
 }
 
-async function resolveSystemChromium(): Promise<string | undefined> {
-	if (resolvedChromium !== undefined) return resolvedChromium ?? undefined;
+async function resolveSystemChromium(lookup: ChromiumLookup): Promise<string | undefined> {
+	if (lookup.system !== undefined) return lookup.system ?? undefined;
+	const env = lookup.env;
+	const candidates = env
+		? systemChromiumCandidates(
+				process.platform,
+				startupHomeDir,
+				name => $which(name, { PATH: env.PATH ?? "", cache: WhichCachePolicy.Bypass }),
+				env,
+			)
+		: systemChromiumCandidates();
 	const seen = new Set<string>();
-	for (const candidate of systemChromiumCandidates()) {
+	for (const candidate of candidates) {
 		if (!candidate || seen.has(candidate)) continue;
 		seen.add(candidate);
-		if (await isChromiumExecutable(candidate)) {
-			resolvedChromium = candidate;
+		if (await isChromiumExecutable(candidate, env)) {
+			lookup.system = candidate;
 			logger.debug("Using system Chrome/Chromium", { path: candidate });
 			return candidate;
 		}
 	}
-	resolvedChromium = null;
+	lookup.system = null;
 	return undefined;
 }
 
@@ -631,6 +669,7 @@ export interface LaunchHeadlessResult {
 export function buildHeadlessLaunchArgs(
 	viewport: { width: number; height: number },
 	features: HeadlessLaunchFeatures = {},
+	proxyEnv: Readonly<Record<string, string | undefined>> = process.env,
 ): string[] {
 	const launchArgs = [
 		"--no-sandbox",
@@ -643,17 +682,17 @@ export function buildHeadlessLaunchArgs(
 	];
 	if (features.ignoreHttpsErrors) launchArgs.push("--ignore-certificate-errors");
 	if (features.allowFileAccess) launchArgs.push("--allow-file-access-from-files");
-	const proxy = process.env.PUPPETEER_PROXY;
+	const proxy = proxyEnv.PUPPETEER_PROXY;
 	if (proxy) {
 		launchArgs.push(`--proxy-server=${proxy}`);
 		// Chrome (since v72) bypasses proxies for localhost by default. When PUPPETEER_PROXY_BYPASS_LOOPBACK
 		// is true, add <-loopback> so traffic to localhost reaches the proxy (e.g. for mitmdump/auth capture).
-		const bypassLoopback = process.env.PUPPETEER_PROXY_BYPASS_LOOPBACK?.toLowerCase();
+		const bypassLoopback = proxyEnv.PUPPETEER_PROXY_BYPASS_LOOPBACK?.toLowerCase();
 		if (bypassLoopback === "true" || bypassLoopback === "1" || bypassLoopback === "yes" || bypassLoopback === "on") {
 			launchArgs.push("--proxy-bypass-list=<-loopback>");
 		}
 	}
-	const ignoreCert = process.env.PUPPETEER_PROXY_IGNORE_CERT_ERRORS?.toLowerCase();
+	const ignoreCert = proxyEnv.PUPPETEER_PROXY_IGNORE_CERT_ERRORS?.toLowerCase();
 	if (
 		(ignoreCert === "true" || ignoreCert === "1" || ignoreCert === "yes" || ignoreCert === "on") &&
 		!launchArgs.includes("--ignore-certificate-errors")
@@ -855,14 +894,14 @@ export async function resolveSharedBrowserLaunchSpec(opts: {
 	userDataDir: string;
 	viewport?: { width: number; height: number };
 }): Promise<SharedBrowserLaunchSpec | null> {
-	const executablePath = await ensureChromiumExecutable();
+	const executablePath = await ensureSharedChromiumExecutable();
 	if (!executablePath) return null;
-	const puppeteer = await loadPuppeteer();
+	const puppeteer = await loadPuppeteer(startupPuppeteerDir);
 	const vp = opts.viewport ?? DEFAULT_VIEWPORT;
 	const ignored = new Set(stealthIgnoreDefaultArgs(executablePath));
 	const defaults = await puppeteer.defaultArgs({
 		headless: opts.headless,
-		args: buildHeadlessLaunchArgs(vp),
+		args: buildHeadlessLaunchArgs(vp, {}, startupEnv),
 		userDataDir: opts.userDataDir,
 	});
 	return {

@@ -124,17 +124,18 @@ export const SMOKE_TEST_TIMEOUT_MS = 30_000;
  * package manager pruned the prior version directory during an in-flight
  * upgrade, leaving `process.execPath` pointing at a missing path).
  */
-export function resolveExecutablePath(): string {
+export function resolveExecutablePath(searchPath?: string): string {
 	const executable = stripWindowsExtendedLengthPathPrefix(process.execPath);
 	if (isCompiledBinary() && !isExecutable(executable)) {
 		const argv0 = stripWindowsExtendedLengthPathPrefix(process.argv0);
 		const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
+		const whichOptions = { PATH: searchPath, requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass };
 		const candidates = [
 			// Prefer the original launcher when invoked with an absolute path
 			isFullyQualifiedPath(argv0) ? argv0 : null,
-			!isPath ? $which(argv0, { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass }) : null,
+			!isPath ? $which(argv0, whichOptions) : null,
 			// Generic fallback to finding "omp" on PATH
-			$which("omp", { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass }),
+			$which("omp", whichOptions),
 		];
 		for (const candidate of candidates) {
 			if (candidate && isExecutable(candidate)) {
@@ -183,8 +184,8 @@ export function resolveCliEntryCmd(): string[] {
  * embedding) fall back to a cwd-relative `src/cli.ts`, which Bun subprocess
  * IPC handles more reliably under `bun test`.
  */
-export function resolveWorkerSpawnCmd(workerArg: string): WorkerSpawnCommand {
-	const executable = resolveExecutablePath();
+export function resolveWorkerSpawnCmd(workerArg: string, searchPath?: string): WorkerSpawnCommand {
+	const executable = resolveExecutablePath(searchPath);
 	if (isCompiledBinary()) return { cmd: [executable, workerArg] };
 	const hostEntry = workerHostEntry();
 	if (hostEntry) {
@@ -216,8 +217,10 @@ function withNativesDirHandoff(env: Record<string, string>, dir?: string): Recor
  * resolved it. `PI_NATIVES_DIR` is as omp was started with it, so the programs
  * a worker starts (the JS eval kernel's, say) resolve their own.
  */
-export function workerEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
-	const base = $env as Record<string, string | undefined>;
+export function workerEnvFromParent(
+	overlay?: Record<string, string>,
+	base: Readonly<Record<string, string | undefined>> = $env,
+): Record<string, string> {
 	const merged: Record<string, string> = {};
 	for (const key in base) {
 		const value = base[key];
@@ -264,8 +267,8 @@ export function ompDaemonSpecEnv(env: Record<string, string>): Record<string, st
  * directory ({@link ompDaemonSpecEnv}); the broker re-issues it for the daemon's
  * environment, with itself as the parent.
  */
-export function managedDaemonEnv(specEnv: Record<string, string>): Record<string, string> {
-	const env = Object.assign(filterChildShellEnv($env), specEnv);
+export function managedDaemonEnv(specEnv: Record<string, string>, complete = false): Record<string, string> {
+	const env = complete ? { ...specEnv } : Object.assign(filterChildShellEnv($env), specEnv);
 	const handedOver = nativesDirHandoffDir(specEnv[NATIVES_DIR_HANDOFF_ENV_KEY]);
 	return handedOver ? withNativesDirHandoff(env, handedOver) : env;
 }

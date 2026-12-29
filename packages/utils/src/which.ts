@@ -91,9 +91,8 @@ function isXcodeBin(command: string): boolean {
 
 // Resolve the active Xcode developer directory once, without spawning any process.
 // Priority: $DEVELOPER_DIR env → /var/db/xcode_select_link symlink → common fallback paths.
-function getDeveloperDirs(): string | null {
+function getDeveloperDirs(envDir: string | null = process.env.DEVELOPER_DIR ?? null): string | null {
 	// 1. Explicit env override
-	const envDir = process.env.DEVELOPER_DIR;
 	if (envDir && fs.existsSync(envDir)) {
 		return envDir;
 	}
@@ -115,35 +114,36 @@ function getDeveloperDirs(): string | null {
 
 // Build the list of extra toolchain bin directories to check on macOS.
 // Computed lazily once from the resolved developer directory.
-let macosToolPaths: Map<string, string> | undefined;
-function getMacosToolPaths(): Map<string, string> {
-	if (macosToolPaths) return macosToolPaths;
+const macosToolPaths = new Map<string | null | undefined, Map<string, string>>();
+function getMacosToolPaths(developerDir?: string | null): Map<string, string> {
+	const cached = macosToolPaths.get(developerDir);
+	if (cached) return cached;
 	const paths: string[] = [
 		// Always check Command Line Tools (may be independent of Xcode)
 		"/Library/Developer/CommandLineTools/usr/bin",
 	];
-	const devDir = getDeveloperDirs();
+	const devDir = getDeveloperDirs(developerDir);
 	if (devDir) {
 		paths.push(path.join(devDir, "usr/bin"), path.join(devDir, "Toolchains/XcodeDefault.xctoolchain/usr/bin"));
 	}
 
 	// Deduplicate (e.g. devDir may already be CommandLineTools)
-	macosToolPaths = new Map<string, string>();
+	const tools = new Map<string, string>();
 	for (const dir of Array.from(new Set(paths))) {
 		try {
 			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
 				if (entry.isFile() || entry.isSymbolicLink()) {
-					if (macosToolPaths.has(entry.name)) {
-						continue;
+					if (!tools.has(entry.name)) {
+						tools.set(entry.name, path.join(dir, entry.name));
 					}
-					macosToolPaths.set(entry.name, path.join(dir, entry.name));
 				}
 			}
 		} catch {
 			// dir doesn't exist or isn't readable
 		}
 	}
-	return macosToolPaths;
+	macosToolPaths.set(developerDir, tools);
+	return tools;
 }
 
 // Map: cache key -> resolved binary path or null (not found)
@@ -274,7 +274,7 @@ export function $which(command: string, options?: WhichOptions): string | null {
  * @param options - `PATH` (defaults to `process.env.PATH`) and `cwd` for relative entries
  * @returns Distinct filesystem paths; empty when nothing matches
  */
-export function $whichAll(command: string, options?: Bun.WhichOptions): string[] {
+export function $whichAll(command: string, options?: Bun.WhichOptions & { developerDir?: string | null }): string[] {
 	const searchPath = options?.PATH ?? process.env.PATH ?? "";
 	const matches: string[] = [];
 	for (const dir of searchPath.split(path.delimiter)) {
@@ -283,7 +283,7 @@ export function $whichAll(command: string, options?: Bun.WhichOptions): string[]
 		if (match && !matches.includes(match)) matches.push(match);
 	}
 	if (os.platform() === "darwin" && isXcodeBin(command)) {
-		const toolchainMatch = getMacosToolPaths().get(command);
+		const toolchainMatch = getMacosToolPaths(options?.developerDir).get(command);
 		if (toolchainMatch && !matches.includes(toolchainMatch)) matches.push(toolchainMatch);
 	}
 	return matches;

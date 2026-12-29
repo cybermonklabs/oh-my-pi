@@ -1975,8 +1975,8 @@ export class Settings {
 	/**
 	 * Get shell configuration based on settings.
 	 */
-	getShellConfig() {
-		return procmgr.getShellConfig(cfgShellPath.get(this), { configSource: this.#shellPathSource() });
+	getShellConfig(environment?: procmgr.ShellConfigOptions["environment"]) {
+		return procmgr.getShellConfig(cfgShellPath.get(this), { configSource: this.#shellPathSource(), environment });
 	}
 
 	/** Where the effective `shellPath` comes from, for error messages; an overlay defers to its parent. */

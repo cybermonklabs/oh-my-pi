@@ -6,9 +6,8 @@
  * once per settings input change (memoized by the registry), never per call.
  */
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { $env, logger } from "@oh-my-pi/pi-utils";
+import { logger, startupEnv, startupHomeDir } from "@oh-my-pi/pi-utils";
 import { combine } from "../config/registry";
 import { cfgIdaEnabled, cfgIdaInstallDir } from "./settings";
 
@@ -21,11 +20,11 @@ function hasIdalib(dir: string): boolean {
 
 /** `Paths.ida-install-dir` from each `ida-config.json` idalib itself would consult, in order. */
 function configuredInstallDirs(): string[] {
-	const userDirs = ($env.IDAUSR ?? "").split(path.delimiter).filter(Boolean);
+	const userDirs = (startupEnv.IDAUSR ?? "").split(path.delimiter).filter(Boolean);
 	userDirs.push(
 		process.platform === "win32"
-			? path.join($env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming"), "Hex-Rays", "IDA Pro")
-			: path.join(os.homedir(), ".idapro"),
+			? path.join(startupEnv.APPDATA ?? path.join(startupHomeDir, "AppData", "Roaming"), "Hex-Rays", "IDA Pro")
+			: path.join(startupHomeDir, ".idapro"),
 	);
 	const dirs: string[] = [];
 	for (const userDir of userDirs) {
@@ -62,12 +61,12 @@ function defaultInstallDirs(): string[] {
 		case "darwin":
 			return [
 				...childDirs("/Applications", "ida", "Contents/MacOS"),
-				...childDirs(path.join(os.homedir(), "Applications"), "ida", "Contents/MacOS"),
+				...childDirs(path.join(startupHomeDir, "Applications"), "ida", "Contents/MacOS"),
 			];
 		case "win32":
-			return childDirs($env.ProgramFiles ?? "C:\\Program Files", "ida");
+			return childDirs(startupEnv.PROGRAMFILES ?? "C:\\Program Files", "ida");
 		default:
-			return [...childDirs(os.homedir(), "ida"), ...childDirs("/opt", "ida")];
+			return [...childDirs(startupHomeDir, "ida"), ...childDirs("/opt", "ida")];
 	}
 }
 
@@ -82,7 +81,7 @@ export function locateIdaInstall(configured: string | undefined): string | undef
 		logger.warn("ida.installDir has no idalib; IDA features stay hidden", { installDir: configured });
 		return undefined;
 	}
-	const candidates = [$env.IDADIR, ...configuredInstallDirs(), ...defaultInstallDirs()];
+	const candidates = [startupEnv.IDADIR, ...configuredInstallDirs(), ...defaultInstallDirs()];
 	return candidates.find((dir): dir is string => !!dir && hasIdalib(dir));
 }
 

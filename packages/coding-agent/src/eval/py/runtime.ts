@@ -200,9 +200,12 @@ export function rebasePythonRuntime(
 /**
  * Detect virtual environment path from VIRTUAL_ENV or common locations.
  */
-export function resolveVenvPath(cwd: string): string | undefined {
-	if ($env.VIRTUAL_ENV) return $env.VIRTUAL_ENV;
-	if ($env.CONDA_PREFIX) return $env.CONDA_PREFIX;
+export function resolveVenvPath(
+	cwd: string,
+	env: Readonly<Record<string, string | undefined>> = $env,
+): string | undefined {
+	if (env.VIRTUAL_ENV) return env.VIRTUAL_ENV;
+	if (env.CONDA_PREFIX) return env.CONDA_PREFIX;
 	const candidates = [path.join(cwd, ".venv"), path.join(cwd, "venv")];
 	for (const candidate of candidates) {
 		if (fs.existsSync(candidate)) {
@@ -284,7 +287,11 @@ export function resolveExplicitPythonRuntime(
  * `uv` install, or a version-manager shim with no version selected for the cwd,
  * no longer shadows a working system Python.
  */
-export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, string | undefined>): PythonRuntime[] {
+export function enumeratePythonRuntimes(
+	cwd: string,
+	baseEnv: Record<string, string | undefined>,
+	discoveryEnv?: Readonly<Record<string, string | undefined>>,
+): PythonRuntime[] {
 	const runtimes: PythonRuntime[] = [];
 	const seen = new Set<string>();
 	const push = (runtime: PythonRuntime): void => {
@@ -293,7 +300,7 @@ export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, str
 		runtimes.push(runtime);
 	};
 
-	const venvPath = baseEnv.VIRTUAL_ENV ?? resolveVenvPath(cwd);
+	const venvPath = baseEnv.VIRTUAL_ENV ?? resolveVenvPath(cwd, discoveryEnv);
 	if (venvPath) {
 		const binDir = venvBinDir(venvPath);
 		const pythonCandidate = path.join(binDir, process.platform === "win32" ? "python.exe" : "python");
@@ -312,7 +319,11 @@ export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, str
 		});
 	}
 
-	for (const systemPath of [...$whichAll("python"), ...$whichAll("python3")]) {
+	const whichOptions = discoveryEnv && {
+		PATH: discoveryEnv[resolvePathKey(discoveryEnv)] ?? "",
+		developerDir: discoveryEnv.DEVELOPER_DIR ?? null,
+	};
+	for (const systemPath of [...$whichAll("python", whichOptions), ...$whichAll("python3", whichOptions)]) {
 		push({ pythonPath: systemPath, env: { ...baseEnv } });
 	}
 

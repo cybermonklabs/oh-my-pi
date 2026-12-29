@@ -15,10 +15,18 @@ export interface ShellConfig {
 	prefix: string | undefined;
 }
 
+type ShellEnvironment = Readonly<Record<string, string | undefined>>;
+
+interface ShellConfigEnvironment {
+	base: Readonly<Record<string, string>>;
+	lookup: ShellEnvironment;
+}
+
 /** Identifies the settings source users should edit when shell resolution fails. */
 export interface ShellConfigOptions {
 	/** File path or runtime layer that supplied the active shell setting. */
 	configSource?: string;
+	environment?: ShellConfigEnvironment;
 }
 /** Auto-resolved shell (no custom path); kept until {@link refreshShellConfigCache}. */
 let cachedDefaultShellConfig: ShellConfig | null = null;
@@ -37,21 +45,21 @@ let capturedChildShellEnv: Record<string, string> | undefined;
  */
 let spawnEnvProjectDir: string | undefined;
 
-/**
- * Build the spawn environment (cached).
- */
-function buildSpawnEnv(shell: string): Record<string, string> {
-	const noCI = $env.PI_BASH_NO_CI || $env.CLAUDE_BASH_NO_CI;
-	spawnEnvProjectDir ??= getProjectDir();
+function buildSpawnEnv(
+	shell: string,
+	base: Readonly<Record<string, string>>,
+	lookup: ShellEnvironment,
+): Record<string, string> {
+	const noCI = lookup.PI_BASH_NO_CI || lookup.CLAUDE_BASH_NO_CI;
 	return {
-		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, spawnEnvProjectDir)),
+		...base,
 		SHELL: shell,
 		GIT_EDITOR: "true",
 		GPG_TTY: "not a tty",
 		OMPCODE: "1",
 		CLAUDECODE: "1",
 		...(noCI ? {} : { CI: "true" }),
-	} as Record<string, string>;
+	};
 }
 
 /**
@@ -63,7 +71,7 @@ function buildSpawnEnv(shell: string): Record<string, string> {
  *
  * Exported for tests; `env` overrides the process env gate.
  */
-export function getShellArgs(shell: string, env: Record<string, string | undefined> = $env): string[] {
+export function getShellArgs(shell: string, env: ShellEnvironment = $env): string[] {
 	if (isCmdShell(shell)) return ["/c"];
 	const noLogin = env.PI_BASH_NO_LOGIN || env.CLAUDE_BASH_NO_LOGIN;
 	if (isPowerShell(shell)) {
@@ -98,28 +106,31 @@ export function isPosixShell(shell: string): boolean {
 /**
  * Get shell prefix for wrapping commands (profilers, strace, etc.).
  */
-function getShellPrefix(): string | undefined {
-	return $env.PI_SHELL_PREFIX || $env.CLAUDE_CODE_SHELL_PREFIX;
+function getShellPrefix(env: ShellEnvironment): string | undefined {
+	return env.PI_SHELL_PREFIX || env.CLAUDE_CODE_SHELL_PREFIX;
 }
 
 /**
  * Build full shell config from a shell path.
  */
-function buildConfig(shell: string): ShellConfig {
+function buildConfig(shell: string, environment?: ShellConfigEnvironment): ShellConfig {
+	const lookup = environment?.lookup ?? $env;
+	if (!environment) spawnEnvProjectDir ??= getProjectDir();
+	const base = environment?.base ?? capturedChildShellEnv ?? filterChildShellEnv(Bun.env, spawnEnvProjectDir);
 	return {
 		shell,
-		args: getShellArgs(shell),
-		env: buildSpawnEnv(shell),
-		prefix: getShellPrefix(),
+		args: getShellArgs(shell, lookup),
+		env: buildSpawnEnv(shell, base, lookup),
+		prefix: getShellPrefix(lookup),
 	};
 }
 
 /**
  * Resolve a basic shell (bash or sh) as fallback.
  */
-export function resolveBasicShell(): string | undefined {
+export function resolveBasicShell(env?: ShellEnvironment): string | undefined {
 	for (const name of ["bash", "bash.exe", "sh", "sh.exe"]) {
-		const resolved = $which(name);
+		const resolved = $which(name, env ? { PATH: env.PATH ?? "" } : undefined);
 		if (resolved) return resolved;
 	}
 
@@ -158,10 +169,12 @@ export function resolveBasicShell(): string | undefined {
  *
  * Exported for tests; `env` overrides Bun.env-based discovery.
  */
-export function resolveWindowsShell(env: Record<string, string | undefined> = Bun.env): string {
+export function resolveWindowsShell(env: ShellEnvironment = Bun.env): string {
+	const programFiles = env.ProgramFiles ?? env.PROGRAMFILES;
+	const programFilesX86 = env["ProgramFiles(x86)"] ?? env["PROGRAMFILES(X86)"];
 	const gitRoots = [
-		env.ProgramFiles && path.join(env.ProgramFiles, "Git"),
-		env["ProgramFiles(x86)"] && path.join(env["ProgramFiles(x86)"], "Git"),
+		programFiles && path.join(programFiles, "Git"),
+		programFilesX86 && path.join(programFilesX86, "Git"),
 		env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, "Programs", "Git"),
 		env.GIT_INSTALL_ROOT,
 		env.SCOOP && path.join(env.SCOOP, "apps", "git", "current"),
@@ -173,10 +186,10 @@ export function resolveWindowsShell(env: Record<string, string | undefined> = Bu
 		if (fs.existsSync(candidate)) return candidate;
 	}
 
-	const bashOnPath = $which("bash.exe");
+	const whichOptions = env === Bun.env ? undefined : { PATH: env.PATH ?? "" };
+	const bashOnPath = $which("bash.exe", whichOptions);
 	if (bashOnPath) return bashOnPath;
-
-	const shOnPath = $which("sh.exe");
+	const shOnPath = $which("sh.exe", whichOptions);
 	if (shOnPath) {
 		const siblingBash = path.join(path.dirname(shOnPath), "bash.exe");
 		return fs.existsSync(siblingBash) ? siblingBash : shOnPath;
@@ -206,11 +219,13 @@ export function getShellConfig(customShellPath?: string, options: ShellConfigOpt
 		if (!fs.existsSync(customShellPath)) {
 			throw new Error(`Custom shell path not found: ${customShellPath}\nPlease update shellPath in ${configSource}`);
 		}
+		if (options.environment) return buildConfig(customShellPath, options.environment);
 		if (cachedCustomShellConfig?.shell !== customShellPath) {
 			cachedCustomShellConfig = buildConfig(customShellPath);
 		}
 		return cachedCustomShellConfig;
 	}
+	if (options.environment) return buildConfig(resolveDefaultShell(options.environment.lookup), options.environment);
 	cachedDefaultShellConfig ??= buildConfig(resolveDefaultShell());
 	return cachedDefaultShellConfig;
 }
@@ -242,20 +257,20 @@ export function __resetShellConfigCacheForTests(): void {
 }
 
 /** Platform shell discovery used when no custom `shellPath` is configured. */
-function resolveDefaultShell(): string {
+function resolveDefaultShell(env?: ShellEnvironment): string {
 	if (process.platform === "win32") {
-		return resolveWindowsShell();
+		return resolveWindowsShell(env);
 	}
 
 	// Unix: prefer user's shell from $SHELL if it's bash/zsh and executable
-	const userShell = Bun.env.SHELL;
+	const userShell = (env ?? Bun.env).SHELL;
 	const isValidShell = userShell && (userShell.includes("bash") || userShell.includes("zsh"));
 	if (isValidShell && isExecutable(userShell)) {
 		return userShell;
 	}
 
 	// 4. Fallback: use basic shell
-	return resolveBasicShell() ?? "sh";
+	return resolveBasicShell(env) ?? "sh";
 }
 
 /**

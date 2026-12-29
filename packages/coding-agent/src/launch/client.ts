@@ -138,6 +138,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 	#completionReplayTimer: NodeJS.Timeout | undefined;
 	#connectedOnce = false;
 	#socket: IpcConnection | undefined;
+	#legacyEnvWarned = false;
 	#connectPromise: Promise<void> | undefined;
 	#closed = false;
 	#completionReconnectTimer: NodeJS.Timeout | undefined;
@@ -157,6 +158,24 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		const socket = this.#socket;
 		if (signal?.aborted) throw new Error("Daemon broker request aborted");
 		if (!socket || socket.closed) throw new Error("Daemon broker socket is unavailable");
+
+		if ((operation.op === "start" || operation.op === "open") && operation.spec.envMode === "complete") {
+			const support = await this.request({ op: "ping" }, signal);
+			if (signal?.aborted) throw new Error("Daemon broker request aborted");
+			if (socket.closed || this.#socket !== socket) throw new Error("Daemon broker disconnected during negotiation");
+			if (support.op !== "ping" || support.completeEnv !== true) {
+				if (!this.#legacyEnvWarned) {
+					this.#legacyEnvWarned = true;
+					logger.warn(
+						"The daemon broker lacks complete-environment support. Daemon launches inherit the broker environment until the broker restarts.",
+						{ projectDir: this.projectDir },
+					);
+				}
+				const spec = { ...operation.spec };
+				delete spec.envMode;
+				operation = { ...operation, spec };
+			}
+		}
 
 		const completionUnsubscribes = [...this.#completionUnsubscribes];
 		const completionReplays = [...this.#completionReplays];
@@ -375,6 +394,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 
 	#bindSocket(socket: IpcConnection): void {
 		this.#socket = socket;
+		this.#legacyEnvWarned = false;
 		socket.start(
 			line => this.#onLine(line),
 			() => {

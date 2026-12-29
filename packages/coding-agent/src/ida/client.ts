@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, ipcEndpoint } from "@oh-my-pi/pi-natives";
-import { logger, postmortem, ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, ptree, startupChildShellEnv, startupEnv, untilAborted } from "@oh-my-pi/pi-utils";
 import { TERMINAL_STATES } from "@oh-my-pi/pi-tui/apps/ps-data";
 import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
@@ -338,7 +338,7 @@ async function startHost(
 		runtime: await resolveIdaRuntime(session),
 		idleCloseMs: cfgIdaIdleCloseSec.get(session.settings) * 1000,
 	};
-	const spawn = resolveWorkerSpawnCmd(IDA_HOST_WORKER_ARG);
+	const spawn = resolveWorkerSpawnCmd(IDA_HOST_WORKER_ARG, startupEnv.PATH ?? "");
 	let started: DaemonSnapshot;
 	try {
 		const result = await broker.request({
@@ -348,7 +348,8 @@ async function startHost(
 				application: spawn.cmd[0]!,
 				// The trailing ref is ignored by the host; it labels the `omp ps` COMMAND column.
 				args: [...spawn.cmd.slice(1), idbRef(loc)],
-				env: ompDaemonSpecEnv({ [IDA_HOST_CONFIG_ENV]: JSON.stringify(config) }),
+				env: ompDaemonSpecEnv({ ...startupChildShellEnv, [IDA_HOST_CONFIG_ENV]: JSON.stringify(config) }),
+				envMode: "complete",
 				cwd: spawn.cwd ?? broker.projectDir,
 				pty: false,
 				ready: { log: IDA_HOST_READY_PATTERN, timeoutMs: READY_TIMEOUT_MS },
@@ -511,10 +512,10 @@ export async function smokeTestIdaHost(): Promise<void> {
 		runtime: { pythonPath: "python3", env: {} },
 		idleCloseMs: 0,
 	};
-	const spawn = resolveWorkerSpawnCmd(IDA_HOST_WORKER_ARG);
+	const spawn = resolveWorkerSpawnCmd(IDA_HOST_WORKER_ARG, startupEnv.PATH ?? "");
 	const proc = ptree.spawn(spawn.cmd, {
 		cwd: spawn.cwd,
-		env: workerEnvFromParent({ [IDA_HOST_CONFIG_ENV]: JSON.stringify(config) }),
+		env: workerEnvFromParent({ [IDA_HOST_CONFIG_ENV]: JSON.stringify(config) }, startupEnv),
 	});
 	try {
 		const deadline = Date.now() + SMOKE_TEST_TIMEOUT_MS;

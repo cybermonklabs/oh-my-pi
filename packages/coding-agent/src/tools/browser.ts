@@ -15,7 +15,7 @@ import {
 	normalizeConnectedCdpUrl,
 	releaseBrowser,
 } from "./browser/registry";
-import { ensureChromiumExecutable } from "./browser/launch";
+import { ensureChromiumExecutable, ensureSharedChromiumExecutable, usesSharedChromium } from "./browser/launch";
 import { resolveInitScriptSources } from "./browser/open-options";
 import { resolveRelayKind } from "./browser/relay/kind";
 import { relayExtensionNotice } from "./browser/relay/probe";
@@ -453,7 +453,9 @@ async function openOnKind(
 	// connections where installation alone exceeds that budget.
 	// The download promise is module-cached, so a caller abort here leaves it
 	// finishing in the background and the next open picks up the result.
-	if (kind.kind === "headless") await untilAborted(signal, () => ensureChromiumExecutable());
+	if (kind.kind === "headless") {
+		await untilAborted(signal, usesSharedChromium() ? ensureSharedChromiumExecutable : ensureChromiumExecutable);
+	}
 
 	// The requested timeout must cover the *entire* open — browser
 	// acquisition (CDP discovery/connect), queued tab acquisition, worker

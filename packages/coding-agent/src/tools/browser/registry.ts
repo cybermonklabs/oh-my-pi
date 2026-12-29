@@ -16,6 +16,7 @@ import {
 	loadPuppeteer,
 	removeUserDataDir,
 	type UserAgentOverride,
+	usesSharedChromium,
 } from "./launch";
 import { reapOrphanSharedTargets } from "./orphan-registry";
 import { ensureRelayDaemon, isLoopbackRelayUrl, restartRelayDaemon } from "./relay/daemon";
@@ -228,7 +229,7 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		// per-process launches are what produced launch storms and orphaned
 		// process trees. The process-local launch survives only for hosts that
 		// cannot spawn the broker (bun test, SDK embedding without a CLI entry).
-		if (isCompiledBinary() || workerHostEntry() !== null) {
+		if (usesSharedChromium()) {
 			return await openSharedHeadlessHandle(kind, opts);
 		}
 		const { browser, wsEndpoint, userDataDir } = await launchHeadlessBrowser({

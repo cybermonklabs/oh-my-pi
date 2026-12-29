@@ -11,6 +11,10 @@ import {
  */
 export { DAEMON_BROKER_WORKER_ARG } from "../cli/worker-selectors";
 
+export interface BrokerDaemonSpec extends DaemonSpec {
+	/** Omit to overlay env on the broker's environment, as legacy specs do. */
+	envMode?: "complete";
+}
 /** Fixed dimensions negotiated with every supervised PTY. */
 export const DAEMON_PTY_COLUMNS = 120;
 export const DAEMON_PTY_ROWS = 40;
@@ -36,7 +40,7 @@ export interface DaemonLeasePolicy {
 
 /** Find or start a daemon and take one connection-owned lease. */
 export interface DaemonOpenRequest {
-	spec: DaemonSpec;
+	spec: BrokerDaemonSpec;
 	owner?: string;
 	replace?: boolean;
 	awaitReady?: boolean;
@@ -66,7 +70,7 @@ export type DaemonOperation =
 	| { op: "ping" }
 	| {
 			op: "start";
-			spec: DaemonSpec;
+			spec: BrokerDaemonSpec;
 			owner?: string;
 			replace?: boolean;
 			/** `false` answers once the process launches; follow with a `wait` for readiness. Legacy brokers ignore it and wait. */
@@ -107,7 +111,7 @@ export type DaemonOperation =
 
 /** Typed broker result decoded before it reaches tool code. */
 export type DaemonRpcResult =
-	| { op: "ping"; projectDir: string }
+	| { op: "ping"; projectDir: string; completeEnv?: boolean }
 	| {
 			op: "start";
 			daemon: DaemonSnapshot;
@@ -139,7 +143,7 @@ export type DaemonRpcResult =
 	| { op: "stop"; daemon: DaemonSnapshot }
 	| { op: "restart"; daemon: DaemonSnapshot }
 	| { op: "mode"; daemon: DaemonSnapshot }
-	| { op: "describe"; daemon: DaemonSnapshot; spec: DaemonSpec; generation?: number }
+	| { op: "describe"; daemon: DaemonSnapshot; spec: BrokerDaemonSpec; generation?: number }
 	| { op: "cancel"; cancelled: boolean }
 	| { op: "shutdown" };
 
@@ -266,14 +270,17 @@ function readySpec(value: unknown): DaemonReadySpec {
 }
 
 /** Decode and validate a daemon launch specification. */
-export function parseDaemonSpec(value: unknown): DaemonSpec {
+export function parseDaemonSpec(value: unknown): BrokerDaemonSpec {
 	const source = record(value, "daemon spec");
+	const envMode = source.envMode;
+	if (envMode !== undefined && envMode !== "complete") throw new Error("Invalid daemon environment mode");
 	const detached = source.detached === undefined ? false : booleanValue(source.detached, "spec.detached");
 	return {
 		name: stringValue(source.name, "spec.name"),
 		application: stringValue(source.application, "spec.application"),
 		args: stringArray(source.args, "spec.args"),
 		env: stringRecord(source.env, "spec.env"),
+		...(envMode === "complete" ? { envMode } : {}),
 		cwd: stringValue(source.cwd, "spec.cwd"),
 		pty: booleanValue(source.pty, "spec.pty"),
 		ready: source.ready === undefined ? undefined : readySpec(source.ready),
@@ -469,7 +476,13 @@ export function parseDaemonRpcResult(operation: DaemonOperation, value: unknown)
 	const source = record(value, `${operation.op} result`);
 	switch (operation.op) {
 		case "ping":
-			return { op: "ping", projectDir: stringValue(source.projectDir, "result.projectDir") };
+			return {
+				op: "ping",
+				projectDir: stringValue(source.projectDir, "result.projectDir"),
+				...(source.completeEnv === undefined
+					? {}
+					: { completeEnv: booleanValue(source.completeEnv, "result.completeEnv") }),
+			};
 		case "start":
 			return {
 				op: "start",

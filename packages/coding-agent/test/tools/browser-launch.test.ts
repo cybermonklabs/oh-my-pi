@@ -10,7 +10,6 @@ import {
 	launchHeadlessBrowser,
 	loadPuppeteer,
 	removeUserDataDir,
-	resolveSharedBrowserLaunchSpec,
 	stealthIgnoreDefaultArgs,
 	systemChromiumCandidatesForTest,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
@@ -23,6 +22,7 @@ import { chromiumAvailable } from "./chromium-probe";
 
 const EXECUTABLE_PROBE = path.resolve(import.meta.dir, "../fixtures/browser-executable-probe.ts");
 const HEADLESS_OWNER = path.resolve(import.meta.dir, "../fixtures/headless-browser-owner.ts");
+const PROXY_ENV_PROBE = path.resolve(import.meta.dir, "../fixtures/browser-launch-proxy-env.ts");
 /** What the owner fixture prints about the browser it launched. */
 type OwnerReport = { wsEndpoint: string; userDataDir: string; pid?: number };
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -79,20 +79,71 @@ describe("browser launch stealth defaults", () => {
 });
 
 describe("shared browser launch", () => {
-	it("suppresses the broker-owned blank startup window", async () => {
-		const previousExecutable = process.env.PUPPETEER_EXECUTABLE_PATH;
-		process.env.PUPPETEER_EXECUTABLE_PATH = "/test/chrome";
-		try {
-			const launch = await resolveSharedBrowserLaunchSpec({
-				headless: true,
-				userDataDir: "/test/profile",
+	it.each([
+		["absent", {}, undefined, []],
+		[
+			"from the launcher",
+			{ PUPPETEER_PROXY: "http://127.0.0.1:3128", PUPPETEER_PROXY_BYPASS_LOOPBACK: "1" },
+			undefined,
+			["--proxy-server=http://127.0.0.1:3128", "--proxy-bypass-list=<-loopback>"],
+		],
+		[
+			"from the project dotenv",
+			{},
+			"PUPPETEER_PROXY=http://127.0.0.1:3129\nPUPPETEER_PROXY_IGNORE_CERT_ERRORS=on\n",
+			["--proxy-server=http://127.0.0.1:3129", "--ignore-certificate-errors"],
+		],
+	] as const)(
+		"uses startup proxy settings %s and gives private launches the live proxy",
+		async (_label, startup, dotenv, expected) => {
+			await using dir = await TempDir.create("@browser-proxy-env-");
+			if (dotenv) await Bun.write(dir.join(".env"), dotenv);
+			const child = Bun.spawn([process.execPath, "--no-env-file", PROXY_ENV_PROBE], {
+				cwd: dir.path(),
+				env: {
+					...probeEnv(),
+					...startup,
+					PUPPETEER_EXECUTABLE_PATH: "/test/startup-chromium",
+					OMP_CONFIG_ROOT: dir.join("config"),
+					PI_TEST_RUNTIME: "1",
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+				signal: AbortSignal.timeout(20_000),
 			});
+			const [out, err, exit] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+			expect(exit, err).toBe(0);
+			const result = JSON.parse(out);
+			expect(result.private).toEqual([
+				"--proxy-server=http://127.0.0.1:3199",
+				"--proxy-bypass-list=<-loopback>",
+				"--ignore-certificate-errors",
+			]);
+			expect(result.shared).toEqual([...expected]);
+		},
+		25_000,
+	);
 
-			expect(launch?.args).toContain("--no-startup-window");
-		} finally {
-			if (previousExecutable === undefined) delete process.env.PUPPETEER_EXECUTABLE_PATH;
-			else process.env.PUPPETEER_EXECUTABLE_PATH = previousExecutable;
-		}
+	it("suppresses the broker-owned blank startup window", async () => {
+		await using dir = await TempDir.create("@browser-startup-executable-");
+		const child = Bun.spawn([process.execPath, "--no-env-file", PROXY_ENV_PROBE], {
+			cwd: dir.path(),
+			env: {
+				...probeEnv(),
+				PUPPETEER_EXECUTABLE_PATH: "/test/startup-chromium",
+				OMP_CONFIG_ROOT: dir.join("config"),
+				PI_TEST_RUNTIME: "1",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+			signal: AbortSignal.timeout(20_000),
+		});
+		const [out, err, exit] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+		expect(exit, err).toBe(0);
+		const launch = JSON.parse(out);
+		expect(launch.sharedArgs).toContain("--no-startup-window");
+		expect(launch.privateExecutable).toBe("/test/live-chromium");
+		expect(launch.sharedExecutable).toBe("/test/startup-chromium");
 	});
 });
 
