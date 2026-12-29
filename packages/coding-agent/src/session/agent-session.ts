@@ -9216,11 +9216,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		route.checkedCompaction = true;
 		if (!compactionResult.continuationScheduled && !compactionResult.automaticContinuationBlocked) return "next";
 		// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
+		// Written as the error tail writes it: after a read of the stored branch's end, and not when a retry's end
+		// already named it as unsaved.
 		if (
 			compactionResult.automaticContinuationBlocked &&
 			(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
 		) {
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			await this.#recovery.persistRunTerminalTurn(msg);
 		}
 		// Like the error tail it skips: a dead end that took the stored turn out of the live context
 		// records the drop, so a rebuild drops the turn too.
@@ -9308,8 +9310,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the last tool result and the provider's errorMessage is lost (#6249).
 			// Idempotent and a no-op for non-empty turns. Content-less overflow
 			// rejections stay live-UI only per the auto-compaction progress guard:
-			// persisting one would replay an empty assistant turn on reload.
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			// persisting one would replay an empty assistant turn on reload. Written
+			// with a retry end's check of the stored branch's end: one that cannot
+			// read it writes nothing and tells the user.
+			await this.#recovery.persistRunTerminalTurn(msg);
 		}
 		this.#recovery.releaseRetry(route.end);
 
@@ -9330,7 +9334,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const compactionResult = route.compactionResult;
 		if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			await this.#recovery.persistRunTerminalTurn(msg);
 		}
 		// A dead end or a terminal timeout that took the stored turn out of the live context leaves no retry to
 		// record it: record the drop, so a rebuild drops the turn too.
