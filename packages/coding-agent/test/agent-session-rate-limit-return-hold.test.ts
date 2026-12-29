@@ -283,6 +283,24 @@ describe("retry.rateLimitReturnHoldMs", () => {
 		expect(requests.at(-1)!.reply).toBe("done");
 	});
 
+	it("a fallback's failure for good ends the turn when the primary has no key and the last model cools", async () => {
+		const { live, requests } = start(
+			HOLD_MS,
+			(id, attempt) => (id === PRIMARY ? "refuse" : attempt === 1 ? "done" : "reject"),
+			[FALLBACK, LAST],
+		);
+		await turn(live, "Refused once");
+		clockAt(Date.now() + 2 * STATED_WAIT_MS);
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async model =>
+			model.id === PRIMARY ? undefined : "anthropic-test-key",
+		);
+		modelRegistry.suppressSelector(`anthropic/${LAST}`, Date.now() + 4 * 60_000);
+
+		await turn(live, "The fallback cannot go on");
+
+		expect(requests.map(request => request.model)).toEqual([PRIMARY, FALLBACK, FALLBACK]);
+	});
+
 	it("a held model in the middle of the chain takes the turn over while the primary cools", async () => {
 		const { live, requests } = start(
 			HOLD_MS,

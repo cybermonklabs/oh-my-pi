@@ -1257,9 +1257,9 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Whether a route that took a return hold in this conversation could serve in place of `serving`, whose reply
-	 * `failed`. The hold may be what kept the session on `serving`, and may have ended during that request. A cooling
-	 * route does not count: a turn that would end without the hold must not wait for one.
+	 * Whether a route that took a return hold in this conversation may take over from `serving`, whose reply `failed`.
+	 * The hold may be what kept the session on `serving`, and may have ended during that request. The walk decides
+	 * whether a route can serve now, and never waits for one (`servesNow`): without the hold the turn would end.
 	 */
 	#returnHoldLeavesRoute(serving: Model, failed: AssistantMessage): boolean {
 		const requested = this.#host.requestedModel();
@@ -3776,7 +3776,8 @@ export class TurnRecovery {
 	 * - `same`: none can serve now and sami's rule retries the failed model: rather than wait for a
 	 *   cooling one (`sameModelRetry`), or when no other route can serve at all (`retriesFailedRoute`,
 	 *   also for a rate limit that `retry.rateLimitWalksChain` walks): nothing is recorded, since the
-	 *   guard would refuse that retry on a cooling route, and the policy retries the failed model;
+	 *   guard would refuse that retry on a cooling route, and the policy retries the failed model. Also
+	 *   when only a past return hold let the failure walk (`servesNow`): the policy then ends the turn;
 	 * - `end`: no other route can serve and none is cooling (or there is no other candidate at all), and
 	 *   no same-model retry follows: the walk found nothing, the cooldown is recorded, and the policy ends
 	 *   the turn. With no other candidate at all, a usage limit (a billing cap included) records a walk-only
@@ -3805,6 +3806,8 @@ export class TurnRecovery {
 			failure: RouteFailure;
 			/** The failure is a rate limit: the route the walk leaves takes a return hold ({@link #holdReturn}). */
 			rateLimited: boolean;
+			/** Only a past return hold lets the failure walk: with no route that can serve now, it is `same`. */
+			servesNow: boolean;
 			refusalWalk: boolean;
 			preserveFailedTurn: boolean;
 		},
@@ -3916,7 +3919,7 @@ export class TurnRecovery {
 		const outcome: RouteAfterFailure =
 			answer.kind === "model"
 				? "switch"
-				: options.sameModelRetry
+				: options.sameModelRetry || options.servesNow
 					? "same"
 					: answer.kind !== "none"
 						? "await"
@@ -4023,10 +4026,14 @@ export class TurnRecovery {
 			return false;
 		}
 		if (this.#hasReplayUnsafeOutput(message)) return false;
-		if (this.#returnHoldLeavesRoute(model, message)) return true;
-		const currentSelector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
-		return this.retryFallbackChainKeys(currentSelector).some(
-			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,
+		return this.#hasFallbackOf(model) || this.#returnHoldLeavesRoute(model, message);
+	}
+
+	/** Whether a fallback chain covers `model` itself, with a candidate to go to. */
+	#hasFallbackOf(model: Model): boolean {
+		const selector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
+		return this.retryFallbackChainKeys(selector).some(
+			role => this.findRetryFallbackCandidates(role, selector).length > 0,
 		);
 	}
 
@@ -4632,6 +4639,7 @@ export class TurnRecovery {
 								errorMessage,
 							},
 					rateLimited,
+					servesNow: options?.hardErrorFallback === true && !this.#hasFallbackOf(currentModel),
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
 				});
