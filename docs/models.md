@@ -572,9 +572,13 @@ this list:
   (chat, embedding, image, speech, judge): the endpoint's list is the authority for every kind it
   serves. A catalog model the endpoint did not list is not offered: `omp models` does not list it,
   and no role, picker or fallback selects it. An id the catalog does not know is offered, unless
-  it is in another vendor's model family (below); when its row names one output (`embeddings` or
-  `image`, in `output`, `output_modalities` or `architecture.output_modalities`) and the provider
-  runs that kind, it is offered as that kind.
+  it is in another vendor's model family (below). A catalog model that the endpoint lists under the
+  provider's own prefix (`openai/gpt-5.6-terra`) is offered beside that entry, as `gpt-5.6-terra`
+  with the catalog's price, limits and inputs, and is sent under that bare id: the exact name
+  `openai/gpt-5.6-terra` in a role, an agent file, a fallback step or `--model` is this model, and
+  `openai/openai/gpt-5.6-terra` is the entry. When an unknown id's row names one output
+  (`embeddings` or `image`, in `output`, `output_modalities` or `architecture.output_modalities`)
+  and the provider runs that kind, it is offered as that kind.
   Models declared under the provider's `models` are always offered. omp offers only models it can
   run: a listed Gemini id the catalog lacks is offered when its native row lists
   `generateContent`; a non-chat Gemini model (a Decisions judge, an `embedContent` embedding)
@@ -697,10 +701,10 @@ providers:
   rule recognises, or exactly `chat-latest`. An entry with another mode (`embedding`, `realtime`,
   `rerank`) or none is not offered.
 - **Whose entry.** An entry under the provider's own prefix (`openai/gpt-6.3-astra`) is the
-  provider's, and is offered and sent under that listed id; the catalog's own entry stays available
-  by its exact name (`gpt-6.3-astra`). Whether it is a chat model is read from its id without the
-  prefix, but it is a model of its own: it takes no name, reasoning, limit or price from the catalog
-  entry. Google also takes `vertex_ai/` entries, under their listed id. An entry under another
+  provider's, and is offered and sent under that listed id. The catalog's own entry for the bare id,
+  where it has one, is offered beside it and sent under the bare id. Whether the listed entry is a
+  chat model is read from its id without the prefix, but it is a model of its own: it takes no name,
+  reasoning, limit or price from the catalog entry. Google also takes `vertex_ai/` entries, under their listed id. An entry under another
   prefix (`pbc/`, `astra-preview/`) is not the provider's. A bare entry is the provider's when its
   catalog lists the id or the id's model family.
 - **The rows.** Each model uses the provider's gateway API: `anthropic-messages`,
@@ -802,7 +806,8 @@ answer, or that runs offline, lands nothing: the provider keeps the rows and des
 offered, and the models.dev rows that pass fetched in their place are not added.
 
 Each discovered model is sent only under ids its endpoint lists. A model the endpoint lists under
-its own prefix is offered under that id; the catalog's own entry stays available by its exact name.
+its own prefix is offered under that id. The catalog's own entry for the bare id is offered beside it
+and is sent under the bare id, which the endpoint has to accept as well.
 Such a listing (`openai/gpt-6.3-astra`) is a model of its own, sent under the listed id: it takes no
 name, limit, price or reasoning from the catalog entry of its bare id (`gpt-6.3-astra`), and with no
 name of its own it is named by its listed id. A name the listing gives replaces the catalog's name,

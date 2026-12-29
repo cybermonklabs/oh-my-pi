@@ -42,9 +42,16 @@ const fixture = JSON.parse(
 // another namespace (`team-a/`, `preview-b/`, `probe/`), a missing or non-chat mode, an id the
 // Responses rule excludes (`gpt-image-*`) and an entry of another provider are not offered. Every
 // offered entry keeps the id the gateway listed, under the provider's own prefix (`openai/…`) as
-// under `vertex_ai/`.
+// under `vertex_ai/`. The catalog's row of an entry listed under the provider's own prefix is offered
+// beside it by its bare id (`gpt-4o`); a `vertex_ai/` entry has no such row.
 const SAMPLE_ROSTERS = {
-	anthropic: ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6", "claude-opus-4-5"],
+	anthropic: [
+		"anthropic/claude-haiku-4-5",
+		"anthropic/claude-sonnet-4-6",
+		"claude-haiku-4-5",
+		"claude-opus-4-5",
+		"claude-sonnet-4-6",
+	],
 	google: [
 		"gemini-4-carbon",
 		"google/gemini-review-sample",
@@ -54,7 +61,15 @@ const SAMPLE_ROSTERS = {
 	// At G the openai-responses heuristic leaves out `gpt-audio*` and `*-search-api*` (D2's member
 	// 12c5d1b6, behavior.kdl), so the gateway's chat gate for openai (plan §2.4) drops the sample's
 	// `gpt-5-search-api` and `gpt-audio-mini`, which OpenAI serves on Chat Completions only.
-	openai: ["gpt-4.1", "openai/chat-latest", "openai/gpt-4o", "openai/gpt-5.3-codex", "openai/gpt-review-sample"],
+	openai: [
+		"gpt-4.1",
+		"gpt-4o",
+		"gpt-5.3-codex",
+		"openai/chat-latest",
+		"openai/gpt-4o",
+		"openai/gpt-5.3-codex",
+		"openai/gpt-review-sample",
+	],
 } as const;
 
 describe("gateway list opt-in", () => {
@@ -299,7 +314,11 @@ describe("gateway list opt-in", () => {
 		configure({ anthropic: { ...config(), models: [{ id: "kimi-k3.1-pro", api: "anthropic-messages" }] } });
 		const restarted = registry(async () => new Response("", { status: 503 }));
 		await restarted.refreshProvider("anthropic", "online");
-		expect(offered(restarted, "anthropic")).toEqual(["anthropic/claude-sonnet-4-5", "kimi-k3.1-pro"]);
+		expect(offered(restarted, "anthropic")).toEqual([
+			"anthropic/claude-sonnet-4-5",
+			"claude-sonnet-4-5",
+			"kimi-k3.1-pro",
+		]);
 	});
 
 	test("R7: removing opt-in reads the pre-existing base roster, not the gateway roster", async () => {
@@ -322,7 +341,7 @@ describe("gateway list opt-in", () => {
 		const restarted = registry(async () => new Response("", { status: 503 }));
 		await restarted.refreshProvider("openai", "online");
 		expect(offered(restarted, "openai")).toEqual(["gpt-live-1.1"]);
-		expect(gatewayOffered).toEqual(["openai/chat-latest", "openai/gpt-5.3-codex"]);
+		expect(gatewayOffered).toEqual(["gpt-5.3-codex", "openai/chat-latest", "openai/gpt-5.3-codex"]);
 	});
 
 	test("R7: Anthropic reuses its base row after removing opt-in or enabling same-address Foundry", async () => {
@@ -403,7 +422,7 @@ describe("gateway list opt-in", () => {
 			const models = registry(fetch);
 			await models.refreshProvider("openai", "online");
 			expect(proxies).toEqual(["http://proxy.example:3128"]);
-			expect(offered(models, "openai")).toEqual(["openai/gpt-5"]);
+			expect(offered(models, "openai")).toEqual(["gpt-5", "openai/gpt-5"]);
 		} finally {
 			delete Bun.env.PI_PROXY_OPENAI;
 			__resetProxyCache();
@@ -660,7 +679,8 @@ describe("gateway list opt-in", () => {
 		const models = registry(net.fetch);
 		await models.refreshProvider("openai", "online");
 		expect(net.requests).toHaveLength(1);
-		expect(offered(models, "openai")).toEqual(listed);
+		// The catalog's `gpt-4o-mini` row stands beside its listing; the other two have no catalog row.
+		expect(offered(models, "openai")).toEqual(["gpt-4o-mini", ...listed]);
 		const sent = listed.map(id => {
 			const row = models.find("openai", id);
 			return [id, row?.api, row?.requestModelId ?? row?.id];
