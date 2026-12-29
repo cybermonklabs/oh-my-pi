@@ -34,7 +34,10 @@ const AGENT: AgentDefinition = {
 	source: "bundled",
 };
 
-const workspace = useMockWorkspace("@omp-pending-jobs-block-", "test/pending-jobs-block", { irc: true, jobs: true });
+const workspace = useMockWorkspace("@omp-pending-jobs-block-", "test/pending-jobs-block", {
+	irc: true,
+	jobs: true,
+});
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -58,6 +61,8 @@ async function startRun(options: {
 	idleTimeout: string;
 	/** `task.softRequestBudget`: the run's free turns stop at 1.5 times as many requests. */
 	budget?: number;
+	/** Runs while the model answers {@link QUESTION}. */
+	onQuestion?: () => Promise<void>;
 	structured?: boolean;
 	signal?: AbortSignal;
 }) {
@@ -75,6 +80,8 @@ async function startRun(options: {
 	cleanups.push(() => ids.forEach(finish));
 	const inputs: string[] = [];
 	const times: number[] = [];
+	/** For each prompt the run sent after its first turn began: whether a turn was running then. */
+	const promptedMidTurn: boolean[] = [];
 	const waiting = Promise.withResolvers<void>();
 	const pauses: Array<PromiseWithResolvers<void>> = [];
 	const pause = (n: number) => (pauses[n - 1] ??= Promise.withResolvers<void>());
@@ -87,6 +94,11 @@ async function startRun(options: {
 				if (event.type === "agent_pause") pause(++paused).resolve();
 			}),
 		);
+		const prompt = session.prompt.bind(session);
+		vi.spyOn(session, "prompt").mockImplementation((...args) => {
+			promptedMidTurn.push(session.isStreaming);
+			return prompt(...args);
+		});
 		const waitForRunEnd = session.waitForRunEnd.bind(session);
 		vi.spyOn(session, "waitForRunEnd").mockImplementation(() => {
 			waiting.resolve();
@@ -98,7 +110,7 @@ async function startRun(options: {
 			? { content: [{ type: "toolCall", name: "yield", arguments: { data: text } }] }
 			: { content: [text] };
 	const mock = createMockModel({
-		handler: context => {
+		handler: async context => {
 			const input = latestInput(context);
 			inputs.push(input);
 			times.push(performance.now());
@@ -111,7 +123,10 @@ async function startRun(options: {
 			const result = ids.find(id => input.includes(`RESULT-${id}`));
 			if (options.later && result === options.jobs[0]) start(options.later);
 			if (result) return report(`REPORT with RESULT-${result}`);
-			if (input.includes(QUESTION)) return { content: ["ANSWER"] };
+			if (input.includes(QUESTION)) {
+				await options.onQuestion?.();
+				return { content: ["ANSWER"] };
+			}
 			return { content: ["The build still runs."] };
 		},
 	});
@@ -150,6 +165,7 @@ async function startRun(options: {
 		finish,
 		inputs,
 		times,
+		promptedMidTurn,
 		reminders: () => inputs.filter(input => input.includes(REMINDER)),
 		/** Settles once the run waits for its jobs; a run that never does ends at {@link RUNAWAY}. */
 		quiet: () => Promise.race([waiting.promise, run]),
@@ -267,5 +283,43 @@ it("reminds again once a wait took as long as wait.idleTimeout allows", async ()
 
 	expect(child.reminders()).toHaveLength(2);
 	expect(child.times[2]! - child.times[1]!).toBeGreaterThanOrEqual(950);
+	expect(result.output).toContain("REPORT with RESULT-one");
+});
+
+it("lets a turn that runs at the limit end before it reminds again", async () => {
+	const limitMs = 7 * 60_000;
+	let endWait: (() => void) | undefined;
+	const setTimer = globalThis.setTimeout;
+	const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+		callback: () => void,
+		ms?: number,
+		...args: unknown[]
+	) => {
+		if (ms === limitMs) endWait = callback;
+		return setTimer(callback, ms, ...args);
+	}) as typeof setTimeout);
+	cleanups.push(() => timers.mockRestore());
+	const child = await startRun({
+		jobs: ["one"],
+		idleTimeout: "7m",
+		onQuestion: async () => {
+			endWait?.();
+			// A run that does not wait for this turn prompts before the event loop comes round.
+			await Bun.sleep(0);
+		},
+	});
+
+	await child.quiet();
+	expect(endWait).toBeDefined();
+	await IrcBus.global().send({ from: PARENT_ID, to: AGENT_ID, body: QUESTION });
+	await child.paused(3);
+	expect(child.promptedMidTurn).not.toContain(true);
+	await child.paused(4);
+	child.finish("one");
+	const result = await child.run;
+
+	expect(child.inputs[2]).toContain(QUESTION);
+	expect(child.inputs[3]).toContain(REMINDER);
+	expect(child.promptedMidTurn).toEqual([false, false]);
 	expect(result.output).toContain("REPORT with RESULT-one");
 });
