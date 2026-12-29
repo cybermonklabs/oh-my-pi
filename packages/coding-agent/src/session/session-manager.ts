@@ -336,6 +336,7 @@ import {
 import { SESSION_LEASE_EXPIRY_MS } from "./sql-session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
+	confirmSessionTrees,
 	copyTranscriptTree,
 	moveTranscriptTree,
 	restoreTranscripts,
@@ -10890,16 +10891,20 @@ export class SessionManager {
 				// do those of each session this manager left, whose subagents may still write. On SQL such a write has
 				// no claim of its own, so once the left session's claim has gone nothing else at exit waits for it.
 				// All of them are looked at together, again after each wait, until nothing is queued on any: a write
-				// queued on one while this close waits for another counts. A store that cannot look at them alone is
-				// drained as a whole; a failure it reports then can be another session's, so the close does not fail.
+				// queued on one while this close waits for another counts. The wait takes no failure: each stays for the
+				// drain of its own path, which can be another session's.
 				if (!borrowedClaim) {
 					const closed = [...releasing].filter(file => file !== undefined);
-					if (this.#storage.drainSessions)
-						await this.#storage.drainSessions(() => [
-							...closed,
-							...this.getLeftSessions().map(left => left.file),
-						]);
-					else await this.#storage.drain().catch(() => undefined);
+					const files = () => [...closed, ...this.getLeftSessions().map(left => left.file)];
+					if (this.#storage.drainSessions) await this.#storage.drainSessions(files);
+					else if (!(await confirmSessionTrees(this.#storage, files)))
+						// Only the whole store can be waited for, and that takes every failure and names one, so it is logged.
+						await this.#storage.drain().catch(error =>
+							logger.warn("The session store had refused a write when a session closed", {
+								closed,
+								error: toError(error).message,
+							}),
+						);
 				}
 				this.#forgetMoveOffs();
 			}

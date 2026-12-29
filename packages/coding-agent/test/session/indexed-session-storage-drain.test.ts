@@ -7,7 +7,7 @@
  * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
  * path and a session manager's close wait for.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	IndexedSessionStorage,
@@ -16,6 +16,7 @@ import {
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { logger } from "@oh-my-pi/pi-utils";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
 /**
@@ -412,6 +413,25 @@ describe("SessionManager.close and the sessions its manager had", () => {
 		stored(): boolean;
 	}
 
+	/** Leave `storage` without these of its methods, as a user's storage module can be. */
+	function withoutMethods(storage: IndexedSessionStorage, ...methods: Array<"drainSessions" | "confirmWrites">): void {
+		for (const method of methods) Object.defineProperty(storage, method, { value: undefined });
+	}
+
+	/** Have the store refuse a line of the session at `file`, then take a write, so the failure counts against `file` alone. */
+	async function refusedLine(
+		backend: PathFailingBackend,
+		storage: IndexedSessionStorage,
+		file: string,
+	): Promise<void> {
+		backend.failing = file;
+		storage.openWriter(file).appendSync?.("refused\n");
+		await until(() => backend.refused > 0, "the other session's refused append");
+		await nextTurn();
+		backend.failing = undefined;
+		await storage.writeTextAtomic(file, "other\n");
+	}
+
 	/** A subagent of the session at `file`. */
 	async function workerOf(
 		backend: PathFailingBackend,
@@ -496,16 +516,19 @@ describe("SessionManager.close and the sessions its manager had", () => {
 	}
 
 	const [FIRST, SECOND, CURRENT] = ["the session left first", "the session left second", "the current session"];
-	for (const { held, later } of [
+	for (const { held, later, module } of [
 		{ held: CURRENT, later: FIRST },
 		{ held: FIRST, later: CURRENT },
 		{ held: SECOND, later: FIRST },
 		{ held: FIRST, later: SECOND },
+		{ held: CURRENT, later: FIRST, module: true },
+		{ held: FIRST, later: CURRENT, module: true },
 	]) {
-		it(`waits for a write in ${later} that a subagent queues while the close waits for one in ${held}`, async () => {
+		it(`waits for a write in ${later} that a subagent queues while the close waits for one in ${held}${module ? ", on a store without drainSessions" : ""}`, async () => {
 			// If this regresses, the close looks at each session once: a subagent that still works queues a line after its
 			// session's turn, and the process that exits after the close loses it.
 			const { backend, storage } = await indexedStore();
+			if (module) withoutMethods(storage, "drainSessions");
 			const manager = SessionManager.create("/cwd", "/sessions/main", storage);
 			const workers = new Map<string, HeldWorker>();
 			for (const session of [FIRST, SECOND, CURRENT]) {
@@ -557,23 +580,19 @@ describe("SessionManager.close and the sessions its manager had", () => {
 		});
 	}
 
-	it("drains the whole of a store without drainSessions, and leaves out the failure that reports", async () => {
-		// If this regresses, a session on a user's storage module that has no `drainSessions`, and whose drain of a path
-		// waits for that path alone, closes while its subagent's line is on the wire, or fails for another session's line.
+	it("on a store without drainSessions, leaves each refused line to its own path's drain: its subagent's and another session's", async () => {
+		// If this regresses, a session that closes on a user's storage module takes the only report that a line was
+		// refused, its own subagent's or another session's, and the later drain of that path says all is stored.
 		const { backend, storage } = await indexedStore();
-		Object.defineProperty(storage, "drainSessions", { value: undefined });
+		withoutMethods(storage, "drainSessions");
 		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
 		const { file } = await answered(manager);
 		const worker = await workerOf(backend, storage, file);
 		const other = "/sessions/other.jsonl";
-		backend.failing = other;
-		storage.openWriter(other).appendSync?.("refused\n");
-		await until(() => backend.refused > 0, "the other session's refused append");
-		await nextTurn();
-		backend.failing = undefined;
-		// A write lands, so the failure counts against its own path alone.
-		await storage.writeTextAtomic(other, "other\n");
+		await refusedLine(backend, storage, other);
 		await worker.queue();
+		const workerFile = `${file.slice(0, -".jsonl".length)}/Worker.jsonl`;
+		backend.failing = workerFile;
 		const { done, returned } = closing(manager);
 		try {
 			expect(await returned()).toBe(false);
@@ -581,7 +600,38 @@ describe("SessionManager.close and the sessions its manager had", () => {
 			worker.release();
 			await done;
 		}
-		expect(worker.stored()).toBe(true);
+		expect(worker.stored()).toBe(false);
+		await expect(storage.drain(other)).rejects.toThrow(`the store refused a write to ${other}`);
+		await expect(storage.drain(workerFile)).rejects.toThrow(`the store refused a write to ${workerFile}`);
+	});
+
+	it("drains the whole of a store without drainSessions and confirmWrites, and logs the failure that reports", async () => {
+		// If this regresses, a session on a storage module that can only be waited for as a whole closes while its
+		// subagent's line is on the wire, or fails for another session's line, or drops that failure without a word.
+		const { backend, storage } = await indexedStore();
+		withoutMethods(storage, "drainSessions", "confirmWrites");
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+		const { file } = await answered(manager);
+		const worker = await workerOf(backend, storage, file);
+		const other = "/sessions/other.jsonl";
+		await refusedLine(backend, storage, other);
+		await worker.queue();
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			const { done, returned } = closing(manager);
+			try {
+				expect(await returned()).toBe(false);
+			} finally {
+				worker.release();
+				await done;
+			}
+			expect(worker.stored()).toBe(true);
+			expect(warn.mock.calls.map(([, context]) => context?.error)).toContain(
+				`the store refused a write to ${other}`,
+			);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it("returns while sessions it never had have writes on the wire", async () => {

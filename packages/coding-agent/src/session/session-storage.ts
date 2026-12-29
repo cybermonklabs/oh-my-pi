@@ -1281,8 +1281,10 @@ export interface SessionStorage {
 	 * wait counts too. A write of any other session is not waited for. Reports
 	 * no failure and takes none: each stays for its own path's {@link drain}.
 	 * For an owner that closes, after which the process may exit. A store
-	 * whose writes are complete when the call returns omits it. A store that
-	 * queues writes and omits it is drained as a whole at a close.
+	 * whose writes are complete when the call returns omits it. On a store that
+	 * queues writes and omits it, a close waits by {@link confirmWrites} for the
+	 * files the store lists; without that either, it drains the whole store,
+	 * which takes every failure, and logs the one that reports.
 	 */
 	drainSessions?(files: () => readonly string[]): Promise<void>;
 	/**
