@@ -10891,7 +10891,8 @@ export class SessionManager {
 				// no claim of its own, so once the left session's claim has gone nothing else at exit waits for it.
 				// All of them are looked at together, again after each wait, until nothing is queued on any: a write
 				// queued on one while this close waits for another counts. A store that cannot look at them alone is
-				// drained as a whole; a failure it reports then can be another session's, so the close does not fail.
+				// drained as a whole. A failure that reports can be another session's, so the close does not fail; the
+				// drain has taken every failure stored, so no later drain reports it, and it is logged here.
 				if (!borrowedClaim) {
 					const closed = [...releasing].filter(file => file !== undefined);
 					if (this.#storage.drainSessions)
@@ -10899,7 +10900,16 @@ export class SessionManager {
 							...closed,
 							...this.getLeftSessions().map(left => left.file),
 						]);
-					else await this.#storage.drain().catch(() => undefined);
+					else
+						await this.#storage.drain().catch(error =>
+							logger.warn(
+								"The session store refused a write, maybe another session's, before a session closed",
+								{
+									closed,
+									error: toError(error).message,
+								},
+							),
+						);
 				}
 				this.#forgetMoveOffs();
 			}

@@ -1282,7 +1282,8 @@ export interface SessionStorage {
 	 * no failure and takes none: each stays for its own path's {@link drain}.
 	 * For an owner that closes, after which the process may exit. A store
 	 * whose writes are complete when the call returns omits it. A store that
-	 * queues writes and omits it is drained as a whole at a close.
+	 * queues writes and omits it is drained as a whole at a close, which takes
+	 * every failure of any session and logs the first.
 	 */
 	drainSessions?(files: () => readonly string[]): Promise<void>;
 	/**
