@@ -4899,8 +4899,11 @@ fn cores(dir: &Path) -> Vec<String> {
 /// what a run starts, since a pipe `core_pattern` (systemd-coredump,
 /// apport) ignores a limit of 0; elsewhere no pipe `core_pattern` exists
 /// and `ulimit -c 0` does. The control: `/bin/sh` killed by `SIGQUIT` with
-/// the limit raised dumps a core here; where it does not (no core dump can
-/// be seen, as under gVisor), the test says so.
+/// the limit raised dumps a core here; where it does not (gVisor dumps no
+/// core and never sets `WCOREDUMP`), the test records that with what the
+/// control gave (`ABSENT: core dumps: ...`, `pi_shell::testkit::absent`), or
+/// prints it where nothing records it, and still checks that the shell
+/// dies of the signal.
 #[test]
 fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 	let program = if cfg!(target_os = "linux") {
@@ -4914,11 +4917,15 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 		.dumping_in(control_dir.path())
 		.go();
 	if !control.core {
-		zsh_oracle::uncompared(&format!(
-			"no core dump can be seen here: /bin/sh killed by SIGQUIT with its core size limit \
-			 raised dumped no core (it died of {:?})",
+		let line = format!(
+			"ABSENT: core dumps: /bin/sh killed by SIGQUIT with its core size limit raised has no \
+			 WCOREDUMP and left {} core file(s) (it died of {:?})",
+			cores(control_dir.path()).len(),
 			control.signal
-		));
+		);
+		if !pi_shell::testkit::absent::record("an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell", &line) {
+			eprintln!("{line}");
+		}
 	}
 	let dir = tempfile::tempdir().expect("a directory for the shell's core");
 	let ours = Run::obash("zsh", &args).dumping_in(dir.path()).go();
