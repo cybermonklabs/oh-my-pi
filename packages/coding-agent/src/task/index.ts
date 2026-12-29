@@ -473,16 +473,19 @@ interface SpawnPlan {
 	spawns: TaskParams[];
 }
 
-/** Drop optional placeholders without losing inherited or non-enumerable task fields. */
-function withoutBlankFields<T extends TaskItem | TaskParams>(item: T): T {
+/**
+ * Drop optional placeholders without losing inherited or non-enumerable task fields. Of `task` and
+ * `steps`, only the field that the schema does not ask for can be a placeholder. Dropping the other
+ * one would start a child from work that validation deletes, so the call is refused after the child
+ * began. Two blank fields keep the refusal for the field that is asked for.
+ */
+function withoutBlankFields<T extends TaskItem | TaskParams>(item: T, stepsEnabled: boolean): T {
 	const keys: Array<"model" | "outputSchema" | "task" | "steps"> = ["model", "outputSchema"];
 	const blankTask = typeof item.task === "string" && item.task.trim() === "";
-	const realSteps =
-		Array.isArray(item.steps) &&
-		item.steps.length > 0 &&
-		item.steps.every(step => typeof step === "string" && step.trim() !== "");
-	if (blankTask && realSteps) keys.push("task");
-	if (Array.isArray(item.steps) && item.steps.length === 0 && typeof item.task === "string") keys.push("steps");
+	if (stepsEnabled && blankTask && Array.isArray(item.steps)) keys.push("task");
+	if (!stepsEnabled && Array.isArray(item.steps) && item.steps.length === 0 && typeof item.task === "string") {
+		keys.push("steps");
+	}
 	let out = item;
 	for (const key of keys) {
 		const value = item[key];
@@ -511,10 +514,10 @@ function planSpawns(
 ): SpawnPlan | string {
 	const repaired = repairTaskParams(rawParams as TaskParams);
 	// Only object-shaped calls and items: anything else is left for the shape checks to reject.
-	const unblanked = isRecord(repaired) ? withoutBlankFields(repaired) : repaired;
+	const unblanked = isRecord(repaired) ? withoutBlankFields(repaired, stepsEnabled) : repaired;
 	const params = Array.isArray(unblanked.tasks)
 		? copyTaskFields(unblanked, {
-				tasks: unblanked.tasks.map(task => (isRecord(task) ? withoutBlankFields(task) : task)),
+				tasks: unblanked.tasks.map(task => (isRecord(task) ? withoutBlankFields(task, stepsEnabled) : task)),
 			})
 		: unblanked;
 	const error =

@@ -280,6 +280,99 @@ describe("task speculative launch", () => {
 		expect([...startedIds].sort()).toEqual(["Alpha", "Beta"]);
 	});
 
+	it.each([
+		{ stepsEnabled: false, work: { task: "Do B.", steps: [] } },
+		{ stepsEnabled: true, work: { task: "", steps: ["Do B."] } },
+	])("adopts a blank unadvertised work field with task.steps=$stepsEnabled", async ({ stepsEnabled, work }) => {
+		const submitted = {
+			context: "ctx",
+			tasks: [
+				{
+					name: "Alpha",
+					agent: "task",
+					solutionSpace: "one way",
+					...(stepsEnabled ? { steps: ["Do A."] } : { task: "Do A." }),
+				},
+				{ name: "Beta", agent: "task", solutionSpace: "one way", model: "", outputSchema: "  ", ...work },
+			],
+		};
+		const raw = JSON.stringify(submitted);
+		const { tool, manager, session } = await openSession({
+			"task.steps": stepsEnabled,
+			"task.structured": true,
+		});
+
+		session.update(toolCall, raw.slice(0, raw.indexOf('{"name":"Beta"') + 10));
+		await spawn("Alpha").started.promise;
+		session.update(toolCall, raw);
+		session.finalize({ toolCall, args: submitted });
+		const validated = validateAgentToolArguments(tool as unknown as AgentTool, {
+			type: "toolCall",
+			id: toolCall.id,
+			name: tool.name,
+			arguments: submitted,
+		});
+		const result = await tool.execute(toolCall.id, validated as TaskParams);
+		await spawn("Beta").started.promise;
+
+		expect(result.isError).toBeFalsy();
+		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha", "Beta"]);
+		expect(duplicateJobs(manager, ["Alpha", "Beta"])).toEqual([]);
+		expect([...startedIds]).toEqual(["Alpha", "Beta"]);
+		spawn("Alpha").release.resolve();
+		spawn("Beta").release.resolve();
+		await manager.getJob("Alpha")!.promise;
+		await manager.getJob("Beta")!.promise;
+	});
+
+	it.each([
+		{ stepsEnabled: true, work: { task: "Do B.", steps: [] }, refusal: /invalid `steps`/i },
+		{ stepsEnabled: false, work: { task: "", steps: ["Do B."] }, refusal: /missing `task`/i },
+	])(
+		"does not start an item whose advertised work is blank (task.steps=$stepsEnabled)",
+		async ({ stepsEnabled, work, refusal }) => {
+			const submitted = {
+				context: "ctx",
+				tasks: [
+					{
+						name: "Alpha",
+						agent: "task",
+						solutionSpace: "one way",
+						...(stepsEnabled ? { steps: ["Do A."] } : { task: "Do A." }),
+					},
+					{ name: "Beta", agent: "task", solutionSpace: "one way", ...work },
+				],
+			};
+			const raw = JSON.stringify(submitted);
+			const { tool, manager, session } = await openSession({ "task.steps": stepsEnabled });
+
+			session.update(toolCall, raw.slice(0, raw.indexOf('{"name":"Beta"') + 10));
+			await spawn("Alpha").started.promise;
+			session.update(toolCall, raw);
+			session.finalize({ toolCall, args: submitted });
+			// Finalization discards Alpha when the raw work fields conflict. If planning instead
+			// drops the advertised field, Beta starts before dispatch can refuse the validated call.
+			// Either event settles this boundary without a delay or a test-only launch-queue API.
+			const outcome = await Promise.race([
+				spawn("Alpha").aborted.promise.then(() => "discarded"),
+				spawn("Beta").started.promise.then(() => "started"),
+			]);
+			const validated = validateAgentToolArguments(tool as unknown as AgentTool, {
+				type: "toolCall",
+				id: toolCall.id,
+				name: tool.name,
+				arguments: submitted,
+			});
+			const result = await tool.execute(toolCall.id, validated as TaskParams);
+
+			expect(result.isError).toBe(true);
+			expect(result.content.find(part => part.type === "text")?.text).toMatch(refusal);
+			expect(outcome).toBe("discarded");
+			expect([...startedIds]).toEqual(["Alpha"]);
+			expect(manager.getJob("Beta")).toBeUndefined();
+		},
+	);
+
 	// PRE-EXISTING ROUTE, pinned so a fix flips this test rather than going unnoticed. Reproduces at
 	// the inherited head `d6358699c872` with no placeholder in the call, and this change neither
 	// opens nor closes it.
