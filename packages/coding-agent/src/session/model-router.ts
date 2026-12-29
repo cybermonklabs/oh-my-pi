@@ -42,8 +42,9 @@
  *   passed over for its key alone (the requested model when it is one), whose own key resolution fails the request,
  *   so the retry rule decides as for any request without a key; with none, it sends nothing;
  * - `aborted`: the run's signal fired.
- * A candidate the host defers (`defers`: a route in its return hold after a rate limit) and one at its usage reserve
- * serve only when no candidate after them can, before any wait, so deferring one never makes a run wait or stop.
+ * A candidate at its usage reserve serves only when no candidate after it can, and one the host defers (`defers`: a
+ * route in its return hold after a rate limit) only when no other candidate can, a reserve one included. Both serve
+ * before any wait, so deferring a candidate never makes a run wait or stop.
  * A candidate over the effort cap, the requested model included, neither serves nor counts for the wait. Routes
  * compare as strings, `@upstream` included.
  *
@@ -359,9 +360,10 @@ export class ModelRouter {
 			}
 			return { kind: "model", candidate, apiKey, passedOver };
 		};
-		// Candidates the host defers, or at their usage reserve (`admits` answers "reserve"), serve only when no
-		// candidate past them can.
+		// Candidates at their usage reserve (`admits` answers "reserve") serve only when no candidate past them can, and
+		// those the host defers only when no other can at all.
 		const reserved: T[] = [];
+		const deferred: T[] = [];
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
 			if (!this.#eligible(request, candidate)) continue;
@@ -372,14 +374,14 @@ export class ModelRouter {
 				passOver(`usage spent for ${formatModelStringWithRouting(candidate.model)}`);
 				continue;
 			}
-			if (admitted === "reserve") {
-				passOver(`usage at the reserve for ${formatModelStringWithRouting(candidate.model)}`);
-				reserved.push(candidate);
-				continue;
-			}
 			const deferral = request.defers?.(candidate);
 			if (deferral !== undefined) {
 				passOver(deferral);
+				deferred.push(candidate);
+				continue;
+			}
+			if (admitted === "reserve") {
+				passOver(`usage at the reserve for ${formatModelStringWithRouting(candidate.model)}`);
 				reserved.push(candidate);
 				continue;
 			}
@@ -389,6 +391,11 @@ export class ModelRouter {
 		for (const candidate of reserved) {
 			const answer = await serve(candidate);
 			if (answer) return answer;
+		}
+		for (const candidate of deferred) {
+			const answer = await serve(candidate);
+			// The first reason may be this candidate's own deferral, which is not why it serves.
+			if (answer) return answer.kind === "model" ? { ...answer, passedOver: undefined } : answer;
 		}
 		return this.#waitOrBlock(soonest, keyless);
 	}

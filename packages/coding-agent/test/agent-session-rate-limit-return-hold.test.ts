@@ -15,7 +15,9 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryRateLimitReturnHoldMs } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -29,7 +31,8 @@ const HOUR_MS = 60 * 60_000;
 /** The wait the provider states with each refusal: over long before the next turn. */
 const STATED_WAIT_MS = 3_000;
 
-type Reply = "work" | "done" | "refuse";
+type Failure = "refuse" | "reject";
+type Reply = "work" | "done" | Failure;
 
 function anthropicModel(id: string): Model<Api> {
 	const model = getBundledModel("anthropic", id);
@@ -37,8 +40,15 @@ function anthropicModel(id: string): Model<Api> {
 	return model;
 }
 
-/** `work` calls the tool once, `done` ends the turn, `refuse` is a rate limit as a provider stream ends with it. */
-function replyStream(model: Model<Api>, reply: Reply, refusal: AIError.FinalizeResult): AssistantMessageEventStream {
+/**
+ * `work` calls the tool once and `done` ends the turn. `refuse` is a rate limit and `reject` an error no retry can mend,
+ * each as a provider stream ends with it.
+ */
+function replyStream(
+	model: Model<Api>,
+	reply: Reply,
+	failures: Record<Failure, AIError.FinalizeResult>,
+): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() => {
 		const message: AssistantMessage = {
@@ -58,13 +68,14 @@ function replyStream(model: Model<Api>, reply: Reply, refusal: AIError.FinalizeR
 			stopReason: "stop",
 			timestamp: Date.now(),
 		};
-		if (reply === "refuse") {
+		if (reply === "refuse" || reply === "reject") {
+			const failure = failures[reply];
 			Object.assign(message, {
-				stopReason: refusal.stopReason,
-				errorMessage: refusal.message,
-				errorStatus: refusal.status,
-				errorId: refusal.id,
-				errorRetryAfterMs: STATED_WAIT_MS,
+				stopReason: failure.stopReason,
+				errorMessage: failure.message,
+				errorStatus: failure.status,
+				errorId: failure.id,
+				errorRetryAfterMs: reply === "refuse" ? STATED_WAIT_MS : undefined,
 			});
 			stream.push({ type: "error", reason: "error", error: message });
 			return;
@@ -91,7 +102,7 @@ describe("retry.rateLimitReturnHoldMs", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
-	let refusal: AIError.FinalizeResult;
+	let failures: Record<Failure, AIError.FinalizeResult>;
 	let session: AgentSession | undefined;
 
 	beforeAll(async () => {
@@ -100,17 +111,34 @@ describe("retry.rateLimitReturnHoldMs", () => {
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		// Anthropic's refusal as a LiteLLM gateway passes it on, its links included.
+		const anthropic = JSON.stringify({
+			type: "error",
+			error: {
+				type: "rate_limit_error",
+				message: `This request would exceed your organization's rate limit of 10,000,000 input tokens per minute (org: test-org, model: ${PRIMARY}). For details, refer to: https://docs.claude.com/en/api/rate-limits. Reduce the prompt length or the maximum tokens requested, or try again later. View your current limits at https://platform.claude.com/spending/rate-limits.`,
+			},
+		});
 		const body = JSON.stringify({
 			type: "error",
-			error: { type: "rate_limit_error", message: "This request would exceed your organization's rate limit." },
+			error: { type: "rate_limit_error", message: `litellm.RateLimitError: AnthropicException - ${anthropic}` },
 		});
-		refusal = await AIError.finalize(
+		const refusal = await AIError.finalize(
 			Object.assign(new Error(`429 ${body}`), {
 				status: 429,
 				headers: { "retry-after": String(STATED_WAIT_MS / 1000) },
 			}),
 			{ api: "anthropic-messages", provider: "anthropic", model: PRIMARY },
 		);
+		const invalid = JSON.stringify({
+			type: "error",
+			error: { type: "invalid_request_error", message: "tools.0: this model does not take the tool" },
+		});
+		const rejection = await AIError.finalize(
+			Object.assign(new Error(`400 ${invalid}`), { status: 400, headers: {} }),
+			{ api: "anthropic-messages", provider: "anthropic", model: FALLBACK },
+		);
+		failures = { refuse: refusal, reject: rejection };
 	});
 
 	afterAll(() => {
@@ -130,7 +158,7 @@ describe("retry.rateLimitReturnHoldMs", () => {
 	});
 
 	/** A session on the primary with one fallback. `answer` gets a request's model, its number on that model, and the time. */
-	function start(holdMs: number, answer: (id: string, attempt: number, elapsedMs: number) => Reply) {
+	function start(holdMs: number | undefined, answer: (id: string, attempt: number, elapsedMs: number) => Reply) {
 		const startedAt = Date.now();
 		clockAt(startedAt);
 		mockSchedulerWaitWithClock();
@@ -155,7 +183,7 @@ describe("retry.rateLimitReturnHoldMs", () => {
 				attempts.set(model.id, attempt);
 				const reply = answer(model.id, attempt, Date.now() - startedAt);
 				requests.push({ model: model.id, reply });
-				return replyStream(model, reply, refusal);
+				return replyStream(model, reply, failures);
 			},
 		});
 		session = new AgentSession({
@@ -165,7 +193,7 @@ describe("retry.rateLimitReturnHoldMs", () => {
 				"compaction.enabled": false,
 				"retry.baseDelayMs": 1,
 				"retry.rateLimitWalksChain": true,
-				"retry.rateLimitReturnHoldMs": holdMs,
+				...(holdMs === undefined ? {} : { "retry.rateLimitReturnHoldMs": holdMs }),
 				"retry.fallbackChains": { [`anthropic/${PRIMARY}`]: [`anthropic/${FALLBACK}`] },
 			}),
 			modelRegistry,
@@ -174,11 +202,11 @@ describe("retry.rateLimitReturnHoldMs", () => {
 	}
 
 	const served = (requests: ReadonlyArray<{ model: string; reply: Reply }>): string[] =>
-		requests.filter(request => request.reply !== "refuse").map(request => request.model);
+		requests.filter(request => request.reply === "work" || request.reply === "done").map(request => request.model);
 
 	it.each([
-		{ label: "without a hold, every other turn", holdMs: 0, returns: 40 },
-		{ label: "with a hold of a minute, after 1, 2, 4, 8 and then 10 minutes", holdMs: HOLD_MS, returns: 8 },
+		{ label: "every other turn when the setting is left at its default", holdMs: undefined, returns: 40 },
+		{ label: "after 1, 2, 4, 8 and then 10 minutes with a hold of a minute", holdMs: HOLD_MS, returns: 8 },
 	])("a primary that accepts one request and refuses the next is gone back to $label", async ({ holdMs, returns }) => {
 		const { live, requests } = start(holdMs, (id, attempt, elapsedMs) => {
 			if (elapsedMs >= HOUR_MS) return "done";
@@ -233,15 +261,50 @@ describe("retry.rateLimitReturnHoldMs", () => {
 		expect(Date.now() - startedAt).toBeLessThan(HOLD_MS);
 	});
 
-	it("a model someone chooses during its hold serves the next turn", async () => {
+	it("a held primary takes the turn over when its fallback fails for good", async () => {
+		const { live, requests } = start(HOLD_MS, (id, attempt) => {
+			if (id === PRIMARY) return attempt === 1 ? "refuse" : "done";
+			return attempt === 1 ? "work" : "reject";
+		});
+
+		await turn(live, "Work until the fallback cannot go on");
+
+		expect(requests.map(request => request.model)).toEqual([PRIMARY, FALLBACK, FALLBACK, PRIMARY]);
+		expect(requests.at(-1)!.reply).toBe("done");
+	});
+
+	it.each([
+		{ label: "someone chooses the model", end: (live: AgentSession) => live.setModel(anthropicModel(PRIMARY)) },
+		{ label: "a new conversation starts", end: (live: AgentSession) => live.newSession() },
+		{
+			label: "the setting goes back to 0",
+			end: (live: AgentSession) => cfgRetryRateLimitReturnHoldMs.set(live.settings, 0),
+		},
+	])("a hold ends when $label", async ({ end }) => {
 		const { live, requests } = start(HOLD_MS, (id, attempt) => (id === PRIMARY && attempt === 1 ? "refuse" : "done"));
 		await turn(live, "Refused once");
 		clockAt(Date.now() + 2 * STATED_WAIT_MS);
 		await turn(live, "Still held");
 
-		await live.setModel(anthropicModel(PRIMARY));
-		await turn(live, "Chosen again");
+		await end(live);
+		await turn(live, "Held no longer");
 
 		expect(served(requests)).toEqual([FALLBACK, FALLBACK, PRIMARY]);
+	});
+
+	it.each([
+		{ label: "the fallback alone is", reserve: [FALLBACK] },
+		{ label: "both are", reserve: [PRIMARY, FALLBACK] },
+	])("a fallback serves before a held primary when $label at the usage reserve", async ({ reserve }) => {
+		const router = new ModelRouter({ registry: modelRegistry, settings: Settings.isolated({}) });
+
+		const answer = await router.choose({
+			candidates: [{ model: anthropicModel(PRIMARY), requested: true }, { model: anthropicModel(FALLBACK) }],
+			key: false,
+			admits: candidate => (reserve.includes(candidate.model.id) ? "reserve" : true),
+			defers: candidate => (candidate.model.id === PRIMARY ? "held" : undefined),
+		});
+
+		expect(answer).toMatchObject({ kind: "model", candidate: { model: { id: FALLBACK } } });
 	});
 });
