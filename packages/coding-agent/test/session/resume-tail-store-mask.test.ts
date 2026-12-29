@@ -836,6 +836,30 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			expect(many.more).toBe(few.more);
 		}, 120_000);
 
+		it("leaves the record out after a regex rule joins, also where it changes no line", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			const data = await seed(dir, configuration, { record: false });
+			const store = await seededStore(kind.kind, kind.url, data.bytes);
+			const manager = await openManager(store.target, store.storage, dir, configuration);
+			manager.appendMessage(user("written under the rules before"));
+			await manager.flush();
+			const rules = manager.storeMask()!.ruleIdentity;
+			await refreshMaskSources(
+				dir,
+				`${plainYml(SECRET)}\n- type: regex\n  content: "never-in-this-session-[0-9]+"\n`,
+			);
+			expect(manager.storeMask()!.ruleIdentity).not.toBe(rules);
+			const before = SessionManager.storeMaskRecordOmissions["written-entry-epoch"];
+			const kept = manager.appendMessage(user("kept"));
+			const id = manager.appendCompaction("summary", undefined, kept, 100);
+			await manager.flush();
+			expect(record((await store.storage.readText(store.target))!, id).resume).toBeUndefined();
+			expect(SessionManager.storeMaskRecordOmissions["written-entry-epoch"]).toBe(before + 1);
+			await manager.close();
+			await fullParity(store.target, store.storage, dir, configuration, true);
+		}, 120_000);
+
 		it("leaves the record out under another agent directory's mask, which holds fewer values than the one an entry was written under", async () => {
 			const dir = directory();
 			const configuration = await settings(dir);
