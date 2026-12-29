@@ -3889,3 +3889,75 @@ describe("a switch hands on a notice its owner did not take", () => {
 		}).toEqual({ first: "root", sender: 0, ancestor: 1, pending: false, owner: "Root" });
 	}, 20_000);
 });
+
+describe("a worker's disconnect before its receipt refuses the notice", () => {
+	// If this regresses, a worker link that closes while the sender's sink on it holds the notice makes the attempt
+	// throw: the manager retries it only while retention keeps the result, and with zero retention the notice goes to
+	// no one. A sink that returned its receipt took the notice, and nobody else gets it.
+	const rows = [
+		{ retentionMs: 60_000, step: "disconnect" },
+		{ retentionMs: 0, step: "disconnect" },
+		{ retentionMs: 0, step: "receipt" },
+	] as const;
+	for (const row of rows) {
+		it(`the sender's sink on a worker holds the notice, then: ${row.step} (retention ${row.retentionMs})`, async () => {
+			const manager = new AsyncJobManager({ retentionMs: row.retentionMs });
+			cleanups.push(() => manager.dispose());
+			const root = realSession("Root", undefined, undefined, manager);
+			register("Root", root);
+			const connected = Promise.withResolvers<AgentsProbe>();
+			const probeService: ThreadService = {
+				name: "agents-probe",
+				globals: (): AgentsProbeGlobals => ({ ready: received => connected.resolve(received) }),
+			};
+			const worker = new SubagentWorker({
+				entry: new URL("./fixtures/agents-bridge-worker.ts", import.meta.url),
+				services: [identityThreadService, agentsThreadService, asyncJobsThreadService, probeService],
+				initTimeoutMs: 20_000,
+			});
+			cleanups.push(async () => {
+				worker.terminate("test end");
+				await worker.ended;
+			});
+			await worker.ready;
+			const peer = await connected.promise;
+			await peer.open("Sender", { parentId: "Root" });
+			const entered = Promise.withResolvers<void>();
+			const receipt = Promise.withResolvers<void>();
+			cleanups.push(() => receipt.resolve());
+			await peer.registerPeerNoticeSink(manager, "Sender", async () => {
+				entered.resolve();
+				await receipt.promise;
+			});
+			const id = manager.register(
+				"message",
+				"failure",
+				async () => {
+					throw new Error(formattedFailure);
+				},
+				{
+					ownerId: "Sender",
+					ownerInstanceId: refInstanceId(registry.get("Sender")),
+					messageFailureOwners: [{ id: "Root", instanceId: root.instanceId }],
+					queued: true,
+				},
+			);
+			await entered.promise;
+			const held = { pending: manager.isDeliveryPending(id), taken: (await peer.peerNoticeSinkLog()).deliveries };
+			if (row.step === "disconnect") {
+				worker.terminate("the link closes before the receipt");
+				await worker.ended;
+			} else {
+				receipt.resolve();
+			}
+			await settleNotices(manager, root);
+			const taken = row.step === "receipt" ? (await peer.peerNoticeSinkLog()).deliveries : [];
+			expect({ held, taken, pending: manager.isDeliveryPending(id), root: formattedNotices(root) }).toEqual({
+				held: { pending: true, taken: [] },
+				taken: row.step === "receipt" ? [id] : [],
+				pending: false,
+				root: row.step === "receipt" ? 0 : 1,
+			});
+		}, 30_000);
+	}
+});
