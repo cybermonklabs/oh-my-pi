@@ -20,10 +20,10 @@ env:
   TREE: ${{ github.workspace }}/tree
   RES: ${{ github.workspace }}/out/res
   # The commit under test, and the one that has the old test.
-  COMMIT: 71f4d29a7cb38e79748f6a3009d0610f57b7ac48
+  COMMIT: 1f95fb4012d99cbf2e679da94bd68cca2f0ffd0a
   OLD: 71f4d29a7cb38e79748f6a3009d0610f57b7ac48
   # "file": the new test is new.test.ts of this branch; "tree": it is the one of COMMIT.
-  NEW: file
+  NEW: tree
 
 jobs:
   check:
@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [cause-headers, cause-compression, before, after, faults]
+        job: [before, after, faults]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
