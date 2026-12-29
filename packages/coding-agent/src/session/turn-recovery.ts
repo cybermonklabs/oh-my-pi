@@ -2618,13 +2618,16 @@ export class TurnRecovery {
 	 * Move the persisted leaf to the parent of `branch[cutIndex]`, dropping that entry and the rest of the
 	 * branch, then re-append the rows kept out of context that trailed it: they belong to the transcript,
 	 * not to the discarded turn, and active context keeps them too. `branch` is the caller's copy from before
-	 * its await; a row that landed since is read from the branch as it stands now, while that holds the entry.
+	 * its await: a row that landed since follows the copy's last entry on the branch as it stands now, and a
+	 * branch the leaf moved to since, without that entry, gives none.
 	 */
 	#cutBranchBefore(branch: readonly SessionEntry[], cutIndex: number): void {
-		const { id, parentId } = branch[cutIndex]!;
+		const { parentId } = branch[cutIndex]!;
+		const lastId = branch.at(-1)!.id;
 		const current = this.#host.sessionManager.getLoadedBranch();
-		const currentIndex = current.findLastIndex(entry => entry.id === id);
-		const kept = (currentIndex < 0 ? branch.slice(cutIndex + 1) : current.slice(currentIndex + 1)).filter(
+		const lastIndex = current.findLastIndex(entry => entry.id === lastId);
+		const landed = lastIndex < 0 ? [] : current.slice(lastIndex + 1);
+		const kept = [...branch.slice(cutIndex + 1), ...landed].filter(
 			(entry): entry is CustomMessageEntry => entry.type === "custom_message" && entry.excludeFromContext === true,
 		);
 		this.#host.withBashBranchTransition(() => {

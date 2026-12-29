@@ -1578,6 +1578,9 @@ describe("release readers after a partial resume", () => {
 	 * `#discardAcceptedTerminalEmptyStop` waits on the stored branch it searches (`storedBranchFor`): in the wait on the
 	 * branch from the cut, also with another reader reading that branch again before the recovery goes on; in the wait on
 	 * the branch view of a session read whole; and as the history load resolves that a compaction past the reply needs.
+	 * In the last one the leaf moves back to the reply's prompt first, so what lands is on another branch from there. The
+	 * recovery takes out that prompt too, as the reply follows it directly: a turn before it wrote the prompt and tool
+	 * records, and a reply with billed output is not repeated by the provider, which writes a usage row for each repeat.
 	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about.
 	 */
 	const EMPTY_STOP_INTERLEAVINGS = {
@@ -1589,15 +1592,24 @@ describe("release readers after a partial resume", () => {
 			hook: "loadHistory",
 			rereads: false,
 		},
+		"from the cut, on another branch of its prompt": {
+			storage: "partial",
+			hook: "getBranchFromCut",
+			rereads: false,
+			moves: true,
+		},
 	} as const;
 	for (const [where, interleaving] of Object.entries(EMPTY_STOP_INTERLEAVINGS)) {
 		it(`discards the accepted empty stop it was asked about when an equal reply lands as it reads the branch ${where}`, async () => {
 			using dir = TempDir.createSync("@omp-resume-release-empty-stop-interleaved-");
 			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 			const reset = deterministic(REOPEN_IDS);
+			const moves = "moves" in interleaving;
 			try {
 				const storage = interleaving.storage === "full" ? new FullReadStorage() : new FileSessionStorage();
-				const opened = await openAgentSession(f.file, f.dir, storage, retryOn(), () => sse(EMPTY_STOP_FRAMES));
+				const opened = await openAgentSession(f.file, f.dir, storage, retryOn(), () =>
+					sse(moves ? EMPTY_STOP_FRAMES.replaceAll('"output_tokens":0', '"output_tokens":5') : EMPTY_STOP_FRAMES),
+				);
 				try {
 					expect(opened.path).toBe(interleaving.storage);
 					const { manager, session } = opened;
@@ -1613,6 +1625,14 @@ describe("release readers after a partial resume", () => {
 							stack.includes("discardAcceptedTerminalEmptyStop")
 						);
 					};
+					const sendNote = async () => {
+						await session.sendCustomMessage(
+							{ customType: "test.advisor", content: "an advisor's note", display: false, attribution: "agent" },
+							{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+						);
+						await session.waitForIdle();
+					};
+					if (moves) await sendNote();
 					// Before the recovery goes on, a request and a reply equal to the empty one land on the branch.
 					const landLaterReply = (branch: readonly SessionEntry[]) => {
 						const original = branch.findLast(
@@ -1626,6 +1646,7 @@ describe("release readers after a partial resume", () => {
 						// A clone: the stored reply knows its entry's id under a symbol, which another reply does not share.
 						const reply = structuredClone(original.message);
 						queueMicrotask(() => {
+							if (moves) manager.branch(original.parentId!);
 							manager.appendMessage(user("a request written while the recovery waits"));
 							laterId = manager.appendMessage(reply);
 							// A card kept out of context belongs to the transcript, not to the discarded turn.
@@ -1671,11 +1692,7 @@ describe("release readers after a partial resume", () => {
 						});
 					}
 					try {
-						await session.sendCustomMessage(
-							{ customType: "test.advisor", content: "an advisor's note", display: false, attribution: "agent" },
-							{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
-						);
-						await session.waitForIdle();
+						await sendNote();
 					} finally {
 						unsubscribe();
 						vi.restoreAllMocks();
@@ -1686,6 +1703,10 @@ describe("release readers after a partial resume", () => {
 					expect(manager.isHistoryLoaded()).toBe(
 						interleaving.storage === "full" || interleaving.hook === "loadHistory",
 					);
+					if (moves) {
+						const promptId = manager.getEntry(originalId!)?.parentId;
+						expect(manager.getEntry(promptId!)?.type).toBe("custom_message");
+					}
 					const active = manager.getLoadedBranch();
 					expect(
 						active.some(entry => entry.type === "custom" && entry.customType === "accepted-terminal-empty-stop"),
@@ -1693,10 +1714,10 @@ describe("release readers after a partial resume", () => {
 					// The empty reply the recovery was asked about left the branch, with the request and reply after it.
 					expect(active.some(entry => entry.id === originalId)).toBe(false);
 					expect(active.some(entry => entry.id === laterId)).toBe(false);
-					// The card that landed in the wait stays, once.
+					// The card that landed in the wait stays, once; one on a branch without the discarded reply stays there.
 					expect(
 						active.filter(entry => entry.type === "custom_message" && entry.customType === "test.card"),
-					).toHaveLength(1);
+					).toHaveLength(moves ? 0 : 1);
 				} finally {
 					await opened.close();
 				}
