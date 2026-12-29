@@ -268,11 +268,20 @@ def direct(case, model, parts, wanted, whole=None, answers=True, offsets=(0.03, 
                 n = out.count(b"\x1b[c")
                 while answers and asked[0] < n:
                     asked[0] += 1
-                    os.write(master, b"\x1b[?62;22c")
+                    if writing.is_set():
+                        queued.append(b"\x1b[?62;22c")
+                    else:
+                        os.write(master, b"\x1b[?62;22c")
+
+        writing, queued = threading.Event(), []
 
         def write(data):
+            writing.set()
             while data:
                 data = data[os.write(master, data[:4096]):]
+            writing.clear()
+            while queued:
+                os.write(master, queued.pop(0))
 
         def quiet(least, limit, still=4):
             time.sleep(least)
@@ -322,13 +331,174 @@ def direct(case, model, parts, wanted, whole=None, answers=True, offsets=(0.03, 
            not_as_wanted=[x["offset"] for x in good if not wanted(x)], each=tries)
 
 
-def held(model):
+MENU = r"Insert as editable text|Paste inline"
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def alive(t):
+    """Whether omp's own process still runs in this terminal."""
+    for line in subprocess.run(["ps", "-eo", "pid=,comm=,args="], capture_output=True, text=True).stdout.splitlines():
+        pid, *more = line.split(None, 2)
+        if len(more) == 2 and str(OMP[-1]) in more[1] and not more[0].startswith(("bash", "sh", "tmux", "python3", "env")):
+            try:
+                if str(t.home) in Path(f"/proc/{pid}/environ").read_text(errors="replace"):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def keyed(model, huge, gap, sizes=(0, 2, 100, 300, 5000), keys=("C-c", "C-d", "Escape", "Enter"), offsets=(0.03, 0.1, 0.3)):
+    """A key `gap` seconds behind an early paste: does omp live on, is the text kept, whole, and without a control character?"""
+    for key in keys:
+        for size in sizes:
+            if not size and key != "C-d":
+                continue
+            text, tries = huge[:size * 57], []
+            for offset in offsets if size else (*offsets, 1.0, 3.0):
+                t = None
+                try:
+                    t = term(re.sub(r"\W+", "-", f"keyed-{key}-{size}-{gap}-{offset}"), model)
+                    n = len(model.seen)
+                    after(launch(t), offset)
+                    lived = []
+                    if size:
+                        paste(text)(t)
+                        time.sleep(gap)
+                    t.keys(key)
+                    rest(t, model, 5, 90, 2.5)
+                    alone, m, up = model.seen[n:], len(model.seen), alive(t)
+                    row = {"offset": offset, "alive": up, "menu": bool(re.search(MENU, t.screen())), "sent by itself": [x[:80] for x in alone[:3]], "messages sent by themselves": len(alone), "screen": shown(t, 5)}
+                    if up:
+                        for _ in range(3):
+                            t.keys("Enter")
+                            rest(t, model, 1.5, 90, 2)
+                            if len(model.seen) > m:
+                                break
+                        got = "\n".join(alone + model.seen[m:])
+                        row.update(gaps(text.splitlines(), got, f"{VARIANT}-{t.dir.name}"), **{"control characters": [hex(ord(c)) for c in CONTROL.findall(got)][:4], "with Enter": [x[:60] + " ... " + x[-60:] for x in model.seen[m:][:2]]})
+                        k = len(model.seen)
+                        t.keys("STILL-USABLE", literal=True)
+                        time.sleep(0.4)
+                        t.keys("Enter")
+                        rest(t, model, 1.5, 60, 2)
+                        row["usable after it"] = any("STILL-USABLE" in x for x in model.seen[k:])
+                    row["result"] = ("quit" if not up else "sent by itself" if alone else "cleared" if not row["with Enter"] else
+                                     "control character in it" if row["control characters"] else "kept whole" if row["whole, once, in order"] else "DAMAGED")
+                    tries.append(row)
+                except Exception as e:
+                    tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500], "result": "error"})
+                finally:
+                    if t:
+                        kill(t)
+            p4.row(f"{key}, {gap} s behind {size} lines" if size else f"{key} on an empty draft", tries=len(tries), results=[(x["offset"], x["result"], x.get("usable after it")) for x in tries], each=tries)
+
+
+def outer(text, size, gap):
+    """The paste as a person's terminal sends it to tmux over a slow line: marked, in pieces of `size` bytes, `gap` s apart."""
+    def act(t):
+        data = b"\x1b[200~" + text.replace("\n", "\r").encode() + b"\x1b[201~"
+        for k in range(0, len(data), size):
+            piece = data[k:k + size]
+            while piece:
+                piece = piece[os.write(t.client, piece):]
+            time.sleep(gap)
+    return act
+
+
+def attached(t):
+    """A tmux client on a terminal of its own."""
+    t.client, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    subprocess.Popen(["setsid", "-c", "tmux", "-S", t.sock, "attach"], stdin=slave, stdout=slave, stderr=slave, env={**t.env, "PATH": "/usr/bin:/bin"})
+    os.close(slave)
+
+    def drain(fd=t.client):
+        try:
+            while os.read(fd, 65536):
+                pass
+        except OSError:
+            pass
+    threading.Thread(target=drain, daemon=True).start()
+    time.sleep(1.5)
+    if not t.tmux("list-clients").stdout.strip():
+        raise RuntimeError("UNKNOWN: no tmux client is attached")
+
+
+SEQUENCE = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[P_^X][^\x1b]*\x1b\\|O.|.)", re.S)
+KINDS = ((rb"\x1b\[\?[\d;]*c", "device attributes"), (rb"\x1b\[>[\d;]*c", "secondary device attributes"), (rb"\x1bP>\|", "version"), (rb"\x1b\]1[01];", "colour"), (rb"\x1b\]4;", "palette colour"),
+         (rb"\x1b\[\d+;\d+R", "cursor position"), (rb"\x1b\[\?[\d;]*\$y", "mode report"), (rb"\x1b\[\?\d*u", "keyboard protocol"), (rb"\x1b\[200~", "paste start"), (rb"\x1b\[201~", "paste end"))
+
+
+def answers_inside(t, began):
+    """What stood in omp's input between the first and the last line of the paste besides its text, with the raw bytes around it."""
+    data, times = b"", []
+    try:
+        for x in (Path(str(t.count) + ".in")).read_text().splitlines():
+            at, piece = x.split()
+            times.append((len(data), float(at)))
+            data += bytes.fromhex(piece)
+    except OSError as e:
+        return {"UNKNOWN": str(e)}
+    a, b = data.find(b"pasted line"), data.rfind(b"pasted line")
+    if a < 0:
+        return {"UNKNOWN": "no line of the paste in the input"}
+    when = lambda pos: round(next(at for start, at in reversed(times) if start <= pos) - began, 3)
+    found = []
+    for m in SEQUENCE.finditer(data, a, b):
+        kind = next((name for rx, name in KINDS if re.match(rx, m.group())), "other")
+        found.append({"answer": kind, "raw": repr(m.group()), "lines before it": data.count(b"\r", a, m.start()), "s after the launch": when(m.start()), "bytes around": repr(data[max(0, m.start() - 48):m.end() + 48])})
+    return {"first line at": when(a), "last line at": when(b), "bytes": len(data), "inside": found[:12], "how many inside": len(found)}
+
+
+def slowly(model, huge, speeds, sizes=(20, 100, 300, 1000, 2000, 5000), offsets=(0.03, 0.1, 0.2)):
+    """A long paste that is still coming when the terminal's answer reaches omp: from a person's terminal through a tmux client."""
+    for size, gap in speeds:
+        for n in sizes:
+            text, tries = huge[:n * 57], []
+            for offset in offsets:
+                t = None
+                try:
+                    t = term(re.sub(r"\W+", "-", f"slowly-{size}-{gap}-{n}-{offset}"), model)
+                    attached(t)
+                    k = len(model.seen)
+                    model.all.clear()
+                    began = launch(t)
+                    after(began, offset)
+                    outer(text, size, gap)(t)
+                    row = {"offset": offset, "input": answers_inside(t, began), **settle(t, model, k, 6, text)}
+                    if row["lines in no message"] or row["messages sent by themselves"]:
+                        (RES / f"input-{VARIANT}-{t.dir.name}.txt").write_text(Path(str(t.count) + ".in").read_text())
+                    tries.append(row)
+                except Exception as e:
+                    tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500]})
+                finally:
+                    if t:
+                        kill(t)
+            good = [x for x in tries if "error" not in x]
+            p4.row(f"tmux client: {n} lines in pieces of {size} bytes, {gap} s apart", tries=len(tries), read=len(good), sent_by_itself=[(x["offset"], x["messages sent by themselves"]) for x in good if x["messages sent by themselves"]],
+                   lost=[(x["offset"], x["lines in no message"]) for x in good if x["lines in no message"]], not_whole=[x["offset"] for x in good if not x["whole, once, in order"]],
+                   answers_inside=[x["input"].get("how many inside", x["input"]) for x in good], each=tries)
+            (RES / f"probe10-{VARIANT}.json").write_text(json.dumps(p4.rows, indent=1))
+
+
+def pieces(model, huge):
+    """The same on a plain terminal."""
+    cr = lambda x: x.replace("\n", "\r").encode()
+    for size, gap in ((667, 0.015), (1400, 0.002)):
+        for n in (20, 300, 2000):
+            data = cr(huge[:n * 57])
+            parts = [y for k in range(0, len(data), size) for y in (data[k:k + size], gap)]
+            direct(f"slow: {n} lines in pieces of {size} bytes, {gap} s apart", model, parts, lambda x: not x["sent"], whole=huge[:n * 57], offsets=(0.03, 0.1, 0.2))
+
+
+def held(model, gaps_=None):
     """The first line stands in the tty before omp reads keys, the rest comes a moment later: that is where the blank second line
     was lost. The moment at which omp takes over the tty is not known, so the gap between the two is varied."""
     for name, first, rest in (("a blank second line", "b-one\n", "\nb-two\nb-three\n"), ("two blank lines behind the first", "b-one\n", "\n\nb-two\nb-three\n"), ("no blank line", "b-one\n", "b-two\nb-three\n")):
         cr = lambda x: x.replace("\n", "\r").encode()
         tries = []
-        for gap in [round(0.02 + 0.03 * k, 2) for k in range(18)]:
+        for gap in gaps_ or [round(0.02 + 0.03 * k, 2) for k in range(18)]:
             direct(f"held: {name}, the rest {gap} s later", model, [cr(first), gap, cr(rest)], lambda x: not x["sent"], offsets=(0.03,))
             x = p4.rows.pop()["each"][0]
             got = [m.replace("\r", "\n") for m in x.get("one more Enter sends", [])]
@@ -498,6 +668,33 @@ def main():
     if group in ("all", "early"):
         for size in (200, 500, 1000, 2000, 5000):
             starts(f"early: {size} lines", model, paste(cut(size)), wanted=nothing, whole=cut(size), seconds=6, offsets=(0.03, 0.08, 0.13, 0.18, 0.23, 0.28, 0.33))
+    if group in ("all", "near"):
+        keyed(model, huge, 0.03)
+    if group in ("all", "far"):
+        keyed(model, huge, 1.0, sizes=(2, 100, 300, 5000))
+    if group in ("all", "slow"):
+        slowly(model, huge, ((1400, 0.01), (1400, 0.002)))
+    if group in ("all", "fast"):
+        slowly(model, huge, ((4096, 0.001), (1 << 20, 0.0)))
+    if group in ("all", "pieces"):
+        pieces(model, huge)
+    if group in ("all", "twice"):
+        again = lambda gap: then(typed, gap, enter)
+        starts("a prompt and Enter twice at once", model, again(0.0), wanted=exactly)
+        starts("a prompt and Enter twice, 0.15 s apart", model, again(0.15), wanted=exactly)
+        starts("a prompt, Enter twice, then more text", model, then(typed, 0.05, enter, 0.05, lambda t: t.keys("AND-MORE", literal=True)))
+        starts("a prompt and Enter, then more text", model, edited)
+        starts("a slash command and Enter", model, then(lambda t: t.keys("/hotkeys", literal=True), enter), offsets=(0.03, 0.1, 0.2, 0.45, 1.0, 3.0))
+    if group in ("all", "short"):
+        for size in (5, 200, 500, 1000, 2000, 5000):
+            starts(f"early: {size} lines", model, paste(huge[:size * 57]), wanted=nothing, whole=huge[:size * 57], offsets=(0.1,))
+        for size in (5, 300):
+            starts(f"switch: {size} lines", model, paste(huge[:size * 57]), wanted=nothing, whole=huge[:size * 57], offsets=(0.14, 0.22, 0.3))
+            starts(f"behind: {size} lines, then letters", model, then(paste(huge[:size * 57]), 0.05, lambda t: t.keys(" TYPED-BEHIND", literal=True)), wanted=nothing, whole=huge[:size * 57], offsets=(0.03, 0.2))
+        held(model, (0.26, 0.32, 0.38))
+        cr = lambda x: x.replace("\n", "\r").encode()
+        for answers in (True, False):
+            direct("5,000 lines", model, [cr(huge)], nothing, whole=huge, answers=answers, offsets=(0.03, 0.2))
     if group in ("all", "held"):
         held(model)
     if group in ("all", "blanks"):

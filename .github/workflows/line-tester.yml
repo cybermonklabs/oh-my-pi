@@ -30,8 +30,26 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: typing, variant: new-direct, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "direct" }
-          - { probe: typing, variant: old-direct, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "direct" }
+          - { probe: typing, variant: new-slow, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "slow" }
+          - { probe: typing, variant: published-slow, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "slow" }
+          - { probe: typing, variant: before-slow, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "slow" }
+          - { probe: typing, variant: new-fast, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "fast" }
+          - { probe: typing, variant: published-fast, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "fast" }
+          - { probe: typing, variant: before-fast, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "fast" }
+          - { probe: typing, variant: new-pieces, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "pieces" }
+          - { probe: typing, variant: published-pieces, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "pieces" }
+          - { probe: typing, variant: before-pieces, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "pieces" }
+          - { probe: typing, variant: new-near, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "near" }
+          - { probe: typing, variant: published-near, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "near" }
+          - { probe: typing, variant: last-near, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "near" }
+          - { probe: typing, variant: new-far, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "far" }
+          - { probe: typing, variant: published-far, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "far" }
+          - { probe: typing, variant: last-far, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "far" }
+          - { probe: typing, variant: new-twice, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "twice" }
+          - { probe: typing, variant: published-twice, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "twice" }
+          - { probe: typing, variant: last-twice, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "twice" }
+          - { probe: typing, variant: candidate-near, commit: ef1a2d36606db50b9ed8ad994b642eeec26be351, plan: "", cases: "near" }
+          - { probe: typing, variant: new-short, commit: cf1ef93bfa7df8c47ac97ba7fd3f675ab2aec9fb, plan: "", cases: "short" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:

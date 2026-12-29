@@ -3,7 +3,7 @@
 
 Runs the command on a pty of its own and passes its output on at the number of bytes a second that the rate file holds
 (0: as fast as it comes). It holds no backlog of its own: what it has not read stays with the program. The count file
-gets the bytes passed on so far.
+gets the bytes passed on so far, and <count file>.in each piece of input with its time.
 """
 import fcntl
 import os
@@ -55,6 +55,8 @@ try:
         if 0 in ready:
             data = os.read(0, 4096)
             if data:
+                with open(count_file + ".in", "a") as f:
+                    f.write(f"{time.time():.4f} {data.hex()}\n")
                 os.write(master, data)
         if master in ready:
             try:
