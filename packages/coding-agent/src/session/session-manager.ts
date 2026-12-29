@@ -13550,6 +13550,25 @@ export class SessionManager {
 	}
 
 	/**
+	 * Collect the entries after a covered ancestor, from the newly appended active leaf back toward it.
+	 * Return undefined when the walk hits a missing entry, a compaction that can move the cut, or the limit
+	 * without reaching the ancestor. Only the resident index is read.
+	 */
+	collectAppendSuffix(leafId: string, ancestorId: string | null, maxEntries: number): SessionEntry[] | undefined {
+		if (this.#index.leafId() !== leafId) return undefined;
+		const entries: SessionEntry[] = [];
+		let id: string | null = leafId;
+		while (id !== ancestorId && entries.length < maxEntries) {
+			if (id === null) return undefined;
+			const entry: SessionEntry | undefined = this.#index.get(id);
+			if (entry === undefined || entry.type === "compaction") return undefined;
+			entries.push(entry);
+			id = entry.parentId;
+		}
+		return id === ancestorId ? entries : undefined;
+	}
+
+	/**
 	 * The most recent model role on the current branch, or undefined when no
 	 * model change has been recorded. `skipEphemeral` passes over temporary
 	 * switches (retry fallback hops, prewalk, context promotion), returning the

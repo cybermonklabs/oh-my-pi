@@ -1460,14 +1460,36 @@ interface TitleInput {
  * a message a compaction summarized.
  */
 interface PersistedMessageKeys {
-	/** The (session file, leaf id) the index describes; any other means it is stale. */
+	/** The session file and body and read revisions the keys describe. */
+	source: string;
+	/** The source and leaf id the index describes. */
 	anchor: string;
+	/** The first entry from the cut on, or null for an empty branch. */
+	cutEntryId: string | null;
+	/** The number of entries from the cut covered by the keys, and the last entry's id. */
+	covered: number;
+	coveredLeafId: string | undefined;
 	keys: Set<string>;
 	/**
 	 * The newest timestamp of a message entry before the cut. A key holds its
 	 * message's timestamp, so a message stamped later matches no entry there.
 	 */
 	newestBeforeCut: number;
+}
+
+/** Bound the parent walk when an append's new leaf does not extend the index's covered branch. */
+const MAX_APPEND_COVER_WALK = 16;
+
+/** Read all added keys before modifying the index, since reading a cold message body can throw. */
+function persistenceKeysOf(entries: readonly SessionEntry[], from: number): string[] {
+	const keys: string[] = [];
+	for (let position = from; position < entries.length; position++) {
+		const entry = entries[position]!;
+		if (entry.type !== "message") continue;
+		const key = sessionMessagePersistenceKey(entry.message);
+		if (key !== undefined) keys.push(key);
+	}
+	return keys;
 }
 
 /** `branchFromBtw` refuses an answer whose billing binding names no row that billed it at this branch point. */
@@ -7196,12 +7218,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * display-side rewrite can make the assistant look missing after its tool
 	 * results have already persisted.
 	 *
-	 * Coherency is anchor-based, not invalidation-based: every branch mutation
-	 * (rewind, branch switch, new session, custom-entry append, compaction)
-	 * changes the session manager's leaf id or session file, so a stale index is
-	 * rebuilt here. No mutation call site has to remember to invalidate
-	 * anything; a compaction also drops the index at once, so a session left idle
-	 * after it keeps no key of the messages it summarized.
+	 * An append, rewind or branch switch changes the leaf. A journal rewrite or
+	 * full history read changes a revision even when the leaf stays in place.
+	 * Session maintenance also clears the index as soon as it commits a cut.
+	 *
+	 * If the source and cut still match and the last covered id is still at its
+	 * covered position, the parent chain up to that id is the same, including
+	 * before the cut. Index only the suffix in that case. Publish coverage only
+	 * after reading all of its keys, since reading a cold message can fail.
 	 *
 	 * Pre-#3629 the equivalent was `sessionManager.getBranch()` called twice
 	 * per turn message, each call rebuilding the path via O(n²) `unshift` and
@@ -7210,32 +7234,63 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `ui.loop-blocked` warnings in the bug report.
 	 */
 	#ensurePersistedMessageKeys(): PersistedMessageKeys {
-		const anchor = this.#persistedMessageKeysAnchor();
-		let cache = this.#persistedMessageKeys;
-		if (cache === undefined || cache.anchor !== anchor) {
-			cache = this.#buildPersistedMessageKeys(anchor);
-			this.#persistedMessageKeys = cache;
-		}
-		return cache;
-	}
-
-	#persistedMessageKeysAnchor(): string {
-		return `${this.sessionManager.getSessionFile() ?? ""}\u0000${this.sessionManager.getLeafId() ?? ""}`;
-	}
-
-	#buildPersistedMessageKeys(anchor: string): PersistedMessageKeys {
+		const source = this.#persistedMessageKeysSource();
+		const anchor = this.#persistedMessageKeysAnchor(source);
+		const previous = this.#persistedMessageKeys;
+		if (previous?.anchor === anchor) return previous;
 		const fromCut = this.sessionManager.getBranchFromCut();
-		const newestBeforeCut =
-			this.sessionManager.readReducer(turnPersistenceReducer, {
-				cutEntryId: fromCut[0]?.id ?? null,
-			}).beforeCut ?? Number.NEGATIVE_INFINITY;
-		const keys = new Set<string>();
-		for (const entry of fromCut) {
-			if (entry.type !== "message") continue;
-			const key = sessionMessagePersistenceKey(entry.message);
-			if (key !== undefined) keys.add(key);
-		}
-		return { anchor, keys, newestBeforeCut };
+		const cutEntryId = fromCut[0]?.id ?? null;
+		const extend =
+			previous !== undefined &&
+			previous.source === source &&
+			previous.cutEntryId === cutEntryId &&
+			previous.covered <= fromCut.length &&
+			(previous.covered === 0 || fromCut[previous.covered - 1]!.id === previous.coveredLeafId);
+		const newestBeforeCut = extend
+			? previous.newestBeforeCut
+			: (this.sessionManager.readReducer(turnPersistenceReducer, { cutEntryId }).beforeCut ??
+				Number.NEGATIVE_INFINITY);
+		const added = persistenceKeysOf(fromCut, extend ? previous.covered : 0);
+		const keys = extend ? previous.keys : new Set<string>();
+		for (const key of added) keys.add(key);
+		const index: PersistedMessageKeys = {
+			source,
+			anchor,
+			cutEntryId,
+			covered: fromCut.length,
+			coveredLeafId: fromCut.at(-1)?.id,
+			keys,
+			newestBeforeCut,
+		};
+		this.#persistedMessageKeys = index;
+		return index;
+	}
+
+	#persistedMessageKeysSource(): string {
+		const { sessionManager } = this;
+		return `${sessionManager.getSessionFile() ?? ""}\u0000${sessionManager.bodyRevision}\u0000${sessionManager.readRevision}`;
+	}
+
+	#persistedMessageKeysAnchor(source = this.#persistedMessageKeysSource()): string {
+		return `${source}\u0000${this.sessionManager.getLeafId() ?? ""}`;
+	}
+
+	/**
+	 * Cover the message and any records written ahead of it. Moving just the
+	 * anchor would let a rewind to the old covered entry keep keys from the
+	 * abandoned suffix. Walk from the new leaf because a write off the branch
+	 * can invalidate the branch view even when it leaves the active leaf alone.
+	 */
+	#coverAppendedEntries(index: PersistedMessageKeys, leafId: string): void {
+		const { sessionManager } = this;
+		const source = this.#persistedMessageKeysSource();
+		if (index.source !== source) return;
+		const appended = sessionManager.collectAppendSuffix(leafId, index.coveredLeafId ?? null, MAX_APPEND_COVER_WALK);
+		if (appended === undefined) return;
+		for (const key of persistenceKeysOf(appended, 0)) index.keys.add(key);
+		index.covered += appended.length;
+		index.coveredLeafId = leafId;
+		index.anchor = this.#persistedMessageKeysAnchor(source);
 	}
 
 	/**
@@ -7288,9 +7343,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| PythonExecutionMessage
 			| FileMentionMessage,
 	): string {
-		const cache = this.#persistedMessageKeys;
-		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
-		// A digest entry carries no persistence key, so the memo stays valid across it.
+		const index = this.#persistedMessageKeys;
+		const wasFresh = index !== undefined && index.anchor === this.#persistedMessageKeysAnchor();
+		const selection = wasFresh ? this.sessionManager.getBranchSelectionVersion() : undefined;
 		if (message.role === "assistant") {
 			const optIn = cfgCaptureProviderRequests.provenance(this.settings);
 			if (
@@ -7306,10 +7361,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
 		}
-		const key = sessionMessagePersistenceKey(message);
-		if (wasFresh && cache && key) {
-			cache.keys.add(key);
-			cache.anchor = this.#persistedMessageKeysAnchor();
+		// An append observer can explicitly select another branch before the append returns.
+		if (wasFresh && selection === this.sessionManager.getBranchSelectionVersion()) {
+			this.#coverAppendedEntries(index, entryId);
 		}
 		return entryId;
 	}
