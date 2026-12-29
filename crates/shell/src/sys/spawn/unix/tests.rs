@@ -702,7 +702,7 @@ fn measured_spawn_sets_tool_nice() {
 }
 
 /// Failure mode: as for [`measured_spawn_sets_tool_nice`], for a program whose
-/// file changes are reported too (std's fork path).
+/// file changes are reported too.
 #[cfg(target_os = "linux")]
 #[test]
 fn measured_tracked_spawn_sets_tool_nice() {
@@ -732,7 +732,7 @@ fn redirected_spawn_sets_tool_nice() {
 }
 
 /// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a program
-/// whose file changes are reported (std's fork path).
+/// whose file changes are reported.
 #[cfg(target_os = "linux")]
 #[test]
 fn tracked_spawn_sets_tool_nice() {
@@ -980,8 +980,8 @@ fn a_measured_program_has_its_own_descriptors_alone() {
 }
 
 /// Failure mode: as for [`a_measured_program_has_its_own_descriptors_alone`],
-/// for a program whose file changes are reported too (std's fork path), or it
-/// gets the socket of that tracking.
+/// for a program whose file changes are reported too, or it gets the socket of
+/// that tracking.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_measured_tracked_program_has_its_own_descriptors_alone() {
@@ -3850,7 +3850,7 @@ mod glibc_signals {
 			assert!(how != "refused" || clone3_refused(), "clone3 is not refused");
 			if !seccomp::supported() {
 				eprintln!(
-					"seccomp tracking unavailable: the additional tracked fork row is skipped; the \
+					"seccomp tracking unavailable: the additional tracked row is skipped; the \
 					 changed-umask vfork row still runs"
 				);
 			}
@@ -3970,22 +3970,22 @@ mod glibc_signals {
 		Given,
 		/// A umask the process does not have, which the vfork child sets too.
 		Umask,
-		/// std's tracked fork, with the same changed umask. A reported
-		/// marker write proves tracking did not fall back to vfork.
-		Fork,
+		/// As [`Self::Umask`], tracked: the vfork child installs the filter
+		/// too. A reported marker write proves that the spawn was tracked.
+		Tracked,
 		/// The bare fork: redirections left to the process.
 		BareFork,
 	}
 
-	const PATHS: [Path; 4] = [Path::Given, Path::Umask, Path::Fork, Path::BareFork];
+	const PATHS: [Path; 4] = [Path::Given, Path::Umask, Path::Tracked, Path::BareFork];
 
-	/// The tracked fork's marker creation, reported only if its filter ran.
-	struct ForkWrite {
+	/// The tracked program's marker creation, reported only if its filter ran.
+	struct MarkerWrite {
 		path:     PathBuf,
 		reported: AtomicBool,
 	}
 
-	impl ChangeSink for ForkWrite {
+	impl ChangeSink for MarkerWrite {
 		fn wants(&self, path: &std::path::Path) -> bool {
 			path == self.path
 		}
@@ -4012,9 +4012,9 @@ mod glibc_signals {
 		before: impl FnOnce(),
 	) -> ExitStatus {
 		let env = EnvView::default();
-		let tracked = (path == Path::Fork).then(|| {
+		let tracked = (path == Path::Tracked).then(|| {
 			let dir = tempfile::tempdir().unwrap();
-			let log = Arc::new(ForkWrite {
+			let log = Arc::new(MarkerWrite {
 				path:     dir.path().canonicalize().unwrap().join("marker"),
 				reported: AtomicBool::new(false),
 			});
@@ -4038,7 +4038,7 @@ mod glibc_signals {
 		let mut sp = spec(&a, &env, NEW);
 		match path {
 			Path::Given => {},
-			Path::Umask | Path::Fork => sp.umask = if sp.umask == 0o077 { 0o022 } else { 0o077 },
+			Path::Umask | Path::Tracked => sp.umask = if sp.umask == 0o077 { 0o022 } else { 0o077 },
 			Path::BareFork => {
 				sp.redirs = Some(ChildRedirs { list: Vec::new(), exec_diag: "test: sh: ".into() });
 			},
@@ -4056,18 +4056,18 @@ mod glibc_signals {
 			collector.flush();
 			assert!(
 				log.reported.load(Ordering::Relaxed),
-				"the tracked fork's marker was not reported: the spawn fell back to an untracked path"
+				"the tracked program's marker was not reported: it ran untracked"
 			);
 		}
 		status
 	}
 
 	/// Each path and signal with `status(path, signal)`. Only the additional
-	/// tracked fork needs seccomp support; every original row always runs.
+	/// tracked spawn needs seccomp support; every original row always runs.
 	fn rows(mut status: impl FnMut(Path, i32) -> ExitStatus) -> Vec<(Path, i32, ExitStatus)> {
 		PATHS
 			.into_iter()
-			.filter(|&path| path != Path::Fork || seccomp::supported())
+			.filter(|&path| path != Path::Tracked || seccomp::supported())
 			.flat_map(|path| SIGNALS.map(|sig| (path, sig)))
 			.map(|(path, sig)| (path, sig, status(path, sig)))
 			.collect()
@@ -5135,6 +5135,7 @@ mod refused_calls {
 			ignored: 0,
 			limits:  rlimits,
 			host:    None,
+			last:    None,
 		};
 		// SAFETY: `child`'s strings and arrays outlive the spawn.
 		unsafe { vfork::spawn(&child) }
@@ -5795,7 +5796,7 @@ mod refused_calls {
 					closed:  &[],
 					image:   None,
 				};
-				super::super::vfork_exec(&prog, &[], super::super::Place::Group(pgid))
+				super::super::vfork_exec(&prog, &[], super::super::Place::Group(pgid), None)
 					.map(|(pid, _)| pid)
 			},
 		);
