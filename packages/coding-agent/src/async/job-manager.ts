@@ -9,6 +9,8 @@ import { IrcBus, type KeptMessageFate } from "../irc/bus";
 import {
 	askingEntries,
 	holdsAnAsk,
+	type LostNoticeSend,
+	lostOwnerResultsWithdrawnBody,
 	type OwnerConversation,
 	sendLostOwnerReportNotice,
 	sendUnconfirmedOwnerReport,
@@ -53,10 +55,13 @@ const RETAINED_ARTIFACTS_CLEANUP_MAX_WAIT_MS = DEFAULT_RETENTION_MS;
 const DEFAULT_MAX_RUNNING_JOBS = 15;
 /**
  * How many results the promises of lost reports hold here at once ({@link AsyncJobManager.#holdLostResult}). It is
- * the bus's own mailbox cap: an owner that reads nothing keeps no more notices than that, and one whose notices
- * wait elsewhere — for a session to admit them, or in the send itself — costs no more than the same.
+ * the bus's own mailbox cap less the slot this manager keeps for its withdrawals ({@link
+ * AsyncJobManager.#withdrawResult}), so a full mailbox never drops a promise of its own making, and an owner whose
+ * notices wait elsewhere — for a session to admit them, or in the send itself — costs no more than the same.
  */
-const HELD_RESULT_BUDGET = 100;
+const HELD_RESULT_BUDGET = 99;
+/** What every withdrawal of this manager's says, so one notice of them can replace another ({@link IrcBusApi.retract}). */
+const WITHDRAWAL_MARK = "no longer keep";
 /**
  * Abort reason of a shutdown: the owning session shutting down the entire manager, or a
  * session that goes away without a stop cutting its own jobs off. The task executor parks
@@ -1071,6 +1076,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * notice of such a row takes the result with it, since the window it would go back to is already over.
 	 */
 	readonly #endedHeldRetention = new Set<AsyncJob>();
+	/** The rows whose promise a mailbox dropped unread: the owner is told where such a result goes. */
+	readonly #unsaidPromises = new Set<AsyncJob>();
+	/** The notices of each held row still on their way out, so a withdrawal never passes the promise it withdraws. */
+	readonly #lostNoticeSends = new Map<AsyncJob, Set<LostNoticeSend>>();
+	/** What this manager has withdrawn from each owner, named together in that owner's one withdrawal notice. */
+	readonly #withdrawals = new Map<
+		string,
+		{ agentId: string; jobIds: string[]; conversation?: OwnerConversation; sending?: Promise<void> }
+	>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	/** Who hears that a released foreground job's row was discarded; dropped with the row or its promotion. */
@@ -1605,6 +1619,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// more ({@link #holdLostResult}).
 			this.#heldLostResults.delete(job);
 			this.#endedHeldRetention.delete(job);
+			this.#unsaidPromises.delete(job);
 			if (this.#jobs.get(job.id) === job) this.#armConsumedEviction(job);
 		}
 		// The report reached the owner, so the report ends: the result the manager kept for it goes, and the row's
@@ -1704,6 +1719,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// have until each of them is read or dropped.
 			this.#heldLostResults.delete(job);
 			this.#endedHeldRetention.delete(job);
+			this.#unsaidPromises.delete(job);
 			if (this.#jobs.get(job.id) === job) this.#armConsumedEviction(job);
 		}
 	}
@@ -1758,16 +1774,72 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			},
 		);
 		if (report.ownerId !== undefined && report.agentId !== undefined) {
-			sendLostOwnerReportNotice(report.agentId, () => this.#noticeAddressee(job, report), report.jobId, {
-				resultGone: job === undefined,
-				// A notice holds the result only while it waits to be read: the read itself, a refusal no mailbox
-				// kept, and a kept copy dropped unread all end the wait and the hold with it ({@link
-				// #releaseLostResult}).
-				noticeEnded: read => {
-					if (job) this.#releaseLostResult(job, read);
+			// The notice holds the row's names, never the row: a send that stalls on an owner's admission must not
+			// keep an evicted result and its payload reachable.
+			const jobId = report.jobId;
+			const registration = job?.registration;
+			const send = sendLostOwnerReportNotice(
+				report.agentId,
+				() => this.#noticeAddressee(jobId, registration, report),
+				jobId,
+				{
+					resultGone: job === undefined,
+					// A notice holds the result only while it waits to be read: the read itself, a refusal no mailbox
+					// kept, and a kept copy dropped unread all end the wait and the hold with it ({@link
+					// #releaseLostResult}).
+					noticeEnded: read => {
+						const row = this.#heldRow(jobId, registration);
+						if (row) {
+							this.#lostNoticeSends.get(row)?.delete(send);
+							this.#releaseLostResult(row, read);
+						}
+					},
 				},
-			});
+			);
+			if (job) {
+				const sends = this.#lostNoticeSends.get(job) ?? new Set<LostNoticeSend>();
+				sends.add(send);
+				this.#lostNoticeSends.set(job, sends);
+			}
 		}
+	}
+
+	/** Send the owner of `job` as it stands now its own notice of the result a lost report still holds for it. */
+	#tellNewOwnerOfHeldResult(job: AsyncJob): void {
+		const agentId = job.agentId;
+		if (agentId === undefined || job.ownerId === undefined) return;
+		const jobId = job.id;
+		const registration = job.registration;
+		this.#holdLostResult(job);
+		const send = sendLostOwnerReportNotice(
+			agentId,
+			() => {
+				const row = this.#heldRow(jobId, registration);
+				return {
+					ownerId: row?.ownerId,
+					...(row?.ownerConversation ? { conversation: row.ownerConversation } : {}),
+				};
+			},
+			jobId,
+			{
+				noticeEnded: read => {
+					const row = this.#heldRow(jobId, registration);
+					if (row) {
+						this.#lostNoticeSends.get(row)?.delete(send);
+						this.#releaseLostResult(row, read);
+					}
+				},
+			},
+		);
+		const sends = this.#lostNoticeSends.get(job) ?? new Set<LostNoticeSend>();
+		sends.add(send);
+		this.#lostNoticeSends.set(job, sends);
+	}
+
+	/** The row under `jobId` while it is still `registration`'s: what a notice on its way out names. */
+	#heldRow(jobId: string, registration: string | undefined): AsyncJob | undefined {
+		const row = this.#jobs.get(jobId);
+		return row && row.registration === registration ? row : undefined;
 	}
 
 	/**
@@ -1776,10 +1848,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * row and its notice always go to the same owner. The names the loss recorded answer for a row that is gone.
 	 */
 	#noticeAddressee(
-		job: AsyncJob | undefined,
+		jobId: string,
+		registration: string | undefined,
 		report: LostReportTarget,
 	): { ownerId: string | undefined; conversation?: OwnerConversation } {
-		const row = job && this.#jobs.get(job.id) === job ? job : undefined;
+		const row = this.#heldRow(jobId, registration);
 		if (!row?.ownerId)
 			return {
 				ownerId: report.ownerId,
@@ -1845,21 +1918,53 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				agentId: oldest.agentId,
 				budget: HELD_RESULT_BUDGET,
 			});
-			const owner = oldest.ownerId;
-			const agent = oldest.agentId;
-			if (owner !== undefined && agent !== undefined) {
-				sendLostOwnerReportNotice(
-					agent,
-					() => ({
-						ownerId: owner,
-						...(oldest.ownerConversation ? { conversation: oldest.ownerConversation } : {}),
-					}),
-					oldest.id,
-					{ resultGone: true },
-				);
-			}
+			this.#withdrawResult(oldest);
 			if (this.#jobs.get(oldest.id) === oldest) this.#evictJob(oldest.id);
 		}
+	}
+
+	/**
+	 * Tell the owner of `row` that the result a notice of ours promised no longer waits for it. One notice holds
+	 * every withdrawn job of that owner, replaced in place as more are withdrawn ({@link IrcBusApi.retract}), so
+	 * the withdrawals of this manager never cost the owner more than the one slot the budget keeps for them. A
+	 * withdrawal never passes the promise it withdraws: a notice still here is taken back instead, and one already
+	 * on its way is waited for.
+	 */
+	#withdrawResult(row: AsyncJob): void {
+		const ownerId = row.ownerId;
+		const agentId = row.agentId;
+		const sends = this.#lostNoticeSends.get(row);
+		this.#lostNoticeSends.delete(row);
+		const pending = [...(sends ?? [])].filter(send => !send.cancel());
+		if (ownerId === undefined || agentId === undefined) return;
+		const withdrawn = this.#withdrawals.get(ownerId) ?? {
+			agentId,
+			jobIds: [],
+			...(row.ownerConversation ? { conversation: row.ownerConversation } : {}),
+		};
+		if (!withdrawn.jobIds.includes(row.id)) withdrawn.jobIds.push(row.id);
+		this.#withdrawals.set(ownerId, withdrawn);
+		// The notice holds the row's name, never the row: a withdrawal waiting on a stalled promise must not keep
+		// the result it withdraws reachable.
+		const rowId = row.id;
+		const tell = async (): Promise<void> => {
+			if (this.#disposed) return;
+			// The notice this one replaces says the same thing about fewer jobs, so its slot is this one's.
+			IrcBus.global().retract(ownerId, withdrawn.agentId, WITHDRAWAL_MARK);
+			await sendLostOwnerReportNotice(
+				withdrawn.agentId,
+				{ ownerId, ...(withdrawn.conversation ? { conversation: withdrawn.conversation } : {}) },
+				rowId,
+				{
+					resultGone: true,
+					body: lostOwnerResultsWithdrawnBody(withdrawn.agentId, withdrawn.jobIds, withdrawn.conversation),
+				},
+			).done;
+		};
+		// One withdrawal of an owner's at a time: the next one replaces the notice this one leaves, so it waits
+		// for this one to be where it can be replaced.
+		const after = Promise.all([withdrawn.sending ?? Promise.resolve(), ...pending.map(send => send.done)]);
+		withdrawn.sending = after.then(tell);
 	}
 
 	/** Whether the row under `jobId` is one whose result a lost report's notice promised ({@link #holdLostResult}). */
@@ -1878,20 +1983,30 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#releaseLostResult(job: AsyncJob, read: boolean): void {
 		const notices = this.#heldLostResults.get(job);
 		if (notices === undefined) return;
+		// A reader has the notice, which says a `wait` for this job takes its result: the read ends every hold of
+		// the row at once, so a copy of the same promise dropped unread afterwards takes nothing away, and the
+		// row stands on a window that starts at the read — the window it was on, however little of it was left,
+		// is the window of a promise nobody had yet.
+		if (read) {
+			this.#heldLostResults.delete(job);
+			this.#endedHeldRetention.delete(job);
+			this.#unsaidPromises.delete(job);
+			if (this.#jobs.get(job.id) !== job) return;
+			clearTimeout(this.#evictionTimers.get(job.id));
+			this.#evictionTimers.delete(job.id);
+			this.#scheduleEviction(job.id);
+			return;
+		}
 		if (notices > 1) {
 			this.#heldLostResults.set(job, notices - 1);
 			return;
 		}
 		this.#heldLostResults.delete(job);
 		const ended = this.#endedHeldRetention.delete(job);
+		// Nobody read this promise and nobody can: where the result goes for it, the owner is told, as it is
+		// told of a result the budget takes ({@link #withdrawResult}).
+		this.#unsaidPromises.add(job);
 		if (this.#jobs.get(job.id) !== job) return;
-		// A reader has the notice, which says a `wait` takes this result: reading it never takes the result away,
-		// so the row stands on a retention window of its own from the read, whatever became of the window the
-		// hold passed over.
-		if (read) {
-			if (ended || !this.#evictionTimers.has(job.id)) this.#scheduleEviction(job.id);
-			return;
-		}
 		if (ended) this.#evictJob(job.id);
 		else if (!this.#evictionTimers.has(job.id)) this.#scheduleEviction(job.id);
 	}
@@ -1941,6 +2056,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				continue;
 			}
 			job.ownerId = fallback.ownerId;
+			// A promise of this result is out, addressed to the owner that had the row: the owner that has it now
+			// is told the same thing, so whoever lists the job holds a notice for it ({@link #holdLostResult}).
+			if (this.#heldLostResults.has(job)) this.#tellNewOwnerOfHeldResult(job);
 			const route = remaining.slice(remaining.indexOf(fallback));
 			this.#messageOwners.set(job, route);
 			for (const delivery of this.#deliveries) {
@@ -2023,6 +2141,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#openReportResults.delete(registration);
 		this.#heldLostResults.delete(kept.row);
 		this.#endedHeldRetention.delete(kept.row);
+		this.#lostNoticeSends.delete(kept.row);
+		this.#unsaidPromises.delete(kept.row);
 		if (this.#jobs.get(kept.row.id) !== kept.row) this.#runRetainedArtifactsCleanup(kept.row);
 	}
 
@@ -2287,6 +2407,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#claims.clear();
 		this.#heldLostResults.clear();
 		this.#endedHeldRetention.clear();
+		this.#lostNoticeSends.clear();
+		this.#unsaidPromises.clear();
+		this.#withdrawals.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#deliverySinks.clear();
 		this.widgets?.dispose();
@@ -2465,9 +2588,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#evictionTimers.delete(jobId);
 		const row = this.#jobs.get(jobId);
 		if (row) {
+			// A promise of this result went unread: its owner hears that the result went, never nothing at all.
+			if (this.#unsaidPromises.delete(row)) this.#withdrawResult(row);
 			// This row goes, so a promise of its result ends with it; a later row under the id keeps its own hold.
 			this.#heldLostResults.delete(row);
 			this.#endedHeldRetention.delete(row);
+			this.#lostNoticeSends.delete(row);
+			this.#unsaidPromises.delete(row);
 			this.#keepEvictedResult(row);
 		}
 		this.#suppressedDeliveries.delete(jobId);
@@ -2554,6 +2681,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const delay = Math.max(0, Math.min(this.#retentionMs, delayMs));
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
+			// A window this row is no longer on, cancelled by a read of its promise or by a later arming, takes
+			// nothing: only the row's own current window evicts it.
+			if (this.#evictionTimers.get(jobId) !== timer) return;
 			// A result a lost report's notice promised the owner stays until the notices end, a claim takes it, or
 			// its conversation is retired ({@link #holdLostResult}): this window passes over the row and arms
 			// nothing else. It is the row's last window: the hold outlived it, so the last notice to end takes the

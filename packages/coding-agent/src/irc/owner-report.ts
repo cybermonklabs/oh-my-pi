@@ -229,8 +229,8 @@ export function sendLostOwnerReportNotice(
 	agentId: string,
 	addressee: LostNoticeAddressee,
 	jobId: string,
-	options: { resultGone?: boolean; noticeEnded?: (read: boolean) => void } = {},
-): void {
+	options: { resultGone?: boolean; noticeEnded?: (read: boolean) => void; body?: string } = {},
+): LostNoticeSend {
 	// The notice stops waiting to be read once, whichever way it stops: a reader took it, no mailbox kept it, or
 	// the copy a mailbox kept went unread. Its sender is told once, and told whether a reader has it.
 	let ended = false;
@@ -239,13 +239,21 @@ export function sendLostOwnerReportNotice(
 		ended = true;
 		options.noticeEnded?.(read);
 	};
+	// The sender may take the notice back while it is still here, and must know when it is too late: a withdrawal
+	// of what the notice promises is never delivered before the notice itself ({@link LostNoticeSend}).
+	let sent = false;
+	let cancelled = false;
+	const done = Promise.withResolvers<void>();
 	queueMicrotask(() => {
+		if (cancelled) return;
 		const to = typeof addressee === "function" ? addressee() : addressee;
 		if (to?.ownerId === undefined) {
 			logger.warn("Lost owner report notice has no owner to go to", { from: agentId, jobId });
 			end(false);
+			done.resolve();
 			return;
 		}
+		sent = true;
 		void deliverLostOwnerReportNotice(
 			agentId,
 			to.ownerId,
@@ -253,10 +261,48 @@ export function sendLostOwnerReportNotice(
 			to.conversation,
 			options.resultGone === true,
 			end,
+			options.body,
 		).then(fate => {
 			if (fate !== "kept") end(fate === "read");
+			done.resolve();
 		});
 	});
+	return {
+		cancel: () => {
+			if (sent) return false;
+			cancelled = true;
+			end(false);
+			done.resolve();
+			return true;
+		},
+		done: done.promise,
+	};
+}
+
+/**
+ * A lost report's notice on its way out: the sender takes it back with `cancel` while nothing has gone to the bus
+ * yet (answered `true`), and otherwise waits on `done`, which settles once the notice is with its owner or
+ * nowhere.
+ */
+export interface LostNoticeSend {
+	cancel(): boolean;
+	readonly done: Promise<void>;
+}
+
+/** What one notice tells an owner about results of its own that no longer wait: it names every one of them. */
+export function lostOwnerResultsWithdrawnBody(
+	agentId: string,
+	jobIds: readonly string[],
+	conversation?: OwnerConversation,
+): string {
+	const of = conversation
+		? `for your conversation ${describeConversation(conversation)}`
+		: "for a conversation of yours";
+	if (jobIds.length === 1) return lostOwnerReportBody(agentId, jobIds[0]!, conversation, true);
+	return (
+		`Reports from ${agentId} ${of} were lost before they were read. These jobs no longer keep their results: ` +
+		`${jobIds.join(", ")}.`
+	);
 }
 
 /**
@@ -276,8 +322,9 @@ async function deliverLostOwnerReportNotice(
 	conversation: OwnerConversation | undefined,
 	resultGone: boolean,
 	onEnded?: (read: boolean) => void,
+	text?: string,
 ): Promise<"read" | "kept" | "gone"> {
-	const body = lostOwnerReportBody(agentId, jobId, conversation, resultGone);
+	const body = text ?? lostOwnerReportBody(agentId, jobId, conversation, resultGone);
 	try {
 		for (let resends = 0; ; resends++) {
 			// The fate of a copy a mailbox keeps: the owner's read takes it, and a bus the owner left or a full

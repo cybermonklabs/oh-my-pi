@@ -292,6 +292,12 @@ export interface IrcBusApi {
 	 * own session-instance id, only one addressed to it (or to the name alone).
 	 */
 	take(agentId: string, from?: string, instanceId?: string): IrcMessage | undefined;
+	/**
+	 * Take back an unread message from `from` that this bus kept for `agentId`, whose body holds `bodyIncludes`:
+	 * for a sender that replaces what it said. Its fate is the fate of any copy nobody read, and the answer says
+	 * whether one went.
+	 */
+	retract(agentId: string, from: string, bodyIncludes: string): boolean;
 	/** Unread count for the local Agent Hub overlay. */
 	unreadCount(agentId: string): number;
 	/**
@@ -1162,6 +1168,17 @@ export class IrcBus implements IrcBusApi {
 		);
 	}
 
+	retract(agentId: string, from: string, bodyIncludes: string): boolean {
+		const mailbox = this.#mailboxes.get(agentId);
+		if (!mailbox) return false;
+		const index = mailbox.findIndex(message => message.from === from && message.body.includes(bodyIncludes));
+		if (index === -1) return false;
+		const [message] = mailbox.splice(index, 1);
+		if (mailbox.length === 0) this.#mailboxes.delete(agentId);
+		if (message) this.#settleKept(message, false);
+		return true;
+	}
+
 	/** Unread count for the local Agent Hub overlay. */
 	unreadCount(agentId: string): number {
 		return this.#mailboxes.get(agentId)?.length ?? 0;
@@ -1189,7 +1206,9 @@ export class IrcBus implements IrcBusApi {
 		if (onKept) this.#keptFates.set(message, onKept);
 		if (mailbox.length > MAILBOX_CAP) {
 			const dropped = mailbox.shift();
-			logger.debug("IrcBus: mailbox full, dropped oldest message", {
+			// A message nobody read and nobody can read again: its sender is told through its kept fate, and the
+			// loss is said out loud, never left in debug.
+			logger.warn("IrcBus: mailbox full, dropped oldest message", {
 				agentId: message.to,
 				droppedId: dropped?.id,
 				droppedFrom: dropped?.from,
