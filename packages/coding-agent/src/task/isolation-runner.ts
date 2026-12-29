@@ -516,6 +516,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	const refusal = (): SingleResult => ({
 		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
 		isolated: true,
+		refused: true,
 	});
 	const releaseBase = (): Promise<void> => {
 		baseReleasePromise ??= opts.baseOptions.onRelease?.() ?? Promise.resolve();
