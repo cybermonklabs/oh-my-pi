@@ -24,6 +24,7 @@ import * as path from "node:path";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
+import type { VcsHeadState } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir, logger } from "@oh-my-pi/pi-utils";
@@ -72,6 +73,11 @@ function linkedWorktreeNames(
 	const base = path.basename(linked.primaryRoot);
 	const projectName = base.endsWith(".git") ? base.slice(0, -4) : base;
 	return projectName ? { projectName, worktreeName: path.basename(linked.root) } : undefined;
+}
+
+/** Which branch and commit HEAD is at; undefined when there is none to read. */
+function headKey(head: VcsHeadState | null | undefined): string | undefined {
+	return head ? `${head.kind}\0${head.refName ?? ""}\0${head.commit ?? ""}` : undefined;
 }
 
 /** Short machine name, resolved once (`os.hostname()` is a syscall). */
@@ -160,8 +166,6 @@ export class SessionStatusLine implements StatusLineModel {
 	 * place (`/resume`, `/move`, a fork) starts a fresh meter ({@link #meter}).
 	 */
 	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
-	/** One run-state listener per session with an open window: its run can end while another session is in view. */
-	readonly #openMeterWatchers = new Map<AgentViewSession, () => void>();
 	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
 	#pricingTimer: NodeJS.Timeout | undefined;
 	#pricingAt: number | undefined;
@@ -176,6 +180,8 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Additional delay after a sustained slow git status, measured from its completion. */
 	#gitStatusReadAfter = 0;
 	#gitStatusCwd: string | undefined;
+	/** Where HEAD was when the last git status started (see {@link headKey}). */
+	#gitStatusHead: string | undefined;
 	#gitStatusPrevElapsedMs = 0;
 	#gitStatusSlowLogged = false;
 	/** A read was skipped as too soon after the last one; paid by {@link #settleVcs}. */
@@ -365,7 +371,6 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/** Zero the viewed session's active time; a running window is dropped too (its end then finds the meter idle). */
 	resetActiveTime(): void {
-		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.activeMs === 0 && meter.since === undefined) return;
 		meter.activeMs = 0;
@@ -375,56 +380,22 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityStart(): void {
-		const session = this.#session;
 		const meter = this.#meter();
 		if (meter.since !== undefined) return;
-		const now = Date.now();
-		meter.since = now;
-		this.#watchOpenMeter(session);
-		this.#setBrandEdge(now);
+		meter.since = Date.now();
+		this.#setBrandEdge(meter.since);
 		this.#syncClock();
 		this.refresh();
 	}
 
 	markActivityEnd(): void {
-		// The queued agent_end of an earlier run: the open window is the present run's.
-		if (this.#session.runStartedAt !== undefined) return;
-		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.since === undefined) return;
-		const now = Date.now();
-		meter.activeMs += Math.max(0, now - meter.since);
+		meter.activeMs += Math.max(0, Date.now() - meter.since);
 		meter.since = undefined;
-		this.#setBrandEdge(now);
+		this.#setBrandEdge(Date.now());
 		this.#syncClock();
 		this.refresh();
-	}
-
-	#watchOpenMeter(session: AgentViewSession): void {
-		if (this.#openMeterWatchers.has(session)) return;
-		const unsubscribe = session.subscribeRunState(state => {
-			if (state !== "idle") return;
-			this.#clearOpenMeterWatcher(session);
-			const current = this.#meters.get(session);
-			if (current && current.since !== undefined) {
-				const now = Date.now();
-				current.activeMs += Math.max(0, now - current.since);
-				current.since = undefined;
-				if (session === this.#session) {
-					this.#setBrandEdge(now);
-					this.#syncClock();
-					this.refresh();
-				}
-			}
-		});
-		this.#openMeterWatchers.set(session, unsubscribe);
-	}
-
-	#clearOpenMeterWatcher(session: AgentViewSession): void {
-		const unsubscribe = this.#openMeterWatchers.get(session);
-		if (!unsubscribe) return;
-		this.#openMeterWatchers.delete(session);
-		unsubscribe();
 	}
 
 	/**
@@ -500,20 +471,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (session !== this.#session) {
 			this.#session = session;
 			this.#startupContext = undefined;
-			const existing = this.#meters.get(session);
-			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
-				this.#clearOpenMeterWatcher(session);
-				existing.activeMs += Math.max(0, Date.now() - existing.since);
-				existing.since = undefined;
-			}
-			// A run first seen under way, or begun while another session was in view, counts from its own start.
-			const meter = this.#meter();
-			if (meter.since === undefined && session.runStartedAt !== undefined) {
-				meter.since = session.runStartedAt;
-				this.#watchOpenMeter(session);
-			}
 			this.#attach(session);
-			this.#clock.set(Date.now());
 		}
 		this.refresh();
 	}
@@ -566,8 +524,6 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#disposed = true;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
-		for (const unsubscribe of this.#openMeterWatchers.values()) unsubscribe();
-		this.#openMeterWatchers.clear();
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);
 		clearTimeout(this.#usageTimer);
@@ -863,8 +819,30 @@ export class SessionStatusLine implements StatusLineModel {
 		};
 	}
 
+	/**
+	 * A checkout or commit since the last git status made the branch and counts shown wrong: drop the
+	 * slow-status delay, so the next read waits only for {@link VCS_READ_INTERVAL_MS}. The cost sample
+	 * stays, so the delay is back after that read.
+	 */
+	#dropDelayIfHeadMoved(): void {
+		const cwd = this.#gitStatusCwd;
+		if (cwd === undefined || Date.now() >= this.#gitStatusReadAfter) return;
+		try {
+			const head = headKey((vcs.repoForDisplay(cwd) ?? vcs.repo(cwd))?.asGit()?.headSync());
+			if (head === undefined || head === this.#gitStatusHead) return;
+		} catch {
+			return;
+		}
+		this.#gitStatusReadAfter = 0;
+		if (!this.#vcsTimer) return;
+		clearTimeout(this.#vcsTimer);
+		this.#vcsTimer = undefined;
+		this.#settleVcs();
+	}
+
 	/** The repository may have changed: read again on the next paint, or owe the read when the last one started too recently. */
 	#markVcsStale(): void {
+		this.#dropDelayIfHeadMoved();
 		if (Date.now() >= Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter)) {
 			this.#vcsStale = true;
 		} else this.#vcsOwed = true;
@@ -918,9 +896,10 @@ export class SessionStatusLine implements StatusLineModel {
 			if (!repository) {
 				next = { cwd, branch: null, status: null, pr: null };
 			} else {
-				const headBranch = (head: ReturnType<NonNullable<typeof git>["headSync"]> | undefined) =>
+				const headBranch = (head: VcsHeadState | undefined) =>
 					head?.kind === "ref" ? (head.branch ?? head.refName ?? "HEAD") : head ? "detached" : null;
-				const branch = git ? headBranch(git.headSync()) : ((await repository.label()) ?? null);
+				const head = git?.headSync();
+				const branch = git ? headBranch(head) : ((await repository.label()) ?? null);
 				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
 				const operational = git ?? vcs.repo(gitCwd)?.asGit();
 				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
@@ -932,6 +911,7 @@ export class SessionStatusLine implements StatusLineModel {
 				}
 				let status = reuseStatus ? cached.status : null;
 				if (!reuseStatus) {
+					this.#gitStatusHead = headKey(head);
 					const startedAt = Date.now();
 					status = (await repository.statusSummary().catch(() => null)) ?? null;
 					const elapsedMs = Date.now() - startedAt;
@@ -939,6 +919,7 @@ export class SessionStatusLine implements StatusLineModel {
 						const sustainedMs = Math.min(elapsedMs, this.#gitStatusPrevElapsedMs);
 						this.#gitStatusPrevElapsedMs = elapsedMs;
 						this.#gitStatusReadAfter = Date.now() + sustainedMs * GIT_STATUS_BACKOFF_FACTOR;
+						this.#dropDelayIfHeadMoved();
 						if (elapsedMs >= GIT_STATUS_SLOW_LOG_MS && !this.#gitStatusSlowLogged) {
 							this.#gitStatusSlowLogged = true;
 							logger.warn("status-line.git-status-slow", {

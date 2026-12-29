@@ -4,7 +4,7 @@
    "id": "static",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "69b806caa73055e14117323db58b5d9529a5e399",
+   "commit": "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
    "steps": [
     {
      "name": "types",
@@ -23,7 +23,7 @@
      "cmd": [
       "bash",
       "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxlint/bin/oxlint packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/test/interactive-mode-view-switch-status.test.ts packages/coding-agent/test/status-line-restored-meters.test.ts"
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxlint/bin/oxlint packages/coding-agent/src/modes/controllers/mcp-blocks.tsx packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts packages/coding-agent/src/ui/styles/panels/mcp-add-wizard.ts packages/coding-agent/src/ui/styles/pickers/model-hub.ts packages/coding-agent/test/helpers/ucodingagen13.ts packages/coding-agent/test/modes/controllers/mcp-blocks.test.ts packages/coding-agent/test/reduce-motion.test.ts packages/coding-agent/test/status-line-vcs-refresh.test.ts packages/coding-agent/test/ui/overlays/panels/mcp-add-wizard.test.tsx"
      ],
      "expect": "exit0"
     },
@@ -32,7 +32,7 @@
      "cmd": [
       "bash",
       "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxfmt/bin/oxfmt packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/test/interactive-mode-view-switch-status.test.ts packages/coding-agent/test/status-line-restored-meters.test.ts && git diff --exit-code"
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxfmt/bin/oxfmt packages/coding-agent/src/modes/controllers/mcp-blocks.tsx packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts packages/coding-agent/src/ui/styles/panels/mcp-add-wizard.ts packages/coding-agent/src/ui/styles/pickers/model-hub.ts packages/coding-agent/test/helpers/ucodingagen13.ts packages/coding-agent/test/modes/controllers/mcp-blocks.test.ts packages/coding-agent/test/reduce-motion.test.ts packages/coding-agent/test/status-line-vcs-refresh.test.ts packages/coding-agent/test/ui/overlays/panels/mcp-add-wizard.test.tsx && git diff --exit-code"
      ],
      "expect": "exit0"
     }
@@ -42,54 +42,74 @@
    "id": "red",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "d486e90d302f1aa917d045d30fcd4c1ba3a99b6c",
+   "commit": "ca57de5f8a70bd6f04c86707c259fd848a1b0e7f",
    "steps": [
     {
-     "name": "parent: status-line-restored-meters",
+     "name": "parent: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
-      "test/status-line-restored-meters.test.ts"
+      "test/status-line-vcs-refresh.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "is idle on the return to a session",
-       "keeps a run's start over a look",
-       "counts a run first seen under way",
-       "shows the later run's start",
-       "closes an idle subagent's open active-time meter",
-       "leaves no listener on a session",
-       "keeps a run's window open when the end of the run before it"
+       "at the floor after a checkout, then holds back again",
+       "after a commit on the same branch",
+       "that a yielded run left waiting",
+       "after a slow one that HEAD moved under",
+       "no old counts beside a new branch"
       ]
      },
      "tmp": 1,
      "from": [
-      "69b806caa73055e14117323db58b5d9529a5e399",
-      "packages/coding-agent/test/interactive-mode-view-switch-status.test.ts",
-      "packages/coding-agent/test/status-line-restored-meters.test.ts"
+      "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
+      "packages/coding-agent/test/helpers/ucodingagen13.ts",
+      "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
+      "packages/coding-agent/test/reduce-motion.test.ts",
+      "packages/coding-agent/test/modes/controllers/mcp-blocks.test.ts"
      ]
     },
     {
-     "name": "parent: interactive-mode-view-switch-status",
+     "name": "parent: reduce-motion",
      "cmd": [
       "bun",
       "test",
-      "test/interactive-mode-view-switch-status.test.ts"
+      "test/reduce-motion.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "is idle after the return to a main session",
-       "shows each running session's own start",
-       "shows main's next run when the run before it ended"
+       "draws the connection wait of /mcp still",
+       "draws the health check of the MCP add wizard still",
+       "draws the refresh of a provider in the model picker still"
       ]
      },
      "tmp": 1,
      "from": [
-      "69b806caa73055e14117323db58b5d9529a5e399",
-      "packages/coding-agent/test/interactive-mode-view-switch-status.test.ts",
-      "packages/coding-agent/test/status-line-restored-meters.test.ts"
+      "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
+      "packages/coding-agent/test/helpers/ucodingagen13.ts",
+      "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
+      "packages/coding-agent/test/reduce-motion.test.ts",
+      "packages/coding-agent/test/modes/controllers/mcp-blocks.test.ts"
+     ]
+    },
+    {
+     "name": "parent: modes/controllers/mcp-blocks",
+     "cmd": [
+      "bun",
+      "test",
+      "test/modes/controllers/mcp-blocks.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1,
+     "from": [
+      "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
+      "packages/coding-agent/test/helpers/ucodingagen13.ts",
+      "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
+      "packages/coding-agent/test/reduce-motion.test.ts",
+      "packages/coding-agent/test/modes/controllers/mcp-blocks.test.ts"
      ]
     }
    ]
@@ -98,8 +118,217 @@
    "id": "green",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "69b806caa73055e14117323db58b5d9529a5e399",
+   "commit": "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
    "steps": [
+    {
+     "name": "new: status-line-vcs-refresh",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-vcs-refresh.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: reduce-motion",
+     "cmd": [
+      "bun",
+      "test",
+      "test/reduce-motion.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: modes/controllers/mcp-blocks",
+     "cmd": [
+      "bun",
+      "test",
+      "test/modes/controllers/mcp-blocks.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: model-hub",
+     "cmd": [
+      "bun",
+      "test",
+      "test/model-hub.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: keybindings-escape-components",
+     "cmd": [
+      "bun",
+      "test",
+      "test/keybindings-escape-components.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: mcp-command-connection-test",
+     "cmd": [
+      "bun",
+      "test",
+      "test/mcp-command-connection-test.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: mcp-command-reauth",
+     "cmd": [
+      "bun",
+      "test",
+      "test/mcp-command-reauth.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: mcp-command-reload-status",
+     "cmd": [
+      "bun",
+      "test",
+      "test/mcp-command-reload-status.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: mcp-command-toggle",
+     "cmd": [
+      "bun",
+      "test",
+      "test/mcp-command-toggle.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: mcp-test-lazy-seed",
+     "cmd": [
+      "bun",
+      "test",
+      "test/mcp-test-lazy-seed.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: modes/controllers/mcp-authorization-link",
+     "cmd": [
+      "bun",
+      "test",
+      "test/modes/controllers/mcp-authorization-link.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: modes/controllers/selector-controller-model-writes",
+     "cmd": [
+      "bun",
+      "test",
+      "test/modes/controllers/selector-controller-model-writes.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: modes/components/status-line/component",
+     "cmd": [
+      "bun",
+      "test",
+      "test/modes/components/status-line/component.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: motion-settings",
+     "cmd": [
+      "bun",
+      "test",
+      "test/motion-settings.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: status-line-colocated-jj",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-colocated-jj.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: status-line-dispose-async-leak",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-dispose-async-leak.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: status-line-pr-branch-switch",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-pr-branch-switch.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: status-line-pr-lookup-timeout",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-pr-lookup-timeout.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: status-line-preset-switch",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-preset-switch.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
     {
      "name": "new: status-line-restored-meters",
      "cmd": [
@@ -112,55 +341,11 @@
      "tmp": 1
     },
     {
-     "name": "new: interactive-mode-view-switch-status",
+     "name": "new: status-line-settings-cache",
      "cmd": [
       "bun",
       "test",
-      "test/interactive-mode-view-switch-status.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: modes/controllers/event-controller-superseded-agent-end",
-     "cmd": [
-      "bun",
-      "test",
-      "test/modes/controllers/event-controller-superseded-agent-end.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: modes/controllers/event-controller-run-status",
-     "cmd": [
-      "bun",
-      "test",
-      "test/modes/controllers/event-controller-run-status.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: modes/controllers/event-controller-async-wait",
-     "cmd": [
-      "bun",
-      "test",
-      "test/modes/controllers/event-controller-async-wait.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: collab/guest-lifecycle-mirror",
-     "cmd": [
-      "bun",
-      "test",
-      "test/collab/guest-lifecycle-mirror.test.ts"
+      "test/status-line-settings-cache.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
@@ -178,69 +363,36 @@
      "tmp": 1
     },
     {
-     "name": "new: session-focus-controller",
+     "name": "new: ui/role-painters",
      "cmd": [
       "bun",
       "test",
-      "test/session-focus-controller.test.ts"
+      "test/ui/role-painters.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: session-focus-transcript-rebuild",
+     "name": "new: ui/overlays/pickers/model-hub.test.tsx",
      "cmd": [
       "bun",
       "test",
-      "test/session-focus-transcript-rebuild.test.ts"
+      "test/ui/overlays/pickers/model-hub.test.tsx"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: interactive-mode-working-label",
+     "name": "new: ui/overlays/panels/mcp-add-wizard.test.tsx",
      "cmd": [
       "bun",
       "test",
-      "test/interactive-mode-working-label.test.ts"
+      "test/ui/overlays/panels/mcp-add-wizard.test.tsx"
      ],
      "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: thread/focus-view",
-     "cmd": [
-      "bun",
-      "test",
-      "test/thread/focus-view.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: interactive-mode-tray",
-     "cmd": [
-      "bun",
-      "test",
-      "test/interactive-mode-tray.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: interactive-mode-viewing-lineage",
-     "cmd": [
-      "bun",
-      "test",
-      "test/interactive-mode-viewing-lineage.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
+     "expect": "report",
      "tmp": 1
     }
    ]
@@ -249,221 +401,244 @@
    "id": "broken",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "69b806caa73055e14117323db58b5d9529a5e399",
+   "commit": "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
    "steps": [
     {
-     "name": "broken: an opened window is not watched: status-line-restored-meters",
+     "name": "broken: HEAD is not read when an event marks the facts: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
-      "test/status-line-restored-meters.test.ts"
+      "test/status-line-vcs-refresh.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "is idle on the return to a session",
-       "shows the later run's start",
-       "leaves no listener on a session"
+       "at the floor after a checkout, then holds back again",
+       "after a commit on the same branch",
+       "that a yielded run left waiting"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-0.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-0.ts"
      }
     },
     {
-     "name": "broken: the view closes no window: status-line-restored-meters",
+     "name": "broken: HEAD is not read after a slow read: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
-      "test/status-line-restored-meters.test.ts"
+      "test/status-line-vcs-refresh.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "closes an idle subagent's open active-time meter"
+       "after a slow one that HEAD moved under"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-1.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-1.ts"
      }
     },
     {
-     "name": "broken: neither watched nor closed: status-line-restored-meters",
+     "name": "broken: HEAD is not read when a read starts: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
-      "test/status-line-restored-meters.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "report",
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-2.ts"
-     }
-    },
-    {
-     "name": "broken: neither watched nor closed: interactive-mode-view-switch-status",
-     "cmd": [
-      "bun",
-      "test",
-      "test/interactive-mode-view-switch-status.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "report",
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-2.ts"
-     }
-    },
-    {
-     "name": "broken: a run first seen counts from the view: status-line-restored-meters",
-     "cmd": [
-      "bun",
-      "test",
-      "test/status-line-restored-meters.test.ts"
+      "test/status-line-vcs-refresh.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "counts a run first seen under way",
-       "shows the later run's start"
+       "no old counts beside a new branch"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-3.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-2.ts"
      }
     },
     {
-     "name": "broken: a run first seen counts from the view: interactive-mode-view-switch-status",
+     "name": "broken: a commit on the same branch does not count: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
-      "test/interactive-mode-view-switch-status.test.ts"
+      "test/status-line-vcs-refresh.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "shows each running session's own start",
-       "shows main's next run when the run before it ended"
+       "after a commit on the same branch"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-3.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-3.ts"
      }
     },
     {
-     "name": "broken: a run first seen is not watched: status-line-restored-meters",
+     "name": "broken: a waiting timer stays: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
-      "test/status-line-restored-meters.test.ts"
+      "test/status-line-vcs-refresh.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "counts a run first seen under way"
+       "that a yielded run left waiting"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-4.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-4.ts"
      }
     },
     {
-     "name": "broken: the clock is not set: status-line-restored-meters",
+     "name": "broken: the cost sample goes too: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
-      "test/status-line-restored-meters.test.ts"
+      "test/status-line-vcs-refresh.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "keeps a run's start over a look",
-       "counts a run first seen under way",
-       "shows the later run's start"
+       "at the floor after a checkout, then holds back again"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-5.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-5.ts"
      }
     },
     {
-     "name": "broken: the timer is not set: status-line-restored-meters",
+     "name": "broken: an unreadable HEAD throws: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
-      "test/status-line-restored-meters.test.ts"
+      "test/status-line-vcs-refresh.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "keeps a run's start over a look",
-       "counts a run first seen under way"
+       "while HEAD cannot be read"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-6.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-6.ts"
      }
     },
     {
-     "name": "broken: a late end closes the next run's window: status-line-restored-meters",
+     "name": "broken: where HEAD was is not kept: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
-      "test/status-line-restored-meters.test.ts"
+      "test/status-line-vcs-refresh.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "keeps a run's window open when the end of the run before it"
+       "at the floor after a checkout, then holds back again",
+       "keeps a one-off slow call at the floor",
+       "shows a newly visible PR during slow-status backoff"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-7.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-7.ts"
      }
     },
     {
-     "name": "broken: a late end closes the next run's window: interactive-mode-view-switch-status",
+     "name": "broken: the picker divides the clock: reduce-motion",
      "cmd": [
       "bun",
       "test",
-      "test/interactive-mode-view-switch-status.test.ts"
+      "test/reduce-motion.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "shows main's next run when the run before it ended"
+       "draws the refresh of a provider in the model picker still"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-7.ts"
+      "packages/coding-agent/src/ui/styles/pickers/model-hub.ts": "broken-head-8.ts"
      }
     },
     {
-     "name": "broken: dispose leaves the listeners: status-line-restored-meters",
+     "name": "broken: the wizard divides the clock: reduce-motion",
      "cmd": [
       "bun",
       "test",
-      "test/status-line-restored-meters.test.ts"
+      "test/reduce-motion.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "leaves no listener on a session"
+       "draws the health check of the MCP add wizard still"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-8.ts"
+      "packages/coding-agent/src/ui/styles/panels/mcp-add-wizard.ts": "broken-head-9.ts"
+     }
+    },
+    {
+     "name": "broken: the connection wait divides the clock: reduce-motion",
+     "cmd": [
+      "bun",
+      "test",
+      "test/reduce-motion.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "draws the connection wait of /mcp still"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-10.ts"
+     }
+    },
+    {
+     "name": "broken: the connection wait never turns: reduce-motion",
+     "cmd": [
+      "bun",
+      "test",
+      "test/reduce-motion.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "draws the connection wait of /mcp still"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-11.ts"
+     }
+    },
+    {
+     "name": "broken: the connection wait has no margin: modes/controllers/mcp-blocks",
+     "cmd": [
+      "bun",
+      "test",
+      "test/modes/controllers/mcp-blocks.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "wraps a long server name one cell in"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-12.ts"
      }
     }
    ]
