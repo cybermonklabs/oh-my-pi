@@ -19,7 +19,14 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistant } from "../helpers/refusing-session-stores";
-import { LEASE_BACKENDS, openLeaseDb, userTurn } from "./sql-session-lease-fixture";
+import {
+	appendAsOlderBuild,
+	LEASE_BACKENDS,
+	openLeaseDb,
+	rejection,
+	STILL,
+	userTurn,
+} from "./sql-session-lease-fixture";
 
 /** A value that only the records hold: in memory, in an upload or in a guest's frame it came from one. */
 const COPIED = "copied-from-before-the-compaction";
@@ -131,6 +138,30 @@ describe("a session with an older build's resume records", () => {
 				const content = (await db.row(file))?.content ?? "";
 				expect(content.startsWith(stored)).toBe(true);
 				expect(content.slice(stored.length)).toContain("the next question");
+			},
+			30_000,
+		);
+
+		it.skipIf(!url)(
+			`stay as stored on ${adapter}, with another writer's line, when a close sealed before that conflict is refused`,
+			async () => {
+				const { stored, name } = await oldSession();
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = path.join(db.dir.path(), "old", name);
+				await storage.writeText(file, stored);
+				await storage.drain();
+				const session = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+				await appendAsOlderBuild(db, file, "older1", "another writer's turn");
+				const changed = (await db.row(file))?.content ?? "";
+				expect(changed.startsWith(stored)).toBe(true);
+
+				const next = session.appendMessage(userTurn("the next question"));
+				session.seal({ keepEntries: true });
+				expect(await rejection(session.close())).toBeInstanceOf(Error);
+				expect((await db.row(file))?.content).toBe(changed);
+				expect(session.getEntries().some(entry => entry.id === next)).toBe(true);
+				session.releaseRetainedEntries();
 			},
 			30_000,
 		);

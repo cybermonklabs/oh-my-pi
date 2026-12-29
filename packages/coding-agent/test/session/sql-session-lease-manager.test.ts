@@ -296,6 +296,50 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.close();
 		});
 
+		it("refuses a sealed close while another session replaces its changed file, and writes nothing into that session", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			const { manager, notices } = await resume(storage, file);
+			await appendAsOlderBuild(db, file, "older1", "the older build's turn");
+			const changed = (await db.row(file))?.content ?? "";
+			const replacement = transcript("01a1f100-0000-7000-8000-0000000000d6", "another session");
+			const older = await db.open({ claims: false });
+			const readChunks = storage.readChunks?.bind(storage);
+			if (!readChunks) throw new Error("expected a store that reads in chunks");
+			let replaced = false;
+			const reads = vi.spyOn(storage, "readChunks").mockImplementation(async function* (
+				target: string,
+				...rest: unknown[]
+			) {
+				yield* Reflect.apply(readChunks, storage, [target, ...rest]);
+				if (target !== file || replaced) return;
+				replaced = true;
+				await older.writeText(file, replacement);
+				await older.drain();
+				// The index then states the new session's size, which a later append of this one would match.
+				await storage.refresh({ paths: [file] });
+			});
+
+			// A transcript longer than the changed file: the close compares the two to the file's end.
+			const mine = manager.appendMessage(userTurn("mine ".repeat(changed.length)));
+			manager.seal({ keepEntries: true });
+			const closed = await rejection(manager.close());
+			reads.mockRestore();
+
+			expect({
+				replaced,
+				refused: closed instanceof Error,
+				notices,
+				id: manager.getSessionId(),
+				inMemory: manager.getEntries().some(entry => entry.id === mine),
+				left: (await db.row(file))?.content,
+			}).toEqual({ replaced: true, refused: true, notices: [], id: ID, inMemory: true, left: replacement });
+			manager.releaseRetainedEntries();
+		});
+
 		it(
 			"releases the claim and the writer slot a switch took when the session's file is emptied between the header read and the load",
 			async () => {

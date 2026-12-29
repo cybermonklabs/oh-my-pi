@@ -1,13 +1,19 @@
 /**
  * After a write conflict a session reads its file back, to keep what another writer added. A read that got no answer
  * says nothing of the file: the session keeps its id and its entries, reports the failure, and reads again at its next
- * write, flush or close. A read that was answered with anything but the session's journal moves the session off that
- * file, or stops it under `OMP_SESSION_EXCLUSIVE=1`. A store in memory and SQLite always; PostgreSQL and MySQL when
- * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * write, flush or close. A close whose read gets no answer either leaves the file as it is and stores the transcript in
+ * a sibling, once the store takes it, or stops the session under `OMP_SESSION_EXCLUSIVE=1`. A read that was answered
+ * with anything but the session's journal moves the session off that file, or stops it under that variable. A store in
+ * memory and SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a
+ * database.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionExclusiveStopError,
+	SessionManager,
+	type SessionPersistenceNotice,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, storeUnavailable } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type {
 	SqlSessionStorage,
@@ -20,17 +26,23 @@ import {
 	LEASE_BACKENDS,
 	type LeaseDb,
 	openLeaseDb,
+	rejection,
 	STILL,
 	transcript,
+	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
 
 const ID = "01a1f200-0000-7000-8000-0000000004ea";
 
-/** A store's connections to its server, which refuse every statement while `away`, and the next one with `failNext`. */
+/**
+ * A store's connections to its server, which refuse every statement while `away`, and the next one with `failNext`.
+ * With `dropsNextSelect` the server takes the connection and closes it at the next `SELECT`.
+ */
 class Link {
 	away = false;
 	failNext: Error | undefined;
+	dropsNextSelect = false;
 
 	readonly wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 		const reserve = client.reserve?.bind(client);
@@ -66,6 +78,10 @@ class Link {
 	#watch(executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction {
 		return {
 			unsafe: async (query, values) => {
+				if (this.dropsNextSelect && query.startsWith("SELECT ")) {
+					this.dropsNextSelect = false;
+					throw Object.assign(new Error("Connection closed"), { code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+				}
 				this.#reach();
 				return executor.unsafe(query, values);
 			},
@@ -109,6 +125,14 @@ async function storedTurns(db: LeaseDb, file: string): Promise<string[]> {
 		.map(line => JSON.parse(line) as { type: string; message?: { content: string } })
 		.flatMap(entry => (entry.type === "message" && entry.message ? [entry.message.content] : []))
 		.sort();
+}
+
+/** Save another session on `storage`: its landed write sends what a refused close held, and its close waits for it. */
+async function saveAnotherSession(storage: SqlSessionStorage, file: string): Promise<void> {
+	const other = SessionManager.create("/project", path.dirname(file), storage, { suppressBreadcrumb: true });
+	other.appendMessage(userTurn("another session's turn"));
+	await other.ensureOnDisk();
+	await other.close();
 }
 
 const settled = (work: Promise<unknown>): Promise<string> =>
@@ -199,6 +223,113 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				if (next === "flush") await manager.close();
 			}, 30_000);
 		}
+
+		for (const [when, awayThroughClose] of [
+			["comes back once the close's read has failed", false],
+			["stays away until the close has ended", true],
+		] as const) {
+			it(`leaves the file to its other writer and stores its entry in a sibling when the store ${when}`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const { link, storage, file, manager, notices } = await changedByAnOlderBuild(db);
+				const left = (await db.row(file))?.content;
+				onNextReadBack(storage, file, "after", () => {
+					link.away = true;
+				});
+				manager.appendMessage(userTurn("mine"));
+				const flushed = await settled(manager.flush());
+				// The read-back is the first thing the close asks the store.
+				link.away = awayThroughClose;
+				if (!awayThroughClose) link.failNext = storeUnavailable("the server is away");
+				manager.seal();
+				const closed = await settled(manager.close());
+				const held = manager.holdsTranscript();
+				link.away = false;
+				await saveAnotherSession(storage, file);
+				const sibling = manager.getSessionFile() ?? "";
+				expect({
+					flushed,
+					landedAtClose: closed === "stored",
+					held,
+					notices,
+					left: (await db.row(file))?.content,
+					moved: await storedTurns(db, sibling),
+					stillHeld: manager.holdsTranscript(),
+				}).toEqual({
+					flushed: "Error: Failed to connect",
+					landedAtClose: !awayThroughClose,
+					held: awayThroughClose,
+					notices: [{ reason: "replaced", from: file, to: sibling }],
+					left,
+					moved: ["before", "mine"],
+					stillHeld: false,
+				});
+			}, 30_000);
+		}
+
+		it("leaves the file to its other writer and stores its entry in a sibling when the store loads the file's size and then drops each read of it", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { link, storage, file, manager, notices } = await changedByAnOlderBuild(db);
+			const left = (await db.row(file))?.content;
+			const refresh = storage.refresh.bind(storage);
+			const refreshes = vi.spyOn(storage, "refresh").mockImplementation(async scope => {
+				await refresh(scope);
+				if (scope?.paths?.includes(file)) link.dropsNextSelect = true;
+			});
+			manager.appendMessage(userTurn("mine"));
+			const flushed = await settled(manager.flush());
+			manager.seal();
+			const closed = await settled(manager.close());
+			refreshes.mockRestore();
+			await saveAnotherSession(storage, file);
+			const sibling = manager.getSessionFile() ?? "";
+			expect({
+				flushed,
+				closed,
+				notices,
+				left: (await db.row(file))?.content,
+				moved: await storedTurns(db, sibling),
+			}).toEqual({
+				flushed: "Error: Connection closed",
+				closed: "stored",
+				notices: [{ reason: "replaced", from: file, to: sibling }],
+				left,
+				moved: ["before", "mine"],
+			});
+		}, 30_000);
+
+		it("stops at its close under OMP_SESSION_EXCLUSIVE=1 when the store is still away, leaving that file as it is and writing no other", async () => {
+			const exits = exclusiveExits();
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { link, storage, file, manager, notices } = await changedByAnOlderBuild(db);
+			const left = (await db.row(file))?.content;
+			onNextReadBack(storage, file, "after", () => {
+				link.away = true;
+			});
+			manager.appendMessage(userTurn("mine"));
+			await settled(manager.flush());
+			const exitsWhileOpen = exits();
+			manager.seal();
+			const closed = await rejection(manager.close());
+			await until(() => exits() > 0, 10_000, { what: "the stop to end the process" });
+			link.away = false;
+			expect({
+				exitsWhileOpen,
+				stop: closed instanceof SessionExclusiveStopError ? closed.reason : closed,
+				held: manager.holdsTranscript(),
+				notices,
+				id: manager.getSessionId(),
+				left: (await db.row(file))?.content,
+				paths: await db.paths(),
+			}).toEqual({
+				exitsWhileOpen: 0,
+				stop: "replaced",
+				held: false,
+				notices: [],
+				id: ID,
+				left,
+				paths: [file],
+			});
+		}, 30_000);
 
 		it("goes on under OMP_SESSION_EXCLUSIVE=1 however often the read fails, and stores each entry once after it", async () => {
 			const exits = exclusiveExits();
@@ -379,6 +510,33 @@ describe("a session whose file cannot be read back on a store that writes at onc
 			if (next === "flush") await manager.close();
 		});
 	}
+
+	it("goes on in a sibling, its entry stored there, when the provider's server is still away at its close", async () => {
+		const { storage, file, manager, notices } = await changedByAnotherWriter();
+		const away = storeUnavailable("the provider's server is away");
+		storage.failure = away;
+		manager.appendMessage(userTurn("mine"));
+		const whileAway = await settled(manager.flush());
+		// The close reads the file whole, asynchronously.
+		const wholeReads = vi.spyOn(storage, "readText").mockRejectedValue(away);
+		manager.seal();
+		const closed = await settled(manager.close());
+		wholeReads.mockRestore();
+		const sibling = manager.getSessionFile() ?? "";
+		expect({
+			whileAway,
+			closed,
+			notices,
+			left: await storedIn(storage, file),
+			moved: await storedIn(storage, sibling),
+		}).toEqual({
+			whileAway: "Error: the provider's server is away",
+			closed: "stored",
+			notices: [{ reason: "replaced", from: file, to: sibling }],
+			left: [1, 1, 0],
+			moved: [1, 0, 1],
+		});
+	});
 
 	for (const code of ["EIO", "EISDIR", "ENOTDIR"]) {
 		it(`goes on in a sibling, its entry stored there, when the read fails with ${code}`, async () => {

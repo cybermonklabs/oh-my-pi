@@ -2063,9 +2063,10 @@ export interface SessionPersistenceNotice {
 	 * `"open-elsewhere"`: another live omp process wrote `from` first and still
 	 * has it open, so this process saves its entries elsewhere instead of mixing
 	 * them into that file. `"replaced"`: `from` changed on disk and no longer
-	 * reads as this session's journal, so it is left untouched. `"contested"`:
-	 * a writer without the ownership lease kept changing `from` through every
-	 * read-back-and-retry pass, so this session stops racing it.
+	 * reads as this session's journal, or a close could not read it, so it is
+	 * left untouched. `"contested"`: a writer without the ownership lease kept
+	 * changing `from` through every read-back-and-retry pass, so this session
+	 * stops racing it.
 	 */
 	reason: "open-elsewhere" | "replaced" | "contested";
 	/** The session file this session was saving to. */
@@ -4155,54 +4156,21 @@ export class SessionManager {
 	 * or `undefined` for a session that stops. A read that got no answer ({@link #readUnanswered}) rejects, and the
 	 * session stays at the file ({@link #unreadFile}).
 	 */
-	async #readSessionFileBack(
-		contested: string,
-		terminal?: { prefix: SessionBodyDigest; count: number; refusal: SessionWriteConflictError },
-	): Promise<string | undefined> {
+	async #readSessionFileBack(contested: string): Promise<string | undefined> {
 		this.#unreadFile = contested;
 		await this.#settleStoredSize(contested);
 		if (this.#sessionFile !== contested) return this.#sessionFile;
 		const epoch = this.#diskEpoch;
 		let scan = this.#foreignEntryScan();
-		const prefixHasher = terminal ? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) : undefined;
-		let prefixBytes = 0;
-		let endsInNewline = false;
-		let visited = 0;
-		const appendedIds = terminal ? new Set<string>() : undefined;
-		const visit = terminal
-			? (entry: FileEntry): boolean => {
-					if (visited++ > terminal.count) {
-						if (
-							!isAppendedEntry(entry) ||
-							this.#index.has(entry.id) ||
-							appendedIds!.has(entry.id) ||
-							(entry.parentId !== null && !this.#index.has(entry.parentId) && !appendedIds!.has(entry.parentId))
-						)
-							throw terminal.refusal;
-						appendedIds!.add(entry.id);
-					}
-					return scan.visit(entry);
-				}
-			: undefined;
 		for (let reads = 1; ; reads++) {
 			try {
-				await visitEntriesFromFileStream(contested, visit ?? scan.visit, {
+				await visitEntriesFromFileStream(contested, scan.visit, {
 					...scan.options,
-					...(terminal && {
-						onStoredChunk: (chunk: Uint8Array) => {
-							scan.options.onStoredChunk?.(chunk);
-							const take = Math.min(chunk.byteLength, terminal.prefix.bytes - prefixBytes);
-							if (take > 0) prefixHasher!.update(chunk.subarray(0, take));
-							prefixBytes += take;
-							if (chunk.byteLength > 0) endsInNewline = chunk[chunk.byteLength - 1] === 10;
-						},
-					}),
 					storage: this.#storage,
 					throwIfMissing: true,
 				});
 				break;
 			} catch (readError) {
-				if (terminal) throw readError;
 				// A synchronous rewrite during the read already recovered; retry against its result.
 				if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 				if (readError instanceof SessionReadConflictError) {
@@ -4230,31 +4198,13 @@ export class SessionManager {
 				return contested;
 			}
 		}
-		if (terminal) {
-			const sha256 = prefixHasher!.digest("hex");
-			if (
-				prefixBytes !== terminal.prefix.bytes ||
-				snapshotFingerprint(sha256, sha256) !== terminal.prefix.fingerprint ||
-				!endsInNewline
-			)
-				throw terminal.refusal;
-		}
-		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) {
-			if (terminal) throw terminal.refusal;
-			return this.#sessionFile;
-		}
+		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		const found = scan.found();
-		if (!found) {
-			if (terminal) throw terminal.refusal;
-			return this.#moveOffSessionFile("replaced");
-		}
-		if (terminal && (!found.extendsFrontier || found.shared !== terminal.count)) throw terminal.refusal;
+		if (!found) return this.#moveOffSessionFile("replaced");
 		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
-		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) {
-			if (terminal) throw terminal.refusal;
-			return this.#sessionFile;
-		}
-		this.#adoptForeignEntries({ ...found, extendsFrontier: terminal !== undefined }, scan.bytes());
+		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
+		// An append during the await may have moved the frontier past what was read; the retry republishes.
+		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
 		return contested;
 	}
 
@@ -9244,6 +9194,9 @@ export class SessionManager {
 	 * while the close runs no landed write starts another (see
 	 * {@link #storeAccepted}). A close that rejects while the store refuses
 	 * this session's writes keeps the transcript (see {@link #hold}). A close
+	 * that cannot read a file another writer changed ({@link #unreadFile})
+	 * leaves it and goes on in a sibling, or stops under
+	 * `OMP_SESSION_EXCLUSIVE=1` ({@link #moveOffSessionFile}). A close
 	 * that lands takes this session out of that store's queue of refused
 	 * sessions, so a content change it still owes is dropped, then sends the
 	 * sessions the same store refused and waits for those sends (see
@@ -9724,56 +9677,6 @@ export class SessionManager {
 		this.#movedOffFrom.clear();
 	}
 
-	async #reconcileCloseConflict(sessionFile: string, refusal: SessionWriteConflictError): Promise<void> {
-		const durable = this.#durable;
-		const claim = this.#sessionClaim;
-		if (
-			sessionFile !== this.#sessionFile ||
-			refusal.path !== sessionFile ||
-			this.#entriesReleased ||
-			this.#rewriteRequired ||
-			this.#sealSupersededRewrite ||
-			!claim?.release ||
-			claim.sessionId !== this.#sessionId ||
-			this.#storage.sessionClaimLost?.(this.#leaseId()) ||
-			durable?.generation !== this.#entriesGeneration ||
-			durable.issued !== durable.confirmed ||
-			refusal.expectedSize !== durable.confirmedSize
-		)
-			throw refusal;
-
-		const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
-		let bytes = 0;
-		let records = durable.confirmed + 2;
-		for (const line of this.#serializeBody().lines) {
-			bytes += Buffer.byteLength(line, "utf8");
-			hasher.update(line);
-			if (--records === 0) break;
-		}
-		if (bytes !== durable.confirmedSize) throw refusal;
-		const sha256 = hasher.digest("hex");
-		await this.#readSessionFileBack(sessionFile, {
-			prefix: { bytes, fingerprint: snapshotFingerprint(sha256, sha256) },
-			count: durable.confirmed,
-			refusal,
-		});
-		if (this.#sessionClaim !== claim || !claim.release || this.#storage.sessionClaimLost?.(this.#leaseId()))
-			throw refusal;
-		const adopted = this.#durable;
-		if (!adopted || adopted.generation !== this.#entriesGeneration) throw refusal;
-		this.#appendTailPastFrontier(adopted);
-		try {
-			await this.#closeWriterHandle();
-		} finally {
-			try {
-				await this.#storage.drain(sessionFile);
-			} finally {
-				await Promise.all(this.#pendingAppendConfirmations);
-			}
-		}
-		if (this.#hasUnsavedEntries()) throw this.#diskFailure ?? refusal;
-	}
-
 	/**
 	 * One pass of {@link #close}'s writes. With `oneSend` a write that a lock of the lease row refused is the pass's last:
 	 * the next pass sends again, so what a close waits for past the deadline is one lease check.
@@ -9830,8 +9733,12 @@ export class SessionManager {
 			(this.#hasUnsavedEntries() || this.#sealSupersededRewrite || this.#closeOwesPublish);
 		let unreadable = false;
 		if (readsAgain) {
-			await this.#scheduleDiskWork(() => this.#readSessionFileBack(unread)).catch(() => {
-				unreadable = true;
+			await this.#scheduleDiskWork(() => this.#readSessionFileBack(unread)).catch((error: unknown) => {
+				if (this.#sessionFile !== unread || this.#entriesReleased) return;
+				// Nothing reads the file again after a close, and a held send would take the other writer's entries for
+				// what the close left there. A copy the close holds stays: its send appends only what the file lacks.
+				unreadable = this.#appendsOnly() && (this.#waitsForStore() || error instanceof SessionWriteConflictError);
+				if (!unreadable) this.#moveOffSessionFile("replaced");
 			});
 		}
 		// A deferring backend rejected an append while closing: append the
@@ -9866,26 +9773,14 @@ export class SessionManager {
 			// rewrite can also owe a title slot/header after its entries have
 			// been recovered by append alone. A synchronous backend gets
 			// here for a file only just read again, whose entries no append
-			// can follow.
+			// can follow, or for the sibling of one it could not read.
 			const operationError =
 				this.#diskFailure ?? new Error("Session entries were still unpublished when the session closed.");
 			const sessionFile = this.#sessionFile;
-			let reconciled = false;
 			await this.#scheduleDiskWork(async () => {
-				if (
-					this.#released &&
-					!this.#keepsStored() &&
-					!(this.#closeOwesPublish && this.#rewriteRequired) &&
-					operationError instanceof SessionWriteConflictError &&
-					operationError.expectedSize !== null &&
-					this.#recoversQueuedConflicts()
-				) {
-					reconciled = true;
-					await this.#reconcileCloseConflict(sessionFile, operationError);
-				} else await this.#publishAuthoritativeBody(sessionFile, operationError);
+				await this.#publishAuthoritativeBody(sessionFile, operationError);
 				this.#closeOwesPublish = false;
 			}).catch(() => undefined);
-			if (reconciled && this.#diskFailure instanceof SessionLeaseFenceTimeoutError) this.#endLockWait();
 		}
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();

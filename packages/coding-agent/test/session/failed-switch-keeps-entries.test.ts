@@ -8,12 +8,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	FileSessionStorage,
-	sessionHeaderIdInPrefix,
-	SessionWriteConflictError,
-	type SessionStorage,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorageTransaction } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { SQL } from "bun";
@@ -67,7 +62,7 @@ describe("a session whose switch to another one fails", () => {
 	let authStorage: AuthStorage;
 	let session: AgentSession | undefined;
 	let db: AsyncDisposable | undefined;
-	let releaseBlockedAppend: (() => void) | undefined;
+	let releaseHeldAppend: (() => void) | undefined;
 
 	beforeEach(() => {
 		dir = TempDir.createSync("@omp-failed-switch-");
@@ -77,8 +72,8 @@ describe("a session whose switch to another one fails", () => {
 	});
 
 	afterEach(async () => {
-		releaseBlockedAppend?.();
-		releaseBlockedAppend = undefined;
+		releaseHeldAppend?.();
+		releaseHeldAppend = undefined;
 		vi.restoreAllMocks();
 		await session?.dispose().catch(() => {});
 		session = undefined;
@@ -99,8 +94,7 @@ describe("a session whose switch to another one fails", () => {
 				content: (from: string) => Bun.file(from).text(),
 				probeConfig: { dsn: "", table: "", leaseTable: "", storage: "file" as const },
 				refusals: () => disk.refused,
-				loseLease: undefined,
-				gate: undefined,
+				heldAppend: undefined,
 				refuse(refused: boolean, of: string) {
 					file = of;
 					disk.full = refused;
@@ -111,16 +105,13 @@ describe("a session whose switch to another one fails", () => {
 		db = opened;
 		expect(opened.server).toBe(store);
 		let link: RefusingSqlClient | undefined;
-		const gate = {
+		const heldAppend = {
 			path: "",
-			block: false,
-			sealed: false,
-			conflicts: 0,
-			events: [] as string[],
+			armed: false,
 			entered: Promise.withResolvers<void>(),
 			release: Promise.withResolvers<void>(),
 		};
-		releaseBlockedAppend = gate.release.resolve;
+		releaseHeldAppend = heldAppend.release.resolve;
 		const raw = await opened.open({
 			lease: STILL,
 			wrap: client => {
@@ -128,17 +119,14 @@ describe("a session whose switch to another one fails", () => {
 				link = refusing;
 				const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
+						// The first statement of an append on PostgreSQL, and its size check on MySQL and MariaDB.
 						const append =
-							gate.block &&
-							values?.includes(gate.path) &&
-							(query.startsWith("WITH size AS MATERIALIZED") ||
-								(query.startsWith("SELECT byte_len FROM ") &&
-									(store === "sqlite" || query.endsWith("FOR UPDATE"))));
-						if (append) {
-							gate.block = false;
-							gate.events.push("append-held");
-							gate.entered.resolve();
-							await gate.release.promise;
+							query.startsWith("WITH size AS MATERIALIZED") ||
+							(query.startsWith("SELECT byte_len FROM ") && query.endsWith("FOR UPDATE"));
+						if (heldAppend.armed && append && values?.includes(heldAppend.path)) {
+							heldAppend.armed = false;
+							heldAppend.entered.resolve();
+							await heldAppend.release.promise;
 						}
 						return refusing.unsafe(query, values, connection);
 					},
@@ -158,12 +146,7 @@ describe("a session whose switch to another one fails", () => {
 			content: async (from: string) => (await opened.row(from))?.content ?? "",
 			probeConfig: { dsn: opened.dsn, table: opened.table, leaseTable: opened.leaseTable, lease: STILL },
 			refusals: () => link?.refused ?? 0,
-			gate,
-			loseLease: (id: string) =>
-				opened.sql(`UPDATE ${opened.leaseTable} SET holder = @1 WHERE session_id = @2`, [
-					"00000000000000000000000000000000",
-					id,
-				]),
+			heldAppend,
 			refuse(refused: boolean) {
 				if (link) link.refusal = refused ? "read-only" : undefined;
 			},
@@ -171,7 +154,7 @@ describe("a session whose switch to another one fails", () => {
 	}
 
 	async function opened(store: Store, url: string | undefined, failure: Failure) {
-		const { raw, unclaimed, probeConfig, content, refuse, refusals, loseLease, gate } = await openStore(store, url);
+		const { raw, unclaimed, probeConfig, content, refuse, refusals, heldAppend } = await openStore(store, url);
 		const { storage, load } = pausing(raw);
 		const sessions = dir.join("sessions");
 		const other = SessionManager.create(dir.path(), sessions, storage, { suppressBreadcrumb: true });
@@ -214,21 +197,18 @@ describe("a session whose switch to another one fails", () => {
 			unclaimed,
 			probeConfig,
 			file,
+			answer,
 			content: (from = file) => content(from),
 			loadedTarget: () => loadedTarget,
 			refuse: (refused: boolean) => refuse(refused, file),
 			refusals,
-			loseLease,
-			gate,
-			async writeForeign(id = "f0re1gn0", verbatim = false) {
+			heldAppend,
+			async writeForeign() {
 				const writer = (await unclaimed()).openWriter(file, { flags: "a" });
-				const entry = { type: "custom", id, parentId: answer, timestamp: new Date(3).toISOString() };
-				const serialized = JSON.stringify({ ...entry, customType: "another-writer", data: FOREIGN });
-				const line = verbatim ? `${serialized.replace('{"type":', '{ "type":')}\r\n` : `${serialized}\n`;
-				await writer.append(line);
+				const line = { type: "custom", id: "f0re1gn0", parentId: answer, timestamp: new Date(3).toISOString() };
+				await writer.append(`${JSON.stringify({ ...line, customType: "another-writer", data: FOREIGN })}\n`);
 				await writer.flush();
 				await writer.close();
-				return line;
 			},
 			async failToSwitch(meanwhile: () => Promise<void>, refused = false) {
 				load.target = target;
@@ -257,6 +237,7 @@ describe("a session whose switch to another one fails", () => {
 	}
 
 	for (const { store, url, missing } of STORES) {
+		const serverStore = store !== "file" && store !== "sqlite";
 		it.skipIf(missing)(
 			`keeps the recovered outgoing sibling claimed before any later append (${store}) when the target header is damaged`,
 			async () => {
@@ -322,209 +303,45 @@ describe("a session whose switch to another one fails", () => {
 			},
 		);
 
-		if (store !== "file") {
-			for (const window of ["refresh", "publication"] as const) {
+		if (serverStore) {
+			for (const change of ["no other change", "a title", "an entry patch"] as const) {
 				it.skipIf(missing)(
-					`keeps the owed entry when seal overtakes queued conflict ${window} (${store})`,
+					`refuses the close when the seal overtakes another writer's record, leaving that record as it is and its own entry in memory (${store}, a session with ${change})`,
 					async () => {
 						const at = await opened(store, url, "its header is damaged");
-						const { manager, raw } = at;
-						const gate = at.gate;
-						const refresh = raw.refresh?.bind(raw);
-						const publish = raw.writeLinesAtomic?.bind(raw);
-						if (!gate || !refresh || !publish) throw new Error("Expected SQL recovery capabilities");
-						const entered = Promise.withResolvers<void>();
-						const conflicted = Promise.withResolvers<void>();
-						const openWriter = raw.openWriter.bind(raw);
-						vi.spyOn(raw, "openWriter").mockImplementation((file, options) =>
-							openWriter(file, {
-								...options,
-								onError(error) {
-									if (file === at.file && error instanceof SessionWriteConflictError) {
-										gate.events.push("append-conflict");
-										conflicted.resolve();
-									}
-									options?.onError?.(error);
-								},
-							}),
-						);
-						let armed = true;
-						vi.spyOn(raw, "refresh").mockImplementation(async scope => {
-							if (window === "refresh" && armed && scope?.paths?.includes(at.file)) {
-								armed = false;
-								gate.events.push("recovery-refresh");
-								entered.resolve();
-								await gate.release.promise;
-							}
-							await refresh(scope);
-						});
-						vi.spyOn(raw, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
-							if (window === "publication" && armed && file === at.file) {
-								armed = false;
-								gate.events.push("recovery-publication");
-								entered.resolve();
-								await gate.release.promise;
-							}
-							await publish(file, lines, options);
-						});
-						await at.failToSwitch(async () => {
-							await at.writeForeign("f0re1gn0", true);
-							manager.appendCustomEntry("relay-state", { resume: RECORD });
-						});
-						await conflicted.promise;
-						await entered.promise;
-						const id = manager.getSessionId();
-						if (window === "publication") {
-							expect(manager.captureState().entries.some(entry => entry.id === "f0re1gn0")).toBe(true);
-							expect(manager.captureState().durable).toBeUndefined();
+						const { live, manager, heldAppend } = at;
+						if (!heldAppend) throw new Error("expected a server store");
+						if (change === "a title") await manager.setSessionName("Named by the first reply", "auto");
+						else if (change === "an entry patch") {
+							const contextSnapshot = { promptTokens: 1, nonMessageTokens: 1 };
+							await manager.patchEntries([{ entryId: at.answer, message: { contextSnapshot } }]);
 						}
-						manager.appendCustomEntry("accepted-before-seal", { accepted: true });
-						manager.seal({ keepEntries: true });
-						gate.events.push("seal");
-						gate.release.resolve();
-						let closeError: unknown;
-						try {
-							await at.live.dispose({ keepTranscriptAfterFailedClose: true });
-						} catch (error) {
-							closeError = error;
-						} finally {
-							gate.release.resolve();
-						}
-						const content = await at.content();
-						expect(gate.events.indexOf("append-conflict")).toBeGreaterThan(-1);
-						expect(gate.events.indexOf(`recovery-${window}`)).toBeGreaterThan(
-							gate.events.indexOf("append-conflict"),
-						);
-						expect(gate.events.indexOf("seal")).toBeGreaterThan(gate.events.indexOf(`recovery-${window}`));
-						expect({
-							error: closeError instanceof Error ? `${closeError.name}: ${closeError.message}` : closeError,
-							file: manager.getSessionFile(),
-							id: manager.getSessionId(),
-							answer: content.split("the first answer").length - 1,
-							owed: content.split(RECORD).length - 1,
-							accepted: content.split("accepted-before-seal").length - 1,
-							foreign: content.split(FOREIGN).length - 1,
-						}).toEqual({
-							error: undefined,
-							file: at.file,
-							id,
-							answer: 1,
-							owed: 1,
-							accepted: 1,
-							foreign: 1,
-						});
-						manager.releaseRetainedEntries();
-					},
-				);
-			}
-		}
-
-		if (store === "postgres" || store === "mysql" || store === "mariadb") {
-			for (const change of [
-				"other header",
-				"damaged file",
-				"empty file",
-				"prefix edit",
-				"second conflict",
-				"lost lease",
-			]) {
-				it.skipIf(missing)(
-					`refuses close reconciliation after ${change} (${store}), keeping the owed entry`,
-					async () => {
-						const at = await opened(store, url, "its header is damaged");
-						const { manager, raw } = at;
-						const gate = at.gate;
-						if (!gate) throw new Error("Expected the SQL append publication gate");
+						await manager.flush();
 						const id = manager.getSessionId();
-						gate.path = at.file;
-						gate.block = true;
-						const openWriter = raw.openWriter.bind(raw);
-						vi.spyOn(raw, "openWriter").mockImplementation((file, options) =>
-							openWriter(file, {
-								...options,
-								onError(error) {
-									if (error instanceof SessionWriteConflictError) {
-										gate.conflicts++;
-										gate.events.push(gate.sealed ? "conflict-after-seal" : "conflict-before-seal");
-									}
-									options?.onError?.(error);
-								},
-							}),
-						);
+						heldAppend.path = at.file;
+						heldAppend.armed = true;
 						let record = "";
 						await at.failToSwitch(async () => {
 							await at.writeForeign();
 							record = manager.appendCustomEntry("relay-state", { resume: RECORD });
 						});
-						await gate.entered.promise;
-						expect(gate.conflicts).toBe(0);
+						await heldAppend.entered.promise;
 						const stored = await at.content();
-						expect(sessionHeaderIdInPrefix(stored)).toBe(id);
-						expect(stored.includes(RECORD)).toBe(false);
-						expect(raw.sessionClaimLost?.(id)).toBe(false);
-						let preserved = stored;
-						let witnessed = false;
-						let armed = false;
 						const seal = manager.seal.bind(manager);
 						vi.spyOn(manager, "seal").mockImplementation(options => {
 							seal(options);
-							gate.sealed = true;
-							gate.events.push("seal");
-							armed = true;
-							gate.release.resolve();
+							heldAppend.release.resolve();
 						});
-						const readChunks = raw.readChunks?.bind(raw);
-						if (!readChunks) throw new Error("Expected a chunked SQL transcript read");
-						vi.spyOn(raw, "readChunks").mockImplementation(async function* (file: string, ...rest: unknown[]) {
-							if (!armed || file !== at.file) {
-								yield* Reflect.apply(readChunks, raw, [file, ...rest]);
-								return;
-							}
-							armed = false;
-							expect(gate.sealed).toBe(true);
-							expect(gate.conflicts).toBeGreaterThan(0);
-							gate.events.push("terminal-read");
-							witnessed = true;
-							if (change === "lost lease") {
-								await at.loseLease?.(id);
-							} else if (change !== "second conflict") {
-								if (change === "other header") preserved = stored.replace(id, Bun.randomUUIDv7());
-								else if (change === "damaged file")
-									preserved = stored.replace('"type":"session"', '"type":"damaged"');
-								else if (change === "empty file") preserved = "";
-								else preserved = stored.replace("the first answer", "the other answer");
-								const older = await at.unclaimed();
-								await older.writeText(at.file, preserved);
-								await older.drain(at.file);
-							}
-							yield* Reflect.apply(readChunks, raw, [file, ...rest]);
-							if (change === "second conflict") {
-								await at.writeForeign("foreign2", true);
-								preserved = await at.content();
-							}
-						});
-						let closeError: unknown;
-						try {
-							await at.live.dispose({ keepTranscriptAfterFailedClose: true });
-						} catch (error) {
-							closeError = error;
-						} finally {
-							gate.release.resolve();
-						}
+						const closed = await rejection(live.dispose({ keepTranscriptAfterFailedClose: true }));
 						const content = await at.content();
-						expect(witnessed).toBe(true);
-						expect(gate.events.indexOf("append-held")).toBeGreaterThan(-1);
-						expect(gate.events.indexOf("seal")).toBeGreaterThan(gate.events.indexOf("append-held"));
-						expect(gate.events.indexOf("conflict-after-seal")).toBeGreaterThan(gate.events.indexOf("seal"));
-						expect(gate.events.indexOf("terminal-read")).toBeGreaterThan(
-							gate.events.indexOf("conflict-after-seal"),
-						);
-						expect(content).toBe(preserved);
-						expect(closeError).toBeInstanceOf(Error);
-						expect(manager.getSessionId()).toBe(id);
-						expect(manager.getSessionFile()).toBe(at.file);
-						expect(manager.getBranch().some(entry => entry.id === record)).toBe(true);
-						expect(content.includes(RECORD)).toBe(false);
+						expect(closed).toBeInstanceOf(Error);
+						expect(content.split(FOREIGN).length - 1).toBe(1);
+						expect(content).toBe(stored);
+						expect({
+							id: manager.getSessionId(),
+							file: manager.getSessionFile(),
+							inBranch: manager.getBranch().some(entry => entry.id === record),
+						}).toEqual({ id, file: at.file, inBranch: true });
 						manager.releaseRetainedEntries();
 					},
 				);
@@ -535,27 +352,19 @@ describe("a session whose switch to another one fails", () => {
 			for (const arrival of ARRIVALS) {
 				for (const next of NEXTS) {
 					const foreign = arrival === "follows another writer's record";
+					// A server answers the append before or after the close's seal, whichever comes first: the case above
+					// fixes that order.
+					if (serverStore && foreign && failure === "its header is damaged" && next === "the end of the process")
+						continue;
 					it.skipIf(missing)(
 						`keeps an entry that ${arrival} (${store}) while a target with ${failure} loads, after ${next}`,
 						async () => {
 							const at = await opened(store, url, failure);
 							const { live, manager } = at;
 							let record = "";
-							let foreignLine = "";
-							const verbatim =
-								foreign &&
-								failure === "its header is damaged" &&
-								next === "the end of the process" &&
-								(store === "postgres" || store === "mysql" || store === "mariadb");
-							const held = verbatim ? at.gate : undefined;
-							if (verbatim && !held) throw new Error("Expected the SQL append publication gate");
-							if (held) {
-								held.path = at.file;
-								held.block = true;
-							}
 							const refusedBefore = at.refusals();
 							await at.failToSwitch(async () => {
-								if (foreign) foreignLine = await at.writeForeign("f0re1gn0", verbatim);
+								if (foreign) await at.writeForeign();
 								at.refuse(arrival === "is refused at first");
 								record = manager.appendCustomEntry("relay-state", { resume: RECORD });
 								if (arrival === "is refused at first") {
@@ -565,15 +374,6 @@ describe("a session whose switch to another one fails", () => {
 								}
 							}, arrival === "is refused at first");
 							if (arrival === "is refused at first") expect(at.refusals()).toBeGreaterThan(refusedBefore);
-							if (held) {
-								// A recovery that ends before the seal writes the whole transcript, and may change the foreign bytes.
-								await held.entered.promise;
-								const seal = manager.seal.bind(manager);
-								vi.spyOn(manager, "seal").mockImplementation(options => {
-									seal(options);
-									held.release.resolve();
-								});
-							}
 							const kept = {
 								file: manager.getSessionFile(),
 								inBranch: manager.getBranch().some(entry => entry.id === record),
@@ -587,16 +387,8 @@ describe("a session whose switch to another one fails", () => {
 									),
 							};
 							at.refuse(false);
-							let closeError: unknown;
-							if (next === "the end of the process") {
-								try {
-									await live.dispose();
-								} catch (error) {
-									closeError = error;
-								} finally {
-									held?.release.resolve();
-								}
-							} else {
+							if (next === "the end of the process") await live.dispose();
+							else {
 								manager.appendMessage({ role: "user", content: "the next question", timestamp: 4 });
 								await manager.flush();
 							}
@@ -614,8 +406,6 @@ describe("a session whose switch to another one fails", () => {
 								record: 1,
 								foreign: foreign ? 1 : 0,
 							});
-							expect(closeError).toBeUndefined();
-							if (foreign) expect(content).toContain(foreignLine);
 						},
 					);
 				}
