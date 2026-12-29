@@ -749,6 +749,14 @@ pub struct Kernel {
 	/// started: an earlier script's work, which a cancel of this one spares
 	/// (`Shell::apply_requests`). Set at every root run start; not imaged.
 	pub prior_jobs:         Vec<Vpid>,
+	/// The root's jobs as the host's current command started
+	/// ([`Shell::start_command`]): earlier commands' work, of which that
+	/// command's output gives no notice (`killed::earlier_command_job`).
+	/// Empty for a host that never calls it, whose root scripts run as one
+	/// script, as bash runs one. Not imaged: a host that calls it starts each
+	/// command on an idle shell and images only between commands, and the
+	/// next command sets it again.
+	pub earlier_cmd_jobs:   Vec<Vpid>,
 	/// The last root run that `exit` or `set -e` ended
 	/// ([`Shell::ended_by_exit`]); not imaged.
 	pub exited:             Option<RunId>,
@@ -984,6 +992,7 @@ impl Kernel {
 			null_input: None,
 			callout_labels: Vec::new(),
 			prior_jobs: Vec::new(),
+			earlier_cmd_jobs: Vec::new(),
 			exited: None,
 			exec_signals: HashMap::new(),
 			reported_signal: None,
@@ -4252,6 +4261,23 @@ impl Shell {
 	/// ask right after its [`Step::Done`].
 	pub fn ended_by_exit(&self, run: RunId) -> bool {
 		self.k.exited == Some(run)
+	}
+
+	/// A host that captures each command's output on its own (the
+	/// persistent tool session) starts a command, on an idle shell, before
+	/// it submits the command's first root script: the root's jobs now are
+	/// earlier commands' work, and none of them gives a notice in this
+	/// command's output, its later root scripts' included (a command run as
+	/// several root scripts, [`Self::ended_by_exit`]). The command's own
+	/// jobs keep their notices ([`Kernel::earlier_cmd_jobs`]).
+	pub fn start_command(&mut self) {
+		self.k.earlier_cmd_jobs.clear();
+		if let Some(root) = self.procs.first() {
+			self
+				.k
+				.earlier_cmd_jobs
+				.extend(root.jobs.iter().map(|job| job.vpid));
+		}
 	}
 
 	/// The signal that killed an external replacing `run`, if any. Ask

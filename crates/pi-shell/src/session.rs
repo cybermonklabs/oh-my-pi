@@ -161,6 +161,13 @@ pub struct RunOptions {
 	/// observer receives units lazily, including persistent function bodies
 	/// only when this command executes them.
 	pub events:         Option<Arc<dyn EventSink>>,
+	/// This script is a later part of the command the previous run started
+	/// (a command the minimizer runs as several scripts, or a new shell's
+	/// setup scripts and the first command after them): the root's jobs that
+	/// command started keep their notices here. Otherwise the run starts a
+	/// new command, and no job an earlier command started gives a notice in
+	/// its output ([`Shell::start_command`]).
+	pub same_command:   bool,
 }
 
 impl RunOptions {
@@ -174,6 +181,7 @@ impl RunOptions {
 			reported_error: None,
 			text_capture:   false,
 			events:         None,
+			same_command:   false,
 		}
 	}
 }
@@ -187,6 +195,7 @@ impl std::fmt::Debug for RunOptions {
 			.field("pipe_tap", &self.pipe_tap.is_some())
 			.field("reported_error", &self.reported_error)
 			.field("events", &self.events.is_some())
+			.field("same_command", &self.same_command)
 			.finish()
 	}
 }
@@ -685,8 +694,16 @@ impl Driver {
 	/// Run one job to completion and send its outcome.
 	async fn run(&mut self, job: Job) {
 		let Job { options, stdio, cancel, reply } = job;
-		let RunOptions { command, env, cwd, pipe_tap, reported_error, text_capture, events } =
-			options;
+		let RunOptions {
+			command,
+			env,
+			cwd,
+			pipe_tap,
+			reported_error,
+			text_capture,
+			events,
+			same_command,
+		} = options;
 		self.host.set_pipe_tap(pipe_tap);
 		// A command owns its observer generation, even when successive
 		// observers request identical event masks.
@@ -699,6 +716,11 @@ impl Driver {
 			.iter()
 			.map(|(name, _)| (name.clone(), self.store.record(Key::Var(name.as_bstr())).cloned()))
 			.collect();
+		if !same_command {
+			// Before the submission, and so before any trap the shell
+			// queued while idle can run and report a job.
+			self.shell.start_command();
+		}
 		// Submission only queues the script. Bind its exact identity before
 		// any scheduler turn can announce an older background tool child.
 		let run = self.shell.submit(Script {

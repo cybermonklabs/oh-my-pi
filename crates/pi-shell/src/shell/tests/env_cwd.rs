@@ -26,6 +26,7 @@ fn session_with(vars: HashMap<String, String>, cwd: &std::path::Path) -> ShellSe
 		filesystem: Fs::native(),
 		cwd,
 		reader_grace: super::super::CANCEL_READER_GRACE,
+		setup_open: false,
 	}
 }
 
