@@ -43,7 +43,8 @@ def new_tmp(mode=0o700):
 
 
 def left(tmp):
-    return sorted(n for n in os.listdir(tmp) if n.startswith("omp-test-"))
+    # The preload's own, with or without an owner in the name. `omp-test-logs-<uid>` is omp's shared log directory.
+    return sorted(n for n in os.listdir(tmp) if re.fullmatch(r"omp-test-(root|bin|home)-.+", n))
 
 
 def start(tmp, pkg, files, hold=False, prefix=()):
@@ -148,8 +149,14 @@ def suite_killed(name):
         time.sleep(1)
         a = left(tmp)
         kill(p)
-        got = {"ended": rc, "left by it": len(a), "processes of it that live on": len(users(str(tmp)))}
-        return {**got, "next run's exit": quick(tmp), "left after the next run": len(left(tmp))}
+        alive = {pid: sudo("cat", f"/proc/{pid}/cmdline").stdout.replace("\0", " ")[:160] for pid in users(str(tmp))}
+        using = {n: [pid for pid in alive if pid in users(n)] for n in a}
+        rc1, b = quick(tmp), left(tmp)
+        for pid in alive:
+            sudo("kill", "-KILL", pid)
+        wait("the processes that lived on to end", lambda: not users(str(tmp)), 20)
+        return {"ended": rc, "left by it": a, "processes of it that live on": alive, "which of them has which directory in its environment": using,
+                "next run's exit": rc1, "left after the next run": b, "left once they ended and another run started": (quick(tmp), left(tmp))[1]}
     return fn
 
 
@@ -275,7 +282,8 @@ def main():
     try:
         for version, commit in VERSIONS:
             code.write_text(subprocess.run(["git", "-C", str(TREE), "show", f"{commit}:{CODE}"], capture_output=True, text=True, check=True).stdout)
-            for name, fn in [*CASES, *([("two suites at once, with other runs", busy_suites)] if version == "corrected" else [])]:
+            only = os.environ.get("LT_CASES") or ""
+            for name, fn in [*[c for c in CASES if only in c[0]], *([("two suites at once, with other runs", busy_suites)] if version == "corrected" and not only else [])]:
                 tmp = new_tmp()
                 try:
                     got = fn(tmp)

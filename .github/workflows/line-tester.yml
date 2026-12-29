@@ -29,15 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Ctrl+G and Ctrl+Z in a real terminal: before the repair, with it, with the later one, and the published build.
-          - { probe: handoff, variant: before, commit: 61f9906b8466b0a2b4f2a157df8269f9b1e753a5, plan: "" }
-          - { probe: handoff, variant: first, commit: b73b2c0c5b61e8644bf1080da40d311caf98c239, plan: "" }
-          - { probe: handoff, variant: later, commit: 54de5cfd0985b7caf1b9e0488b7936050f34b1c1, plan: "" }
-          - { probe: handoff, variant: published, commit: 61f9906b8466b0a2b4f2a157df8269f9b1e753a5, plan: "" }
-          # The tests of three repairs, with one part taken out at a time.
-          - { probe: breaks, variant: handoff, commit: 54de5cfd0985b7caf1b9e0488b7936050f34b1c1, plan: plan4.json }
-          - { probe: breaks, variant: models, commit: 37480ec1176bf07d4b4fcd838f4d1bb8147adda2, plan: plan5.json }
-          - { probe: breaks, variant: focus, commit: 37480ec1176bf07d4b4fcd838f4d1bb8147adda2, plan: plan6.json }
+          # What a killed real suite leaves, by name, and which process that lives on still uses it.
+          - { probe: tempdirs, variant: suites, commit: 2fadce3765b93756f5ae4ffeca0caaaf7f469a09, plan: "", cases: "suite ended" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
