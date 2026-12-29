@@ -157,9 +157,11 @@ async function releaseCheckoutRecord(dir: string, command: string, checkout: str
  * A daemon that read the cancel too late still made the checkout and answered: that one is this attempt's, and it
  * goes. A daemon that refused the request (`exists` names an older run's checkout, `canceled` its own stop) made
  * nothing for this attempt, so nothing is removed — a removal by name here would take a checkout that is someone
- * else's. A request cut off with no answer leaves what it made unknown, so the record stays for `omp worktree
- * clear`. The dir goes only while it still stands for this request (`token`): a retry of the same agent id takes
- * the slot and records a token of its own, which this cleanup must leave whole.
+ * else's. A request cut off with no answer leaves what it made unknown, so its record keeps the name for `omp
+ * worktree clear` — beside the slot, not in it: a later run of this id would find that name there and release it,
+ * and a name no daemon judged may be an older run's checkout. The slot goes, or the record moves out of it, only
+ * while it still stands for this request (`token`): a retry of the same agent id records a token of its own,
+ * which this cleanup must leave whole.
  */
 async function releaseCancelledCheckout(
 	dir: string,
@@ -171,9 +173,11 @@ async function releaseCancelledCheckout(
 	const answered = outcome !== undefined && "reply" in outcome;
 	const refused = outcome !== undefined && "error" in outcome && outcome.error instanceof OvnfsError;
 	if (!answered && !refused) {
+		const preserved = (await recordsToken(dir, token)) ? await vacateIsolationSlot(dir) : undefined;
 		logger.warn("ovnfs checkout request ended with no answer; `omp worktree clear` removes what it left", {
 			dir,
 			checkout,
+			...(preserved === undefined ? {} : { preserved }),
 		});
 		return;
 	}

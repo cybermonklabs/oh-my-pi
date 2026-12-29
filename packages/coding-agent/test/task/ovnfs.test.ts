@@ -683,12 +683,19 @@ describe("the cleanup after a cancelled checkout request", () => {
 	/** The cleanup runs detached, so each row waits for its own end ({@link whenLateCleanupSettled}), not a duration. */
 
 	async function check(
-		mode: "made" | "refused" | "retried" | "refused-and-retried" | "unanswered-and-retried",
+		mode:
+			| "made"
+			| "refused"
+			| "retried"
+			| "refused-and-retried"
+			| "unanswered-and-retried"
+			| "unanswered-before-retry",
 	): Promise<void> {
 		/** The daemon refuses the first request: the name it was given is an older run's checkout. */
 		const refuses = mode === "refused" || mode === "refused-and-retried";
 		/** The first request's connection breaks before any answer, so what it made stays unknown. */
-		const unanswered = mode === "unanswered-and-retried";
+		const afterSettlement = mode === "unanswered-before-retry";
+		const unanswered = mode === "unanswered-and-retried" || afterSettlement;
 		/** A retry of the same agent id opens while the first request is still held at the daemon. */
 		const retries = mode === "retried" || mode === "refused-and-retried" || unanswered;
 		using tmp = TempDir.createSync("@omp-ovnfs-late-reply-");
@@ -721,7 +728,7 @@ describe("the cleanup after a cancelled checkout request", () => {
 						const attempt = ++requests;
 						// A refusal says the daemon has this name already: it is an older run's checkout, there
 						// before this request, and the refusal makes nothing of its own.
-						if (refuses && attempt === 1) made.add(name);
+						if ((refuses || afterSettlement) && attempt === 1) made.add(name);
 						const answer = () => {
 							// A connection that broke first is a request the daemon never answered.
 							if (socket.destroyed) return;
@@ -829,7 +836,7 @@ describe("the cleanup after a cancelled checkout request", () => {
 
 			let fresh: string | undefined;
 			let opening: Promise<IsolationWorkspace> | undefined;
-			if (retries) {
+			if (retries && !afterSettlement) {
 				// A retry of the same agent id opens before the daemon answers the cancelled request. It takes the
 				// slot once that request has ended, so this row cannot await it before the answer is let go.
 				opening = open(root, agentId);
@@ -840,6 +847,13 @@ describe("the cleanup after a cancelled checkout request", () => {
 			// The first request ends here: with the daemon's held answer, or with its connection.
 			if (unanswered) for (const socket of sockets) socket.destroy();
 			answerFirst.resolve();
+			if (afterSettlement) {
+				await whenLateCleanupSettled();
+				await client.callSocket(socketPath, "ping", {});
+				expect([...made]).toEqual([old]);
+				expect(events.filter(event => event.startsWith("rm"))).toEqual([]);
+				opening = open(root, agentId);
+			}
 			if (opening) {
 				retry = await opening;
 				fresh = path.basename(retry.dir);
@@ -868,7 +882,7 @@ describe("the cleanup after a cancelled checkout request", () => {
 					record: (await readRecord())?.checkout,
 					kept: await keptCheckouts(),
 					removals: events.filter(event => event.startsWith("rm")),
-				}).toEqual({ left: [fresh!], record: fresh, kept: [old], removals: [] });
+				}).toEqual({ left: afterSettlement ? [old, fresh!] : [fresh!], record: fresh, kept: [old], removals: [] });
 			} else {
 				// The refusal names an older run's checkout. The retry waits for the request that holds the slot
 				// instead of releasing the name in its record, which the daemon has not judged yet, so that run
@@ -902,6 +916,11 @@ describe("the cleanup after a cancelled checkout request", () => {
 	it(
 		"keeps the record of a request that ended with no answer when a same-id retry wants the slot",
 		() => check("unanswered-and-retried"),
+		20_000,
+	);
+	it(
+		"leaves an older checkout alone when the same-ID retry starts after the unknown outcome settles",
+		() => check("unanswered-before-retry"),
 		20_000,
 	);
 });
