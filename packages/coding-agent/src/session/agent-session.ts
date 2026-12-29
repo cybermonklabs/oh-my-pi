@@ -24643,9 +24643,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// commit is followed by one, so nothing is committed after an abort.
 		const summarySignal = summaryAbort.signal;
 		const summaryAborted = () => options.summarize === true && summarySignal.aborted;
+		// A preparation step that fails after the abort is the abort's (a history read, a Bash flush, a hook or the
+		// summary request cut off): the check after it cancels the navigation and no error reaches the caller.
+		const unlessAborted = (error: unknown): undefined => {
+			if (summaryAborted()) return undefined;
+			throw error;
+		};
 		// The target and the branch it starts can be older than the newest compaction's cut: those entries are read first.
-		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
-		await this.#bash.flushPending();
+		if (this.sessionManager.isHistoryLoaded?.() === false)
+			await this.sessionManager.loadHistory().catch(unlessAborted);
+		await this.#bash.flushPending().catch(unlessAborted);
 		const oldLeafId = this.sessionManager.getLeafId();
 		if (summaryAborted()) return { cancelled: true, aborted: true };
 
@@ -24737,11 +24744,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Emit session_before_tree event
 		if (this.#extensionRunner?.hasHandlers("session_before_tree")) {
-			const result = (await this.#extensionRunner.emit({
-				type: "session_before_tree",
-				preparation,
-				signal: summarySignal,
-			})) as SessionBeforeTreeResult | undefined;
+			const result = (await this.#extensionRunner
+				.emit({
+					type: "session_before_tree",
+					preparation,
+					signal: summarySignal,
+				})
+				.catch(unlessAborted)) as SessionBeforeTreeResult | undefined;
 
 			if (result?.cancel) {
 				// A hook that answers an abort with its own cancel still reports the abort: /tree reopens its picker.
@@ -24794,10 +24803,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const stream = await this.#sideStreamFn(requestModel, requestContext, requestOptions);
 					return stream.result();
 				},
-			});
+			}).catch(unlessAborted);
 			// A provider answer or error that arrives after the abort, and an answer the summarizer gives without
 			// reading the signal ("No content to summarize"), are neither committed nor shown: the user pressed Esc.
-			if (result.aborted || summaryAborted()) return { cancelled: true, aborted: true };
+			if (!result || result.aborted || summaryAborted()) return { cancelled: true, aborted: true };
 			if (result.error) {
 				throw new Error(result.error);
 			}

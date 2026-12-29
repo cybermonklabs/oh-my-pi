@@ -73,21 +73,27 @@ describe("a branch summary abort before the summary request", () => {
 type HeldPoint =
 	| "wait behind an earlier transition"
 	| "history load"
+	| "history load that fails"
 	| "history load, default summarizer"
 	| "bash flush"
+	| "bash flush that fails"
 	| "hook that cancels"
+	| "hook that fails"
 	| "hook without a summary"
 	| "key read after the route"
 	| "key read after the route that fails"
 	| "summary request"
 	| "summary request that fails"
+	| "summary request whose answer the summarizer cannot read"
 	| "session_tree after the commit";
 
 /** The points where a hook supplies the summary; at the others the default summarizer makes it. */
 const HOOK_SUMMARY_POINTS: readonly HeldPoint[] = [
 	"wait behind an earlier transition",
 	"history load",
+	"history load that fails",
 	"bash flush",
+	"bash flush that fails",
 	"session_tree after the commit",
 ];
 
@@ -132,6 +138,11 @@ describe("a branch summary abort at each point of a navigation", () => {
 			held.resolve();
 			await release.promise;
 		};
+		// A preparation step that fails once the hold ends, also after an abort.
+		const holdThenFail = (message: string) => async () => {
+			await hold();
+			throw new Error(message);
+		};
 		const hookSummary = HOOK_SUMMARY_POINTS.includes(point);
 		let summaryHookCalls = 0;
 		const emit = async (event: { type: string; preparation?: { userWantsSummary: boolean } }) => {
@@ -149,6 +160,7 @@ describe("a branch summary abort at each point of a navigation", () => {
 				await hold();
 				return { cancel: true };
 			}
+			if (point === "hook that fails") return holdThenFail("the hook failed")();
 			// The hook leaves the summary to the default summarizer.
 			if (point === "hook without a summary") {
 				await hold();
@@ -163,6 +175,11 @@ describe("a branch summary abort at each point of a navigation", () => {
 			requestSignal = options?.signal;
 			const events = new AssistantMessageEventStream();
 			void hold().then(() => {
+				if (point === "summary request whose answer the summarizer cannot read") {
+					// An answer with no content list: the summarizer throws while it reads the text out of it.
+					events.push({ type: "done", reason: "stop", message: { ...assistantMsg(""), content: null as never } });
+					return;
+				}
 				if (point !== "summary request that fails") {
 					events.push({ type: "done", reason: "stop", message: assistantMsg("late summary") });
 					return;
@@ -183,7 +200,10 @@ describe("a branch summary abort at each point of a navigation", () => {
 			extensionRunner: {
 				hasHandlers: (type: string) =>
 					(type === "session_before_tree" &&
-						(hookSummary || point === "hook that cancels" || point === "hook without a summary")) ||
+						(hookSummary ||
+							point === "hook that cancels" ||
+							point === "hook that fails" ||
+							point === "hook without a summary")) ||
 					(type === "session_tree" && point === "session_tree after the commit"),
 				emit,
 			} as unknown as ExtensionRunner,
@@ -200,7 +220,14 @@ describe("a branch summary abort at each point of a navigation", () => {
 			vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValueOnce(false);
 			vi.spyOn(sessionManager, "loadHistory").mockImplementationOnce(hold);
 		}
+		if (point === "history load that fails") {
+			vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValueOnce(false);
+			vi.spyOn(sessionManager, "loadHistory").mockImplementationOnce(holdThenFail("the history read failed"));
+		}
 		if (point === "bash flush") vi.spyOn(BashRunner.prototype, "flushPending").mockImplementationOnce(hold);
+		if (point === "bash flush that fails") {
+			vi.spyOn(BashRunner.prototype, "flushPending").mockImplementationOnce(holdThenFail("the bash flush failed"));
+		}
 		let keyReads = 0;
 		vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => {
 			keyReads++;
@@ -314,6 +341,36 @@ describe("a branch summary abort at each point of a navigation", () => {
 		expect(row.summaryHookCalls).toBe(0);
 	});
 
+	// A preparation step that fails after the abort: the abort wins, and the caller (/tree) reopens its picker.
+
+	it("control: without an abort, a history load that fails is an error", async () => {
+		const row = await navigateHeldAt("history load that fails", false);
+		expect(row.result).toEqual({ threw: "the history read failed" });
+		expectNothingCommitted(row);
+		expect(row.summaryHookCalls).toBe(0);
+	});
+
+	it("cancels without an error when the history load fails after the abort", async () => {
+		const row = await navigateHeldAt("history load that fails", true);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+		expect(row.summaryHookCalls).toBe(0);
+	});
+
+	it("control: without an abort, a bash flush that fails is an error", async () => {
+		const row = await navigateHeldAt("bash flush that fails", false);
+		expect(row.result).toEqual({ threw: "the bash flush failed" });
+		expectNothingCommitted(row);
+		expect(row.summaryHookCalls).toBe(0);
+	});
+
+	it("cancels without an error when the bash flush fails after the abort", async () => {
+		const row = await navigateHeldAt("bash flush that fails", true);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+		expect(row.summaryHookCalls).toBe(0);
+	});
+
 	// In the hook: a hook that answers the abort with its own cancel.
 
 	it("control: a hook's cancel without an abort is an ordinary cancel", async () => {
@@ -325,6 +382,24 @@ describe("a branch summary abort at each point of a navigation", () => {
 	it("reports the abort when the hook it lands in answers with its own cancel", async () => {
 		const row = await navigateHeldAt("hook that cancels", true);
 		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+	});
+
+	it("control: without an abort, a session_before_tree emit that rejects is an error", async () => {
+		const row = await navigateHeldAt("hook that fails", false);
+		expect(row.result).toEqual({ threw: "the hook failed" });
+		expectNothingCommitted(row);
+	});
+
+	it("cancels without an error when the session_before_tree emit rejects after the abort", async () => {
+		const row = await navigateHeldAt("hook that fails", true);
+		expect(row.summaryHookCallsAtAbort).toBe(1);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expect({ routeChoices: row.routeChoices, keyReads: row.keyReads, requests: row.requests }).toEqual({
+			routeChoices: 0,
+			keyReads: 0,
+			requests: 0,
+		});
 		expectNothingCommitted(row);
 	});
 
@@ -408,6 +483,21 @@ describe("a branch summary abort at each point of a navigation", () => {
 
 	it("cancels without an error when the provider's error arrives after the abort", async () => {
 		const row = await navigateHeldAt("summary request that fails", true);
+		expect(row.requests).toBe(1);
+		expect(row.requestAbortedAtAbort).toBe(true);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+	});
+
+	it("control: without an abort, an answer the summarizer cannot read is an error", async () => {
+		const row = await navigateHeldAt("summary request whose answer the summarizer cannot read", false);
+		expect(row.requests).toBe(1);
+		expect(row.result).toMatchObject({ threw: expect.any(String) });
+		expectNothingCommitted(row);
+	});
+
+	it("cancels without an error when the summarizer fails on an answer that arrives after the abort", async () => {
+		const row = await navigateHeldAt("summary request whose answer the summarizer cannot read", true);
 		expect(row.requests).toBe(1);
 		expect(row.requestAbortedAtAbort).toBe(true);
 		expect(row.result).toEqual({ cancelled: true, aborted: true });
