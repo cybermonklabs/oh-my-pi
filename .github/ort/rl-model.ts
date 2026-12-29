@@ -3,7 +3,10 @@
 // directives (all optional) script the answers:
 //   RL=a:2/3,b:-1/3   per prompt and model: refuse the first n requests (-1: every one) with HTTP 429 stating s s.
 //   SEQ=r3,t,m3,a     per prompt, over its successive requests to any model: r<s> 429 stating s; m<s> a text that
-//                     stops with a mid-stream rate_limit_error stating s; t a tool call; a an answer. Then answers.
+//                     stops with a mid-stream rate_limit_error stating s; t a tool call; a an answer;
+//                     x<code>:<s> HTTP <code> (529 overloaded_error, else api_error) stating s (none without :<s>).
+//                     Then answers.
+//   SLOW=ms           an answer to this prompt sends its first event at once and the rest ms later.
 //   COOL=a:14#k       global: from the first request that carries COOL...#k, model a refuses every request for 14 s,
 //                     stating the time left (whole seconds, rounded up). Shared by every session and process.
 //   SUB=<pid> SUBRL=<plan>  the prompt's first request answers with a call of the `task` tool whose assignment is
@@ -70,17 +73,34 @@ const server = Bun.serve({
 		};
 		const usage = { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 0 };
 		const start = { type: "message_start", message: { id: `m${no}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage } };
+		const slow = Number(/\bSLOW=(\d+)/.exec(prompt)?.[1] ?? 0);
 		const answer = (text: string) => {
 			log(200, warm ? "warm" : "answer");
 			if (body.stream !== true) return Response.json({ ...start.message, content: [{ type: "text", text }], stop_reason: "end_turn" });
-			return sse([
+			const events = [
 				start,
 				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
 				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
 				{ type: "content_block_stop", index: 0 },
 				{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { ...usage, output_tokens: 3 } },
 				{ type: "message_stop" },
-			]);
+			];
+			if (!slow || warm) return sse(events);
+			const enc = new TextEncoder();
+			const frame = (e: any) => enc.encode(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+			return new Response(
+				new ReadableStream({
+					async start(controller) {
+						controller.enqueue(frame(events[0]));
+						await Bun.sleep(slow);
+						try {
+							for (const e of events.slice(1)) controller.enqueue(frame(e));
+							controller.close();
+						} catch {}
+					},
+				}),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
 		};
 		const toolCall = (name: string, input: Record<string, unknown>) => {
 			log(200, `tool:${name}`);
@@ -110,6 +130,15 @@ const server = Bun.serve({
 				seqAt.set(pid, at + 1);
 				const step = seq[at];
 				if (step.startsWith("r")) return refuse(Number(step.slice(1)));
+				if (step.startsWith("x")) {
+					const [code, s] = step.slice(1).split(":").map(Number);
+					log(code, "server-error", s);
+					const type = code === 529 ? "overloaded_error" : "api_error";
+					return Response.json(
+						{ type: "error", error: { type, message: `stub ${type} on ${body.model}` } },
+						{ status: code, headers: Number.isFinite(s) ? { "retry-after": String(s) } : {} },
+					);
+				}
 				if (step.startsWith("m")) {
 					const s = Number(step.slice(1));
 					log(200, "mid-refuse", s);

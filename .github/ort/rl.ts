@@ -4,7 +4,7 @@
 // Writes rows.json: per case, per turn, the answer the client got and every request the stub saw.
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { Omp, Run, sleep, TREES } from "./lib";
+import { Omp, ompArgv, Run, sleep, TREES } from "./lib";
 
 const [treeName, via, setting] = process.argv.slice(2);
 const tree = TREES[treeName];
@@ -132,7 +132,7 @@ async function acpClient(dir: string, h: string): Promise<Client> {
 async function rpcClient(dir: string, h: string, extraArgs: string[] = []): Promise<Client> {
 	const ws = path.join(dir, "ws");
 	mkdirSync(ws, { recursive: true });
-	const proc = Bun.spawn(["bun", path.join(tree, "packages/coding-agent/src/cli.ts"), "--mode", "rpc", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--model", "stub/a", ...extraArgs], {
+	const proc = Bun.spawn([...ompArgv(tree), "--mode", "rpc", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--model", "stub/a", ...extraArgs], {
 		cwd: ws,
 		env: { HOME: h, PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: path.join(h, "tmp"), TERM: "dumb", PI_CODING_AGENT_DIR: path.join(h, "agent") },
 		stdin: "pipe",
@@ -188,10 +188,11 @@ async function rpcClient(dir: string, h: string, extraArgs: string[] = []): Prom
 			});
 			if (settled && f && f.sessionSettled === false) await settled;
 			if (!f) return { kind: "no answer" };
-			if (f.status === "aborted") return { kind: "cancelled", stop: "aborted" };
-			if (f.status !== "error") return { kind: "ok", stop: f.status };
+			const result = { status: f.status, agentInvoked: f.agentInvoked, sessionSettled: f.sessionSettled };
+			if (f.status === "aborted") return { kind: "cancelled", stop: "aborted", raw: result };
+			if (f.status !== "error") return { kind: "ok", stop: f.status, raw: result };
 			const e = f.error ?? {};
-			return { kind: "error", dataCode: e.code, route: e.route, retryable: e.retryable, httpStatus: e.httpStatus, retryAtRelS: typeof e.retryAtMs === "number" ? Math.round((e.retryAtMs - Date.now()) / 100) / 10 : undefined, message: String(e.message ?? "").slice(0, 600), raw: { keys: Object.keys(e) } };
+			return { kind: "error", dataCode: e.code, route: e.route, retryable: e.retryable, httpStatus: e.httpStatus, retryAtRelS: typeof e.retryAtMs === "number" ? Math.round((e.retryAtMs - Date.now()) / 100) / 10 : undefined, message: String(e.message ?? "").slice(0, 600), raw: { ...result, keys: Object.keys(e) } };
 		},
 		cancel() {
 			send({ id: `a${++n}`, type: "abort" });
@@ -236,7 +237,7 @@ interface Ctx {
 
 async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void>, opts: { toolsDump?: boolean } = {}) {
 	if (only.length && !only.includes(name)) return;
-	if (!only.length && name.startsWith("long-")) return;
+	if (!only.length && (name.startsWith("long-") || name.startsWith("abort-"))) return;
 	const dir = run.sub(name);
 	const stub = await new Stub(path.join(dir, "model.jsonl"), opts.toolsDump ? path.join(dir, "tools.json") : undefined).start();
 	const h = home(dir, stub.port, cfg, cfg.globalSetting ?? setting);
@@ -264,7 +265,16 @@ async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void
 			const all = window(stub, t0, t1 + 250);
 			const mine = all.filter(r => r.pid === pid || r.warm);
 			const last = mine.filter(r => !r.warm).at(-1);
-			const row = { label, pid, tookS: Math.round((t1 - t0) / 100) / 10, answer, requests: all, waits: waits(mine.filter(r => !r.sub)), subWaits: waits(all.filter(r => r.sub)), holds: last?.hist ?? null };
+			// RPC: the session's own retry frames during the turn (auto_retry_start/end), so a wait the session makes is
+			// told from one the transport makes.
+			const retryEvents =
+				via === "rpc"
+					? ctx.client
+							.frames()
+							.filter(f => f._t >= t0 && f._t <= t1 + 250 && /retry/.test(String(f.type)))
+							.map(f => ({ type: f.type, dt: Math.round((f._t - t0) / 100) / 10, attempt: f.attempt, delayMs: f.delayMs, success: f.success, finalError: f.finalError }))
+					: undefined;
+			const row = { label, pid, tookS: Math.round((t1 - t0) / 100) / 10, answer, requests: all, waits: waits(mine.filter(r => !r.sub)), subWaits: waits(all.filter(r => r.sub)), holds: last?.hist ?? null, retryEvents };
 			turns.push(row);
 			console.log(`     ${name} ${label}: ${row.tookS} s, ${JSON.stringify({ ...answer, raw: undefined })} | ${all.map(r => `${r.dt}s ${r.sub ? "sub:" : ""}${r.model}${r.warm ? "(warm)" : ""} ${r.status}${r.kind !== "answer" && r.kind !== "refuse" ? ` ${r.kind}` : ""}`).join(" | ")} | waits ${JSON.stringify(row.waits)}`);
 			return row;
@@ -552,6 +562,40 @@ await withCase("long-301", { retries: 3, maxDelay: 310000, chain: ["b", "c"], to
 	await c.turn("good", S("PID:p1 hello"));
 	await c.turn("refused", S("PID:p2 RL=a:2/301"), { ms: 700_000 });
 	await c.turn("next", S("PID:p3 again"));
+});
+
+// Abort cases, only by name (4ec624dad4a0: a prompt aborted during a wait before a retry answers `aborted`).
+// A1: a refuses once stating 14 s, which the setting (30 s) and retry.maxDelayMs fit; the client aborts 3 s in. Then a
+// prompt that is refused once and waits as usual, a prompt that fails for real (every try refused; one retry), and a
+// plain one.
+await withCase("abort-wait", { retries: 1, maxDelay: 15000, total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("aborted", S("PID:p2 RL=a:1/14"), { cancelAfterMs: 3000, ms: 60_000 });
+	await sleep(1000);
+	await c.turn("next", S("PID:p3 RL=a:1/3"));
+	await c.turn("fails", S("PID:p4 RL=a:-1/1"));
+	await c.turn("after", S("PID:p5 again"));
+});
+// A2: the abort comes about when the wait ends: a refuses once stating 5 s, and its next answer takes 3 s (SLOW). The
+// client aborts 4.6, 5.0, 5.4 and 6.5 s after it sent the prompt; then a plain prompt.
+await withCase("abort-at-end", { retries: 3, maxDelay: 15000, total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	for (const [i, ms] of [4600, 5000, 5400, 6500].entries()) {
+		await c.turn(`abort-${ms}`, S(`PID:e${i} RL=a:1/5 SLOW=3000`), { cancelAfterMs: ms, ms: 60_000 });
+		await sleep(1000);
+	}
+	await c.turn("after", S("PID:p9 again"));
+});
+// A3: server errors, not rate limits: HTTP 529 and HTTP 500, each stating 10 s; the client aborts 3 s in. Then a 529
+// stating 3 s that is waited for, and a plain prompt.
+await withCase("abort-5xx", { retries: 3, maxDelay: 15000, total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("aborted-529", S("PID:p2 SEQ=x529:10,a"), { cancelAfterMs: 3000, ms: 60_000 });
+	await sleep(1000);
+	await c.turn("aborted-500", S("PID:p3 SEQ=x500:10,a"), { cancelAfterMs: 3000, ms: 60_000 });
+	await sleep(1000);
+	await c.turn("waits-529", S("PID:p4 SEQ=x529:3,a"));
+	await c.turn("after", S("PID:p5 again"));
 });
 
 const bad = rows.filter(r => r.turns.some((t: any) => t.driverError || t.answer?.kind === "no answer")).map(r => r.case);

@@ -1,5 +1,5 @@
 // My own driver of the real `omp acp` over stdio. Every program gets a new HOME and a clean environment.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 
 export const LIMIT = 4 * 1024 * 1024;
@@ -15,6 +15,11 @@ export const TREES: Record<string, string> = {
 };
 // TREE_<NAME>=<dir> in the environment adds or replaces a tree (the fourth round's trees have random names).
 for (const [k, v] of Object.entries(process.env)) if (k.startsWith("TREE_") && v) TREES[k.slice(5).toLowerCase()] = v;
+
+/** The command that starts omp from `tree`: a source tree through bun, or a built `omp` binary (a file) as it is. */
+export function ompArgv(tree: string, bunArgs: string[] = []): string[] {
+	return statSync(tree).isFile() ? [tree] : ["bun", ...bunArgs, path.join(tree, "packages/coding-agent/src/cli.ts")];
+}
 
 export class Run {
 	dir: string;
@@ -119,7 +124,7 @@ export class Omp {
 	) {
 		const model = args.includes("--model") ? [] : ["--model", "stub/a"];
 		this.proc = Bun.spawn(
-			["bun", ...(extra.bunArgs ?? []), path.join(tree, "packages/coding-agent/src/cli.ts"), "acp", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", ...model, ...args],
+			[...ompArgv(tree, extra.bunArgs), "acp", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", ...model, ...args],
 			{
 				cwd,
 				env: {
