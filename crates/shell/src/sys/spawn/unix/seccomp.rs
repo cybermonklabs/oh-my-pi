@@ -915,30 +915,38 @@ fn recv_fd(sock: RawFd) -> Received {
 	let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: byte.len() };
 	let mut control = Control { bytes: [0; FD_SPACE] };
 	let mut msg = message(&mut iov, &mut control);
-	let received = loop {
-		// SAFETY: `msg` describes `iov` and `control`, live and writable for
-		// the call.
-		let received =
-			unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_PEEK | libc::MSG_CMSG_CLOEXEC) };
-		if received >= 0 || errno() != libc::EINTR {
-			break received;
-		}
-	};
-	if received <= 0 {
+	// SAFETY: `msg` describes `iov` and `control`, live and writable.
+	if unsafe { receive(sock, &mut msg, libc::MSG_PEEK | libc::MSG_CMSG_CLOEXEC) } <= 0 {
 		return Received::End;
 	}
 	let listener = listener_of(&msg);
 	if listener.is_none() && msg.msg_flags & libc::MSG_CTRUNC != 0 {
 		return Received::Full;
 	}
-	loop {
-		// SAFETY: `byte` is one writable byte, live for the call.
-		let taken = unsafe { libc::recv(sock, byte.as_mut_ptr().cast(), byte.len(), 0) };
-		if taken >= 0 || errno() != libc::EINTR {
-			break;
-		}
+	msg.msg_control = ptr::null_mut();
+	msg.msg_controllen = 0;
+	// A message that cannot be taken would be looked at again and again.
+	// SAFETY: `msg` describes `iov` alone now, live and writable.
+	if unsafe { receive(sock, &mut msg, 0) } <= 0 {
+		return Received::End;
 	}
 	listener.map_or(Received::Nothing(byte[0]), Received::Listener)
+}
+
+/// `recvmsg` on `sock`, again on `EINTR`: the bytes received, 0 at the end,
+/// or less where it failed.
+///
+/// # Safety
+///
+/// The buffers `msg` describes are live and writable for the call.
+unsafe fn receive(sock: RawFd, msg: &mut libc::msghdr, flags: libc::c_int) -> isize {
+	loop {
+		// SAFETY: the caller's contract.
+		let received = unsafe { libc::recvmsg(sock, msg, flags) };
+		if received >= 0 || errno() != libc::EINTR {
+			return received;
+		}
+	}
 }
 
 /// The descriptor a received message gave this process.

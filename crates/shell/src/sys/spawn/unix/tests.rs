@@ -1017,8 +1017,9 @@ fn a_tracked_program_waits_while_the_host_has_no_free_descriptor() {
 	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const full) }, 0);
 	let refused = null().map_err(|e| e.raw_os_error());
 	channel.start_supervisor(dir.collector.clone()).unwrap();
-	// The supervisor finds the listener meanwhile.
-	thread::sleep(Duration::from_millis(300));
+	// The supervisor finds the listener meanwhile. One that a loaded machine
+	// starts later than this misses the fault and does not make one up.
+	thread::sleep(Duration::from_secs(1));
 	let ended = child.try_wait().unwrap();
 	// SAFETY: `limit` is readable.
 	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
