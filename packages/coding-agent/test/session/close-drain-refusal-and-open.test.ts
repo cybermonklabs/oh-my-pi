@@ -254,9 +254,11 @@ describe("a close while the store is still opening", () => {
 		const write = storage.writeTextAtomic(file, "a line nobody waits for\n");
 		await nextTurn();
 		let drained = false;
-		const scan = storage.drainSessions?.(() => [file]).then(() => {
-			drained = true;
-		});
+		const scan = storage
+			.drainSessions?.(() => [file])
+			.then(() => {
+				drained = true;
+			});
 		expect(scan).toBeDefined();
 		for (let turn = 0; turn < 10; turn++) await nextTurn();
 		expect({ drained, stored: backend.files.has(file) }).toEqual({ drained: false, stored: false });
@@ -290,9 +292,11 @@ describe("a close while the store is still opening", () => {
 		const remove = storage.deleteSessionWithArtifacts(file).then(settled, settled);
 		await nextTurn();
 		let drained = false;
-		const scan = storage.drainSessions?.(() => [file]).then(() => {
-			drained = true;
-		});
+		const scan = storage
+			.drainSessions?.(() => [file])
+			.then(() => {
+				drained = true;
+			});
 		expect(scan).toBeDefined();
 		for (let turn = 0; turn < 10; turn++) await nextTurn();
 		expect({ drained, deleted }).toEqual({ drained: false, deleted: false });
