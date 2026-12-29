@@ -30,6 +30,7 @@ import {
 } from "./output";
 import { sendNotification, type TerminalNotification } from "./notify";
 import { createProcessInput, type ProcessInputOptions } from "./process";
+import { SGR_RESET } from "./output/ansi";
 import { claimTerminal, releaseTerminal } from "./session";
 import { type Signal, signal } from "../reactive";
 
@@ -89,7 +90,10 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	restoreNow(reason?: postmortem.Reason): void;
 	/** Paint now, then wait for that paint's bytes to drain, bounded to 5 s. Later writes do not delay it. */
 	renderAccepted(paint: () => void): Promise<void>;
-	/** Settle the pre-handoff backlog (up to 1 s); false suppresses shutdown history retirement. */
+	/**
+	 * Settle the pre-handoff backlog (up to 1 s); false suppresses shutdown history retirement. What the terminal has
+	 * not read by then is dropped, once: a later call waits again, for a terminal that has begun to read since.
+	 */
 	settleOutput(): Promise<boolean>;
 }
 
@@ -340,7 +344,8 @@ export function createTerminalDriver(
 	let sessionEpoch = 0;
 	let stopping: Promise<void> | undefined;
 	let settlingOutput = false;
-	// Once a handoff settle failed, later drops must not discard the title/protocol restores behind it.
+	// A handoff settle failed and no later one succeeded: frames wait, and later drops must not discard the
+	// title/protocol restores behind it.
 	let handoffStalled = false;
 	const stopWriter = (emergency = false): void => {
 		cancelKittyHold?.();
@@ -367,13 +372,20 @@ export function createTerminalDriver(
 		return outcome;
 	};
 	const settleOutput = async (): Promise<boolean> => {
-		if (dead || handoffStalled) return false;
-		if (!stream || stream.pending() === 0) return true;
+		if (dead || (handoffStalled && !running)) return false;
+		if (!stream) return true;
+		// After a drop an empty queue does not show that the terminal reads again; a write it takes does.
+		if (handoffStalled && stream.pending() === 0) sink.write(SGR_RESET);
+		if (!handoffStalled && stream.pending() === 0) return true;
 		settlingOutput = true;
 		try {
-			await waitBounded(1000, sink.flush());
+			if (stream.pending() > 0) await waitBounded(1000, sink.flush());
 			if (dead) return false;
-			if (stream.pending() === 0) return true;
+			if (stream.pending() === 0) {
+				if (handoffStalled) handoffStalled = !writer.resync();
+				return !handoffStalled;
+			}
+			if (handoffStalled) return false;
 			const nativeClose = pendingNativeClose;
 			const outcome = dropBacklog();
 			handoffStalled = true;
