@@ -23,7 +23,7 @@ import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcSessionDelivery } from "../session/session-instance";
+import type { IrcHoldOutcome, IrcSessionDelivery } from "../session/session-instance";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AsyncJobManagerApi } from "../async";
 import type { Rule } from "../capability/rule";
@@ -296,6 +296,7 @@ export type SessionHostProtocol = {
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], SessionFinalUsage | undefined>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcReplies: RpcMethod<[], void>;
+	holdIrcMessages: RpcMethod<[messages: IrcMessage[], conversation?: string], IrcHoldOutcome>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
@@ -395,6 +396,10 @@ export type SessionBridgeProtocol = {
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
+	holdIrcMessages: RpcMethod<
+		[session: AgentSessionHandle, messages: IrcMessage[], conversation?: string],
+		IrcHoldOutcome
+	>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };

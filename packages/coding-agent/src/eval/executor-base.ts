@@ -86,6 +86,8 @@ export interface KernelExecutorBaseOptions {
 	onAgentResults?: PyToolBridgeEntry["onAgentResults"];
 	/** The `eval` call the cell runs under ({@link PyToolBridgeEntry.spawnCallId}). */
 	spawnCallId?: string;
+	/** The model step the `eval` call pinned for the cell's peer messages ({@link PyToolBridgeEntry.ircStep}). */
+	ircStep?: string;
 	toolSession?: ToolSession;
 	bridgeSessionId?: string;
 	artifactId?: string;
@@ -546,6 +548,7 @@ export async function executeWithKernelBase<
 					onReply: options.onReply,
 					onAgentResults: options.onAgentResults,
 					spawnCallId: options.spawnCallId,
+					ircStep: options.ircStep,
 					shadowCell: getActiveEvalShadowCell(),
 					abortRequested: () => {
 						return abortShield.abortRequested;

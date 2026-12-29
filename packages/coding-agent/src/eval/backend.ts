@@ -47,6 +47,11 @@ export interface ExecutorBackendExecOptions {
 	onAgentResults?: (results: EvalHeldAgentResult[]) => void;
 	/** The `eval` call the cell runs under: the spawns its bridged calls make record it as theirs. */
 	spawnCallId?: string;
+	/**
+	 * The model step that `eval` call pinned as it started (`ToolSession.holdIrcStepContext`): a peer message a bridged
+	 * call sends answers by it. A later step can give a call the same id, so the pin names the step, not the call id.
+	 */
+	ircStep?: string;
 }
 
 /** Result returned by a backend's execute(). */

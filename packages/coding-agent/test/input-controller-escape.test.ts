@@ -67,6 +67,7 @@ function createContext(): {
 		abortHandoff: Spy;
 		addMessageToChat: Spy;
 		cancelPendingSubmission: Spy;
+		cancelStoreWaits: Mock<() => boolean>;
 		clearEditor: Spy;
 		clearQueue: Spy;
 		flushSync: Spy;
@@ -98,6 +99,7 @@ function createContext(): {
 	const abortHandoff = vi.fn();
 	const addMessageToChat = vi.fn();
 	const cancelPendingSubmission = vi.fn(() => false);
+	const cancelStoreWaits = vi.fn(() => false);
 	const clearQueue = vi.fn(() => ({ steering: [], followUp: [] }));
 	const getQueuedMessages = vi.fn(() => ({ steering: [], followUp: [] }));
 	const onInputCallback = vi.fn();
@@ -186,6 +188,7 @@ function createContext(): {
 			abortBash,
 			abortEval,
 			clearQueue,
+			cancelStoreWaits,
 			getQueuedMessages,
 			prompt,
 			subscribe: vi.fn((listener: (event: { type: string }) => void) => {
@@ -269,6 +272,7 @@ function createContext(): {
 			abortHandoff,
 			addMessageToChat,
 			cancelPendingSubmission,
+			cancelStoreWaits,
 			clearQueue,
 			clearEditor: ctx.clearEditor as Spy,
 			getQueuedMessages,
@@ -709,6 +713,23 @@ describe("InputController escape behavior", () => {
 		expect(spies.abortHandoff).toHaveBeenCalledTimes(1);
 		expect(ctx.showTreeSelector).not.toHaveBeenCalled();
 		expect(spies.abort).not.toHaveBeenCalled();
+	});
+
+	it("stops a /clear or /new that waits for the session's store, and interrupts nothing else", () => {
+		// If this regresses, Esc goes on to the turn while /clear or /new waits for a store that does not answer, and
+		// the user has no way to end that wait.
+		const { ctx, editor, spies } = createContext();
+		mutableSessionState(ctx).isStreaming = true;
+		spies.cancelStoreWaits.mockReturnValue(true);
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		editor.onEscape?.();
+
+		expect(spies.cancelStoreWaits).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
+		expect(spies.cancelPendingSubmission).not.toHaveBeenCalled();
+		expect(spies.clearQueue).not.toHaveBeenCalled();
 	});
 
 	it("prefers aborting bash before aborting an overlapping stream", () => {

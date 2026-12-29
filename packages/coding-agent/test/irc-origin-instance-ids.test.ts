@@ -42,6 +42,14 @@ type IrcWakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void |
 
 const REFUSED = "no longer the agent session";
 
+/** What a delivery says, with a refusal that names its reason read as that reason. */
+function deliveryText(delivery: IrcSessionDelivery): string {
+	return typeof delivery === "string" ? delivery : delivery.refused;
+}
+
+/** A refusal whose reason names the transition that is running, which the sender reads instead of a name change. */
+const transitionRefusal = { refused: expect.stringContaining("is in progress in its session") };
+
 let authStorage: AuthStorage;
 let modelRegistry: ModelRegistry;
 let registry: AgentRegistryApi;
@@ -551,6 +559,49 @@ describe("a mailbox and a wait hand a message only to the instance it was addres
 			}
 		},
 	);
+
+	it("tells a waiting recipient's sender that a transition is running, not that the name moved", async () => {
+		// If this regresses, the wait's own admission refuses a message addressed to the conversation the session
+		// still runs as an instance change, and its sender is told another session holds the name while the
+		// transition that refused it can still roll back to that conversation.
+		liveParent();
+		const reader = realSession("Child");
+		registry.register({ id: "Child", displayName: "Child", kind: "sub", parentId: "Main", session: reader, status: "running" });
+		await IrcBus.global().send({ from: "Child", to: "Main", body: "question", fromInstance: reader.instanceId });
+		const abort = new AbortController();
+		const waiting = new WaitTool({
+			cwd: process.cwd(),
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: registry,
+			asyncJobManager: new AsyncJobManager({}),
+			getAgentId: () => "Child",
+			getAgentSession: () => reader,
+		} as unknown as ToolSession).execute("wait", {}, abort.signal);
+		cleanups.push(async () => {
+			abort.abort(TOOL_INTERRUPT_ABORT_REASON);
+			await waiting.catch(() => {});
+		});
+		expect(await stillPending(waiting)).toBe(true);
+		const addressedTo = reader.instanceId;
+		const sends: Array<Promise<IrcDeliveryReceipt>> = [];
+		cleanups.push(
+			reader.subscribeIrcWakeHolds(() => {
+				// The send lands while /new holds the conversation, addressed to the one the wait started in.
+				if (sends.length === 0)
+					sends.push(IrcBus.global().send({ from: "Planner", to: "Child", body: "answer", toInstance: addressedTo }));
+				return undefined;
+			}),
+		);
+		vi.spyOn(reader.sessionManager, "newSession").mockRejectedValueOnce(new Error("disk full"));
+		await reader.newSession().catch(() => undefined);
+		const receipt = await sends[0];
+		const report = JSON.stringify({ receipt, addressedTo, now: reader.instanceId });
+		expect(reader.instanceId, report).toBe(addressedTo);
+		expect(receipt.outcome, report).toBe("failed");
+		expect(receipt.error, report).not.toContain(REFUSED);
+		expect(receipt.error, report).toContain("is in progress in its session");
+		expect(await stillPending(waiting)).toBe(true);
+	});
 });
 
 describe("a session that starts another conversation", () => {
@@ -577,10 +628,10 @@ describe("a session that starts another conversation", () => {
 			);
 			if (rollBack) vi.spyOn(session.sessionManager, "newSession").mockRejectedValueOnce(new Error("disk full"));
 			await session.newSession().catch(() => undefined);
-			expect(await Promise.all(during)).toEqual(["refused", "refused"]);
+			expect(await Promise.all(during)).toEqual([transitionRefusal, transitionRefusal]);
 			expect(session.instanceId === original).toBe(rollBack);
 			expect(["injected", "woken"]).toContain(
-				await session.deliverIrcMessage(messageTo("after", session.instanceId)),
+				deliveryText(await session.deliverIrcMessage(messageTo("after", session.instanceId))),
 			);
 			expect(bodies).toEqual(["after"]);
 		},
@@ -606,7 +657,7 @@ describe("each conversation a session starts is a new instance", () => {
 				expect(session.instanceId).not.toBe(before);
 				expect(await session.deliverIrcMessage(messageTo("for the old one", before))).toBe("refused");
 				expect(["injected", "woken"]).toContain(
-					await session.deliverIrcMessage(messageTo("for this one", session.instanceId)),
+					deliveryText(await session.deliverIrcMessage(messageTo("for this one", session.instanceId))),
 				);
 				expect(bodies).toEqual(["for this one"]);
 			} finally {
@@ -637,7 +688,7 @@ describe("a transition admits no message from its start", () => {
 				});
 				if (transition === "/new") await session.newSession();
 				else expect(await session.switchSession(SessionManager.createEmptySessionFile(tmp.path()))).toBe(true);
-				expect(await Promise.all(during)).toEqual(["refused", "refused"]);
+				expect(await Promise.all(during)).toEqual([transitionRefusal, transitionRefusal]);
 			} finally {
 				await session.dispose();
 				tmp.removeSync();
@@ -656,7 +707,9 @@ describe("a transition admits no message from its start", () => {
 			vi.spyOn(session.sessionManager, "setSessionFile").mockRejectedValueOnce(new Error("disk full"));
 			await session.switchSession(SessionManager.createEmptySessionFile(tmp.path())).catch(() => undefined);
 			expect(session.instanceId).toBe(original);
-			expect(["injected", "woken"]).toContain(await session.deliverIrcMessage(messageTo("still here", original)));
+			expect(["injected", "woken"]).toContain(
+				deliveryText(await session.deliverIrcMessage(messageTo("still here", original))),
+			);
 		} finally {
 			await session.dispose();
 			tmp.removeSync();

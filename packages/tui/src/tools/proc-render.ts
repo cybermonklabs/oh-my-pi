@@ -56,7 +56,7 @@ function preview(body: string, expanded: boolean, theme: Theme, tone: "dim" | "t
 }
 
 function receiptColor(outcome: IrcDeliveryReceipt["outcome"]): ToolUIColor {
-	return outcome === "failed" ? "error" : outcome === "revived" ? "warning" : "success";
+	return outcome === "failed" ? "error" : outcome === "revived" || outcome === "held" ? "warning" : "success";
 }
 
 export function renderAgentWrite(
@@ -322,6 +322,7 @@ const RECEIPT_TONE: Record<IrcDeliveryReceipt["outcome"], TspTone> = {
 	injected: "success",
 	woken: "success",
 	revived: "warning",
+	held: "warning",
 	failed: "error",
 };
 

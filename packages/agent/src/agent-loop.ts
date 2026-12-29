@@ -2319,6 +2319,7 @@ async function runLoopBody(
 						preparedProviderCall.context = rebuilt.context;
 						preparedProviderCall.promptToolWireTools = rebuilt.promptToolWireTools;
 						preparedProviderCall.perCallMessagesSent = rebuilt.perCallMessagesSent;
+						preparedProviderCall.requestContext = rebuilt.requestContext;
 					});
 				};
 				// Past every gate: this model call is a request of its own, and its reply carries the number.
@@ -2512,6 +2513,8 @@ async function runLoopBody(
 					);
 				}
 				newMessages.push(message);
+				// Before any of its tool calls runs: a call reads what the request of the step that made it sent.
+				config.onModelStepContext?.(message, preparedProviderCall.requestContext);
 				answeredInRun = true;
 				continuesTurn = false;
 
@@ -2914,6 +2917,11 @@ interface PreparedProviderCall {
 	context: Context;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
+	/**
+	 * The messages this call's request sends, as `transformContext` returned them, before conversion: the context the
+	 * model step reads ({@link AgentLoopConfig.onModelStepContext}).
+	 */
+	requestContext: AgentMessage[];
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
 	/**
@@ -3032,6 +3040,7 @@ async function prepareProviderCall(
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
 	}
+	const requestContext = messages;
 
 	const llmMessages = await config.convertToLlm(messages);
 	const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
@@ -3113,6 +3122,7 @@ async function prepareProviderCall(
 		promptToolWireTools,
 		ownedDialect,
 		perCallMessagesSent,
+		requestContext,
 	};
 }
 

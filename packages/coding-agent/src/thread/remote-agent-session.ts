@@ -46,7 +46,7 @@ import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, Usage
 import { callsSettledUnseen, isSettledJobFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcSessionDelivery } from "../session/session-instance";
+import type { IrcHoldOutcome, IrcSessionDelivery } from "../session/session-instance";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
@@ -1041,6 +1041,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
 		return this.#command("deliverIrcMessage", msg);
+	}
+
+	holdIrcMessages(messages: readonly IrcMessage[], conversation?: string): Promise<IrcHoldOutcome> {
+		return this.#command("holdIrcMessages", [...messages], conversation);
 	}
 
 	waitForIrcReplies(): Promise<void> {

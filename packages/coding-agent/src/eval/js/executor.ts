@@ -34,6 +34,8 @@ export interface JsExecutorOptions {
 	onAgentResults?: ExecutorBackendExecOptions["onAgentResults"];
 	/** The `eval` call the cell runs under ({@link ExecutorBackendExecOptions.spawnCallId}). */
 	spawnCallId?: string;
+	/** The model step the `eval` call pinned for the cell's peer messages ({@link ExecutorBackendExecOptions.ircStep}). */
+	ircStep?: string;
 	signal?: AbortSignal;
 	sessionId: string;
 	/** Logical owner identifier; scopes retained-worker cleanup. */
@@ -179,6 +181,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				onReply: options.onReply,
 				onAgentResults: options.onAgentResults,
 				spawnCallId: options.spawnCallId,
+				ircStep: options.ircStep,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
 					if (output.type === "status") {

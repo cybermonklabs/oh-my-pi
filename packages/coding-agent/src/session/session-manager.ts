@@ -3076,6 +3076,12 @@ export class SessionManager {
 	#startedSessionId: string | undefined;
 	/** How many times {@link restoreState} rolled this manager back ({@link rollbackCount}). */
 	#rollbacks = 0;
+	/**
+	 * How many times {@link cancelSessionSwitch} stopped a switch this manager waits in. A transition that gives
+	 * up bumps this even when the manager's path has not changed yet, so a {@link newSession} still blocked on the
+	 * old writer's close finds the cancel when the close returns and switches nothing ({@link newSession}).
+	 */
+	#sessionSwitchCancels = 0;
 
 	/**
 	 * Collab replication tap: invoked for every appended entry with the
@@ -3575,8 +3581,124 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Journals a rollback abandoned: one a `/new` committed before its caller gave up, and one a late
+	 * acknowledgement proves durable for a binding the rollback has already ended. Each holds the byte length the
+	 * acknowledged write left at it, or `undefined` while no acknowledgement has stated one. They are retired the
+	 * same way ({@link retireAbandonedJournals}), so a command that reports the conversation unchanged leaves no
+	 * transcript of the conversation it did not start. Only a rollback puts a journal here, and a journal the
+	 * session is bound to again leaves it ({@link #keepJournal}): a transcript someone can read is never retired
+	 * by a write that has since been rolled away, whoever created it.
+	 */
+	readonly #abandonedJournals = new Map<string, number | undefined>();
+
+	/** The journals a rollback abandoned that are still stored: empty once {@link retireAbandonedJournals} cleared them. */
+	abandonedJournals(): readonly string[] {
+		return [...this.#abandonedJournals.keys()];
+	}
+
+	/**
+	 * Remove the journals a rollback abandoned ({@link #abandonedJournals}). The journal this manager holds is
+	 * never one of them: a rollback that restored this binding keeps its own journal. A journal an acknowledgement
+	 * proved durable is removed only while the store still holds exactly what that write left: a store that says
+	 * it holds something else, or cannot say what it holds, keeps its journal, which is reported instead. A
+	 * journal that is not stored at all is left marked, since the write that creates it can still be in flight.
+	 * Returns the journals that are stored and were not removed, which the caller names rather than reporting the
+	 * conversation unchanged.
+	 */
+	async retireAbandonedJournals(): Promise<readonly string[]> {
+		const left: string[] = [];
+		for (const [journal, acknowledgedBytes] of [...this.#abandonedJournals]) {
+			if (this.#sessionFile !== undefined && sameSessionKey(this.#storage, this.#sessionFile, journal)) {
+				this.#abandonedJournals.delete(journal);
+				continue;
+			}
+			const stored = await this.#storedSizeForRetirement(journal);
+			if (stored === "absent") continue;
+			if (stored === "unknown" || (acknowledgedBytes !== undefined && stored !== acknowledgedBytes)) {
+				logger.warn("Kept the transcript a stopped session switch left: it is not the write that was rolled away", {
+					sessionFile: journal,
+					wrote: acknowledgedBytes ?? null,
+					stored: stored === "unknown" ? null : stored,
+					why:
+						stored === "unknown"
+							? "the store could not say what it holds there"
+							: "the stored transcript is not the one the rolled-away write left",
+				});
+				left.push(journal);
+				continue;
+			}
+			try {
+				await SessionManager.deleteSessionFile(journal, this.#storage);
+				this.#abandonedJournals.delete(journal);
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				logger.warn("Removing the transcript a stopped session switch left failed", {
+					sessionFile: journal,
+					error: toError(error).message,
+				});
+				left.push(journal);
+			}
+		}
+		return left;
+	}
+
+	/**
+	 * What the store itself says it holds at `journal` right now, for the check a retirement makes before it
+	 * deletes: the backend's own fresh byte length, `"absent"` for a key it reports empty, and `"unknown"` for a
+	 * store that cannot answer. A store that cannot be asked does not have its journals deleted: a delete that
+	 * cannot be compared is a delete of something nobody has read.
+	 */
+	async #storedSizeForRetirement(journal: string): Promise<number | "absent" | "unknown"> {
+		const storage = this.#storage;
+		try {
+			if (storage.readStoredSize) return await storage.readStoredSize(journal);
+			if (storage.readTextFrom) return (await storage.readTextFrom(journal, Number.MAX_SAFE_INTEGER, 0)).size;
+			return storage.statSync(journal).size;
+		} catch (error) {
+			if (isEnoent(error)) return "absent";
+			return "unknown";
+		}
+	}
+
+	/**
+	 * Mark `journal` for retirement: a rollback left the state it belonged to. `bytes` is the byte length the
+	 * write whose acknowledgement proved it durable left at it. Without one, the mark takes what the store holds
+	 * there now, so a transcript written into after the mark is kept rather than retired. A store that cannot say
+	 * synchronously leaves the mark without a length, and the acknowledgement states one when it arrives.
+	 */
+	#abandonJournal(journal: string | undefined, bytes?: number): void {
+		if (journal === undefined) return;
+		this.#abandonedJournals.set(
+			journal,
+			bytes ?? this.#abandonedJournals.get(journal) ?? this.#storedSizeAtMark(journal),
+		);
+	}
+
+	/** The byte length the store holds at `journal` now, where it answers synchronously; else nothing. */
+	#storedSizeAtMark(journal: string): number | undefined {
+		try {
+			if (this.#storage.presenceSync(journal) !== "present") return undefined;
+			return this.#storage.statSync(journal).size;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * `journal` is the session's own again — a rollback into it, a switch into it, a load of it — so no
+	 * acknowledgement of a write that was rolled away retires it. A journal this manager created at some point is
+	 * still a conversation someone resumes once the session binds to it again.
+	 */
+	#keepJournal(journal: string | undefined): void {
+		if (journal === undefined) return;
+		this.#abandonedJournals.delete(journal);
+	}
+
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
+		// The journal this manager binds to is a conversation in use, not one a rolled-away write may retire.
+		this.#keepJournal(this.#sessionFile);
 		// Any change of file leaves the file this manager created: only `#resetToNewSession` marks one, after this.
 		this.#startedSessionFile = undefined;
 		for (const observer of this.#sessionFileChangedCallbacks) this.#invokePersistenceObserver(observer, undefined);
@@ -6775,6 +6897,9 @@ export class SessionManager {
 				this.#assertHistoryLoaded("write the session file whole");
 				if (this.#sessionOwnedElsewhere() && !this.#moveOffSessionFile("open-elsewhere")) return "skipped";
 				const sessionFile = this.#sessionFile;
+				// The binding this write is issued for: its acknowledgement states something about this journal of
+				// this session, and about no other. A rollback that put another one back reads none of it.
+				const sessionId = this.#sessionId;
 				if (!sessionFile) return "skipped";
 				if (this.#diskEpoch !== epoch) return "skipped";
 				// A recovery could not read this journal: read it before stating a size again (see #takeInJournalSync).
@@ -6850,13 +6975,21 @@ export class SessionManager {
 					if (this.#diskEpoch !== epoch) {
 						try {
 							if (await this.#bodyMatchesStorage(sessionFile, body)) {
+								if (sessionFile !== this.#sessionFile || sessionId !== this.#sessionId) {
+									// The acknowledgement came after a rollback ended the binding it was issued for: it
+									// states no size, and no other state, for the binding this manager holds now. It
+									// retires only a journal a rollback abandoned ({@link #abandonedJournals}) and only
+									// while the store still holds exactly the bytes this write left there. A journal
+									// the session kept, switched into or saved is a conversation someone reads, even
+									// where this manager created it, so it is left and reported.
+									if (this.#abandonedJournals.has(sessionFile)) {
+										this.#abandonJournal(sessionFile, body.bytes);
+										await this.retireAbandonedJournals();
+									}
+									return "skipped";
+								}
 								this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
-								if (
-									this.#released &&
-									sessionFile === this.#sessionFile &&
-									this.#allEntriesHandedToStorage() &&
-									!this.#rewriteRequired
-								) {
+								if (this.#released && this.#allEntriesHandedToStorage() && !this.#rewriteRequired) {
 									this.#materializeOwnFreshBreadcrumb();
 								}
 								published = true;
@@ -7902,11 +8035,26 @@ export class SessionManager {
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		const previousSessionFile = this.#sessionFile;
+		// A journal this manager started for the state being rolled away from is left by the rollback: whether the
+		// store committed it already or commits it later, it is retired, not kept ({@link retireAbandonedJournals}).
+		if (
+			previousSessionFile !== undefined &&
+			this.#startedSessionFile === previousSessionFile &&
+			snapshot.sessionFile !== previousSessionFile
+		) {
+			this.#abandonJournal(previousSessionFile);
+		}
+		// The journal the rollback puts back is the conversation again: nothing retires it later.
+		this.#keepJournal(snapshot.sessionFile);
 		// A rollback is uncertain: what ran while the snapshot was out is not known to be undone.
 		this.#dropStartedSessionFile();
 		this.#rollbacks++;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
+		// An atomic rewrite still in flight for the state rolled away from must not publish: its commit guard
+		// holds the epoch this bump leaves behind ({@link #runFencedAtomicRewrite}), so the late write commits
+		// nothing and takes its own temporary file with it.
+		this.#diskEpoch++;
 		this.#clearDiskError();
 
 		this.#cwd = snapshot.cwd;
@@ -9241,6 +9389,8 @@ export class SessionManager {
 	 * same unsaved entries switches anyway, abandoning them.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+		const rollbacks = this.#rollbacks;
+		const switchCancels = this.#sessionSwitchCancels;
 		const refused = this.#refusedSessionSwitch;
 		const abandoning = refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
 		// A load still running writes what waited for it when it lands: let it land in the session it belongs to. An
@@ -9279,6 +9429,11 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
+		// The caller stopped waiting for this call (its bound on the store, or its user's cancel) and rolled this manager
+		// back to the state it held before ({@link restoreState}): the switch it gave up never happens.
+		if (this.#rollbacks !== rollbacks || this.#sessionSwitchCancels !== switchCancels) {
+			throw new Error("The switch to a new session was abandoned: the manager was rolled back while it waited.");
+		}
 		this.#refusedSessionSwitch = undefined;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
 		const sessionFile = this.#resetToNewSession(options);
@@ -13180,6 +13335,15 @@ export class SessionManager {
 	 */
 	rollbackCount(): number {
 		return this.#rollbacks;
+	}
+
+	/**
+	 * Stops a switch this manager waits in: a {@link newSession} blocked closing the old writer, or on the store,
+	 * switches nothing once it resumes. A transition that gives up calls this before it decides whether to roll the
+	 * manager back, because a switch that has not changed the path yet leaves {@link restoreState} nothing to undo.
+	 */
+	cancelSessionSwitch(): void {
+		this.#sessionSwitchCancels++;
 	}
 
 	/**

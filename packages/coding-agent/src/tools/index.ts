@@ -421,6 +421,23 @@ export interface ToolSession {
 	 * holds the caller's name now: its session-instance id, and the hand-off of a message a `wait` takes.
 	 */
 	getAgentSession?: () => AgentSessionHandle | undefined;
+	/**
+	 * Ids of the IRC messages from agent `from` that the request context of the model step making tool call
+	 * `toolCallId` held: a peer message that call sends `from` answers them (`IrcSend.answers`). `spawnCallId`, for a
+	 * call an eval cell bridges: then only the step its `eval` call pinned answers (`ircStep`, {@link holdIrcStepContext}),
+	 * and none when that pin is gone.
+	 */
+	ircMessagesAnsweredBy?: (
+		toolCallId: string | undefined,
+		from: string,
+		spawnCallId?: string,
+		ircStep?: string,
+	) => string[];
+	/**
+	 * Pins the record of tool call `toolCallId`'s model step for {@link ircMessagesAnsweredBy} until `release` runs:
+	 * `step` names that record, whatever a later step gives the same call id.
+	 */
+	holdIrcStepContext?: (toolCallId: string) => { readonly step: string; release(): void };
 	/** Parent cache identity for sibling sharing; the child stores it independently of its initial model, and each request consumes it only when its own model opts in. */
 	getPromptCacheKey?: () => string | undefined;
 	/** Look up a registered tool by name (used by the eval js backend's tool bridge). */
