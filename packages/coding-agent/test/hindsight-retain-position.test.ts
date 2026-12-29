@@ -81,6 +81,7 @@ import {
 	transcriptOf,
 	turn,
 } from "./hindsight-retain-harness";
+import { keyedApiUrl } from "./helpers/keyed-api-url";
 
 afterEach(cleanUp);
 
@@ -2080,6 +2081,29 @@ describe("Hindsight last-turn retain position", () => {
 			["question two", "reply to question two"],
 		]);
 		await process.exit();
+	});
+
+	it("the marker's scope holds no key of `hindsight.apiUrl`, and a spelling that differs only there keeps the position", async () => {
+		// A key can sit in the URL's userinfo or query, and the marker is written into the session.
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const keyed = keyedApiUrl("hs-user", "hs-url-secret", "hs-query-secret");
+		const first = new Process(newSession(dir), bank, { hindsightApiUrl: keyed });
+		first.userTurn("question one");
+		await first.endTurn();
+		first.cardTurn("card one");
+		await first.endTurn();
+		const file = sessionFileOf(first.sessionManager);
+		await first.exit();
+		const text = await Bun.file(file).text();
+		for (const secret of ["hs-user", "hs-url-secret", "hs-query-secret"]) expect(text).not.toContain(secret);
+
+		// The same server with no key in the URL.
+		const second = new Process(await reopen(dir, file), bank);
+		await second.endTurn();
+
+		expect(bank.sent()).toEqual([["question one", "reply to question one"], ["reply to card one"]]);
+		await second.exit();
 	});
 
 	it("the marker's scope holds nothing derived from the API token", async () => {

@@ -1,0 +1,37 @@
+[
+	{
+		"group": "small",
+		"name": "real id",
+		"test": "packages/coding-agent/test/tools/browser-attach.test.ts",
+		"filter": "through its profile lock when it runs as another user",
+		"mutate": {
+			"source": "packages/coding-agent/src/tools/browser/attach.ts",
+			"old": "ids !== null && Number(ids[1]) === uid && Number(ids[2]) === uid;",
+			"new": "ids !== null && Number(ids[2]) === uid;"
+		},
+		"only": [
+			"another user (real)"
+		]
+	},
+	{
+		"group": "small",
+		"name": "effective id",
+		"test": "packages/coding-agent/test/tools/browser-attach.test.ts",
+		"filter": "through its profile lock when it runs as another user",
+		"mutate": {
+			"source": "packages/coding-agent/src/tools/browser/attach.ts",
+			"old": "ids !== null && Number(ids[1]) === uid && Number(ids[2]) === uid;",
+			"new": "ids !== null && Number(ids[1]) === uid;"
+		},
+		"only": [
+			"another user (effective)"
+		]
+	},
+	{
+		"group": "small",
+		"name": "green, no browser needed",
+		"test": "packages/coding-agent/test/tools/browser-attach.test.ts",
+		"filter": "a browser that holds the requested profile",
+		"only": []
+	}
+]

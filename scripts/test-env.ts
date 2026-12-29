@@ -40,6 +40,8 @@ const MACHINE_ENV_PREFIXES = ["PI_", "OMP_", "MNEMOPI_", "OTEL_", "GIT_", "JJ_"]
 const UNSEEN: Record<string, string> = {
 	CONDA_DEFAULT_ENV: "an active conda environment, passed to the Python kernel by name (eval/py/runtime.ts)",
 	EMAIL: "git's committer address when its configuration names none",
+	COLUMNS: "the terminal's width for the shell and its column and ls (crates/shell, crates/builtins)",
+	LINES: "the terminal's height for the shell and its column (crates/shell, crates/builtins)",
 };
 
 /** Names a test process keeps, each with why it needs the developer's own value. */

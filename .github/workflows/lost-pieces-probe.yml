@@ -1,0 +1,93 @@
+name: lost pieces
+
+# Scratch branch infra-8609/lost-pieces-probe only. INFRA-8609: shows that the tests of the branch infra-8609/lost-pieces fail
+# without their repairs, and with the code they guard broken on purpose. No row here gates anything.
+on:
+  push:
+    branches: [infra-8609/lost-pieces-probe]
+
+permissions:
+  contents: read
+  actions: read
+
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SC: ${{ github.workspace }}/sc
+  SC_TREE: ${{ github.workspace }}/tree
+  LP_OUT: ${{ github.workspace }}/out
+
+jobs:
+  probe:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [small, rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          fetch-depth: 3
+          persist-credentials: false
+      # The memfs test, whole and with a fault put into the file it covers.
+      - name: Rust
+        if: matrix.group == 'rust'
+        working-directory: tree
+        run: |
+          mkdir -p "$LP_OUT"
+          f=crates/natives/src/task.rs t=settle_walk_
+          cargo test --locked -p omp-natives --lib "$t" 2>&1 | tee "$LP_OUT/green.log"
+          python3 -I - "$f" <<'EOF'
+          import sys
+          text = open(sys.argv[1]).read()
+          old = "\tif let Some(reason) = token.abort_reason() {\n\t\treturn Err(match reason {"
+          assert text.count(old) == 1
+          new = '\tif token.heartbeat().is_err() && token.abort_reason().is_none() {\n\t\treturn Err(Error::from_reason("Aborted: Timeout"));\n\t}\n' + old
+          open(sys.argv[1], "w").write(text.replace(old, new))
+          EOF
+          cargo test --locked -p omp-natives --lib "$t" 2>&1 | tee "$LP_OUT/red.log" || true
+          git checkout -- "$f"
+          grep -E '^test result: ok\. 3 passed' "$LP_OUT/green.log"
+          grep -E '^test .*settle_walk_delivers_a_finished_walk_past_its_deadline \.\.\. FAILED' "$LP_OUT/red.log"
+      # The addon that a run of sami-checks.yml built: no commit under test changes the addon's code.
+      - if: matrix.group != 'rust'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun, packages, addon
+        if: matrix.group != 'rust'
+        run: |
+          bash tree/.github/sami-checks/bun.sh
+          export PATH="$HOME/.bun/bin:$PATH"
+          (cd tree && bun install --frozen-lockfile)
+          bash tree/.github/sami-checks/bun.sh addon
+      - name: Chrome
+        if: matrix.group == 'browser'
+        run: bash tree/.github/sami-checks/bun.sh chrome
+      - name: Types
+        if: matrix.group == 'types'
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          mkdir -p "$LP_OUT"
+          for p in coding-agent tui natives; do (cd "tree/packages/$p" && bun run check:types) 2>&1 | tee -a "$LP_OUT/types.log"; done
+      - name: Tests
+        if: matrix.group != 'types' && matrix.group != 'rust'
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          python3 -I tree/.github/lost-pieces/run.py "${{ matrix.group }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: lp-${{ matrix.group }}
+          path: ${{ github.workspace }}/out/
+          retention-days: 30
