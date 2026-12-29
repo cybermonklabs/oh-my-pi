@@ -2,7 +2,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { resolveAnthropicVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
-import { type SendTicket, ticketedFetch } from "../session/provider-send";
+import { type SendTicket, type SendTarget, ticketedFetch } from "../session/provider-send";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -82,6 +82,9 @@ function parseExpiresAt(value: string | null | undefined): number | undefined {
 	return expiresAt;
 }
 
+/** What each Files API request of this client is to the send point ({@link SendTarget}). */
+const UPLOAD_TARGET: SendTarget = { noModel: "provider-file", provider: "anthropic" };
+
 function uploadedFile(request: ProviderFileUploadRequest): File {
 	const preferred = request.filename?.trim().replaceAll("\\", "/").split("/").pop();
 	const filename = preferred && preferred !== "." && preferred !== ".." ? preferred : "upload";
@@ -112,8 +115,14 @@ export function createAnthropicFileClient(
 			const headers = requestHeaders(credential);
 			const form = new FormData();
 			form.append("file", uploadedFile(request));
+			// `NO_MODEL_SENDS["provider-file"]`: a Files API upload runs no model, so the send point reads no cooldown
+			// for it; it takes Anthropic's in-flight slot, and meets the ticket, `/pause` and the cost gate.
 			const response = await expectAnthropicOk(
-				await ticketedFetch(ticket, fetchImpl)(ANTHROPIC_FILES_URL, {
+				await ticketedFetch(
+					ticket,
+					fetchImpl,
+					UPLOAD_TARGET,
+				)(ANTHROPIC_FILES_URL, {
 					method: "POST",
 					headers,
 					body: form,
@@ -136,11 +145,13 @@ export function createAnthropicFileClient(
 			if (handle.provider !== "anthropic" || !handle.id)
 				throw new Error("Cannot delete an invalid Anthropic file handle");
 			const headers = requestHeaders(credential);
+			// No model, as the upload above.
 			await expectAnthropicOk(
-				await ticketedFetch(ticket, fetchImpl)(`${ANTHROPIC_FILES_URL}/${encodeURIComponent(handle.id)}`, {
-					method: "DELETE",
-					headers,
-				}),
+				await ticketedFetch(
+					ticket,
+					fetchImpl,
+					UPLOAD_TARGET,
+				)(`${ANTHROPIC_FILES_URL}/${encodeURIComponent(handle.id)}`, { method: "DELETE", headers }),
 				"delete",
 			);
 		},

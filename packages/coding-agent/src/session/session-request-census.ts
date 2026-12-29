@@ -478,6 +478,31 @@ export const NO_CONVERSATION_REQUESTS = {
 /** A request of {@link NO_CONVERSATION_REQUESTS}, by key. */
 export type NoConversationRequest = keyof typeof NO_CONVERSATION_REQUESTS;
 
+/**
+ * Every send of `packages/coding-agent/src` that names no model at the send point (`ticketedFetch` in
+ * `provider-send.ts`), by key: the file that sends it, the one line that says why it names none, and its send point,
+ * where its one in-flight slot is taken and the guards are read in the step that sends. Every send meets the ticket,
+ * `/pause` and the cost gate of the request that holds its ticket. Every other send names its model.
+ */
+export const NO_MODEL_SENDS = {
+	"provider-file": {
+		file: "packages/coding-agent/src/blob-broker",
+		reason: "a Files API upload or delete runs no model and bills no tokens",
+		sendPoint:
+			"`ticketedFetch`: it takes the slot of the provider that stores the file; no cooldown, which is a model's",
+	},
+	"auth-gateway-chat": {
+		file: "packages/coding-agent/src/session/provider-send.ts",
+		reason:
+			"the gateway's chat routes forward an outside client's request, built for the model each route resolves per request",
+		sendPoint:
+			"pi-ai's chat dispatch (`withProviderInFlightLimit` in packages/ai/src/stream.ts): it takes the request's one slot, and `ticketedFetch` reads the dispatch's model's guards in the step that sends; a request outside a chat dispatch is refused",
+	},
+} as const satisfies Record<string, { file: `packages/coding-agent/src/${string}`; reason: string; sendPoint: string }>;
+
+/** The key of a send that names no model ({@link NO_MODEL_SENDS}). */
+export type NoModelSend = keyof typeof NO_MODEL_SENDS;
+
 /** A provider call of the session that carries no ticket its request builder issued. */
 export class SessionRequestCensusError extends Error {
 	override readonly name = "SessionRequestCensusError";

@@ -36,6 +36,22 @@ export function runDispatch<T>(dispatch: () => T): { result: T; refusal: () => o
 	return { result, refusal: () => slot.refusal };
 }
 
+const chatDispatchScope = new AsyncLocalStorage<Model>();
+
+/** Runs `dispatch` as `model`'s chat dispatch, across its awaits ({@link chatDispatchModel}). */
+export function runChatDispatch<T>(model: Model, dispatch: () => T): T {
+	return chatDispatchScope.run(model, dispatch);
+}
+
+/**
+ * The model of the chat dispatch the caller runs in (`withProviderInFlightLimit` in `stream.ts`), or `undefined`
+ * outside one. A host's own fetch reads it to know that a request it sends is a chat request whose in-flight slot the
+ * dispatch took, and to read that model's guards in the step that sends.
+ */
+export function chatDispatchModel(): Model | undefined {
+	return chatDispatchScope.getStore();
+}
+
 /**
  * Whether `failure` carries a dispatch hold's refusal (`AIError.isDispatchRefusal`), or the dispatch this runs in
  * met one ({@link runDispatch}) whatever failure a transport built from it: a retry layer reads it before it sends

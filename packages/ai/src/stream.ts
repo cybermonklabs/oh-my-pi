@@ -81,7 +81,7 @@ import type {
 	ToolChoice,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
-import { dispatchWhenOpen, runDispatch } from "./utils/dispatch-hold";
+import { dispatchWhenOpen, runChatDispatch, runDispatch } from "./utils/dispatch-hold";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
@@ -744,7 +744,22 @@ function dispatchApiKey(options: { apiKey?: unknown } | undefined, fallback: str
 	return typeof options?.apiKey === "string" && options.apiKey ? options.apiKey : fallback;
 }
 
+/**
+ * The chat dispatch chokepoint: every chat request of pi-ai passes here, takes its in-flight slot here and reads its
+ * model's guards here. It runs as `model`'s chat dispatch (`runChatDispatch`), so a host's fetch that the request
+ * reaches knows the slot is taken and which model's guards to read in the step that sends.
+ */
 function withProviderInFlightLimit<
+	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
+>(
+	model: Model<Api>,
+	options: TOptions | undefined,
+	dispatch: (limited: boolean, options: TOptions | undefined) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	return runChatDispatch(model, () => dispatchWithinInFlightLimit(model, options, dispatch));
+}
+
+function dispatchWithinInFlightLimit<
 	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
 >(
 	model: Model<Api>,

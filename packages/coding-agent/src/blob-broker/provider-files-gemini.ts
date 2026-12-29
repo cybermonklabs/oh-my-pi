@@ -1,5 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
-import { type SendTicket, ticketedFetch } from "../session/provider-send";
+import { type SendTicket, type SendTarget, ticketedFetch } from "../session/provider-send";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -75,6 +75,9 @@ function isOfficialGeminiModel(model: Model): boolean {
 	}
 }
 
+/** What each Files API request of this client is to the send point ({@link SendTarget}). */
+const UPLOAD_TARGET: SendTarget = { noModel: "provider-file", provider: "google" };
+
 /**
  * Create a native Gemini Files API client for a direct Google Generative AI model.
  * Unsupported model transports return `null` without issuing a network request.
@@ -92,7 +95,9 @@ export function createGeminiProviderFileClient(
 		async upload(request: ProviderFileUploadRequest, ticket: SendTicket): Promise<ProviderFileHandle> {
 			const byteLength = request.bytes.byteLength;
 			// Both steps of the resumable upload go out under the request's ticket.
-			const send = ticketedFetch(ticket, fetchImpl);
+			// `NO_MODEL_SENDS["provider-file"]`: a Files API upload runs no model, so the send point reads no cooldown
+			// for it; it takes Google's in-flight slot, and meets the ticket, `/pause` and the cost gate.
+			const send = ticketedFetch(ticket, fetchImpl, UPLOAD_TARGET);
 			let startResponse: Response;
 			try {
 				startResponse = await send(GEMINI_FILES_UPLOAD_URL, {
@@ -162,7 +167,12 @@ export function createGeminiProviderFileClient(
 			}
 			let response: Response;
 			try {
-				response = await ticketedFetch(ticket, fetchImpl)(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
+				// No model, as the upload above.
+				response = await ticketedFetch(
+					ticket,
+					fetchImpl,
+					UPLOAD_TARGET,
+				)(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
 					method: "DELETE",
 					headers: { "x-goog-api-key": credential },
 				});

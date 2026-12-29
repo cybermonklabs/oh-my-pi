@@ -1,6 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveOpenAIVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
-import { type SendTicket, ticketedFetch } from "../session/provider-send";
+import { type SendTicket, type SendTarget, ticketedFetch } from "../session/provider-send";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -60,6 +60,9 @@ function fileName(request: ProviderFileUploadRequest): string {
 	return preferred && preferred !== "." && preferred !== ".." ? preferred : "image";
 }
 
+/** What each Files API request of this client is to the send point ({@link SendTarget}). */
+const UPLOAD_TARGET: SendTarget = { noModel: "provider-file", provider: "openai" };
+
 /**
  * Create an OpenAI Files API client for an official OpenAI Responses model.
  *
@@ -90,7 +93,13 @@ export function createOpenAIFileClient(
 
 			let response: Response;
 			try {
-				response = await ticketedFetch(ticket, request)(OPENAI_FILES_URL, {
+				// `NO_MODEL_SENDS["provider-file"]`: a Files API upload runs no model, so the send point reads no cooldown
+				// for it; it takes OpenAI's in-flight slot, and meets the ticket, `/pause` and the cost gate.
+				response = await ticketedFetch(
+					ticket,
+					request,
+					UPLOAD_TARGET,
+				)(OPENAI_FILES_URL, {
 					method: "POST",
 					headers: { Authorization: authorization },
 					body: form,
@@ -132,7 +141,12 @@ export function createOpenAIFileClient(
 
 			let response: Response;
 			try {
-				response = await ticketedFetch(ticket, request)(`${OPENAI_FILES_URL}/${encodeURIComponent(handle.id)}`, {
+				// No model, as the upload above.
+				response = await ticketedFetch(
+					ticket,
+					request,
+					UPLOAD_TARGET,
+				)(`${OPENAI_FILES_URL}/${encodeURIComponent(handle.id)}`, {
 					method: "DELETE",
 					headers: { Authorization: authorization },
 				});

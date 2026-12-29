@@ -95,7 +95,7 @@ import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { acquireProviderInFlightPermit } from "@oh-my-pi/pi-ai/stream";
-import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { chatDispatchModel, dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
@@ -105,6 +105,7 @@ import { CostCapError, type CostGateApi } from "./cost-gate";
 import {
 	NO_CONVERSATION_REQUESTS,
 	type NoConversationRequest,
+	type NoModelSend,
 	SESSION_REQUEST_PATHS,
 	type SessionRequestBinding,
 	SessionRequestCensus,
@@ -597,8 +598,28 @@ export type TicketedNativeJudge = Pick<
 >;
 
 /**
- * A native judge of `model` (`createNativeJudge`) whose every request carries `ticket` to the send point: each call's
- * options get the ticket's hold ({@link sendHold}), after the caller's own hold.
+ * One judgment call: a native judgment is a model call of its own, so it first waits for a slot of the in-flight caps
+ * of `ticket`'s gates for the judge's provider, as every other send does. Then it sends with the ticket's hold
+ * ({@link sendHold}) in its options, after the caller's own hold. The wait comes before the call, so the hold's check
+ * still runs in the step that sends.
+ */
+async function judgeWithinGates<T>(
+	provider: string,
+	ticket: SendTicket,
+	options: JudgeOptions | undefined,
+	send: (options: JudgeOptions) => Promise<T>,
+): Promise<T> {
+	const release = await inFlightSlots(gatesOf(ticket), provider, options?.signal, false);
+	try {
+		return await send(withTicketHold(ticket, options));
+	} finally {
+		release?.();
+	}
+}
+
+/**
+ * A native judge of `model` (`createNativeJudge`) whose every request carries `ticket` to the send point
+ * ({@link judgeWithinGates}).
  */
 export function nativeJudgeTransport(
 	model: Model,
@@ -613,7 +634,8 @@ export function nativeJudgeTransport(
 		provider: judge.provider,
 		model: judge.model,
 		effectiveImageDetail: detail => judge.effectiveImageDetail(detail),
-		judge: (request, options) => judge.judge(request, withTicketHold(ticket, options)),
+		judge: (request, options) =>
+			judgeWithinGates(judge.provider, ticket, options, sent => judge.judge(request, sent)),
 	};
 }
 
@@ -694,37 +716,64 @@ export function carriedSendTicket(options: object | undefined): SendTicket | und
 // ---------------------------------------------------------------------------------------------------------------
 
 /**
- * `fetchImpl` with `ticket` checked as the last step of each call: the call waits out `/pause` ({@link sendHold}), and
- * the probe that reads the gate and the ticket runs in the same synchronous step as `fetchImpl`
- * ({@link dispatchWhenOpen}). For a POST to `model`, the model-call guards are read in that step too: a cooldown
- * recorded while the request was parked holds it, and the call rejects with `ModelCallRefusedError`. Any other method
- * (the GET of an image a generation already made) is no model call and reads no guard. A refused ticket fails the
- * call with the refusal, and nothing is sent; so does the send's cost gate ({@link SendGates}), read in the same step.
- * A POST to `model` also waits for the in-flight caps of the send's gates for the model's provider (its own
- * concurrency cap and `providers.maxInFlightRequests`) before it waits out `/pause`, and holds their slots until the
- * response arrives.
+ * What a send through {@link ticketedFetch} is to the send point's gates: the model it calls, or, for a send that is
+ * no model call of its own, the key of its entry in `NO_MODEL_SENDS` ({@link session-request-census}), which says why
+ * it names none and where its slot is taken. A provider-file request names the provider whose slot it takes; the auth
+ * gateway's chat request names none, because pi-ai's chat dispatch took its slot ({@link startTicketedAuthGateway}).
  */
-export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl = fetch, model?: Model<Api>): FetchImpl {
+export type SendTarget =
+	| Model<Api>
+	| { readonly noModel: Exclude<NoModelSend, "auth-gateway-chat">; readonly provider: string }
+	| { readonly noModel: "auth-gateway-chat" };
+
+/**
+ * `fetchImpl` (default: the global `fetch`) with `ticket` checked as the last step of each call: the call waits out
+ * `/pause` ({@link sendHold}), and the probe that reads the gate and the ticket runs in the same synchronous step as
+ * `fetchImpl` ({@link dispatchWhenOpen}). A refused ticket fails the call with the refusal, and nothing is sent; so does
+ * the send's cost gate ({@link SendGates}), read in the same step.
+ *
+ * A POST to a model `target` reads the model-call guards in the step that sends: a cooldown recorded while the
+ * request waited holds it, and the call rejects with `ModelCallRefusedError`. A POST holds one in-flight slot of
+ * `target`'s provider (its own concurrency cap and `providers.maxInFlightRequests`), taken before the request waits
+ * out `/pause` and kept until the response arrives. Any other method (the GET of an image a generation already made)
+ * is no model call: it reads no guard and takes no slot.
+ *
+ * The auth gateway's chat target sends only inside pi-ai's chat dispatch, its census send point
+ * (`NO_MODEL_SENDS["auth-gateway-chat"]`): there the dispatch took the request's one slot, and the guards of the
+ * dispatch's model are read in the step that sends. A call outside a chat dispatch is refused with
+ * `SessionRequestCensusError`, and nothing is sent.
+ */
+export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl | undefined, target: SendTarget): FetchImpl {
+	const sendFetch = fetchImpl ?? fetch;
+	const chat = "noModel" in target && target.noModel === "auth-gateway-chat";
+	const provider = "provider" in target ? target.provider : undefined;
 	return (input, init) => {
+		const model = chat ? chatDispatchModel() : "noModel" in target ? undefined : target;
+		if (chat && !model) {
+			return Promise.reject(
+				new SessionRequestCensusError(
+					"An auth gateway chat request reached the send point outside pi-ai's chat dispatch, its census send point (NO_MODEL_SENDS); nothing was sent.",
+				),
+			);
+		}
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		// `fetch` reads the method without case: a lowercase `post` is a POST, and must meet the guards as one.
 		const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
 		const gates = gatesOf(ticket);
-		const send = (called: Model<Api> | undefined): Promise<Response> =>
+		let release: (() => void) | undefined;
+		const send = (): Promise<Response> =>
 			dispatchWhenOpen(ticketHold(ticket, signal, undefined, undefined, gates), signal, () => {
-				if (called) assertModelCallAllowed(called);
-				return fetchImpl(input, init);
+				if (method !== "POST") return sendFetch(input, init);
+				if (model) assertModelCallAllowed(model);
+				return sendFetch(input, init);
 			});
-		if (!model || method !== "POST") return send(undefined);
-		const called = model;
-		return (async () => {
-			const release = await inFlightSlots(gates, called.provider, signal, false);
-			try {
-				return await send(called);
-			} finally {
-				release?.();
-			}
-		})();
+		const withinSlot = async (): Promise<Response> => {
+			release = await inFlightSlots(gates, provider as string, signal, false);
+			return send();
+		};
+		// A POST waits for its slot before it waits out `/pause`, so the hold's check stays in the step that sends.
+		const sent = provider !== undefined && method === "POST" ? withinSlot() : send();
+		return sent.finally(() => release?.());
 	};
 }
 
@@ -903,9 +952,27 @@ export function sendAnthropicStream(
 	return sendProviderStream(model, options ?? {}, ticket, sent => streamAnthropic(model, context, sent));
 }
 
-/** The auth gateway's HTTP server; every provider request its routes send goes through {@link ticketedFetch}. */
+/**
+ * The auth gateway's upstream transports with every provider request its routes send going through
+ * {@link ticketedFetch}. A route that sends past pi-ai's chat dispatch (an embedding, image, rerank, speech,
+ * transcription, judgment or video request) names the model it resolved (`modelFetch`), so the request reads its
+ * cooldown and takes its provider's slot at the send point. A chat route's send point is pi-ai's chat dispatch
+ * (`auth-gateway-chat` in `NO_MODEL_SENDS`): the dispatch takes the request's one slot, and its fetch reads the
+ * dispatch's model's guards in the step that sends.
+ */
+function ticketedGatewayFetch(
+	options: AuthGatewayRouteOptions,
+	ticket: SendTicket,
+): Pick<AuthGatewayRouteOptions, "fetch" | "modelFetch"> {
+	return {
+		fetch: ticketedFetch(ticket, options.fetch, { noModel: "auth-gateway-chat" }),
+		modelFetch: model => ticketedFetch(ticket, options.fetch, model),
+	};
+}
+
+/** The auth gateway's HTTP server; its routes send as {@link ticketedGatewayFetch}. */
 export function startTicketedAuthGateway(options: AuthGatewayBootOptions, ticket: SendTicket): AuthGatewayServerHandle {
-	return startAuthGateway({ ...options, fetch: ticketedFetch(ticket, options.fetch) });
+	return startAuthGateway({ ...options, ...ticketedGatewayFetch(options, ticket) });
 }
 
 /** The auth gateway's routes without a listener (`omp auth-gateway stdio`), sending as {@link startTicketedAuthGateway}. */
@@ -913,42 +980,39 @@ export function createTicketedAuthGatewayRouter(
 	options: AuthGatewayRouteOptions,
 	ticket: SendTicket,
 ): AuthGatewayRouter {
-	return createAuthGatewayRouter({ ...options, fetch: ticketedFetch(ticket, options.fetch) });
+	return createAuthGatewayRouter({ ...options, ...ticketedGatewayFetch(options, ticket) });
 }
 
 /**
- * `call`, a send whose last parameter is its options, with each request it sends going through {@link ticketedFetch}
- * over `options.fetch`: it waits out `/pause` and checks `ticket` as the last step before it leaves. `model`, the
- * first argument, is given to the fetch, so its model-call guards are read there, unless `guarded` is false.
+ * `call`, a send whose first parameter is its model and whose last is its options, with each request it sends going
+ * through {@link ticketedFetch} over `options.fetch` for that model: it waits for the provider's slot and out `/pause`,
+ * and reads the model's guards and checks `ticket` as the last step before it leaves.
  */
-function fetchingCall<Args extends unknown[], Result>(
+function fetchingCall<Args extends [Model<Api>, ...unknown[]], Result>(
 	ticket: SendTicket,
 	call: (...args: Args) => Result,
-	guarded = true,
 ): (...args: Args) => Result {
 	const optionsAt = call.length - 1;
 	return (...args) => {
 		const sent = [...args] as unknown[];
 		const options = sent[optionsAt] as { fetch?: FetchImpl } | undefined;
-		const model = guarded ? (sent[0] as Model<Api>) : undefined;
-		sent[optionsAt] = { ...options, fetch: ticketedFetch(ticket, options?.fetch, model) };
+		sent[optionsAt] = { ...options, fetch: ticketedFetch(ticket, options?.fetch, args[0]) };
 		return call(...(sent as Args));
 	};
 }
 
-/** `judge` with `ticket`'s hold ({@link sendHold}) in each judgment call's options, after the caller's own hold. */
+/** `judge` with each judgment call sent as {@link judgeWithinGates} sends it. */
 function ticketedJudge(judge: NativeJudge, ticket: SendTicket): NativeJudge {
 	const send = judge.judge.bind(judge);
-	judge.judge = (request, options) => send(request, withTicketHold(ticket, options));
+	judge.judge = (request, options) => judgeWithinGates(judge.provider, ticket, options, sent => send(request, sent));
 	return judge;
 }
 
 /**
  * pi-ai's root send functions for a legacy extension (`extensibility/legacy-pi-ai-shim.ts`), each sending with
  * `ticket` through this module's gates. The chat functions take the ticket's hold as {@link sendStream} and
- * {@link sendComplete} do; the judges take it in each judgment call's options, as {@link nativeJudgeTransport} does;
- * every other one sends through {@link ticketedFetch}. Transcription reads no model-call guard, as
- * {@link sendTranscription}.
+ * {@link sendComplete} do; the judges send each judgment call as {@link nativeJudgeTransport} does; every other one
+ * sends through {@link ticketedFetch} for the model it calls, transcription included, as {@link sendTranscription}.
  */
 export function legacyPiAiSends(ticket: SendTicket) {
 	class TicketedNativeJudge extends NativeJudge {
@@ -1021,7 +1085,7 @@ export function legacyPiAiSends(ticket: SendTicket) {
 		synthesizeOpenAiSpeech: fetchingCall(ticket, synthesizeOpenAiSpeech),
 		synthesizeSpeech: fetchingCall(ticket, synthesizeSpeech),
 		synthesizeXaiSpeech: fetchingCall(ticket, synthesizeXaiSpeech),
-		transcribeAudio: fetchingCall(ticket, transcribeAudio, false),
-		transcribeOpenAI: fetchingCall(ticket, transcribeOpenAI, false),
+		transcribeAudio: fetchingCall(ticket, transcribeAudio),
+		transcribeOpenAI: fetchingCall(ticket, transcribeOpenAI),
 	};
 }
