@@ -1811,6 +1811,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * and which job keeps its result. The message carries no result, so the owner gets it once, from the row. A row
 	 * retention evicted while the report was out comes back for the owner the notice sends to it ({@link
 	 * #restoreLostReportRow}); the warning and the notice go either way, and say which it was.
+	 *
+	 * The notice follows the result: it names the owner of the row it promises, read as the notice is made, not the
+	 * owner the claim recorded. A retirement that hands the sender's notices on gives the row to the next owner
+	 * while the report is out ({@link #handoffMessageJobs}), and a `wait` of the owner the claim recorded would not
+	 * find that row. The recorded names answer for a result whose row is gone.
 	 */
 	#reportLost(ref: AsyncJobResultRef, custody: ReportCustody, cause: LostReportCause, report: LostReportTarget): void {
 		const held = this.#claimOf(ref);
@@ -1820,6 +1825,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.settleResultClaim(ref, false);
 		const job = this.#restoreLostReportRow(ref);
 		if (job) lostReportRows.add(job);
+		const ownerId = job?.ownerId ?? report.ownerId;
+		const ownerConversation = job ? job.ownerConversation : report.ownerConversation;
 		logger.warn(
 			job
 				? "Unconfirmed owner report lost; the job row keeps the result"
@@ -1827,12 +1834,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			{
 				jobId: report.jobId,
 				from: report.agentId,
-				to: report.ownerId,
+				to: ownerId,
 				cause,
 			},
 		);
-		if (report.ownerId !== undefined && report.agentId !== undefined) {
-			sendLostOwnerReportNotice(report.agentId, report.ownerId, report.jobId, report.ownerConversation, {
+		if (ownerId !== undefined && report.agentId !== undefined) {
+			sendLostOwnerReportNotice(report.agentId, ownerId, report.jobId, ownerConversation, {
 				resultGone: job === undefined,
 				// A notice nobody can read promises nothing and holds nothing: no mailbox kept it and no session
 				// took it, or the mailbox that kept it dropped it unread. The row keeps the retention it had
