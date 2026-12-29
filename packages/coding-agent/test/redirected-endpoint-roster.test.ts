@@ -12,6 +12,11 @@ import { getBundledModel, getBundledModels, isGeneratedProvider } from "@oh-my-p
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { type ModelKind, modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import {
+	resolveModelOverride,
+	resolveModelRoleValue,
+	resolveSessionModelSelector,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -201,16 +206,122 @@ describe("ModelRegistry runtime discovery", () => {
 				}),
 			);
 			await registry.refreshProvider("anthropic", "online");
-			expect(offered(registry, "anthropic")).toEqual(["anthropic/claude-sonnet-4-5", "claude-other-roster-model"]);
+			expect(offered(registry, "anthropic")).toEqual([
+				"anthropic/claude-sonnet-4-5",
+				"claude-other-roster-model",
+				"claude-sonnet-4-5",
+			]);
 			const model = registry.find("anthropic", "anthropic/claude-sonnet-4-5");
 			const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 			expect(model?.requestModelId ?? model?.id).toBe("anthropic/claude-sonnet-4-5");
 			expect(model?.contextWindow).toBe(36_000);
 			// The listing names no model, so the row takes no name from the catalog's row for its local id.
 			expect(model?.name).not.toBe(bundled?.name);
-			// The bundled bare row is not listed, so not offered; its exact selector still sends its own id.
+			// The bundled bare row is offered beside the listing, and its exact selector sends its own id.
 			const bare = registry.find("anthropic", "claude-sonnet-4-5");
 			expect(bare?.requestModelId ?? bare?.id).toBe("claude-sonnet-4-5");
+		});
+
+		describe("a catalog model its endpoint lists only under the provider's own prefix", () => {
+			const listedIds = [
+				"anthropic/claude-opus-4-6",
+				"openai/gpt-5.6-terra",
+				"pbc/claude-opus-4-7",
+				// Longer names of the same models, listed bare and under the prefix: no exact or short name means them.
+				"claude-opus-4-6-long-4172",
+				"anthropic/claude-opus-4-6-long-4172",
+				"gpt-5.6-terra-long-4172",
+				"openai/gpt-5.6-terra-long-4172",
+			];
+			beforeEach(() => {
+				writeRawModelsJson({
+					anthropic: { baseUrl: GATEWAY, ...credentials },
+					openai: { baseUrl: GATEWAY, ...credentials },
+				});
+			});
+			/** The registry whose list just landed, then one that starts from the stored list with its endpoint down. */
+			async function* starts() {
+				const first = newRegistry(listing({ [GATEWAY]: listedIds }));
+				for (const provider of ["anthropic", "openai"]) await first.refreshProvider(provider, "online");
+				yield first;
+				yield newRegistry(offline);
+			}
+			const facts = (model: Model | undefined) =>
+				model && [
+					model.provider,
+					model.id,
+					model.requestModelId ?? model.id,
+					model.name,
+					model.cost,
+					model.input,
+					model.contextWindow,
+					model.maxTokens,
+					model.thinking?.efforts,
+				];
+
+			test.each([
+				["anthropic", "claude-opus-4-6"],
+				["openai", "gpt-5.6-terra"],
+			] as const)("%s/%s keeps the catalog's row by its exact name at every start", async (provider, id) => {
+				// The row a first start offers before any list: the catalog's, with a price and image input.
+				const catalog = newRegistry(offline)
+					.getAvailable()
+					.find(model => model.provider === provider && model.id === id);
+				expect([catalog?.name, catalog?.input]).toEqual([
+					getBundledModelSlice(provider).find(model => model.id === id)?.name,
+					["text", "image"],
+				]);
+				expect(catalog?.cost.input).toBeGreaterThan(0);
+				const selector = `${provider}/${id}`;
+				for await (const registry of starts()) {
+					// A role and a fallback step, an agent file's model, a per-call grant, and the RPC `set_model` lookup.
+					const pool = registry.getAvailable();
+					expect(pool.map(model => model.id)).toContain(`${id}-long-4172`);
+					const named = {
+						role: resolveModelRoleValue(selector, pool).model,
+						shortName: resolveModelRoleValue(id, pool).model,
+						agent: resolveModelOverride([`${selector}:high`], registry).model,
+						grant: resolveModelOverride([selector], registry, undefined, { exactOnly: true }).model,
+						setModel: pool.find(model => model.provider === provider && model.id === id),
+					};
+					for (const [reader, model] of Object.entries(named)) {
+						expect([reader, facts(model)]).toEqual([reader, facts(catalog)]);
+						expect(model?.baseUrl).toStartWith("https://gateway.example");
+					}
+					// The listing stays a row of its own that takes no price and no name from the catalog.
+					const own = pool.find(model => model.provider === provider && model.id === selector);
+					expect([own?.requestModelId ?? own?.id, own?.name, own?.cost.input]).toEqual([selector, selector, 0]);
+					// A session saved with the listing's row opens with that row, one saved with the catalog's with that.
+					expect(facts(resolveSessionModelSelector(registry, `${provider}/${selector}`)?.model)).toEqual(
+						facts(own),
+					);
+					expect(facts(resolveSessionModelSelector(registry, selector)?.model)).toEqual(facts(catalog));
+				}
+			});
+
+			test("control: a catalog model listed in neither form is not offered, nor one listed under another prefix", async () => {
+				for await (const registry of starts()) {
+					for (const id of ["claude-opus-4-5", "claude-opus-4-7"]) {
+						expect(registry.find("anthropic", id)).toBeDefined();
+						expect(offered(registry, "anthropic")).not.toContain(id);
+						expect(resolveModelRoleValue(`anthropic/${id}`, registry.getAvailable()).model).toBeUndefined();
+					}
+				}
+			});
+
+			test("control: a prefixed id that only models config declares does not offer the catalog's row", async () => {
+				writeRawModelsJson({
+					anthropic: {
+						baseUrl: GATEWAY,
+						api: "anthropic-messages",
+						...credentials,
+						models: [{ id: "anthropic/claude-opus-4-6" }],
+					},
+				});
+				const registry = newRegistry(listing({ [GATEWAY]: ["claude-sonnet-4-5"] }));
+				await registry.refreshProvider("anthropic", "online");
+				expect(offered(registry, "anthropic")).toEqual(["anthropic/claude-opus-4-6", "claude-sonnet-4-5"]);
+			});
 		});
 
 		test("a catalog model its endpoint did not list is not offered, but its exact selector still reaches that endpoint", async () => {
@@ -1459,7 +1570,7 @@ describe("ModelRegistry runtime discovery", () => {
 				]);
 			});
 
-			test("property: every offered row is a listed id, described by its own row", async () => {
+			test("property: every offered row is a listed id, or the curated row of one, described by its own row", async () => {
 				const random = mulberry32(0x5923);
 				const pick = <T>(choices: readonly T[]): T => choices[Math.floor(random() * choices.length)]!;
 				const pool = [...curated.keys(), "grok-gateway-a-4172", "grok-gateway-b-4172"];
@@ -1492,7 +1603,9 @@ describe("ModelRegistry runtime discovery", () => {
 					const offeredWireIds = models.map(model => model.requestModelId ?? model.id).sort();
 					// Each listing is its own row, named by the id the endpoint gave and sent under it: a model the
 					// endpoint lists both bare and under the provider's own prefix is offered twice, once under each id.
-					const expectedIds = [...listed.keys()].sort();
+					// The curated row of a model it lists only under the prefix is offered beside that listing.
+					const curatedIds = [...curated.keys()].filter(id => !listed.has(id) && listed.has(`xai-oauth/${id}`));
+					const expectedIds = [...listed.keys(), ...curatedIds].sort();
 					const where = `round ${round}, listed ${JSON.stringify(ids)}`;
 					if (JSON.stringify([offeredIds, offeredWireIds]) !== JSON.stringify([expectedIds, expectedIds])) {
 						mismatches.push(
@@ -1502,8 +1615,9 @@ describe("ModelRegistry runtime discovery", () => {
 					}
 					for (const model of models) {
 						// A listing under the prefix is described by its own row alone: the curated row of its
-						// local id lends it nothing, so `curated` is read by the listed id.
-						const row = listed.get(model.id)!;
+						// local id lends it nothing, so `curated` is read by the listed id. That curated row, in turn,
+						// takes nothing from the listing.
+						const row = listed.get(model.id) ?? { context_length: curated.get(model.id)?.contextWindow };
 						const architecture = row.architecture as Json | undefined;
 						const expected = {
 							contextWindow: row.context_length,

@@ -3291,8 +3291,13 @@ export class ModelRegistry {
 	 * Ids offered by a provider that takes its roster from its endpoint, of every
 	 * kind: the ids its endpoint listed in the discovery pass or fresh cache that
 	 * made it authoritative, plus every model that models config or an extension
-	 * declares for it. Undefined while no such answer stands, or while a runtime
-	 * key is in use away from a gateway, so the catalog is offered.
+	 * declares for it. An id listed under the provider's own prefix
+	 * (`openai/gpt-5.6-terra`) also offers the catalog's row of its bare id beside
+	 * the listing's own row: roles, agent files, fallback steps and `set_model` look
+	 * a name up among the offered rows, and without that row the exact name
+	 * `openai/gpt-5.6-terra` would read as the listing's id, which has no price.
+	 * Undefined while no such answer stands, or while a runtime key is in use away
+	 * from a gateway, so the catalog is offered.
 	 */
 	#endpointRoster(providerId: string): ReadonlySet<string> | undefined {
 		const listed = this.#runtimeAuthoritativeProviders.has(providerId)
@@ -3306,7 +3311,10 @@ export class ModelRegistry {
 		// A gateway's list always asks with the configured key.
 		if (!this.#atGateway(providerId) && this.#runtimeKeyInUse(providerId)) return undefined;
 		const ids = new Set<string>();
-		for (const rows of [listed, this.#customModelOverlays, this.#runtimeModelOverlays]) {
+		for (const row of listed) {
+			if (row.provider === providerId) ids.add(row.id).add(providerLocalId(providerId, row.id));
+		}
+		for (const rows of [this.#customModelOverlays, this.#runtimeModelOverlays]) {
 			for (const row of rows) if (row.provider === providerId) ids.add(row.id);
 		}
 		return ids;

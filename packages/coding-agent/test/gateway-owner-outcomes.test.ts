@@ -381,8 +381,8 @@ describe("gateway owner changes and discovery outcomes", () => {
 			first: "rows",
 			second: null,
 			dev: false,
-			live: ["anthropic/claude-sonnet-4-5"],
-			restart: ["anthropic/claude-sonnet-4-5"],
+			live: ["anthropic/claude-sonnet-4-5", "claude-sonnet-4-5"],
+			restart: ["anthropic/claude-sonnet-4-5", "claude-sonnet-4-5"],
 			flags: [true, true],
 		},
 		{
@@ -399,8 +399,8 @@ describe("gateway owner changes and discovery outcomes", () => {
 			first: "rows",
 			second: "failure",
 			dev: false,
-			live: ["anthropic/claude-sonnet-4-5"],
-			restart: ["anthropic/claude-sonnet-4-5"],
+			live: ["anthropic/claude-sonnet-4-5", "claude-sonnet-4-5"],
+			restart: ["anthropic/claude-sonnet-4-5", "claude-sonnet-4-5"],
 			flags: [false, true],
 		},
 		{
