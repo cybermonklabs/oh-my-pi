@@ -5,6 +5,7 @@ import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
+	SessionReadConflictError,
 	sessionJournalLiveness,
 	type SessionStorage,
 	tryAcquireSessionLease,
@@ -778,16 +779,17 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 				const masked = times(await late.content(), MADE_UP_SECRET);
 				await late.lateSave();
 				const content = await late.content();
-				// Whether the host stores an edit it owed as it leaves is the host's: on this release line it does not
-				// (INFRA-7923's e3f4f1d5feb, which keeps such an edit owed until it is stored, is not here), so it is not counted.
+				// The copy never writes the edit the host owed. Whether the host stores it as it leaves is the host's: on
+				// this release line it does not (INFRA-7923's e3f4f1d5feb is not here), so the file holds it nowhere.
 				expect({
 					plain,
 					masked,
 					after: times(content, MADE_UP_SECRET),
 					first: times(content, '"content":"first: OLD [REDACTED'),
+					owed: times(content, "second: edited before the copy was made"),
 					goesOn: times(content, "the host goes on"),
 					output: times(content, "the command's output"),
-				}).toEqual({ plain: true, masked: 0, after: 0, first: 1, goesOn: 1, output: 1 });
+				}).toEqual({ plain: true, masked: 0, after: 0, first: 1, owed: 0, goesOn: 1, output: 1 });
 			}, 30_000);
 		}
 
@@ -833,15 +835,24 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 				await late.comeBack();
 				await late.edit(late.edited, `first: NEW ${"x".repeat(MADE_UP_SECRET.length)}`);
 				late.copy.appendMessage(commandOutput);
-				if (end === "flush") await late.copy.flush();
+				// A flush stores the output as a close does, before the close.
+				let flushed = { first: 1, output: 1 };
+				if (end === "flush") {
+					await late.copy.flush();
+					const at = await late.content();
+					flushed = { first: times(at, "first: NEW"), output: times(at, "the command's output") };
+				}
 				await late.copy.close();
 				const content = await late.content();
-				// The owed edit is the host's to store, which on this release line it does not (e3f4f1d5feb is not here).
+				// The copy never writes the edit the host owed; the host does not store it on this release line either
+				// (e3f4f1d5feb is not here), so the file holds it nowhere.
 				expect({
+					flushed,
 					first: times(content, "first: NEW"),
 					old: times(content, "first: OLD"),
+					owed: times(content, "second: owed by the host"),
 					output: times(content, "the command's output"),
-				}).toEqual({ first: 1, old: 0, output: 1 });
+				}).toEqual({ flushed: { first: 1, output: 1 }, first: 1, old: 0, owed: 0, output: 1 });
 			}, 30_000);
 		}
 
@@ -965,7 +976,362 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 				output: times(content, "the command's output"),
 			}).toEqual({ failed: 1, whole: 0, same: true, secret: 0, goesOn: 1, output: 1 });
 		}, 30_000);
+
+		it("writes nothing where it closes unused while the host stays in the session", async () => {
+			await using late = await handOver({ before: host => oweEdit(host, "second: owed by the host") });
+			const before = await late.content();
+			const wholeWrites = countWholeWrites(late.storage);
+			await late.copy.close();
+			const whole = wholeWrites();
+			const content = await late.content();
+			expect({
+				whole,
+				same: content === before,
+				owed: times(content, "second: owed by the host"),
+				output: times(content, "the command's output"),
+			}).toEqual({ whole: 0, same: true, owed: 0, output: 0 });
+		}, 30_000);
+
+		it("keeps the host's edit of the same length where the store cannot say the file's size as the output comes", async () => {
+			await using late = await handOver();
+			await late.comeBack();
+			await late.edit(late.edited, `first: NEW ${"x".repeat(MADE_UP_SECRET.length)}`);
+			const stat = late.storage.statSync.bind(late.storage);
+			const stats = vi.spyOn(late.storage, "statSync").mockImplementation(file => {
+				if (file === late.file) throw Object.assign(new Error("I/O error"), { code: "EIO" });
+				return stat(file);
+			});
+			late.copy.appendMessage(commandOutput);
+			const failed = stats.mock.calls.some(([file]) => file === late.file);
+			stats.mockRestore();
+			await late.copy.close();
+			const content = await late.content();
+			expect({
+				failed,
+				edit: times(content, "first: NEW"),
+				old: times(content, "first: OLD"),
+				output: times(content, "the command's output"),
+			}).toEqual({ failed: true, edit: 1, old: 0, output: 1 });
+		}, 30_000);
+
+		it("stores once each the outputs that come while it reads the file", async () => {
+			await using late = await handOver();
+			await late.comeBack();
+			await late.edit(late.edited, "first: NEW and longer than it was");
+			const reads = onEachRead(late.storage, late.file, read => {
+				if (read === 1) late.copy.appendMessage({ ...commandOutput, output: "a second output" });
+			});
+			late.copy.appendMessage(commandOutput);
+			await late.copy.flush();
+			const read = reads();
+			await late.copy.close();
+			const content = await late.content();
+			expect({
+				read: read > 0,
+				edit: times(content, "first: NEW"),
+				first: times(content, "the command's output"),
+				second: times(content, "a second output"),
+			}).toEqual({ read: true, edit: 1, first: 1, second: 1 });
+		}, 30_000);
+
+		it("gives a write up after three reads that the file changed under, and stores the output once at its close", async () => {
+			await using late = await handOver();
+			await late.comeBack();
+			await late.edit(late.edited, "first: NEW and longer than it was");
+			const readChunks = late.storage.readChunks?.bind(late.storage) as (
+				...args: unknown[]
+			) => AsyncIterable<Uint8Array>;
+			let reads = 0;
+			vi.spyOn(late.storage, "readChunks").mockImplementation(async function* (...args: unknown[]) {
+				if (args[0] === late.file && ++reads <= 3) throw new SessionReadConflictError(late.file);
+				yield* readChunks(...args);
+			} as NonNullable<SessionStorage["readChunks"]>);
+			late.copy.appendMessage(commandOutput);
+			const flushed = await late.copy.flush().then(
+				() => true,
+				() => false,
+			);
+			const before = { reads, output: times(await late.content(), "the command's output") };
+			await late.copy.close();
+			vi.restoreAllMocks();
+			const content = await late.content();
+			expect({
+				flushed,
+				before,
+				same: late.copy.getSessionFile() === late.file,
+				edit: times(content, "first: NEW"),
+				output: times(content, "the command's output"),
+			}).toEqual({ flushed: false, before: { reads: 3, output: 0 }, same: true, edit: 1, output: 1 });
+		}, 30_000);
+
+		it("leaves the output to its close where a seal comes while it reads the file", async () => {
+			await using late = await handOver();
+			await late.comeBack();
+			await late.edit(late.edited, "first: NEW and longer than it was");
+			const reads = onEachRead(late.storage, late.file, read => {
+				if (read === 1) late.copy.seal();
+			});
+			late.copy.appendMessage(commandOutput);
+			await late.copy.flush();
+			const read = reads();
+			const sealed = times(await late.content(), "the command's output");
+			await late.copy.close();
+			const content = await late.content();
+			expect({
+				read: read > 0,
+				sealed,
+				edit: times(content, "first: NEW"),
+				output: times(content, "the command's output"),
+			}).toEqual({ read: true, sealed: 0, edit: 1, output: 1 });
+		}, 30_000);
+
+		// INFRA-7923's 5d19b29fc1b3: the copy throws the conflict and stays. Its output then waits for no later write:
+		// holding the copy for one is the held send's part, which on this release line only appends with the next commit.
+		it("takes its transcript to no other file where the host writes whole during each read of its close", async () => {
+			await using late = await handOver();
+			const plain = times(await late.content(), MADE_UP_SECRET) > 0;
+			await late.comeBack();
+			await late.host.rewriteEntries();
+			let crossed = 0;
+			const reads = onEachRead(late.storage, late.file, async () => {
+				crossed++;
+				await late.edit(late.other, `second: ${"x".repeat(crossed)}`);
+			});
+			late.copy.appendMessage(commandOutput);
+			await late.copy.close().catch(() => undefined);
+			reads();
+			const content = await late.content();
+			expect({
+				plain,
+				sameFile: late.copy.getSessionFile() === late.file,
+				secret: times(content, MADE_UP_SECRET),
+				edit: times(content, `second: ${"x".repeat(crossed)}`),
+			}).toEqual({ plain: true, sameFile: true, secret: 0, edit: 1 });
+		}, 30_000);
+
+		it.skipIf(name === "file")(
+			"stores the output once and closes where the answer to its append is lost",
+			async () => {
+				await using late = await handOver();
+				await late.host.newSession();
+				const lost = loseNextAppendAnswer(late.storage, late.file);
+				late.copy.appendMessage(commandOutput);
+				const closed = await late.copy.close().then(
+					() => true,
+					() => false,
+				);
+				const content = await late.content();
+				expect({ lost: lost(), closed, output: times(content, "the command's output") }).toEqual({
+					lost: 1,
+					closed: true,
+					output: 1,
+				});
+			},
+			30_000,
+		);
+
+		for (const used of [true, false]) {
+			it(`stores each turn of a version 1 session once where the copy closes ${used ? "after the output" : "unused"}`, async () => {
+				using dir = TempDir.createSync("@omp-late-copy-");
+				await using store = await open(dir);
+				const id = crypto.randomUUID();
+				const file = dir.join("sessions", `2026-01-01T00-00-00-000Z_${id}.jsonl`);
+				const records = [
+					{ type: "session", id, timestamp: "2026-01-01T00:00:00.000Z", cwd: dir.path() },
+					{ type: "message", timestamp: "2026-01-01T00:00:01.000Z", message: userTurn("first: a version 1 turn") },
+					{
+						type: "message",
+						timestamp: "2026-01-01T00:00:02.000Z",
+						message: userTurn("second: a version 1 turn"),
+					},
+				];
+				await store.storage.writeText(file, records.map(record => `${JSON.stringify(record)}\n`).join(""));
+				const host = await SessionManager.open(file, dir.join("sessions"), store.storage, {
+					suppressBreadcrumb: true,
+				});
+				const copy = host.cloneCurrentSession();
+				if (used) copy.appendMessage(commandOutput);
+				await copy.close();
+				const content = await store.content(file);
+				await host.close();
+				expect({
+					first: times(content, "first: a version 1 turn"),
+					second: times(content, "second: a version 1 turn"),
+					output: times(content, "the command's output"),
+				}).toEqual({ first: 1, second: 1, output: used ? 1 : 0 });
+			}, 30_000);
+		}
+
+		it.skipIf(name !== "file")(
+			"puts none of its output in another session's file of the same size at its path",
+			async () => {
+				await using late = await handOver();
+				const own = await late.content();
+				const id = late.host.getSessionId();
+				const foreignId = `${id[0] === "a" ? "b" : "a"}${id.slice(1)}`;
+				const foreign = own.replaceAll(JSON.stringify(id), JSON.stringify(foreignId));
+				const staged = late.dir.join("replacement");
+				fs.writeFileSync(staged, foreign);
+				fs.renameSync(staged, late.file);
+				late.copy.appendMessage(commandOutput);
+				await late.copy.close();
+				expect({
+					size: Buffer.byteLength(foreign) === Buffer.byteLength(own),
+					intact: (await late.content()) === foreign,
+					moved: late.copy.getSessionFile() !== late.file,
+				}).toEqual({ size: true, intact: true, moved: true });
+			},
+			30_000,
+		);
+
+		it.skipIf(name !== "file")(
+			"starts its output on a line of its own after a last record without a newline",
+			async () => {
+				await using late = await handOver();
+				const stored = await late.content();
+				fs.writeFileSync(late.file, stored.slice(0, -1));
+				late.copy.appendMessage(commandOutput);
+				await late.copy.close();
+				let malformed = 0;
+				const records = (await late.content())
+					.trimEnd()
+					.split("\n")
+					.flatMap(line => {
+						try {
+							return [JSON.parse(line)];
+						} catch {
+							malformed++;
+							return [];
+						}
+					});
+				const said = (text: string) => records.filter(record => JSON.stringify(record).includes(text)).length;
+				expect({
+					ended: stored.endsWith("\n"),
+					malformed,
+					second: said("second: untouched"),
+					output: said("the command's output"),
+				}).toEqual({ ended: true, malformed: 0, second: 1, output: 1 });
+			},
+			30_000,
+		);
 	});
+}
+
+for (const { adapter, url } of LEASE_BACKENDS) {
+	describe.skipIf(!url)(`a copy that saves outputs late beside an older omp (${adapter})`, () => {
+		it("stores each output at its file, also after three conflicts that an older omp's writes caused", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const older = await db.open({ claims: false });
+			const root = db.dir.path();
+			const host = SessionManager.create(root, root, storage, { suppressBreadcrumb: true });
+			let copy: SessionManager | undefined;
+			try {
+				const parent = host.appendMessage(userTurn("first: the host's turn"));
+				await host.ensureOnDisk();
+				await host.flush();
+				const file = host.getSessionFile() ?? "";
+				copy = host.cloneCurrentSession();
+				await host.newSession();
+				const rounds: Array<{ same: boolean; output: number }> = [];
+				for (let round = 1; round <= 4; round++) {
+					const stored = await db.row(file);
+					const added = JSON.stringify({
+						type: "message",
+						id: `older-${round}`,
+						parentId: parent,
+						timestamp: new Date(0).toISOString(),
+						message: userTurn(`an older omp's turn ${round}`),
+					});
+					await older.refresh({ paths: [file] });
+					await older.writeTextAtomic(file, `${stored?.content ?? ""}${added}\n`, {
+						expectedSize: stored?.byteLen ?? null,
+					});
+					const output = `the output of command ${round}`;
+					copy.appendMessage({ ...commandOutput, output });
+					await copy.flush();
+					rounds.push({
+						same: copy.getSessionFile() === file,
+						output: times((await db.row(file))?.content ?? "", output),
+					});
+				}
+				expect(rounds).toEqual(Array.from({ length: 4 }, () => ({ same: true, output: 1 })));
+			} finally {
+				await copy?.close().catch(() => undefined);
+				await host.close().catch(() => undefined);
+			}
+		}, 60_000);
+	});
+}
+
+/**
+ * Has `during` run in each read of `file` from `storage` that the code under test makes (not one `during` makes), once
+ * the read's first chunk came and before it is used; gives how many reads ran it.
+ */
+function onEachRead(
+	storage: SessionStorage,
+	file: string,
+	during: (read: number) => Promise<void> | void,
+): () => number {
+	const readChunks = storage.readChunks?.bind(storage) as (...args: unknown[]) => AsyncIterable<Uint8Array>;
+	let reads = 0;
+	let running = false;
+	const spy = vi.spyOn(storage, "readChunks").mockImplementation(async function* (...args: unknown[]) {
+		let pending = args[0] === file && !running;
+		for await (const chunk of readChunks(...args)) {
+			if (pending) {
+				pending = false;
+				running = true;
+				try {
+					await during(++reads);
+				} finally {
+					running = false;
+				}
+			}
+			yield chunk;
+		}
+	} as NonNullable<SessionStorage["readChunks"]>);
+	return () => {
+		spy.mockRestore();
+		return reads;
+	};
+}
+
+/**
+ * Has the next append to `file` through `storage` land and then lose its answer, as a connection that ends before the
+ * answer comes does; gives how many answers were lost.
+ */
+function loseNextAppendAnswer(storage: SessionStorage, file: string): () => number {
+	let lost = 0;
+	const openWriter = storage.openWriter.bind(storage);
+	const spy = vi.spyOn(storage, "openWriter").mockImplementation((target, options) => {
+		const writer = openWriter(target, options);
+		if (target !== file) return writer;
+		let queued = false;
+		const losing = (landed: Promise<void>) =>
+			landed.then(() => {
+				if (!queued || lost > 0) return;
+				lost++;
+				throw new Error("The connection ended before the append's answer came");
+			});
+		const { append, appendSync, flush } = writer;
+		if (appendSync) {
+			writer.appendSync = line => {
+				appendSync.call(writer, line);
+				queued = true;
+			};
+		}
+		writer.append = line => {
+			queued = true;
+			return losing(append.call(writer, line));
+		};
+		writer.flush = () => losing(flush.call(writer));
+		return writer;
+	});
+	return () => {
+		spy.mockRestore();
+		return lost;
+	};
 }
 
 /** Has the next read of a stored transcript from `storage` fail as a store that is away does; gives how many failed. */
