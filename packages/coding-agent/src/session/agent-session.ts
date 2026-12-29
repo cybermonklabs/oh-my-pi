@@ -24770,7 +24770,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			if (!chosen) return { cancelled: true, aborted: true };
 			const { route: model } = chosen;
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
+			// A key read that fails after the abort (a token refresh cut off) is the abort's: no error is shown.
+			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId).catch((error: unknown) => {
+				if (summaryAborted()) return undefined;
+				throw error;
+			});
 			if (summaryAborted()) return { cancelled: true, aborted: true };
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
@@ -24791,8 +24795,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return stream.result();
 				},
 			});
-			// A provider answer that arrives after the abort, and an answer the summarizer gives without reading the
-			// signal ("No content to summarize"), are not committed.
+			// A provider answer or error that arrives after the abort, and an answer the summarizer gives without
+			// reading the signal ("No content to summarize"), are neither committed nor shown: the user pressed Esc.
 			if (result.aborted || summaryAborted()) return { cancelled: true, aborted: true };
 			if (result.error) {
 				throw new Error(result.error);
@@ -24806,6 +24810,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			summaryText = hookSummary.summary;
 			summaryDetails = hookSummary.details;
 		}
+
+		// The last check before the commit: an abort that lands after the checks above (while a hook's summary is
+		// read, or in an await added between them and the commit) cancels the navigation too.
+		if (summaryAborted()) return { cancelled: true, aborted: true };
 
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");

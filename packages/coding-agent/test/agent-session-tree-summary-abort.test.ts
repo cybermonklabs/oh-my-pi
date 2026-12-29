@@ -8,6 +8,7 @@ import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
+import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { assistantMsg, createTestSession, type TestSessionContext, userMsg } from "./utilities";
 
 type AbortPoint = { at: "hook"; hookSummary?: string } | { at: "key read" };
@@ -75,8 +76,11 @@ type HeldPoint =
 	| "history load, default summarizer"
 	| "bash flush"
 	| "hook that cancels"
+	| "hook without a summary"
 	| "key read after the route"
+	| "key read after the route that fails"
 	| "summary request"
+	| "summary request that fails"
 	| "session_tree after the commit";
 
 /** The points where a hook supplies the summary; at the others the default summarizer makes it. */
@@ -96,6 +100,8 @@ interface HeldNavigation {
 	/** Branch summaries written. */
 	summaryWrites: number;
 	keyReads: number;
+	/** Routes the router was asked to choose during the navigation. */
+	routeChoices: number;
 	/** Summary requests sent to the stand-in provider. */
 	requests: number;
 	/** Whether the summary request's signal was aborted right after the abort (undefined: no request yet). */
@@ -143,6 +149,11 @@ describe("a branch summary abort at each point of a navigation", () => {
 				await hold();
 				return { cancel: true };
 			}
+			// The hook leaves the summary to the default summarizer.
+			if (point === "hook without a summary") {
+				await hold();
+				return undefined;
+			}
 			return { summary: { summary: "hook summary" } };
 		};
 		let requests = 0;
@@ -151,14 +162,28 @@ describe("a branch summary abort at each point of a navigation", () => {
 			requests++;
 			requestSignal = options?.signal;
 			const events = new AssistantMessageEventStream();
-			void hold().then(() => events.push({ type: "done", reason: "stop", message: assistantMsg("late summary") }));
+			void hold().then(() => {
+				if (point !== "summary request that fails") {
+					events.push({ type: "done", reason: "stop", message: assistantMsg("late summary") });
+					return;
+				}
+				// A refusal the oneshot retry does not retry: a 400 that is no context overflow.
+				const failure = {
+					...assistantMsg(""),
+					stopReason: "error" as const,
+					errorStatus: 400,
+					errorMessage: "invalid_request_error: the summary request was refused",
+				};
+				events.push({ type: "error", reason: "error", error: failure });
+			});
 			return events;
 		};
 		ctx = await createTestSession({
 			inMemory: true,
 			extensionRunner: {
 				hasHandlers: (type: string) =>
-					(type === "session_before_tree" && (hookSummary || point === "hook that cancels")) ||
+					(type === "session_before_tree" &&
+						(hookSummary || point === "hook that cancels" || point === "hook without a summary")) ||
 					(type === "session_tree" && point === "session_tree after the commit"),
 				emit,
 			} as unknown as ExtensionRunner,
@@ -184,12 +209,18 @@ describe("a branch summary abort at each point of a navigation", () => {
 				await hold();
 				return undefined;
 			}
+			if (point === "key read after the route that fails" && keyReads === 2) {
+				await hold();
+				throw new Error("the token refresh failed");
+			}
 			return "fixture-key";
 		});
 		vi.spyOn(session.modelRegistry, "resolver").mockReturnValue(() => Promise.resolve("fixture-key"));
+		const routeChoices = vi.spyOn(ModelRouter.prototype, "choose");
 
 		const earlier =
 			point === "wait behind an earlier transition" ? session.navigateTree(target, { summarize: false }) : undefined;
+		routeChoices.mockClear();
 		const navigation = session
 			.navigateTree(target, { summarize: true })
 			.catch((error: Error) => ({ threw: error.message }));
@@ -207,6 +238,7 @@ describe("a branch summary abort at each point of a navigation", () => {
 			sessionManager,
 			summaryWrites: summaryWrites.mock.calls.length,
 			keyReads,
+			routeChoices: routeChoices.mock.calls.length,
 			requests,
 			requestAbortedAtAbort,
 			summaryHookCallsAtAbort,
@@ -296,6 +328,31 @@ describe("a branch summary abort at each point of a navigation", () => {
 		expectNothingCommitted(row);
 	});
 
+	// In the hook, when the default summarizer would make the summary: after the abort nothing more is asked for it.
+	// The router answers an aborted signal before it reads any key, so a missing check here shows as a route choice.
+
+	it("control: without an abort, a hook that gives no summary leaves it to the provider", async () => {
+		const row = await navigateHeldAt("hook without a summary", false);
+		expect({ routeChoices: row.routeChoices, keyReads: row.keyReads, requests: row.requests }).toEqual({
+			routeChoices: 1,
+			keyReads: 2,
+			requests: 1,
+		});
+		expectSummaryCommitted(row);
+	});
+
+	it("asks no route, reads no key and sends no summary request after an abort in the hook", async () => {
+		const row = await navigateHeldAt("hook without a summary", true);
+		expect(row.summaryHookCallsAtAbort).toBe(1);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expect({ routeChoices: row.routeChoices, keyReads: row.keyReads, requests: row.requests }).toEqual({
+			routeChoices: 0,
+			keyReads: 0,
+			requests: 0,
+		});
+		expectNothingCommitted(row);
+	});
+
 	// After the route: the navigation's own key read, and the summary request.
 
 	it("control: without an abort, no key after the route is an error", async () => {
@@ -313,6 +370,21 @@ describe("a branch summary abort at each point of a navigation", () => {
 		expect(row.requests).toBe(0);
 	});
 
+	it("control: without an abort, a key read after the route that fails is an error", async () => {
+		const row = await navigateHeldAt("key read after the route that fails", false);
+		expect(row.keyReads).toBe(2);
+		expect(row.result).toEqual({ threw: "the token refresh failed" });
+		expectNothingCommitted(row);
+	});
+
+	it("cancels without an error when the key read after the route fails after the abort", async () => {
+		const row = await navigateHeldAt("key read after the route that fails", true);
+		expect(row.keyReads).toBe(2);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+		expect(row.requests).toBe(0);
+	});
+
 	it("control: without an abort, the provider's summary commits", async () => {
 		const row = await navigateHeldAt("summary request", false);
 		expect(row.requests).toBe(1);
@@ -321,6 +393,21 @@ describe("a branch summary abort at each point of a navigation", () => {
 
 	it("does not commit a provider's summary that arrives after the abort", async () => {
 		const row = await navigateHeldAt("summary request", true);
+		expect(row.requests).toBe(1);
+		expect(row.requestAbortedAtAbort).toBe(true);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expectNothingCommitted(row);
+	});
+
+	it("control: without an abort, a provider error is shown", async () => {
+		const row = await navigateHeldAt("summary request that fails", false);
+		expect(row.requests).toBe(1);
+		expect(row.result).toEqual({ threw: expect.stringContaining("the summary request was refused") });
+		expectNothingCommitted(row);
+	});
+
+	it("cancels without an error when the provider's error arrives after the abort", async () => {
+		const row = await navigateHeldAt("summary request that fails", true);
 		expect(row.requests).toBe(1);
 		expect(row.requestAbortedAtAbort).toBe(true);
 		expect(row.result).toEqual({ cancelled: true, aborted: true });
@@ -358,5 +445,55 @@ describe("a branch summary abort at each point of a navigation", () => {
 		expect(result).toEqual({ cancelled: true, aborted: true });
 		expect({ entries: sessionManager.getEntries().length, leaf: sessionManager.getLeafId() }).toEqual(before);
 		expect(summaryWrites).not.toHaveBeenCalled();
+	});
+
+	/**
+	 * Navigates with a summary that the hook supplies; reading the summary's details, after the check that follows
+	 * the hook and before the commit, calls `whileRead`. The details are read once, so the row sees that one window.
+	 */
+	async function navigateReadingHookDetails(whileRead: (session: TestSessionContext["session"]) => void) {
+		let detailReads = 0;
+		const summary = {
+			summary: "hook summary",
+			get details() {
+				detailReads++;
+				if (ctx) whileRead(ctx.session);
+				return { from: "hook" };
+			},
+		};
+		ctx = await createTestSession({
+			inMemory: true,
+			extensionRunner: {
+				hasHandlers: (type: string) => type === "session_before_tree",
+				emit: async (event: { type: string }) => (event.type === "session_before_tree" ? { summary } : undefined),
+			} as unknown as ExtensionRunner,
+		});
+		const { session, sessionManager } = ctx;
+		const target = sessionManager.appendMessage(userMsg("first"));
+		sessionManager.appendMessage(assistantMsg("first reply"));
+		sessionManager.appendMessage(userMsg("second"));
+		const summaryWrites = vi.spyOn(sessionManager, "branchWithSummary");
+		const before = { entries: sessionManager.getEntries().length, leaf: sessionManager.getLeafId() };
+		const result = await session.navigateTree(target, { summarize: true }).catch((e: unknown) => `threw: ${e}`);
+		return { result, detailReads, summaryWrites: summaryWrites.mock.calls.length, before, sessionManager };
+	}
+
+	// The last check is right before the commit: no await follows it, so an abort that lands anywhere before it
+	// cancels. Here the abort lands while the hook's summary is read, after the check that follows the hook.
+	it("control: without an abort, the hook summary whose details are read last commits", async () => {
+		const row = await navigateReadingHookDetails(() => {});
+		expect(row.detailReads).toBe(1);
+		expect(row.result).toMatchObject({ cancelled: false });
+		expect(row.summaryWrites).toBe(1);
+	});
+
+	it("cancels when the abort lands after the check that follows the hook, right before the commit", async () => {
+		const row = await navigateReadingHookDetails(session => session.abortBranchSummary());
+		expect(row.detailReads).toBe(1);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		expect(row.summaryWrites).toBe(0);
+		expect({ entries: row.sessionManager.getEntries().length, leaf: row.sessionManager.getLeafId() }).toEqual(
+			row.before,
+		);
 	});
 });
