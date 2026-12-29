@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
+import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
 import {
 	cfgDisplayReduceMotion,
 	cfgDisplayShimmer,
@@ -12,13 +14,119 @@ import {
 	cfgTuiMaxFps,
 	cfgTuiSpinnerInterval,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { createSurface, jsx } from "@oh-my-pi/pi-tui";
+import { MCPAddWizardModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/mcp-add-wizard-model";
+import { resetProviderAutoRefreshGuard } from "@oh-my-pi/pi-coding-agent/ui/overlays/pickers/model-hub-state";
+import { createSurface, jsx, signal, type SurfaceTemplate } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { mcpConnectingBlock } from "../src/modes/controllers/mcp-blocks";
+import { MCPAddWizard } from "../src/ui/overlays/panels/mcp-add-wizard";
+import { ModelHub } from "../src/ui/overlays/pickers/model-hub";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { firstOfKind } from "./helpers/layer-terminal";
+
+/** A wait that is still going on when the test ends. */
+const pending = () => new Promise<never>(() => {});
+
+/** A screen with a spinner, how a user gets it to show, and the text that is then on it. */
+interface Sign {
+	readonly template: () => SurfaceTemplate;
+	readonly text: string;
+	open?(term: TestTerminal): Promise<void>;
+}
+
+const SIGNS: Readonly<Record<string, () => Sign>> = {
+	"the connection wait of /mcp": () => ({
+		template: () => ({ dock: mcpConnectingBlock("linear", () => undefined) }),
+		text: 'Connecting to "linear"...',
+	}),
+	"the health check of the MCP add wizard": () => {
+		const connections = [() => Promise.reject(new Error("401 Unauthorized")), pending];
+		const oauth = {
+			authorizationUrl: "https://auth.example.com/authorize",
+			tokenUrl: "https://auth.example.com/token",
+			scopes: "read",
+		};
+		const model = new MCPAddWizardModel(
+			{
+				validateServerName: () => undefined,
+				analyzeAuthError: () => ({ requiresAuth: true, authType: "oauth", oauth }),
+				discoverOAuthEndpoints: async () => null,
+				fetchResourceMetadataScopes: async () => undefined,
+			},
+			{
+				onComplete: () => {},
+				onCancel: () => {},
+				onTestConnection: () => connections.shift()!(),
+				onOAuth: async () => ({ credentialId: "cred-1" }),
+			},
+			{ theme: () => loadThemeSync("dark") },
+			{ initialName: "linear" },
+		);
+		return {
+			template: () => ({ layer: MCPAddWizard({ model }) }),
+			text: "Checking server connection...",
+			async open(term) {
+				term.focus(term.surface.layer()[0]!);
+				term.press("down");
+				term.press("enter");
+				term.type("https://mcp.example.com/mcp");
+				term.press("enter");
+				// The refused connection, the sign-in and the start of the health check.
+				for (let i = 0; i < 30; i++) await Promise.resolve();
+			},
+		};
+	},
+	"the refresh of a provider in the model picker": () => {
+		const models = ["prov-a", "prov-b"].map(provider =>
+			buildModel({
+				id: "model",
+				name: "model",
+				api: "ollama-chat",
+				provider,
+				baseUrl: "https://example.com",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 1024,
+			}),
+		);
+		return {
+			template: () => ({
+				layer: ModelHub({
+					source: createModelBrowserSource(Settings.isolated()),
+					registry: {
+						getError: () => undefined,
+						getAvailable: () => models,
+						getAll: () => models,
+						authStorage: { keys: { source: () => undefined }, credentials: { list: () => [] } },
+						getDiscoverableProviders: () => [],
+						getProviderDiscoveryState: () => undefined,
+						find: () => undefined,
+						refreshIfStale: async () => false,
+						refreshProvider: pending,
+					},
+					scopedModels: [],
+					callbacks: { onAssign: () => true, onUnassign: () => {}, onCancel: () => {} },
+					terminalRows: () => 30,
+				}),
+			}),
+			text: "refreshing model list",
+			async open(term) {
+				term.focus(firstOfKind(term.surface.layer()[0]!, "picker"));
+				term.press("down");
+			},
+		};
+	},
+};
 
 afterEach(() => {
+	vi.useRealTimers();
+	resetProviderAutoRefreshGuard();
 	clearOmpExtensionCliRoots();
 	resetSettingsForTest();
 });
@@ -50,6 +158,37 @@ describe("reduce motion", () => {
 			expect(renderBlock(spinner, 20, { env })).toBe(frozen);
 		} finally {
 			surface.dispose();
+		}
+	});
+
+	it.each(Object.entries(SIGNS))("draws %s still, and turns it again when motion is back", async (_name, sign) => {
+		vi.useFakeTimers();
+		const theme = loadThemeSync("dark");
+		setCurrentTheme(theme);
+		const settings = Settings.isolated();
+		cfgDisplayReduceMotion.override(settings, "on");
+		const spinnerInterval = signal(cfgMotionResolved.get(settings).spinnerInterval);
+		const { template, text, open } = sign();
+		const term = createTestTerminal(template, { columns: 100, rows: 30, theme, spinnerInterval });
+		/** What stands on the screen now, 80 ms later and 160 ms later. */
+		const screens = () =>
+			[0, 80, 80].map(ms => {
+				vi.advanceTimersByTime(ms);
+				term.tick(ms);
+				return term.screen().join("\n");
+			});
+		try {
+			await open?.(term);
+			const still = screens();
+			expect(still[0]).toContain(text);
+			expect(still[1]).toBe(still[0]!);
+			expect(still[2]).toBe(still[0]!);
+
+			cfgDisplayReduceMotion.override(settings, "off");
+			spinnerInterval.set(cfgMotionResolved.get(settings).spinnerInterval);
+			expect(new Set(screens()).size).toBe(3);
+		} finally {
+			term.dispose();
 		}
 	});
 

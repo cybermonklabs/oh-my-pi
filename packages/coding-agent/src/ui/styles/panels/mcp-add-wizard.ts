@@ -5,6 +5,7 @@
  */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
+import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { hangingWrap } from "../tools/frame";
@@ -16,16 +17,16 @@ import {
 } from "../../overlays/panels/mcp-add-wizard-model";
 import { bindingGlyph, boxRows, keyGlyph, selectNavGlyphs, termOf } from "./common";
 
-function lines(theme: Theme, entries: readonly AsyncLine[], width: number, frame: string): string[] {
+function lines(theme: Theme, entries: readonly AsyncLine[], width: number, frame: () => string): string[] {
 	return entries.flatMap(entry => {
-		const text = entry.spinner ? `${frame} ${entry.text}` : entry.text;
+		const text = entry.spinner ? `${frame()} ${entry.text}` : entry.text;
 		if (text === "") return [""];
 		return wrap(entry.tone ? theme.fg(entry.tone, text) : text, width);
 	});
 }
 
-/** The step's parts (heading, intro, content, footer), each a list of rows. */
-function stepParts(model: MCPAddWizardModel, theme: Theme, width: number): string[][] {
+/** The step's parts (heading, intro, content, footer), each a list of rows; `frame` is read for a line with a spinner. */
+function stepParts(model: MCPAddWizardModel, theme: Theme, width: number, frame: () => string): string[][] {
 	const view = model.view;
 	const heading = (title: string, tone: string) => [
 		`${theme.fg(tone, title)}${theme.fg("dim", `  ${view.phase + 1}/${PHASES.length}`)}`,
@@ -47,7 +48,7 @@ function stepParts(model: MCPAddWizardModel, theme: Theme, width: number): strin
 			return [heading(view.title, "accent"), field];
 		}
 		case "choice": {
-			const intro = view.intro ? lines(theme, view.intro, width, "") : wrap(view.lead, width);
+			const intro = view.intro ? lines(theme, view.intro, width, frame) : wrap(view.lead, width);
 			const list = view.choices.flatMap((choice, index) => {
 				const label = choice.tag ? `${choice.label} (${choice.tag})` : choice.label;
 				if (index === model.selected)
@@ -91,8 +92,6 @@ function stepParts(model: MCPAddWizardModel, theme: Theme, width: number): strin
 			];
 		}
 		case "async": {
-			const frames = theme.symbols.spinnerFrames;
-			const frame = frames.length > 0 ? frames[Math.max(0, model.ticks - 1) % frames.length]! : "|";
 			const parts = [heading(view.title, view.tone), lines(theme, view.lines, width, frame)];
 			if (view.footer === "go back")
 				parts.push(
@@ -113,7 +112,7 @@ defineRolePainter("col", "omp.mcpAddWizard", (node, cx): Block => {
 	model.rev();
 	const inner = Math.max(1, cx.width - 4);
 	const content: string[] = [""];
-	stepParts(model, cx.theme, inner)
+	stepParts(model, cx.theme, inner, () => spinnerFrame(cx) || "|")
 		.filter(part => part.length > 0)
 		.forEach((part, index) => {
 			if (index > 0) content.push("");

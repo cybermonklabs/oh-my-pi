@@ -91,7 +91,6 @@ panelSuite({
 		const env = corpusEnvironment(corpusCase.theme);
 		const tests: PromiseWithResolvers<void>[] = [];
 		const oauths: PromiseWithResolvers<MCPAddWizardOAuthResult>[] = [];
-		const ticks: { tick: () => void; stopped: boolean }[] = [];
 		const noop = () => {};
 		const model = new MCPAddWizardModel(
 			{ ...baseDeps, ...setup.deps },
@@ -123,16 +122,7 @@ panelSuite({
 			{ theme: env.theme },
 			{
 				initialName: setup.name,
-				clock: {
-					delay: async () => {},
-					every(_ms, tick) {
-						const entry = { tick, stopped: false };
-						ticks.push(entry);
-						return () => {
-							entry.stopped = true;
-						};
-					},
-				},
+				clock: { delay: async () => {} },
 				configPathLabel: scope => (scope === "user" ? "~/.omp/agent/mcp.json" : ".omp/mcp.json"),
 			},
 		);
@@ -229,9 +219,8 @@ panelSuite({
 			),
 			"keys ignored while waiting": keys(DOWN),
 			"signed in → health": later(() => oauth().resolve({ credentialId: "cred-1", clientId: "dcr-client" })),
-			tick: later(() => {
-				for (const entry of ticks) if (!entry.stopped) entry.tick();
-			}),
+			// The spinner follows the terminal's clock, which stands still here.
+			tick: later(noop),
 			"health ok → scope": later(() => test().resolve()),
 			"esc cancels wait": keys(ESC),
 			"edit settings": keys(ENTER),

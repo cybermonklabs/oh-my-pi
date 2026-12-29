@@ -121,8 +121,6 @@ export interface MCPAddWizardCallbacks {
 export interface MCPAddWizardClock {
 	/** Resolves after `ms`. */
 	delay(ms: number): Promise<void>;
-	/** Calls `tick` every `ms` until the returned stop runs. */
-	every(ms: number, tick: () => void): () => void;
 }
 
 export interface MCPAddWizardOptions {
@@ -303,10 +301,6 @@ function errorText(error: unknown): string {
 
 const REAL_CLOCK: MCPAddWizardClock = {
 	delay: ms => Bun.sleep(ms),
-	every(ms, tick) {
-		const handle = setInterval(tick, ms);
-		return () => clearInterval(handle);
-	},
 };
 
 function defaultConfigPathLabel(scope: MCPAddScope): string {
@@ -346,8 +340,6 @@ export class MCPAddWizardModel {
 	/** The input step's field. */
 	field = { text: "", cursor: 0 };
 	selected = 0;
-	/** Health-check spinner ticks (the terminal frame). */
-	ticks = 0;
 	readonly cancelKey: string;
 	readonly configPathLabel: (scope: MCPAddScope) => string;
 	#validationError: string | null = null;
@@ -1147,7 +1139,6 @@ export class MCPAddWizardModel {
 			lead: "omp tries the new credentials before saving.",
 			checks: true,
 		};
-		this.ticks = 0;
 		this.#async({
 			...checking,
 			lines: [
@@ -1155,10 +1146,6 @@ export class MCPAddWizardModel {
 				{ text: "Checking server connection...", tone: "muted", spinner: true },
 			],
 			statuses: [signedIn, { key: "health", state: "busy", label: "Waiting for the server to answer…" }],
-		});
-		const stop = this.#clock.every(80, () => {
-			this.ticks++;
-			this.touch();
 		});
 		let failure: unknown;
 		let failed = false;
@@ -1177,7 +1164,6 @@ export class MCPAddWizardModel {
 				failure = error;
 			}
 		}
-		stop();
 		this.#async(
 			failed
 				? {

@@ -1,7 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** Transcript blocks the `/mcp` command controller mounts (OAuth prompt, connection spinner, test hint). */
-import { type Accessor, type JSXNode, onCleanup, signal } from "@oh-my-pi/pi-tui";
+import type { Accessor, JSXNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import "../../ui/styles/messages/mcp-connecting";
 import { AnsiText } from "../../ui/transcript/ansi-text";
 import { McpAuthorizationLink } from "../../ui/transcript/messages/mcp-auth";
 
@@ -46,27 +47,22 @@ export function mcpNoteBlock(color: string, text: string): JSXNode {
 	);
 }
 
-/**
- * "Connecting to …" with a spinner until `status` holds the outcome line (already styled). The
- * spinner's timer lives as long as the block's root.
- */
+/** "Connecting to …" with a spinner until `status` holds the outcome line (already styled). */
 export function mcpConnectingBlock(name: string, status: Accessor<string | undefined>): JSXNode {
-	const frame = signal(0);
-	const timer = setInterval(() => {
-		if (status() === undefined) frame.set(frame() + 1);
-		else clearInterval(timer);
-	}, 80);
-	onCleanup(() => clearInterval(timer));
-	const text = (): string => {
-		const done = status();
-		if (done !== undefined) return done;
-		const frames = currentTheme().symbols.spinnerFrames;
-		return currentTheme().fg("muted", `${frames[frame() % frames.length] ?? "|"} Connecting to "${name}"...`);
-	};
+	const label = `Connecting to "${name}"...`;
 	return (
 		<col>
 			<spacer />
-			{() => <AnsiText text={text()} padX={1} />}
+			{() => {
+				const done = status();
+				if (done !== undefined) return <AnsiText text={done} padX={1} />;
+				return (
+					<row role="omp.mcp.connecting" gap="xs" align="center" term={{ label }}>
+						<spinner tone="muted" />
+						<text tone="muted" text={label} wrap="word" />
+					</row>
+				);
+			}}
 		</col>
 	);
 }
