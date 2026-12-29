@@ -1,0 +1,48 @@
+[
+ {
+  "name": "as committed",
+  "file": "test/first-model-list-picked-model.test.ts"
+ },
+ {
+  "name": "the code before the commit",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/agent-session.ts",
+    "@426285d1e5633b363c02bfada881ae26a045c83a",
+    ""
+   ]
+  ],
+  "file": "test/first-model-list-picked-model.test.ts",
+  "expect": [
+   "takes the list's description in an idle session"
+  ]
+ },
+ {
+  "name": "the requested model takes nothing",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/agent-session.ts",
+    "\t\t\tif (describesDifferently(requested, refreshedRequested)) this.#requestedModel = refreshedRequested;\n",
+    ""
+   ]
+  ],
+  "file": "test/first-model-list-picked-model.test.ts",
+  "expect": [
+   "so does the one picked meanwhile"
+  ]
+ },
+ {
+  "name": "the active model takes nothing",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/agent-session.ts",
+    "\t\tif (!describesDifferently(current, refreshed) || !this.agent.refitModel(refreshed)) return;\n\t\tawait this.#reconcileModelDependentState(refreshed);\n\t\tif (this.#isDisposed) return;\n\t\tthis.#emit({ type: \"model_changed\" });",
+    "\t\treturn;"
+   ]
+  ],
+  "file": "test/first-model-list-picked-model.test.ts",
+  "expect": [
+   "takes the list's description in an idle session"
+  ]
+ }
+]

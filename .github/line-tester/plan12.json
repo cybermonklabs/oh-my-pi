@@ -1,0 +1,108 @@
+[
+ {
+  "name": "quiet wait, as committed",
+  "file": "test/task/executor-pending-jobs-block.test.ts"
+ },
+ {
+  "name": "quiescence, as committed",
+  "file": "test/task/executor-async-quiescence.test.ts"
+ },
+ {
+  "name": "the code before the commits",
+  "edits": [
+   [
+    "packages/coding-agent/src/task/executor.ts",
+    "@ca57de5f8a70bd6f04c86707c259fd848a1b0e7f",
+    ""
+   ]
+  ],
+  "file": "test/task/executor-pending-jobs-block.test.ts",
+  "expect": [
+   "reminds a text-only model once"
+  ]
+ },
+ {
+  "name": "a reminder after every answer",
+  "edits": [
+   [
+    "packages/coding-agent/src/task/executor.ts",
+    "if (running.every(job => remindedJobs.has(job.id))) {",
+    "if (false) {"
+   ]
+  ],
+  "file": "test/task/executor-pending-jobs-block.test.ts",
+  "expect": [
+   "reminds a text-only model once"
+  ]
+ },
+ {
+  "name": "no limit of the wait",
+  "edits": [
+   [
+    "packages/coding-agent/src/task/executor.ts",
+    "const timer = limitMs === undefined ? undefined : setTimeout(interrupt, limitMs);",
+    "const timer = undefined;"
+   ]
+  ],
+  "file": "test/task/executor-pending-jobs-block.test.ts",
+  "expect": [
+   "reminds again once a wait took as long"
+  ]
+ },
+ {
+  "name": "a job started during the wait ends nothing",
+  "edits": [
+   [
+    "packages/coding-agent/src/task/executor.ts",
+    "if (reportDue || session.getAsyncJobSnapshot()?.running.some(job => !known.has(job.id))) interrupt();",
+    "if (reportDue) interrupt();"
+   ]
+  ],
+  "file": "test/task/executor-pending-jobs-block.test.ts",
+  "expect": [
+   "reminds of a job started during the wait"
+  ]
+ },
+ {
+  "name": "the budget does not end the wait",
+  "edits": [
+   [
+    "packages/coding-agent/src/task/executor.ts",
+    "if (reportDue || session.getAsyncJobSnapshot()",
+    "if (session.getAsyncJobSnapshot()"
+   ]
+  ],
+  "file": "test/task/executor-pending-jobs-block.test.ts",
+  "expect": [
+   "asks for the report at once when a turn during the wait spends the budget"
+  ]
+ },
+ {
+  "name": "the list of reminded jobs is not cleared after the wait",
+  "edits": [
+   [
+    "packages/coding-agent/src/task/executor.ts",
+    "\t\t\t\t\t\t\tremindedJobs.clear();\n",
+    ""
+   ]
+  ],
+  "file": "test/task/executor-pending-jobs-block.test.ts",
+  "expect": [
+   "reminds again once a wait took as long"
+  ]
+ },
+ {
+  "name": "a turn that runs at the limit is not waited for",
+  "edits": [
+   [
+    "packages/coding-agent/src/task/executor.ts",
+    "\t\t\t// A message or a job's result may have started a turn just before the limit: let it end.\n\t\t\tawait awaitAbortable(session.waitForIdle());\n",
+    ""
+   ]
+  ],
+  "file": "test/task/executor-pending-jobs-block.test.ts",
+  "expect": [
+   " "
+  ]
+ }
+]

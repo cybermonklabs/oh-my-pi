@@ -1,0 +1,183 @@
+[
+ {
+  "name": "terminal input, as committed",
+  "dir": "packages/tui",
+  "file": "test/driver-io/terminal-input.test.ts"
+ },
+ {
+  "name": "tokenizer, as committed",
+  "dir": "packages/tui",
+  "file": "test/driver-io/tokenizer.test.ts"
+ },
+ {
+  "name": "decoder, as committed",
+  "dir": "packages/tui",
+  "file": "test/driver-io/decoder.test.ts"
+ },
+ {
+  "name": "startup composer, as committed",
+  "file": "test/startup-composer.test.ts"
+ },
+ {
+  "name": "nothing gathered before the terminal can mark",
+  "edits": [
+   [
+    "packages/tui/src/driver/process/terminal-input.ts",
+    "\t\tthis.#decoder.unmarkedRest = this.#probeTimeoutMs;\n",
+    ""
+   ]
+  ],
+  "dir": "packages/tui",
+  "file": "test/driver-io/terminal-input.test.ts",
+  "expect": [
+   "is one paste when the tty held"
+  ]
+ },
+ {
+  "name": "gathering goes on after the terminal's answer",
+  "edits": [
+   [
+    "packages/tui/src/driver/process/terminal-input.ts",
+    "\t\tthis.#decoder.unmarkedRest = undefined;\n",
+    ""
+   ]
+  ],
+  "dir": "packages/tui",
+  "file": "test/driver-io/terminal-input.test.ts",
+  "expect": [
+   " "
+  ]
+ },
+ {
+  "name": "an escape sequence does not end the gathering",
+  "edits": [
+   [
+    "packages/tui/src/driver/input/tokenizer.ts",
+    "\t\t\t\tthis.#append(data.slice(escape));\n\t\t\t\treturn true;\n",
+    "\t\t\t\treturn true;\n"
+   ]
+  ],
+  "dir": "packages/tui",
+  "file": "test/driver-io/terminal-input.test.ts",
+  "expect": [
+   "is one paste when the tty held"
+  ]
+ },
+ {
+  "name": "Ctrl+C behind it goes into the paste",
+  "edits": [
+   [
+    "packages/tui/src/driver/input/tokenizer.ts",
+    "if (this.#gathering && LONE_CONTROL.test(data))",
+    "if (false && LONE_CONTROL.test(data))"
+   ]
+  ],
+  "dir": "packages/tui",
+  "file": "test/driver-io/terminal-input.test.ts",
+  "expect": [
+   "starts behind a typed line and ends before ctrl+c"
+  ]
+ },
+ {
+  "name": "a late timer ends it at once",
+  "edits": [
+   [
+    "packages/tui/src/driver/input/tokenizer.ts",
+    "if (!prolonged && this.#clock.now() - due >= LATE_READ_MS)",
+    "if (false)"
+   ]
+  ],
+  "dir": "packages/tui",
+  "file": "test/driver-io/terminal-input.test.ts",
+  "expect": [
+   "is one paste when nothing answers"
+  ]
+ },
+ {
+  "name": "a late timer waits again and again",
+  "edits": [
+   [
+    "packages/tui/src/driver/input/tokenizer.ts",
+    "if (!prolonged && this.#clock.now() - due >= LATE_READ_MS)",
+    "if (this.#clock.now() - due >= LATE_READ_MS)"
+   ]
+  ],
+  "dir": "packages/tui",
+  "file": "test/driver-io/terminal-input.test.ts",
+  "expect": [
+   "on a loop that is late every time"
+  ]
+ },
+ {
+  "name": "an endless stream is never handed over",
+  "edits": [
+   [
+    "packages/tui/src/driver/input/tokenizer.ts",
+    "if (this.#burst.length < this.#pasteByteLimit) this.#awaitRest(",
+    "if (true) this.#awaitRest("
+   ]
+  ],
+  "dir": "packages/tui",
+  "file": "test/driver-io/terminal-input.test.ts",
+  "expect": [
+   "in parts when it never ends"
+  ]
+ },
+ {
+  "name": "the blank second line's commit taken out",
+  "edits": [
+   [
+    "packages/tui/src/driver/process/terminal-input.ts",
+    "\t\tif (event.type === \"paste\" && input.restored) {",
+    "\t\tif (false && event.type === \"paste\" && input.restored) {"
+   ]
+  ],
+  "dir": "packages/tui",
+  "file": "test/driver-io/terminal-input.test.ts",
+  "expect": [
+   "keeps "
+  ]
+ },
+ {
+  "name": "a refused Enter leaves no line break",
+  "edits": [
+   [
+    "packages/coding-agent/src/ui/composer/composer.tsx",
+    "\t\tif (broke) this.#change(text.length, text.length, \"\\n\", text.length + 1, \"edit\");\n",
+    ""
+   ]
+  ],
+  "file": "test/startup-composer.test.ts",
+  "expect": [
+   "keeps the line end of the Enter"
+  ]
+ },
+ {
+  "name": "the line break stays when nothing followed",
+  "edits": [
+   [
+    "packages/coding-agent/src/ui/composer/composer.tsx",
+    "\t\tif (refused.broke) {",
+    "\t\tif (false) {"
+   ]
+  ],
+  "file": "test/startup-composer.test.ts",
+  "expect": [
+   " "
+  ]
+ },
+ {
+  "name": "a second refused Enter counts as the first",
+  "edits": [
+   [
+    "packages/coding-agent/src/ui/composer/composer.tsx",
+    "if (sendRefused && refused.first && ",
+    "if (sendRefused && "
+   ]
+  ],
+  "file": "test/startup-composer.test.ts",
+  "expect": [
+   "keeps two lines typed during the start"
+  ]
+ }
+]
