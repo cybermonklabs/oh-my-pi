@@ -3428,7 +3428,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				await Promise.all(queued.map(file => this._settleQueuedNow(file)));
 			}
 		};
-		backend.bindExitSettle(settle);
+		backend.bindExitSettle(settle, () => this._pathsWithQueuedWrites());
 		const releaser = (claim: LeaseClaim, file: string, onLost: (() => void) | undefined): (() => void) => {
 			let released = false;
 			return () => {
@@ -3480,9 +3480,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			const slot = writers.get(sessionId);
 			if (slot && slot.count > 0) slot.path = file;
 		};
-		this.releaseHeldClaims = async () => {
-			await withinBound(backend.releaseHeld(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS);
-		};
+		this.releaseHeldClaims = () => backend.releaseHeld();
 	}
 
 	/**
@@ -3547,17 +3545,39 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * `path`: each write of `path` landed the blobs its content names before
 	 * it committed, and another session's queued image or release, which more
 	 * sessions writing images or closing can keep in flight, is not waited for.
+	 *
+	 * The two waits after the shared drain say themselves ({@link _sayWhileWaiting}), each under its own name, armed
+	 * only once the shared drain has returned: its sayer stops before it returns, so no wait here is said twice. A
+	 * release waits for every queued write its claim fences, a subagent's transcript under the session's artifacts
+	 * directory too, so a close that drained its own file waited here with no line while such a write was held: the
+	 * shared drain had found the file quiet and stopped saying anything, and the close's scan, which would have said
+	 * it, comes after this drain.
 	 */
 	override async drain(path?: string): Promise<void> {
+		let failure: { error: unknown } | undefined;
 		try {
 			await super.drain(path);
+		} catch (error) {
+			failure = { error };
+		}
+		if (path === undefined && failure === undefined) {
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
-			if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
-		} finally {
-			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
+			const stopSayingLand = this._sayWhileWaiting("the blob land of the whole store", undefined);
+			try {
+				await this.#backend.blobs.land().catch(() => undefined);
+			} finally {
+				stopSayingLand();
+			}
 		}
+		const stopSayingRelease = this._sayWhileWaiting(`the claim release of ${path ?? "the whole store"}`, path);
+		try {
+			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
+		} finally {
+			stopSayingRelease();
+		}
+		if (failure) throw failure.error;
 	}
 
 	/** Also the claim releases of `files` in flight, so that a closed session's lease is gone. */
@@ -4030,6 +4050,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#cancelExitRelease: (() => void) | undefined;
 	/** How the store waits for its queued writes under a claim; the exit release waits for them as a release does. */
 	#exitSettle: ClaimSettle | undefined;
+	/** The paths with a write still queued in the store, which {@link releaseHeld} names when it stops waiting. */
+	#queuedPaths: (() => readonly string[]) | undefined;
 	#heartbeat: Timer | undefined;
 	#heartbeatRound = 0;
 	#beating = false;
@@ -4506,9 +4528,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#pathUnclaimed = notify;
 	}
 
-	/** How the store waits for its queued writes under a claim, for {@link #releaseAtExit}. */
-	bindExitSettle(settle: ClaimSettle): void {
+	/**
+	 * How the store waits for its queued writes under a claim, and which paths still hold one, for
+	 * {@link releaseHeld}.
+	 */
+	bindExitSettle(settle: ClaimSettle, queuedPaths: () => readonly string[]): void {
 		this.#exitSettle = settle;
+		this.#queuedPaths = queuedPaths;
 	}
 
 	/**
@@ -4528,18 +4554,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * it owns, since a signal ends the process from postmortem without running a `finally`. The callback is
 	 * `afterOthers`, so the modes' own teardowns, which dispose their sessions (`session_shutdown`, then the
 	 * manager's close, which releases its claim), run first and their writes keep the lease; it finds those claims
-	 * released and gives back only what is still held. Its `deadlineMs` is the release's own bound: the pass waits
-	 * that long for it once the others settle, also past postmortem's 10 s deadline when another callback's
-	 * `deadlineMs` held the pass open that long. When another callback never settles, it does not start: a release
-	 * before that callback (a mode's dispose) settled would let it write after the release, so the row stays and
-	 * expires. `exitOnly`: a keep-alive cleanup releases nothing.
+	 * released and gives back only what is still held. Its `deadlineMs` is one grace past the release's own bound,
+	 * which {@link releaseHeld} keeps itself: the pass waits for it once the others settle, also past postmortem's
+	 * 10 s deadline when another callback's `deadlineMs` held the pass open that long, and it outlasts the bound so
+	 * the line {@link releaseHeld} writes when it stops waiting is written before the process ends. When another
+	 * callback never settles, it does not start: a release before that callback (a mode's dispose) settled would let
+	 * it write after the release, so the row stays and expires. `exitOnly`: a keep-alive cleanup releases nothing.
 	 */
 	#armExitRelease(): void {
 		if (this.#cancelExitRelease) return;
 		this.#cancelExitRelease = postmortem.register("sql-session-leases", () => this.releaseHeld(), {
 			exitOnly: true,
 			afterOthers: true,
-			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
+			deadlineMs: LEASE_RELEASE_BOUND_MS + 2 * LEASE_RELEASE_GRACE_MS,
 		});
 	}
 
@@ -4549,6 +4576,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `releaseHeldClaims`). Each release waits for the store's queued writes under the claim, then deletes the lease
 	 * row within the release bound, and logs a release that fails or is not answered (the row then expires on its
 	 * own). Entries a session manager holds but never handed to the store are not written.
+	 *
+	 * Waits {@link LEASE_RELEASE_BOUND_MS} and {@link LEASE_RELEASE_GRACE_MS} at most, for both callers, which end the
+	 * process once it returns. A release still waiting then (for a write it fences, a delete the database has not
+	 * answered) is said, with the sessions and the paths still holding a write: the process ends without them, and
+	 * the bound's end was the only point where any line could name them.
 	 */
 	async releaseHeld(): Promise<void> {
 		const settle = this.#exitSettle ?? (async () => {});
@@ -4561,7 +4593,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			claim.refs = 1;
 			this.release(claim, file, undefined, settle);
 		}
-		await this.releasesSettled();
+		const boundMs = LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS;
+		if ((await withinBound(this.releasesSettled(), boundMs)) === "done") return;
+		const pending = this.#queuedPaths?.() ?? [];
+		logger.warn(
+			"SqlSessionStorage stopped waiting to give back the claims it holds before the process ends; a write still pending may not be stored, and each lease expires on its own",
+			{
+				boundMs,
+				sessions: [...this.#releases.keys()],
+				pending: pending.length,
+				pendingPaths: pending.slice(0, 5),
+			},
+		);
 	}
 
 	/**
