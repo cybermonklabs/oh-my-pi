@@ -220,4 +220,100 @@ export default function(pi) {
 		await Bun.write(lazy, 'export const value = "after";');
 		expect(await ns.readLazy()).toBe("after");
 	});
+
+	it("serves a module's current source to an import that overlaps the load whose walk read it", async () => {
+		// The walk's source is offered to the import under this load's tag and also sits in the hook's own
+		// path-keyed map. If the tagged import consumes only the tagged copy, an import of the same module that
+		// overlaps this load — a plain `reload: false` load, or another load's tag — takes the path-keyed copy and
+		// evaluates bytes that are no longer on disk.
+		const dep = tempDir.join("dep.ts");
+		const entry = tempDir.join("index.ts");
+		await Bun.write(dep, 'export const value = "before";');
+		await Bun.write(
+			entry,
+			'import { value } from "./dep.ts";\nglobalThis.__ompDedupReached();\nawait globalThis.__ompDedupHold;\nexport const seen = value;\n',
+		);
+
+		// The entry signals once its own import has evaluated `dep.ts`, then waits: the overlap is an event, not a delay.
+		const reached = Promise.withResolvers<void>();
+		const hold = Promise.withResolvers<void>();
+		Reflect.set(globalThis, "__ompDedupReached", reached.resolve);
+		Reflect.set(globalThis, "__ompDedupHold", hold.promise);
+		try {
+			const held = loadLegacyPiModule(entry);
+			// A fixture that settles before it signals never reached the overlap: fail here rather than wait forever.
+			const signalled = await Promise.race([
+				reached.promise.then(() => true),
+				held.then(
+					() => false,
+					() => false,
+				),
+			]);
+			expect(signalled).toBe(true);
+			await Bun.write(dep, 'export const value = "after";');
+
+			const overlapping = (await loadLegacyPiModule(dep, { reload: false })) as { value: string };
+			expect(overlapping.value).toBe("after");
+
+			hold.resolve();
+			expect(await held).toMatchObject({ seen: "before" });
+		} finally {
+			hold.resolve();
+			Reflect.deleteProperty(globalThis, "__ompDedupReached");
+			Reflect.deleteProperty(globalThis, "__ompDedupHold");
+		}
+	});
+
+	it("rewrites a module's source with the analysis of that same source, not an older walk's", async () => {
+		// The hook carries the analysis of the walk that installed it, and that analysis holds byte offsets into
+		// the text that walk read. A later walk can read text whose imports sit elsewhere, so pairing the old
+		// offsets with the new text splices a specifier mid-token and the module fails to parse.
+		//
+		// The older load imports `dep.ts` for its type only, so Bun erases the import before evaluating the entry:
+		// that walk's source and analysis of `dep.ts` both stay live, which is what the next load has to tell apart.
+		const dep = tempDir.join("dep.ts");
+		const leaf = tempDir.join("leaf.ts");
+		const entry = tempDir.join("index.ts");
+		await Bun.write(leaf, 'export const value = "before";');
+		// The walk records where `"./leaf.ts"` sits in this text, and the hook keeps that analysis.
+		await Bun.write(dep, 'export { value } from "./leaf.ts";\nexport type Example = string;\n');
+		await Bun.write(
+			entry,
+			'import type { Example } from "./dep.ts";\nglobalThis.__ompDedupReached();\nawait globalThis.__ompDedupHold;\nexport const seen: Example = "held";\n',
+		);
+
+		const reached = Promise.withResolvers<void>();
+		const hold = Promise.withResolvers<void>();
+		Reflect.set(globalThis, "__ompDedupReached", reached.resolve);
+		Reflect.set(globalThis, "__ompDedupHold", hold.promise);
+		try {
+			// An older walk is still live and still holds its analysis of `dep.ts`.
+			const held = loadLegacyPiModule(entry, { reload: false });
+			const signalled = await Promise.race([
+				reached.promise.then(() => true),
+				held.then(
+					() => false,
+					() => false,
+				),
+			]);
+			expect(signalled).toBe(true);
+
+			// The padding moves the specifier: the recorded offsets now point into the padding, not at `"./leaf.ts"`.
+			await Bun.write(leaf, 'export const value = "after";');
+			await Bun.write(
+				dep,
+				'export const padding = "pad-pad-pad-pad";\nexport { value } from "./leaf.ts";\nexport type Example = string;\n',
+			);
+
+			const reloaded = await loadLegacyPiModule(dep);
+			expect(reloaded).toMatchObject({ padding: "pad-pad-pad-pad", value: "after" });
+
+			hold.resolve();
+			await held;
+		} finally {
+			hold.resolve();
+			Reflect.deleteProperty(globalThis, "__ompDedupReached");
+			Reflect.deleteProperty(globalThis, "__ompDedupHold");
+		}
+	});
 });

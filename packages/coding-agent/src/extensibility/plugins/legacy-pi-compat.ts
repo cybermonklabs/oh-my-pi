@@ -2777,12 +2777,15 @@ function installExtensionGraphHook(
 			const cached = asyncModules.get(sourcePath);
 			const reloadKey = mtimeTag === null ? undefined : `${sourcePath}?mtime=${mtimeTag}`;
 			const walked = reloadKey === undefined ? undefined : reloadWalkSources.get(reloadKey);
-			const sources = cached === undefined ? undefined : initialSources;
+			const initialSource = cached;
 			const resolvedImportMtimeTag = cacheBustResolvedImportModules.has(sourcePath) ? mtimeTag : null;
 			return (async () => {
 				let raw: string;
 				if (walked !== undefined && reloadKey !== undefined) {
 					reloadWalkSources.delete(reloadKey);
+					// Spend the path-keyed copy too, or an import that overlaps this load — a plain one, or another
+					// load's tag — serves bytes this load has moved past.
+					asyncModules.delete(sourcePath);
 					raw = walked;
 				} else if (cached !== undefined) {
 					// consume-once: preserves ?mtime edit-pickup for re-imports
@@ -2791,6 +2794,10 @@ function installExtensionGraphHook(
 				} else {
 					raw = await Bun.file(sourcePath).text();
 				}
+				// `initialSources` holds the analysis of the text the installing walk read, as byte offsets into
+				// that text. A later walk's text can place its imports elsewhere, so the offsets fit only the one
+				// source they were taken from; any other text has to be analysed afresh.
+				const sources = raw === initialSource ? initialSources : undefined;
 				return {
 					contents: await rewriteLegacyExtensionSource(raw, sourcePath, mtimeTag, resolvedImportMtimeTag, sources),
 					loader: getLoader(sourcePath),
