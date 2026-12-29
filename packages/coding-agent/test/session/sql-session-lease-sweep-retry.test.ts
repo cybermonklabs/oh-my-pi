@@ -26,7 +26,9 @@ if (mysqlUrl) {
 it.skipIf(!snapshotIsolation)(
 	"rejects the fifth MariaDB snapshot conflict, keeping the lease rows, claim and next sweep available",
 	async () => {
-		await using db = await openLeaseDb("mysql", mysqlUrl ?? "");
+		// The five snapshot conflicts this case counts are raised against the read view REPEATABLE READ holds across
+		// the sweep's statements: at READ COMMITTED each statement takes a new one and no conflict is raised.
+		await using db = await openLeaseDb("mysql", mysqlUrl ?? "", { isolation: "REPEATABLE READ" });
 		const id = "01a1f600-0000-7000-8000-d00000000001";
 		const file = `/sessions/--sweep-retry--/2026-12-05T00-00-01-000Z_${id}.jsonl`;
 		const now = DB_NOW.mysql;

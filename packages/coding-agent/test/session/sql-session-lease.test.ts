@@ -1251,7 +1251,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		}, 90_000);
 
 		it("makes a claim wait for a write in flight from a store that holds no claim on the session", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
+			// What the claim waits on is the gap REPEATABLE READ locks where the missing lease row would go. At READ
+			// COMMITTED that lookup leaves no gap lock, so the claim answers before the write is let go.
+			await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 			let gate: GatedClient | undefined;
 			const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
 			const writer = await db.open({
@@ -1285,9 +1287,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		}, 30_000);
 
 		it("keeps two lease tables apart: a write in flight under one table's lease makes no claim of the same session id under another wait", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
+			// The claim of the other table must wait only when the tables are the same, which is decided by the gap
+			// lock REPEATABLE READ takes where the missing lease row would go. At READ COMMITTED there is no such
+			// lock, so this case passes with both tables as well, and would not see a store that read the wrong one.
+			await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 			// Another session and lease table on the same database, as a second deployment would have.
-			await using elsewhere = await openLeaseDb(adapter, url ?? "");
+			await using elsewhere = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 			let gate: GatedClient | undefined;
 			const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
 			const writer = await db.open({
@@ -1395,7 +1400,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		}
 
 		it("bounds a claim behind a stalled write from a store that holds no claim by its wait, except on MySQL, which bounds no INSERT", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
+			// What the claim waits on is the gap REPEATABLE READ locks where the missing lease row would go. At READ
+			// COMMITTED that lookup leaves no gap lock, so the claim answers before the write is let go.
+			await using db = await openLeaseDb(adapter, url ?? "", { isolation: "REPEATABLE READ" });
 			const holdMs = 10_000;
 			const waitMs = 3000;
 			let gate: GatedClient | undefined;
