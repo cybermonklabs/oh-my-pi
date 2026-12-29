@@ -43,6 +43,8 @@ print(f"## cases that differ between {la} and {lb}")
 same = 0
 for id in [*ca, *(i for i in cb if i not in ca)]:
     x, y = ca.get(id), cb.get(id)
+    if id.startswith("low-"):
+        continue  # which programs start is chance: see "omp with few descriptors or threads"
     if not x or not y or x.get("missing") or y.get("missing"):
         print(f"- {id}: missing in {la if not x or x.get('missing') else lb}")
         continue
@@ -91,7 +93,7 @@ for name, probes in ((la, pa), (lb, pb)):
         p = probes.get(id)
         if p and not p.get("missing"):
             print(f"- {name} {id}: nice {p['nice']}, SigIgn {p['status'].get('SigIgn')}, umask {p['umask']}")
-for kind, title in (("state", "omp's own state"), ("nice", "nice values at the start"), ("round", "rounds"), ("rpc", "results by RPC"), ("error", "errors"), ("exit", "end")):
+for kind, title in (("limited", "omp with few descriptors or threads"), ("state", "omp's own state"), ("nice", "nice values at the start"), ("round", "rounds"), ("rpc", "results by RPC"), ("error", "errors"), ("exit", "end")):
     rows = [(n, r) for n, rs in ((la, a), (lb, b)) for r in rs if r["kind"] == kind]
     if rows:
         print(f"## {title}")

@@ -16,6 +16,7 @@ import collections
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -28,8 +29,9 @@ import time
 here = os.path.dirname(os.path.abspath(__file__))
 omp, label, mode, out_path = sys.argv[1:5]
 opt = {sys.argv[i]: sys.argv[i + 1] for i in range(5, len(sys.argv) - 1) if sys.argv[i].startswith("--")}
-omp_nice = int(opt.get("--omp-nice", "0"))
-base = os.path.realpath(os.path.join(os.environ["TRACK_BASE"], f"{label}-{mode}-{omp_nice}"))
+param = opt.get("--omp-nice", "0")
+omp_nice = 0 if mode == "limit" else int(param)
+base = os.path.realpath(os.path.join(os.environ["TRACK_BASE"], f"{label}-{mode}-{param}"))
 os.makedirs(base)
 home, proj, tmp = (os.path.join(base, d) for d in ("home", "proj", "tmp"))
 agent_dir = os.path.join(home, ".omp", "agent")
@@ -47,6 +49,10 @@ def out(kind, **data):
     out_f.write(json.dumps({"kind": kind, "label": label, "mode": mode, **data}) + "\n")
     out_f.flush()
 
+
+cmd_flags = ["--mode", "rpc", "--no-extensions", "--no-skills", "--no-lsp", "--model", "forkstub/fork-stub"]
+if not label.startswith("published"):
+    cmd_flags.append("--offline")
 
 # ---------------------------------------------------------------- cases
 
@@ -170,6 +176,8 @@ def tracking_cases():
     add("fds-3-200-time", loop.replace("WAY", "time -l /bin/sh -c").replace("WAIT", "2>/dev/null"), f)
     add("fds-3-200-job", "for n in $(seq 3 200); do eval \"/bin/sh -c 'echo x > made$n' $n>log &\"; wait $!; s=$?; [ $s = 0 ] || echo \"fd $n: status $s\"; done; echo end", f)
     add("fds-close", "for n in $(seq 3 200); do eval \"/bin/sh -c 'echo x > made$n' $n>&-\"; s=$?; [ $s = 0 ] || echo \"fd $n: status $s\"; done; echo end", f)
+    # The same numbers for a FIFO that only the child may open: the child that opens its redirections itself.
+    add("fds-3-200-fifo", "/bin/mkfifo p; for n in $(seq 3 200); do /bin/cat p > /dev/null & eval \"/bin/sh -c 'echo x > made$n' $n>p &\"; wait $!; s=$?; [ $s = 0 ] || echo \"fd $n: status $s\"; wait; done; echo end; /bin/rm p", f, timeout=120)
     add("fds-twelve", "/bin/sh -c 'echo x > made; echo a >&14' 3>l3 4>l4 5>l5 6>l6 7>l7 8>l8 9>l9 10>l10 11>l11 12>l12 13>l13 14>l14; echo $?", f)
     for n in [3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 32, 64, 256]:
         add(f"nofile-{n}", f"(ulimit -n {n}; /bin/sh -c 'echo x > made'; echo $?)", f)
@@ -200,6 +208,11 @@ def tracking_cases():
     # An abort from outside, then the next call.
     add("abort", "/bin/sh -c 'echo x > before; echo > started; /bin/sleep 33; echo y > after'", f, group="abort", truth=False)
     add("abort-next", "/bin/sh -c 'X'".replace("X", COMBO), f, group="abort-next")
+    # omp under omp: a tree has one listener, so the inner omp's programs are tracked by the outer one alone.
+    groups["nested-inner"] = [[{"name": "bash", "args": {"command": f"cd {proj}/nested\n/bin/sh -c 'echo x > made'; echo status $?"}}]]
+    inner = " ".join([omp, *cmd_flags])
+    show = py('import json,os,sys\nfor l in open(os.environ["TMPDIR"]+"/nested.out"):\n  e=json.loads(l)\n  if e.get("type")=="tool_execution_end":\n    r=e["result"]; print("inner:", r["content"][0]["text"].split("[")[0].strip(), [os.path.basename(c["args"]["path"]) for c in (r.get("details") or {}).get("changes") or []])')
+    add("nested", "(echo '{\"id\":\"r1\",\"type\":\"prompt\",\"message\":\"RUN-GROUP-MAIN:nested-inner\"}'; /bin/sleep 15) | " + inner + " --no-session > $TMPDIR/nested.out 2> $TMPDIR/nested.err; echo end $?; " + show + "; /usr/bin/tail -c 300 $TMPDIR/nested.err", group="nested", timeout=90)
     # Four subagents at once in one directory: each call reports its own files.
     for s in range(4):
         for k in range(6):
@@ -270,6 +283,35 @@ def many_cases():
     add("soak-write", "for i in $(seq 500); do /bin/sh -c \"echo $i > w$((i % 50))\"; done; echo ended", group="soak", timeout=280)
 
 
+def limit_cases():
+    """omp with few descriptors (`limit:256`: its hard and soft open-files limit) or few threads (`limit:u20`: 20 more than at its start)."""
+    add("low-before", "/bin/sh -c 'echo x > made'; echo status $?", group="low-before", truth=False)
+    for r in range(ROUNDS):
+        g = f"low-{r}"
+        loop = lambda n, body: f"for i in $(seq {n}); do {body} & done; wait; echo ended"
+        add(f"{g}-many", loop(200, '/bin/sh -c "echo $i > m$i"'), group=g, truth=False, timeout=120)
+        add(f"{g}-held", loop(200, '/bin/sh -c "/bin/sleep 0.5; echo $i > m$i"'), group=g, truth=False, timeout=120)
+        add(f"{g}-pipes", loop(80, '/bin/sh -c "echo $i > m$i; echo t" | /bin/sh -c "/bin/cat > b$i"'), group=g, truth=False, timeout=120)
+        add(f"{g}-python", loop(60, '/usr/bin/python3 -I -c "open(\'m$i\',\'w\').write(\'x\')"'), group=g, truth=False, timeout=120)
+        for s in range(4):
+            add(f"low-sub-{r}-{s}", loop(50, '/bin/sh -c "/bin/sleep 0.1; echo $i > m$i"'), group=f"low-subs-{r}-{s}", truth=False, timeout=120)
+        groups[f"low-subs-{r}"] = [{"task": [f"low-subs-{r}-{s}" for s in range(4)]}]
+    add("low-after", "/bin/sh -c 'echo x > made'; echo status $?", {}, group="low-after")
+
+
+def limited(id, end):
+    """How the programs of one call of `limit` ended: by the errors they wrote and the files they left."""
+    root = cases[id]["root"]
+    disk = {n: open(os.path.join(root, n)).read() for n in os.listdir(root)}
+    got = reported(end.get("details"), root)
+    lines = [re.sub(r"\d+", "N", line) for line in end["text"].splitlines()]
+    lines = [line for line in lines if line.strip() and not re.match(r"ended|\[took|\[next call|status N", line)]
+    full = {n for n, text in disk.items() if text}
+    out("limited", id=id, ms=round(end["ms"]), ended="ended" in end["text"] or "status 0" in end["text"], enosys=sum("not implemented" in line for line in lines),
+        no_descriptor=sum("Too many open files" in line for line in lines), files=len(disk), empty_files=len(disk) - len(full), full_files=len(full),
+        full_files_reported=len(full & set(got)), errors=collections.Counter(line[:160] for line in lines).most_common(8))
+
+
 # ---------------------------------------------------------------- the program
 
 def free_port():
@@ -280,7 +322,7 @@ def free_port():
     return port
 
 
-{"cases": lambda: (tracking_cases(), seeing_cases()), "nice": lambda: (seeing_cases(), nice_cases()), "many": many_cases}[mode]()
+{"cases": lambda: (tracking_cases(), seeing_cases()), "nice": lambda: (seeing_cases(), nice_cases()), "many": many_cases, "limit": limit_cases}[mode]()
 script_file = os.path.join(base, "script.json")
 with open(script_file, "w") as f:
     json.dump(groups, f)
@@ -307,12 +349,12 @@ env = {
     "PATH": os.environ["PATH"], "HOME": home, "TMPDIR": tmp, "LANG": "C.UTF-8", "TERM": "dumb",
     "USER": os.environ.get("USER", "runner"), "FORK_STUB_KEY": "fork-stub-key", "TRACK_OUT": rec_file,
 }
-cmd = [omp, "--mode", "rpc", "--no-extensions", "--no-skills", "--no-lsp", "-e", os.path.join(here, "track-ext.ts"), "--model", "forkstub/fork-stub"]
-if not label.startswith("published"):
-    cmd.append("--offline")
+cmd = [omp, *cmd_flags, "-e", os.path.join(here, "track-ext.ts")]
 if omp_nice:
     cmd = ["/usr/bin/nice", "-n", str(omp_nice), *cmd]
-proc = subprocess.Popen(cmd, cwd=proj, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+files_limit = int(param) if mode == "limit" and param.isdigit() else None
+few_files = (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files_limit, files_limit))) if files_limit else None
+proc = subprocess.Popen(cmd, preexec_fn=few_files, cwd=proj, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 events: list[dict] = []
 cond = threading.Condition()
 errlines: list[str] = []
@@ -438,6 +480,9 @@ def left_in_base():
     return sorted(got)
 
 
+lasting: set[str] = set()  # omp's children before the first call: its own helpers
+
+
 def state(at, settle=0.0):
     """omp's own state; with `settle`, once its children are gone and two looks agree, at most that many seconds later."""
     def look():
@@ -476,7 +521,7 @@ def state(at, settle=0.0):
     while time.monotonic() - t0 < settle:
         time.sleep(0.5)
         n = look()
-        if not n["children"] and (n["threads"], n["fds"]) == (s["threads"], s["fds"]) and time.monotonic() - t0 > settle / 2:
+        if not set(n["children"]) - lasting and (n["threads"], n["fds"]) == (s["threads"], s["fds"]) and time.monotonic() - t0 > settle / 2:
             s = n
             break
         s = n
@@ -592,7 +637,7 @@ try:
     t0 = time.monotonic()
     wait_until(lambda: any(e.get("type") == "ready" for e in events) or time.monotonic() - t0 > 4, 60, "start")
     time.sleep(1.0)
-    state("before the first call")
+    lasting |= set(state("before the first call")["children"])
     if mode == "cases":
         prompt("main", 900)
         state("after the tracking cases", settle=3)
@@ -606,9 +651,31 @@ try:
 
         prompt("abort", 120, during=abort, need_results=False)
         prompt("abort-next")
+        prompt("nested")
         state("after the abort", settle=3)
         prompt("subs")
         state("at the end", settle=5)
+    elif mode == "limit":
+        prompt("low-before")
+        if param.startswith("u"):
+            threads = 0
+            for name in os.listdir("/proc"):
+                try:
+                    if name.isdigit() and os.stat(f"/proc/{name}").st_uid == os.getuid():
+                        threads += len(os.listdir(f"/proc/{name}/task"))
+                except OSError:
+                    pass
+            most = threads + int(param[1:])
+            resource.prlimit(proc.pid, resource.RLIMIT_NPROC, (most, most))
+            out("round", group="threads of this user", now=threads, most=most)
+        state("before the many", settle=4)
+        for r in range(ROUNDS):
+            for g in (f"low-{r}", f"low-subs-{r}"):
+                t0 = time.monotonic()
+                prompt(g, 700)
+                out("round", group=g, seconds=round(time.monotonic() - t0, 2))
+        state("after the many", settle=10)
+        prompt("low-after")
     elif mode == "nice":
         prompt("see")
         if early:
@@ -659,6 +726,8 @@ finally:
     for id in cases:
         if id in ends:
             judge(id, ends[id])
+            if id.startswith("low-"):
+                limited(id, ends[id])
             if id.startswith("see-"):
                 seen(id)
             elif id.startswith("early-"):

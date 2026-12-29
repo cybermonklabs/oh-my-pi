@@ -1,7 +1,7 @@
 {
   "programs": {
     "branch": {
-      "run": "52454444151"
+      "run": "52459035436"
     },
     "base": {
       "run": "52441321408"
@@ -23,11 +23,11 @@
       "autobg": ""
     },
     {
-      "name": "cases-yama0-try",
-      "modes": "cases",
-      "programs": "base base-again",
-      "yama": "0",
-      "autobg": "1"
+      "name": "limit-try",
+      "modes": "limit:256 limit:128 limit:u20",
+      "programs": "base published",
+      "yama": "",
+      "autobg": ""
     }
   ]
 }
