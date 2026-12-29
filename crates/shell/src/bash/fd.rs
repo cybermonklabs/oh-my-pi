@@ -693,13 +693,18 @@ impl File for TaggedOutput {
 }
 
 /// A non-owning [`FdRef`] ([`FdRef::downgrade`]).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FdWeak(std::sync::Weak<FdObj>);
 
 impl FdWeak {
 	/// Whether any fd table (or other holder) still has the object.
 	pub fn is_alive(&self) -> bool {
 		self.0.strong_count() > 0
+	}
+
+	/// The handle, `None` once every holder has let go of the object.
+	pub(crate) fn upgrade(&self) -> Option<FdRef> {
+		self.0.upgrade().map(FdRef)
 	}
 
 	/// Whether it is a handle to the same object as `r`.

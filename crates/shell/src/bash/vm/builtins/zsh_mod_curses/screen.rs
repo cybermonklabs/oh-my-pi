@@ -15,7 +15,8 @@ use bstr::BString;
 use serde::{Deserialize, Serialize};
 
 use crate::bash::{
-	FdRef, Mark,
+	Mark,
+	fd::FdWeak,
 	vm::zsh::{
 		terminfo_db::{TParm, TermInfo, tparm, tputs},
 		wcwidth::wcwidth,
@@ -154,10 +155,11 @@ impl Screen {
 }
 
 /// The part of the screen `zcurses input` writes that a writer thread took
-/// last and that has not settled, with the descriptor it went to. Live state
-/// of that file: not saved, and not part of any value it sits in.
+/// last and that has not settled, with the descriptor it went to, which this
+/// does not keep open: the reader of a FIFO waits for its last writer. Live
+/// state of that file: not saved, and not part of any value it sits in.
 #[derive(Clone, Debug, Default)]
-pub struct Unsettled(pub Option<(FdRef, Mark)>);
+pub struct Unsettled(pub Option<(FdWeak, Mark)>);
 
 impl PartialEq for Unsettled {
 	fn eq(&self, _: &Self) -> bool {

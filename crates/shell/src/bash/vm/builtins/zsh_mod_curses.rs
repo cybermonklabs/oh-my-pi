@@ -340,8 +340,12 @@ fn flush_now(ctx: &Ctx<'_, '_>, c: &mut Curses) -> Result<(), Need> {
 	let mut tcx = Context::from_waker(&ctx.k.waker);
 	loop {
 		if let Some((file, mark)) = &c.unsettled.0 {
-			let Poll::Ready(settled) = file.poll_settle_marked(&mut tcx, std::slice::from_ref(mark))
-			else {
+			let settled = match file.upgrade() {
+				Some(file) => file.poll_settle_marked(&mut tcx, std::slice::from_ref(mark)),
+				// Closed since the thread took the part: the part is the thread's.
+				None => Poll::Ready(Ok(())),
+			};
+			let Poll::Ready(settled) = settled else {
 				return Err(Need::Park(WaitKey::Write { fd: 1 }));
 			};
 			c.unsettled.0 = None;
@@ -356,7 +360,7 @@ fn flush_now(ctx: &Ctx<'_, '_>, c: &mut Curses) -> Result<(), Need> {
 		match h.poll_write_marked(&mut tcx, &c.pending) {
 			Poll::Ready(Ok((n, mark))) if n > 0 => {
 				c.pending = c.pending.split_off(n.min(c.pending.len()));
-				c.unsettled.0 = mark.map(|mark| (h.clone(), mark));
+				c.unsettled.0 = mark.map(|mark| (h.downgrade(), mark));
 			},
 			Poll::Ready(_) => c.pending.clear(),
 			Poll::Pending => return Err(Need::Park(WaitKey::Write { fd: 1 })),
