@@ -944,6 +944,21 @@ describe("ExtensionRunner", () => {
 			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
 		});
 
+		it("keeps a handler's structured copy of a rebuilt compaction summary in the cached prefix", async () => {
+			const { runner } = await setup({
+				"context-structured-copy.ts": ext(
+					`pi.on("context", event => ({ messages: event.messages.map(message => structuredClone(message)) }));`,
+				),
+			});
+			const keptId = sessionManager.appendMessage({ role: "user", content: "kept turn", timestamp: 1 });
+			sessionManager.appendCompaction("Earlier work.", undefined, keptId, 100);
+			const history = sessionManager.buildSessionContext().messages;
+			expect(history.map(message => message.role)).toEqual(["compactionSummary", "user"]);
+
+			const projected = await runner.emitContext(history);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+		});
+
 		it("marks a rewrite to a differently shaped cycle per-call", async () => {
 			const { runner } = await setup({
 				"context-cycle.ts": ext(`pi.on("context", event => ({

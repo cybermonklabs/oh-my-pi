@@ -156,7 +156,7 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	restoreCachedHeaders?: (model: Readonly<Model>) => Pick<Model, "headers" | "resolveHeaders"> | undefined;
 	/** Optional dynamic endpoint fetcher. */
 	fetchDynamicModels?: (signal?: AbortSignal) => Promise<readonly ModelSpec<TApi>[] | null>;
-	/** Whether this discovery still owns its cache row when its fetch completes. */
+	/** Whether this discovery still owns its cache row: asked when its fetch completes, and in the step that stores the row. */
 	shouldWriteCache?: () => boolean;
 	/** Optional stencil.so fallback hook. */
 	modelsDev?: ModelsDevFallback<TApi, TModelsDevPayload>;
@@ -618,6 +618,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				staticModels,
 				restorableHeaderFallback,
 				signal,
+				options.shouldWriteCache,
 			);
 		// A retained roster is still the endpoint's last authoritative answer, also
 		// where re-merging it with today's static catalog changed its payload: the

@@ -322,23 +322,42 @@ fn terminfo(ctx: &mut Ctx<'_, '_>, term: &[u8]) -> Result<Option<Arc<TermInfo>>,
 	Ok(terminfo_db::load(term, &env))
 }
 
-/// Queue curses' buffered output on stdout.
+/// Queue curses' buffered output on stdout. A part [`flush_now`] handed to a
+/// writer thread before it (a trap ran `zcurses refresh` while `input`
+/// waited) goes out first; its result is no longer curses' to settle.
 fn flush(ctx: &mut Ctx<'_, '_>, c: &mut Curses) {
+	c.unsettled.0 = None;
 	let out = std::mem::take(&mut c.pending);
 	ctx.out(&out);
 }
 
 /// Write curses' buffered output now (before `input` waits for a key):
-/// parks while the terminal does not take it.
+/// parks while the terminal does not take it, or while what its writer
+/// thread took is not out yet. Each part is settled before the next one
+/// goes, so a part that fails after the thread took it ends the output.
 fn flush_now(ctx: &Ctx<'_, '_>, c: &mut Curses) -> Result<(), Need> {
 	let h = ctx.vp.fds.handle(1);
 	let mut tcx = Context::from_waker(&ctx.k.waker);
-	while !c.pending.is_empty() {
-		match h.poll_write(&mut tcx, &c.pending) {
-			Poll::Ready(Ok(n)) if n > 0 => {
-				c.pending = c.pending.split_off(n.min(c.pending.len()));
-			},
+	loop {
+		if let Some((file, mark)) = &c.unsettled.0 {
+			let Poll::Ready(settled) = file.poll_settle_marked(&mut tcx, std::slice::from_ref(mark))
+			else {
+				return Err(Need::Park(WaitKey::Write { fd: 1 }));
+			};
+			c.unsettled.0 = None;
 			// A failed write loses the output, as ncurses' does.
+			if settled.is_err() {
+				c.pending.clear();
+			}
+		}
+		if c.pending.is_empty() {
+			break;
+		}
+		match h.poll_write_marked(&mut tcx, &c.pending) {
+			Poll::Ready(Ok((n, mark))) if n > 0 => {
+				c.pending = c.pending.split_off(n.min(c.pending.len()));
+				c.unsettled.0 = mark.map(|mark| (h.clone(), mark));
+			},
 			Poll::Ready(_) => c.pending.clear(),
 			Poll::Pending => return Err(Need::Park(WaitKey::Write { fd: 1 })),
 		}
@@ -1495,6 +1514,77 @@ mod tests {
 		assert_eq!((c.wins[w].cury, c.wins[w].curx), (1, 2));
 		assert_eq!(c.cell(w, 0, 3).ch, u32::from(b' '));
 	}
+
+	/// `zcurses input` writes a screen of three parts to a terminal that goes
+	/// away while the writer thread holds the first one: that part fails, and
+	/// the rest of the screen is dropped, as ncurses drops it. Handed off
+	/// without its mark, the part's error was lost and the rest was written
+	/// after it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn input_drops_the_rest_of_the_screen_once_a_part_fails_after_its_hand_off() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::input_drops_the_rest_of_the_screen_once_a_part_fails_after_its_hand_off"
+			),
+			|| {
+				use std::{
+					sync::atomic::Ordering,
+					time::{Duration, Instant},
+				};
+
+				use crate::bash::{
+					Engine, EngineConfig, MemStore,
+					fd::FdTable,
+					ids::Vpid,
+					signal::SigSet,
+					vm::{Kernel, proc::Vproc, state},
+				};
+
+				let mut store = MemStore::new();
+				let root = state::Root::load(&mut store).unwrap();
+				let engine = Engine::new(EngineConfig::default());
+				let mut k = Kernel::new(&engine, root, BString::from("zsh"), std::process::id());
+				let mut host = crate::process::NativeHost::new(
+					None,
+					false,
+					Vec::new(),
+					SigSet::default(),
+					0,
+					false,
+				);
+				let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
+				let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+				let file =
+					crate::sys::StdFile::new(std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
+				let mut vp =
+					Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+				vp.fds
+					.set(1, Some(FdRef::open(Box::new(file), crate::bash::fd::FdOrigin::Host)));
+				let ctx = Ctx::new(&mut k, &mut cx, &mut vp, &[], 0, "zcurses");
+				let mut c = Curses::new(BString::from("xterm"), 24, 80);
+				// A writer thread takes at most 64 KiB at once.
+				c.pending = vec![b'x'; 3 * (64 << 10)];
+				let held = crate::sys::hold_writers();
+				assert!(matches!(flush_now(&ctx, &mut c), Err(Need::Park(_))));
+				drop(peer);
+				drop(held);
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while flush_now(&ctx, &mut c).is_err() {
+					assert!(Instant::now() < deadline, "DEADLINE: the screen was not done within 10 s");
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				assert!(c.pending.is_empty());
+				assert_eq!(
+					crate::sys::CHUNKS_FAILED.load(Ordering::SeqCst),
+					1,
+					"parts of the screen written after the first one failed"
+				);
+			},
+		);
+	}
+
 	/// `zcurses refresh` from a trap while `input` waits for the writer
 	/// thread to write the screen it took: the bytes the thread holds are not
 	/// queued again, so the terminal gets them once. The flush queued all of

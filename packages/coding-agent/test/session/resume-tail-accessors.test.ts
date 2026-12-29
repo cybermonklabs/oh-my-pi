@@ -27,6 +27,7 @@ const METADATA: Record<string, true> = {
 	getStorage: true,
 	getSessionDir: true,
 	getSessionId: true,
+	getJournal: true,
 	getLeftSessionsMark: true,
 	getLeftSessions: true,
 	getSessionFile: true,

@@ -97,12 +97,14 @@ import {
 	type KeptWholeKind,
 	keptWholeKindOf,
 	newestKeptOnPath,
+	type ReadCompactions,
 	readCompactions,
 	streamedKeptStart,
 } from "./cold-entry-policy";
 import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
+import type { Journal } from "./compaction-summary-entry";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -934,6 +936,13 @@ interface BranchMemo extends BranchFacts {
 	 * the index only ever adds siblings and user turns.
 	 */
 	fork: number | undefined;
+	/** The part of `branch` from a cut on ({@link SessionEntryIndex.branchViewFrom}), and what it was taken at. */
+	fromCut?: {
+		readonly start: number;
+		readonly compactions: ReadCompactions["distinct"];
+		readonly revision: number;
+		readonly view: SessionEntry[];
+	};
 }
 
 /** The facts of {@link BranchMemo} found by a walk over `branch`. */
@@ -1102,6 +1111,8 @@ export class SessionEntryIndex {
 		let extended = false;
 		if (current && nextLeaf === entry.id && entry.parentId === previousLeaf && entry.parentId !== null) {
 			const position = cache.branch.push(entry) - 1;
+			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
+			cache.fromCut?.view.push(entry);
 			cache.positions.set(entry.id, position);
 			if (entry.type === "compaction") cache.compactions.push(position);
 			const kind = keptWholeKindOf(entry);
@@ -1363,6 +1374,30 @@ export class SessionEntryIndex {
 	}
 
 	/**
+	 * `branchView(false)` from `start`, the cut `compactions` give on it, to the leaf. The same array while the branch
+	 * view, `start`, `compactions` and `revision` (the entries' body revision) hold; an insert that extends the branch
+	 * view grows it at its end in the same step, so a holder sees what a holder of `branchView()` sees. A change of any
+	 * of them gives a new array, and an array handed out changes only by that growth. Read-only for callers, as
+	 * `branchView()`'s.
+	 */
+	branchViewFrom(start: number, compactions: ReadCompactions, revision: number): readonly SessionEntry[] {
+		const memo = this.#memo(false);
+		const { distinct } = compactions;
+		const kept = memo.fromCut;
+		if (
+			kept?.start === start &&
+			kept.revision === revision &&
+			kept.compactions.length === distinct.length &&
+			kept.compactions.every((compaction, index) => compaction?.entry === distinct[index]?.entry)
+		) {
+			return kept.view;
+		}
+		const view = memo.branch.slice(start);
+		memo.fromCut = { start, compactions: distinct, revision, view };
+		return view;
+	}
+
+	/**
 	 * The branch memo, built by one walk from the leaf when the last one no longer holds. Fenced, it meets the fence
 	 * where a walk would: a walk from the leaf ends early only at an entry whose parent the index lacks, which is the
 	 * branch's first entry.
@@ -1503,9 +1538,6 @@ export interface EntryReference {
 export interface DurableEntry extends EntryReference {
 	readonly [durableEntryBrand]: true;
 }
-
-/** The identity of one journal in this process. A move, a rename and a reload keep it, and each copy gets its own. */
-type Journal = object;
 
 /** The live journal each binding was made for: ids alone would accept a journal this process has since left. */
 const boundJournals = new WeakMap<JournalBinding, Journal>();
@@ -4001,7 +4033,7 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 		this.#sessionFile = next;
 		// The parent's copy holds a copy of this transcript, which this manager goes on in.
-		this.#journal = {};
+		this.#journal = { copiedFrom: this.#journal };
 		this.#header = { ...this.#header, journalId: undefined };
 		this.#storedJournalId = undefined;
 		this.#heldAdoptionFile = undefined;
@@ -4754,7 +4786,8 @@ export class SessionManager {
 		this.#storedJournalId = undefined;
 		this.#closeWriterEventually();
 		this.#sessionFile = to;
-		this.#journal = {};
+		// The sibling is a copy of the journal left behind.
+		this.#journal = { copiedFrom: this.#journal };
 		this.#moveOffOwed = undefined;
 		// A switch loading its new file leaves this sibling, not the session moved off (see #activeSwitch).
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: to };
@@ -9754,7 +9787,7 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#storedJournalId = undefined;
-		this.#resetJournalProvenance();
+		this.#resetJournalProvenance(undefined, undefined, { copiedFrom: this.#journal });
 
 		const reservedCopy = options?.copyArtifacts ? reserveArtifactCopy(this.#sessionFile) : undefined;
 		if (reservedCopy) this.#pendingArtifactCopy = reservedCopy;
@@ -12305,6 +12338,17 @@ export class SessionManager {
 	}
 
 	/**
+	 * The journal this manager holds, which a compaction summary's link to its compaction names: kept through a move,
+	 * a rename and a reload of this journal, and shared with a clone it is handed to, and new for another one, even a
+	 * copy under the same header id. A copy this manager goes on in (a fork, a branch, a move off a file another
+	 * process writes, a subagent's transcript following its parent's copy) names the journal it was copied from
+	 * ({@link Journal.copiedFrom}).
+	 */
+	getJournal(): Journal {
+		return this.#journal;
+	}
+
+	/**
 	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
 	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
 	 */
@@ -13782,12 +13826,18 @@ export class SessionManager {
 	 * than the one the context starts from), so a reader of the recent turns
 	 * reads no older body.
 	 * The whole branch when the context uses no compaction.
+	 * The array is the manager's memo, as `getBranchView()`'s is: never mutate it, and copy it to keep what it holds
+	 * across an await. It stays the same array while the branch view, the cut, the compactions the cut comes from and
+	 * the body revision hold, and an entry that extends the leaf is pushed onto it in the same step as onto the branch
+	 * view. Once any of them changes, a call returns a new array; the one handed out grows only with the branch view it
+	 * was taken from, until a call replaces it or that view is dropped.
 	 */
-	getBranchFromCut(): SessionEntry[] {
+	getBranchFromCut(): readonly SessionEntry[] {
 		if (this.#history) this.readReducer(modelContextReducer, { model: this.#coldCutModel });
 		const branch = this.#index.branchView(false);
 		const facts = this.#index.branchFacts();
-		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel, facts), facts));
+		const compactions = readCompactions(branch, this.#coldCutModel, facts);
+		return this.#index.branchViewFrom(coldCutPathIndex(branch, compactions, facts), compactions, this.#bodyRevision);
 	}
 
 	/**
@@ -13830,7 +13880,11 @@ export class SessionManager {
 			// The entries the cut keeps, made whole just now: no write made them whole.
 			this.#coldStore?.takeHydrated(this.#owns);
 		}
-		const buildOptions = { resolveFrameData: (data: string) => this.resolveFrameData(data), ...options };
+		const buildOptions = {
+			resolveFrameData: (data: string) => this.resolveFrameData(data),
+			journal: this.#journal,
+			...options,
+		};
 		const context = options?.transcript
 			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 					...buildOptions,
@@ -14426,7 +14480,7 @@ export class SessionManager {
 		this.#storedJournalId = undefined;
 		this.#reindexEntries();
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
-		this.#resetJournalProvenance();
+		this.#resetJournalProvenance(undefined, undefined, { copiedFrom: this.#journal });
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#forceFileCreation = this.#persist;

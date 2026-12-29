@@ -74,6 +74,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { copyCompactionSummaryEntry } from "./compaction-summary-entry";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { isModelCooldownHold } from "./model-cooldown-guard";
@@ -839,16 +840,21 @@ function endsOnTurn(last: LastMessage | undefined, entryId: string | undefined, 
  * what `holds` looks for: the search then stops inside it. The turn running now is usually written after that cut, but
  * a compaction appended while it runs can put its cut past the turn's entries. When the newest part does not hold the
  * entry, the history is read first and the whole branch is searched: each caller awaits this before the turn goes on.
+ *
+ * It is a copy of the branch as it stood at the call, to the leaf of that moment. The manager's views grow when an
+ * entry is appended, and the caller searches only after its await, so an entry appended meanwhile (a later reply equal
+ * to the one the recovery looks for) must not be in what it searches.
  */
 async function storedBranchFor(
 	sessionManager: SessionManager,
 	holds: (newest: readonly SessionEntry[]) => boolean,
 ): Promise<readonly SessionEntry[]> {
-	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView();
+	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView().slice();
 	const newest = sessionManager.getBranchFromCut();
-	if (holds(newest)) return newest;
+	if (holds(newest)) return newest.slice();
+	const leafId = sessionManager.getLeafId();
 	await sessionManager.loadHistory();
-	return sessionManager.getBranchView();
+	return leafId === null ? [] : sessionManager.getBranch(leafId);
 }
 
 /** How a retry saga's pending error entries are annotated when it closes. */
@@ -2632,16 +2638,19 @@ export class TurnRecovery {
 	/**
 	 * Move the persisted leaf to the parent of `branch[cutIndex]`, dropping that entry and the rest of the
 	 * branch, then re-append the rows kept out of context that trailed it: they belong to the transcript,
-	 * not to the discarded turn, and active context keeps them too.
+	 * not to the discarded turn, and active context keeps them too. `branch` is the caller's copy from before
+	 * its await: a row that landed since follows the copy's last entry on the branch as it stands now, and a
+	 * branch the leaf moved to since, without that entry, gives none.
 	 */
 	#cutBranchBefore(branch: readonly SessionEntry[], cutIndex: number): void {
-		const parentId = branch[cutIndex]!.parentId;
-		const kept = branch
-			.slice(cutIndex + 1)
-			.filter(
-				(entry): entry is CustomMessageEntry =>
-					entry.type === "custom_message" && entry.excludeFromContext === true,
-			);
+		const { parentId } = branch[cutIndex]!;
+		const lastId = branch.at(-1)!.id;
+		const current = this.#host.sessionManager.getLoadedBranch();
+		const lastIndex = current.findLastIndex(entry => entry.id === lastId);
+		const landed = lastIndex < 0 ? [] : current.slice(lastIndex + 1);
+		const kept = [...branch.slice(cutIndex + 1), ...landed].filter(
+			(entry): entry is CustomMessageEntry => entry.type === "custom_message" && entry.excludeFromContext === true,
+		);
 		this.#host.withBashBranchTransition(() => {
 			if (parentId === null) {
 				this.#host.sessionManager.resetLeaf();
@@ -5998,10 +6007,12 @@ export class TurnRecovery {
 			if (remaining.length === 0) {
 				const bare: AgentMessage & ReplyLeftOutCarrier = { ...withoutLeftOutTurns(message) };
 				delete bare[kReplyLeftOut];
+				copyCompactionSummaryEntry(bare, message);
 				return bare;
 			}
 			const updated: AgentMessage & LeftOutTurnsCarrier = { ...withoutLeftOutTurns(message) };
 			setLeftOutTurns(updated, remaining);
+			copyCompactionSummaryEntry(updated, message);
 			return updated;
 		});
 		return changed ? next : undefined;

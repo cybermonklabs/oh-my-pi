@@ -443,7 +443,7 @@ function countReads(test: TestSession) {
 	let messages = 0;
 	let counting = true;
 	let leftOut = 0;
-	const counted = <T extends object>(array: T[]): T[] =>
+	const counted = <T extends readonly object[]>(array: T): T =>
 		new Proxy(array, {
 			get(target, key, receiver) {
 				if (counting && typeof key === "string" && INDEX_KEY.test(key)) messages++;
