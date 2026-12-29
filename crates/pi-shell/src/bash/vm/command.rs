@@ -18,7 +18,7 @@ use super::{
 	builtins::{self, Chunk, Control, Ctx, Lhs, Need},
 	exec::{self, Flow, expanding, line_of},
 	expand::{CompoundElem, Expander, Stop, compound_text},
-	probe::{self, Search, absolute, candidates},
+	probe::{self, Search, absolute, candidates, names_a_path},
 	proc::{
 		AssignValue, Awaited, BangStage, BusySpawn, CommandName, DeferPhase, ExecAs, ExecState,
 		Frame, FrameKind, JobState, Live, PathSearch, PendingWrite, Prefix, Probe, ProbeResult,
@@ -2152,9 +2152,7 @@ pub(super) fn forks_for(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	let mut at = 0;
 	let mut via = Via::Plain;
 	while let Some(name) = argv.get(at) {
-		let has_slash = name.contains(&b'/')
-			|| (k.engine.config().platform == crate::bash::ids::Platform::Windows
-				&& name.contains(&b'\\'));
+		let has_slash = names_a_path(name, k.engine.config().platform);
 		let rctx = ResolveCtx { has_slash, via };
 		let Ok(resolved) = resolve(k, cx, vp, name, mode, rctx) else {
 			return false;
@@ -2218,9 +2216,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			// Borrowed (the resolution only reads `vp`): no copy of the
 			// name per command.
 			let name = &current_argv(vp)[0];
-			let has_slash = name.contains(&b'/')
-				|| (k.engine.config().platform == crate::bash::ids::Platform::Windows
-					&& name.contains(&b'\\'));
+			let has_slash = names_a_path(name, k.engine.config().platform);
 			// zsh's reserved `typeset`, `local`, …: their builtin even when
 			// disabled, before any function of the name (`execcmd_exec`
 			// with `WC_TYPESET`).
@@ -4981,11 +4977,9 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 		// (then the shell exits); only `posixbuiltins` limits it to
 		// externals.
 		None
-	} else if name.contains(&b'/')
-		|| (k.engine.config().platform == crate::bash::ids::Platform::Windows
-			&& name.contains(&b'\\'))
-	{
-		// A path, as for any command name: on Windows `\` separates too.
+	} else if names_a_path(&name, k.engine.config().platform) {
+		// A path, as for any command name: on Windows `\` and a drive
+		// separate too.
 		Some(Target::External(absolute(&vp.cwd, &name)))
 	} else {
 		Some(Target::Search)

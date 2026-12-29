@@ -70,8 +70,8 @@ use tokio_util::sync::CancellationToken;
 use super::{Child, ToolConfig, Turn};
 use crate::{
 	bash::{
-		CallOutcome, ExecRefusal, IntrinsicId, Lineage, ModeId, RunId, RunStdio, Script, ShellApi,
-		ToolCall, VprocSel,
+		CallOutcome, ExecRefusal, IntrinsicId, Lineage, ModeId, Platform, RunId, RunStdio, Script,
+		ShellApi, ToolCall, VprocSel, names_a_path,
 	},
 	extras::Done,
 	sys::StdFile,
@@ -531,7 +531,7 @@ impl Lookup {
 	fn find(&self, changes: &[EnvChange], name: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
 		let pathext = changed(changes, self.pathext.as_deref(), "PATHEXT");
 		if has_separator(name) {
-			return match executable(cwd.join(name), pathext) {
+			return match executable(at_cwd(cwd, name), pathext) {
 				Some((file, true)) => Ok(file),
 				Some((_, false)) => Err(io::ErrorKind::PermissionDenied.into()),
 				None => Err(io::ErrorKind::NotFound.into()),
@@ -606,9 +606,36 @@ fn changed<'a>(changes: &'a [EnvChange], value: Option<&'a str>, var: &str) -> O
 	})
 }
 
+/// Whether `name` names a path, so no `PATH` search finds it: as for any
+/// command name ([`names_a_path`]).
 fn has_separator(name: &OsStr) -> bool {
-	let bytes = name.as_encoded_bytes();
-	bytes.contains(&b'/') || (cfg!(windows) && bytes.contains(&b'\\'))
+	let platform = if cfg!(windows) {
+		Platform::Windows
+	} else {
+		Platform::Linux
+	};
+	names_a_path(name.as_encoded_bytes(), platform)
+}
+
+/// `name` at `cwd`, the shell's working directory: on Windows a
+/// drive-relative name (`C:file`) is that drive's current directory, as the
+/// shell reads it ([`absolute_on`]), where [`Path::join`] would leave it to
+/// the process's own.
+fn at_cwd(cwd: &Path, name: &OsStr) -> PathBuf {
+	#[cfg(windows)]
+	use crate::bash::{absolute_on, drive_relative};
+	#[cfg(windows)]
+	if drive_relative(name.as_encoded_bytes()).is_some() {
+		let resolved = absolute_on(
+			cwd.as_os_str().as_encoded_bytes(),
+			name.as_encoded_bytes(),
+			Platform::Windows,
+		);
+		// SAFETY: both parts came from `OsStr`s, and the join only put a
+		// `/` between them.
+		return PathBuf::from(unsafe { OsStr::from_encoded_bytes_unchecked(&resolved) });
+	}
+	cwd.join(name)
 }
 
 /// The file at `path` and whether it can be executed; `None` for nothing

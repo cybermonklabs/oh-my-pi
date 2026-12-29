@@ -642,3 +642,41 @@ async fn the_git_tool_searches_with_the_session_pathext() {
 		);
 	}
 }
+
+/// On Windows a drive-relative name (`C:drive-probe.exe`) names a path, that
+/// drive's current directory: by name, through `exec` and through `env` it
+/// runs the file in the shell's working directory, as the absolute spelling
+/// does (the control), and no `PATH` search runs for it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_windows_drive_relative_name_runs_the_file_at_that_drive() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let probe = dir.path().join("drive-probe.exe");
+	fs::copy(system.join("System32").join("cmd.exe"), &probe).expect("copy cmd.exe");
+	let absolute = probe.to_str().expect("utf8 probe path");
+	let drive = absolute.as_bytes()[0];
+	assert!(
+		drive.is_ascii_alphabetic() && absolute.as_bytes()[1] == b':',
+		"the probe {absolute:?} is on no drive"
+	);
+	let relative = format!("{}:drive-probe.exe", char::from(drive));
+	let out = dir.path().join("codes");
+	let command = format!(
+		"{a} /c exit 7; a=$?; {r} /c exit 7; b=$?; (exec {r} /c exit 7); c=$?; env {r} /c exit 7; \
+		 printf '%s %s %s %s' \"$a\" \"$b\" \"$c\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path")),
+		a = quote_arg(absolute),
+		r = quote_arg(&relative),
+	);
+	let mut session = session_with(std::env::vars().collect(), dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 7 7 7",
+		"the absolute spelling, then {relative} by name, through `exec` and through `env`"
+	);
+}
