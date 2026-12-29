@@ -1682,7 +1682,11 @@ export function writeModelCache<TApi extends Api>(
  * aborted or fails leaves this one to land. Once `signal` aborts,
  * the row is never stored: a write still serializing resolves `aborted` when
  * serialization ends, and one queued behind another connection's write lock
- * resolves `aborted` at once. A write that leaves the provider's payload row
+ * resolves `aborted` at once. `shouldWrite`, whether the snapshot's provider
+ * registration still owns the row, is asked in the step that compares it with
+ * the stored row and again in the step that stores it, since the owner can
+ * change in every wait before them: once it is false the write resolves
+ * `aborted` and stores nothing. A write that leaves the provider's payload row
  * holding every given model, or finds it so, reports that row as it stood when
  * the write landed; a later write can replace it before the caller reads the result.
  */
@@ -1696,6 +1700,7 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
 	signal?: AbortSignal,
+	shouldWrite?: () => boolean,
 ): Promise<ModelCacheWriteResult> {
 	if (signal?.aborted) return { outcome: "aborted" };
 	let target: { resolvedPath: string; shared: boolean };
@@ -1716,7 +1721,7 @@ export async function writeModelCacheAsync<TApi extends Api>(
 		if (signal?.aborted) return { outcome: "aborted" };
 		const write = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
 		while (sliceExpired()) await nextSlice();
-		if (signal?.aborted) return { outcome: "aborted" };
+		if (signal?.aborted || shouldWrite?.() === false) return { outcome: "aborted" };
 		if (isSuperseded(key, claim)) return { outcome: "superseded" };
 		const unchanged = runModelCacheDb(resolvedPath, shared, db => unchangedStoredRow(db, write));
 		if (unchanged) {
@@ -1725,7 +1730,7 @@ export async function writeModelCacheAsync<TApi extends Api>(
 			return landedResult(write, { outcome: "skipped", payloadAuthoritative: unchanged.authoritative === 1 });
 		}
 		const { promise, resolve } = Promise.withResolvers<ModelCacheWriteResult>();
-		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, settle: resolve });
+		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, shouldWrite, settle: resolve });
 		return await promise;
 	} catch {
 		return { outcome: "failed" };
@@ -1741,6 +1746,8 @@ interface QueuedCacheWrite {
 	write: CacheRowWrite;
 	/** Cancels the row while it waits; it settles `aborted` and is never stored. */
 	signal?: AbortSignal;
+	/** Asked in the transaction that would store the row; once false, the row settles `aborted` and is not stored. */
+	shouldWrite?: () => boolean;
 	/** Removes the abort listener `enqueueCacheWrite` attached to `signal`. */
 	detachAbort?: () => void;
 	settle: (result: ModelCacheWriteResult) => void;
@@ -1853,7 +1860,7 @@ async function drainCacheWrites(): Promise<void> {
  */
 function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 	if (!beginImmediateWithoutWaiting(db)) return false;
-	const landed: { job: QueuedCacheWrite; applied: AppliedCacheRowWrite | "superseded" }[] = [];
+	const landed: { job: QueuedCacheWrite; applied: AppliedCacheRowWrite | "superseded" | "aborted" }[] = [];
 	// Rows stored in this transaction, which a row called before them and queued after them loses to.
 	const landedNow = new Map<string, number>();
 	let failing: QueuedCacheWrite | undefined;
@@ -1861,9 +1868,14 @@ function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 		for (const job of writeQueue) {
 			if (job.resolvedPath !== resolvedPath) continue;
 			failing = job;
-			const applied = isSuperseded(job.key, job.claim, landedNow) ? "superseded" : applyCacheRowWrite(db, job.write);
+			const applied =
+				job.shouldWrite?.() === false
+					? "aborted"
+					: isSuperseded(job.key, job.claim, landedNow)
+						? "superseded"
+						: applyCacheRowWrite(db, job.write);
 			failing = undefined;
-			if (applied !== "superseded") recordLandedClaim(job.key, job.claim, landedNow);
+			if (typeof applied !== "string") recordLandedClaim(job.key, job.claim, landedNow);
 			landed.push({ job, applied });
 			if (sliceExpired()) break;
 		}

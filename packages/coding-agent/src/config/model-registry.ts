@@ -5703,9 +5703,8 @@ export class ModelRegistry {
 	 * in place of its own; caching, merging and authority stay the built-in manager's. The
 	 * request resolves the provider's configured key reference itself, so a runtime, stored or
 	 * other cascade credential never reaches it, and the key it sends is the one its cache row
-	 * names. A pass whose owner changed after `generation` does not start its cache write: the
-	 * row it would write is no longer its owner's. A write already started when the owner
-	 * changes still completes.
+	 * names. A pass whose owner changed after `generation` stores no cache row, also when its
+	 * write had started: the row is no longer its owner's.
 	 */
 	#withGatewayModelList(
 		options: ModelManagerOptions<Api>,
