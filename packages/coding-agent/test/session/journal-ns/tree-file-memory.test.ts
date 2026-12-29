@@ -47,6 +47,7 @@ import {
 	type WriterBinding,
 } from "../../../src/session/journal-ns";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
+import { journalNsNative } from "../../../src/session/journal-ns/native";
 import { __setTreeStoreFaultForTests } from "../../../src/session/journal-ns/tree/store";
 import { FileSessionStorage, MemorySessionStorage } from "../../../src/session/session-storage";
 import { serializeTitleSlot } from "../../../src/session/session-title-slot";
@@ -818,7 +819,10 @@ async function deleteKind(file: string, sessionId: string, admission?: ProducerC
 		const retired = tryWithGates([mutableFamily(file)], gates =>
 			retireOwned(gates, writer, { kind: "delete", selection }),
 		);
-		return isRefusal(retired) ? retired.kind : "retired";
+		if (!isRefusal(retired)) return "retired";
+		// A refused delete keeps the binding: release it, so a later delete of the same file can bind again.
+		releaseWriter(writer);
+		return retired.kind;
 	} finally {
 		held.release();
 	}
@@ -974,6 +978,57 @@ describe("journal-ns tree ledger on file: a capture reservation protects the sou
 		});
 		expect(isRefusal(replaced) ? replaced : "replaced").toBe("replaced");
 		expect(fs.readFileSync(key, "utf8")).toBe(text + record("b"));
+	});
+
+	/** The capture reservation files of the directory holding `key`, each parsed. */
+	function reservationsBeside(key: string): { file: string; value: { owner?: { pid?: unknown; lease?: unknown } } }[] {
+		const dir = path.join(path.dirname(key), ".omp-ns", "receipts");
+		return fs
+			.readdirSync(dir)
+			.filter(name => name.startsWith("capture."))
+			.map(name => {
+				const file = path.join(dir, name);
+				return { file, value: JSON.parse(fs.readFileSync(file, "utf8")) };
+			});
+	}
+
+	it("a reservation records its owner: the reserving process and the lease it holds on the reservation", async () => {
+		const { key } = await reservedSource(id => header(id) + record("a"));
+		const [found, ...more] = reservationsBeside(key);
+		expect(more).toEqual([]);
+		expect(found?.value.owner?.pid).toBe(process.pid);
+		const lease = found?.value.owner?.lease;
+		expect(typeof lease).toBe("string");
+		expect(journalNsNative().probeLease(found!.file, lease as string)).toBe("held");
+	});
+
+	it("a reservation whose reserver died is reclaimable: the source's delete proceeds and removes it", async () => {
+		const sessionId = randomUUID();
+		const key = fx.key("s1.jsonl");
+		const text = header(sessionId) + record("a");
+		const incarnation = await fx.put(key, text);
+		const sessionStorage = path.resolve(import.meta.dir, "../../../src/session/session-storage.ts");
+		const reserver = spawnNsChild(`
+import { FileSessionStorage } from ${JSON.stringify(sessionStorage)};
+const store = ns.treeStoreFor(new FileSessionStorage());
+const version = ns.proofOfBytes(Buffer.from(${JSON.stringify(text)}));
+const reserved = await ns.reserveCapture(store, { key: ${JSON.stringify(key)}, incarnation: ${JSON.stringify(incarnation)}, version });
+say({ reserved: "__brand" in reserved ? "reserved" : reserved });
+await waitLine();
+`);
+		try {
+			expect(await reserver.next()).toEqual({ reserved: "reserved" });
+			// While its reserver lives, another process's reservation holds the source.
+			expect(await deleteKind(key, sessionId)).not.toBe("retired");
+			expect(fs.existsSync(key)).toBe(true);
+		} finally {
+			await reserver.kill();
+		}
+		expect(await deleteKind(key, sessionId)).toBe("retired");
+		expect({ source: fs.existsSync(key), reservations: reservationsBeside(key) }).toEqual({
+			source: false,
+			reservations: [],
+		});
 	});
 });
 

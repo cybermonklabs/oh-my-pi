@@ -45,7 +45,7 @@ import {
 } from "../gates";
 import { journalNsHooks } from "../hooks";
 import { classifyNameUnder, nsPath, slotKeyFor } from "../names";
-import { type FileIdentity, journalNsNative } from "../native";
+import { type FileIdentity, journalNsNative, type NsLeaseHandle } from "../native";
 import { type ByteProof, proofOfBytes, sameProof } from "../proof";
 import { publishAbsent } from "../publish";
 import { holdsReservation, type IdReservation, reserveSessionId } from "../reservation";
@@ -1129,7 +1129,7 @@ async function incarnationOf(key: string): Promise<string | NsRefusal | Unknown>
 	});
 }
 
-const CAPTURE_FORMAT = "omp-capture/1";
+const CAPTURE_FORMAT = "omp-capture/2";
 /** A domain keeps each capture reservation as one file in `.omp-ns/receipts/` (the receipt of an accepted capture). */
 const CAPTURE_DIR = "receipts";
 
@@ -1138,8 +1138,15 @@ function capturePrefix(slotId: string): string {
 }
 
 /**
+ * The native lease each capture reservation this process made holds on its own file, by token (the file). The lease is
+ * the owner's liveness signal, as a slot's lease is a writer's: the kernel drops it when the owner dies.
+ */
+const captureLeases = new Map<string, NsLeaseHandle>();
+
+/**
  * C1.1: a durable capture reservation of the journal at `key` in `version`, made under its family's gate once the slot
- * is shown to hold that installation, incarnation and byte prefix. The token (the reservation's file) releases it.
+ * is shown to hold that installation, incarnation and byte prefix. The reservation records its owner (the process and
+ * the lease it holds on the reservation's own file); the token (the reservation's file) releases it.
  */
 async function reserveCapture(input: {
 	readonly key: string;
@@ -1158,35 +1165,52 @@ async function reserveCapture(input: {
 		const { slot, record } = found;
 		if (!record.installation || !sameIdentity(record.installation.identity, name.identity)) return lost;
 		if (record.incarnation !== input.incarnation) return lost;
+		let file: string | undefined;
 		try {
 			const bytes = fs.readFileSync(input.key);
 			if (bytes.length < input.version.length) return lost;
 			if (!sameProof(proofOfBytes(bytes.subarray(0, input.version.length)), input.version)) return lost;
 			const id = randomBytes(8).toString("hex");
-			const file = nsPath(family.dir, CAPTURE_DIR, `${capturePrefix(slot.slotId)}${id}`);
-			const reservation = { format: CAPTURE_FORMAT, incarnation: input.incarnation, version: input.version };
+			file = nsPath(family.dir, CAPTURE_DIR, `${capturePrefix(slot.slotId)}${id}`);
+			const owner = { pid: process.pid, lease: `omp-ns-capture-${id}` };
+			const reservation = { format: CAPTURE_FORMAT, incarnation: input.incarnation, version: input.version, owner };
 			createExclusive(file, `${JSON.stringify(reservation)}\n`);
+			// Locked before the gate is released: no reader under the gate sees this reservation without its owner.
+			const lease = journalNsNative().openLease(file, owner.lease);
+			if (!lease.tryLock()) {
+				lease.close();
+				fs.unlinkSync(file);
+				return unknown(`the lease of the new capture reservation ${file} is held by another process`, input.key);
+			}
+			captureLeases.set(file, lease);
 			fsyncDirectory(path.dirname(file));
 			return file;
 		} catch (error) {
+			if (file !== undefined && !captureLeases.has(file)) fs.rmSync(file, { force: true });
 			return ioRefusal(input.key, error);
 		}
 	});
 }
 
-/** Remove a capture reservation; one a failure leaves keeps the source's retirement refused, never the reverse. */
+/**
+ * Remove a capture reservation, then give up its lease. A removal that fails keeps the lease held, so the source's
+ * retirement stays refused while this process lives, never the reverse.
+ */
 async function releaseCapture(token: string): Promise<void> {
 	try {
 		fs.unlinkSync(token);
 		fsyncDirectory(path.dirname(token));
 	} catch {
-		// The reservation stays: retirement of its source refuses until it is removed.
+		return;
 	}
+	captureLeases.get(token)?.close();
+	captureLeases.delete(token);
 }
 
 /**
  * The incarnations the capture reservations of a slot hold, read under its family's gate (undefined: a reservation
- * that cannot be read, which holds every incarnation).
+ * that cannot be read, which holds every incarnation). A reservation whose owner's lease is free belongs to a process
+ * that is gone: it holds nothing and is removed here, under the gate. One whose lease cannot be probed holds.
  */
 export function captureReservationsOf(dir: string, slotId: string): readonly (string | undefined)[] | NsRefusal {
 	const listing = nsPath(dir, CAPTURE_DIR);
@@ -1198,14 +1222,32 @@ export function captureReservationsOf(dir: string, slotId: string): readonly (st
 		return ioRefusal(listing, error);
 	}
 	return names.flatMap(name => {
+		const file = path.join(listing, name);
+		let value: unknown;
 		try {
-			const value: unknown = JSON.parse(fs.readFileSync(path.join(listing, name), "utf8"));
-			const held = isObject(value) && "incarnation" in value ? value.incarnation : undefined;
-			return [typeof held === "string" ? held : undefined];
+			value = JSON.parse(fs.readFileSync(file, "utf8"));
 		} catch (error) {
 			// A reservation released since the listing holds nothing.
 			return errorCode(error) === "ENOENT" ? [] : [undefined];
 		}
+		const fields = (isObject(value) ? value : {}) as { incarnation?: unknown; owner?: { lease?: unknown } };
+		const held = typeof fields.incarnation === "string" ? fields.incarnation : undefined;
+		const leaseKey = isObject(fields.owner) ? fields.owner.lease : undefined;
+		if (typeof leaseKey !== "string") return [undefined];
+		let probe: "held" | "free" | "absent";
+		try {
+			probe = journalNsNative().probeLease(file, leaseKey);
+		} catch {
+			return [held];
+		}
+		if (probe === "absent") return [];
+		if (probe === "held") return [held];
+		try {
+			fs.unlinkSync(file);
+		} catch {
+			// Removed by another reader under the same gate, or kept: either way its owner is gone.
+		}
+		return [];
 	});
 }
 
