@@ -680,3 +680,47 @@ async fn a_windows_drive_relative_name_runs_the_file_at_that_drive() {
 		"the absolute spelling, then {relative} by name, through `exec` and through `env`"
 	);
 }
+
+/// `exec` runs a Windows path in any mix of `\` and `/`, absolute or
+/// relative. Each runs as `mixed-probe` (`exec -a`): the probe is a copy of
+/// cmd.exe, which reads its switches from its whole command line, its own
+/// name included, so a `/` in the name it is given makes it fail with "The
+/// system cannot find the path specified." (exit 1) after it started.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_runs_a_windows_path_in_any_mix_of_separators() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let nested = dir.path().join("sub").join("deep");
+	fs::create_dir_all(&nested).expect("probe directories");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let probe = nested.join("mixed-probe.exe");
+	fs::copy(system.join("System32").join("cmd.exe"), &probe).expect("copy cmd.exe");
+	let absolute = probe.to_str().expect("utf8 probe path").to_owned();
+	let (base, file) = absolute.rsplit_once('\\').expect("a Windows probe path");
+	let absolute_mixed = format!("{base}/{file}");
+	let spellings = [
+		absolute.as_str(),
+		absolute_mixed.as_str(),
+		"sub/deep/mixed-probe.exe",
+		r"sub\deep\mixed-probe.exe",
+		r"sub\deep/mixed-probe.exe",
+		r".\sub/deep/mixed-probe.exe",
+	];
+	let out = dir.path().join("codes");
+	let cases: Vec<String> = spellings
+		.iter()
+		.map(|spelling| format!("(exec -a mixed-probe {} /c exit 7); echo $?", quote_arg(spelling)))
+		.collect();
+	let command = format!(
+		"{{ {}; }} > {}",
+		cases.join("; "),
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let mut session = session_with(std::env::vars().collect(), dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	let codes = fs::read_to_string(&out).expect("probe output");
+	assert_eq!(codes.lines().collect::<Vec<_>>(), ["7"; 6], "spellings {spellings:?}");
+}
