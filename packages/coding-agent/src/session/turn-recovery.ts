@@ -69,6 +69,7 @@ import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import { copyCompactionSummaryEntry } from "./compaction-summary-entry";
+import type { ContinuationClaim, ContinuationRequest } from "./continuation-sources";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { isModelCooldownHold } from "./model-cooldown-guard";
@@ -606,19 +607,18 @@ export interface TurnRecoveryHost {
 		content: string;
 		details?: Record<string, unknown>;
 	}): Promise<void>;
-	scheduleAgentContinue(options: {
-		source: string;
-		delayMs?: number;
-		generation?: number;
-		shouldContinue?: () => boolean;
-		/** The continuation was skipped (`reason`, the scheduler's): one of its terminal callbacks, called once. */
-		onSkip?: (reason?: string) => void;
-		onError?: (error: unknown) => void;
-		/** The continuation's claim ran to its end: its third terminal callback. */
-		onCompleted?: () => void;
-		/** Called with the ordinal of the run the continuation claims the agent with ({@link Agent.eventOrdinal}). */
-		onRunClaimed?: (runOrdinal: number) => void;
-	}): void;
+	scheduleAgentContinue(
+		options: ContinuationRequest<{
+			delayMs?: number;
+			generation?: number;
+			shouldContinue?: () => boolean;
+			/** The continuation was skipped (`reason`, the scheduler's): one of its terminal callbacks, called once. */
+			onSkip?: (reason?: string) => void;
+			onError?: (error: unknown) => void;
+			/** The continuation's claim ran to its end: its third terminal callback. */
+			onCompleted?: () => void;
+		}>,
+	): void;
 	waitForSessionMessagePersistence(message: AgentMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
@@ -2896,6 +2896,34 @@ export class TurnRecovery {
 			maxRetries: EMPTY_STOP_MAX_RETRIES,
 		});
 	}
+
+	/**
+	 * What the run that serves continuation `request` takes as it claims the agent, read as the request is scheduled
+	 * ({@link ContinuationRequest}): the claim it states, then, scheduled within the scope of an end routine (or the
+	 * resume of one), the attempt that end holds. A retry's continuation takes the attempt its policy began (`claimed`).
+	 * A continuation held for an end (a TTSR interruption's child), and every continuation scheduled within an end's
+	 * scope, take the attempt that end, or the handoff it left, holds (`successor-claimed`, with that end's token),
+	 * whether or not the run's request reports that it left. Each step keeps its own guards (an open attempt that owner
+	 * holds, a run newer than every holder, a live run), so a claim of an end that holds nothing changes nothing. Without
+	 * the scope's claim, a run whose request never reports leaves the attempt with the end that scheduled it: the end's
+	 * handoff closes it when the continuation's work ends while the run goes on, and the attempt publishes a second end.
+	 */
+	continuationClaim(request: { readonly claim?: ContinuationClaim }): (run: number) => void {
+		const scope = this.currentEnd;
+		const stated = request.claim;
+		return run => {
+			if (stated !== undefined && stated !== "none") {
+				if ("retryAttempt" in stated) {
+					this.#step({ type: "claimed", attempt: stated.retryAttempt, run });
+				} else {
+					const held = stated.heldFor();
+					if (held !== undefined) this.#step({ type: "successor-claimed", token: held, run });
+				}
+			}
+			if (scope !== undefined) this.#step({ type: "successor-claimed", token: scope, run });
+		};
+	}
+
 	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage, end?: number): Promise<boolean> {
 		const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
 		if (mode === "none") {
@@ -5949,9 +5977,7 @@ export class TurnRecovery {
 				delayMs: 1,
 				generation,
 				// The run this continuation claims the agent with owns the attempt.
-				onRunClaimed: run => {
-					this.#step({ type: "claimed", attempt, run });
-				},
+				claim: { retryAttempt: attempt },
 				shouldContinue: () => this.#ownership.owns(continuation) && !retryAbortController.signal.aborted,
 				onSkip: reason =>
 					ended("was skipped", (settled, context) => {
@@ -6361,6 +6387,8 @@ export class TurnRecovery {
 			source: "manual-retry",
 			delayMs: 1,
 			generation: this.#host.promptGeneration(),
+			// An operator's retry: the attempt still open closed above, and the turn starts a fresh one.
+			claim: "none",
 		});
 
 		return true;

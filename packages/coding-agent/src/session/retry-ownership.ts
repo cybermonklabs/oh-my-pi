@@ -6,11 +6,15 @@
  * Each attempt has a unique id (never reset, unlike the retry budget's count) and exactly one owner: the retry policy
  * that began it, then the continuation it scheduled, then the run that claims the agent for it (a coalesced claim
  * too), then that run's end routine, which begins the next attempt (the old id is then advanced), settles it, parks
- * its decision, or leaves it to the follow-up work it registered. A newer run with evidence that its request was
- * accepted or answered takes the attempt from any owner but a disposal. A decision a newer live run without such
- * evidence follows is parked on that run: the end routine finishes, and the run's evidence supersedes the park while
- * its end without a send makes it ready to resume once the parked routine has finished too. Only the owner settles the
- * attempt; every owner's exit settles it or hands it on; no exit waits on another run.
+ * its decision, or leaves it to the follow-up work it registered. A continuation scheduled within that end's scope (an
+ * empty-stop, malformed-call, stream-stall, unexpected-stop, compaction, shake, promotion or length-stop retry, every
+ * one) or held for it (a TTSR interruption's child) carries on its attempt as a retry's continuation does: the run
+ * that claims the agent for it takes the attempt with no evidence (`continuation-sources.ts`).
+ * A newer run with evidence that its request was accepted or answered takes the attempt from any owner but a
+ * disposal. A decision a newer live run without such evidence follows is parked on that run: the end routine
+ * finishes, and the run's evidence supersedes the park while its end without a send makes it ready to resume once the
+ * parked routine has finished too. Only the owner settles the attempt; every owner's exit settles it or hands it on;
+ * no exit waits on another run.
  *
  * Every step is synchronous and returns everything it decided at once ({@link RetryStepResult}): its answer, the
  * settlement of the attempt it closed, and the resumes it made ready. The caller takes the settled saga in the same
@@ -24,13 +28,19 @@ export type RetryOwner =
 	| { readonly kind: "policy"; readonly attempt: number }
 	/** The attempt's scheduled continuation, until a run claims the agent for it. */
 	| { readonly kind: "continuation"; readonly attempt: number }
-	/** A live run: claimed by continuation `via`, or a newer run with evidence (no `via`). */
+	/**
+	 * A live run: claimed by continuation `via`, claimed by a continuation scheduled within the scope of the end that held
+	 * the attempt or held for that end (`successor-claimed`, no `via`), or a newer run with evidence (no `via`).
+	 */
 	| { readonly kind: "run"; readonly run: number; readonly via?: number }
 	/** An end routine, or the resume of a parked one: `sent` says whether its run had evidence. */
 	| { readonly kind: "end"; readonly run: number | undefined; readonly token: number; readonly sent: boolean }
 	/** The attempt's decision is park `park`, on live run `on`. */
 	| { readonly kind: "parked"; readonly park: number; readonly on: number }
-	/** End `token` decided nothing and registered follow-up work: that work's end or a newer run's evidence decides. */
+	/**
+	 * End `token` decided nothing and registered follow-up work: that work's end, the run a continuation it scheduled to
+	 * carry on its turn claims the agent with, or a newer run's evidence decides.
+	 */
 	| { readonly kind: "handoff"; readonly token: number }
 	/** The session is being disposed: its cancellation settles the attempt with the stop or cut-off it chooses. */
 	| { readonly kind: "disposing" };
@@ -75,6 +85,11 @@ export type RetryEvent =
 	| { readonly type: "successor"; readonly token: number }
 	/** The follow-up work with this receipt ended; each receipt counts once. */
 	| { readonly type: "successor-done"; readonly receipt: number }
+	/**
+	 * A continuation scheduled within the scope of end `token` (or held for it, a TTSR interruption's child) claimed the
+	 * agent with run `run`: that run takes the attempt the end, or the handoff it left, still holds.
+	 */
+	| { readonly type: "successor-claimed"; readonly token: number; readonly run: number }
 	| {
 			readonly type: "decide";
 			readonly actor: RetryActor;
@@ -161,8 +176,14 @@ type EndState = { run: number | undefined; sent: boolean; cancelled: boolean };
 /** How many cancelled runs to remember for an end that arrives after the run's exit (disconnect-first paths). */
 const CANCELLED_RUN_MEMORY = 32;
 
-/** Test seam: ownership violations go here as well as to the log (the test files collect them and assert none). */
-export const retryOwnershipChecks: { onViolation?: (violation: string) => void } = {};
+/**
+ * Test seam: ownership violations go here as well as to the log (the test files collect them and assert none), and
+ * every step goes to `onStep` with its answer (a census of the steps a session takes).
+ */
+export const retryOwnershipChecks: {
+	onViolation?: (violation: string) => void;
+	onStep?: (event: RetryEvent, answer: RetryAnswer) => void;
+} = {};
 
 const IGNORED: RetryAnswer = { kind: "ignored" };
 const OK: RetryAnswer = { kind: "ok" };
@@ -239,6 +260,7 @@ export class RetryOwnership {
 		this.#releaseReady();
 		const violation = this.check();
 		if (violation) this.#onViolation(`${violation} (after ${event.type})`);
+		retryOwnershipChecks.onStep?.(event, answer);
 		const result: RetryStepResult = {
 			answer,
 			...(this.#settled ? { settled: this.#settled } : {}),
@@ -364,6 +386,25 @@ export class RetryOwnership {
 				if (owner?.kind === "handoff" && owner.token === token && this.#successorsOf(token) === 0) {
 					this.#close("handoff-dropped", false);
 				}
+				return OK;
+			}
+			case "successor-claimed": {
+				// A continuation scheduled within an end's scope, or held for that end (a TTSR interruption's child),
+				// carries on the attempt of that end, as a retry's continuation does (`claimed`): the run it claims the
+				// agent with takes the attempt whether or not that run's request reports that it left, and that run's
+				// end decides the next step (another reminder, a cap, or the next attempt on the same budget). A stream
+				// function that reads no dispatch hold (an extension's own SDK, a native bridge) reports nothing for its
+				// request. Without this step its run never took the attempt: the handoff closed it when the retry's work
+				// ended, while the retry went on, so a cap published a second end and the next provider failure began
+				// with a full budget.
+				if (!open) return IGNORED;
+				const owner = open.owner;
+				if ((owner.kind !== "end" && owner.kind !== "handoff") || owner.token !== event.token) return IGNORED;
+				// Only a run newer than every run that held the attempt: never the run whose end left it.
+				if (event.run <= open.newestHolder) return IGNORED;
+				const state = this.#runs.get(event.run);
+				if (!state || state.retired) return IGNORED;
+				this.#own({ kind: "run", run: event.run }, event.run);
 				return OK;
 			}
 			case "decide": {
