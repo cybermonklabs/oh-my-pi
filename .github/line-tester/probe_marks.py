@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""The running program for 84e6630aa6e0 (fork marks): omp in RPC mode on a session file with a long stretch without a
-user message.
+"""The running program for 84e6630aa6e0 (fork marks): the fork number, the turns ahead and the wait of a user message.
 
-All builds run in one job, one after the other on one machine, because times from two machines cannot be compared.
-Between the base and the commit only `packages/coding-agent/src/session/session-manager.ts` differs, so each build is
-set by writing that one file from its commit; omp runs from the source, so the next start reads the new file.
+All builds run in one job on one machine, in turn. Between the base and the commit only session-manager.ts differs, so
+a build is set by writing that one file; omp runs from the source. Builds: `base`, `repair`, and two controls, which
+are the repair with one part taken out: `note` (no user turn is noted) and `climb` (the note stops at the entry's line).
+A comparison counts only when the base read positions and a control read others; else it is UNKNOWN.
 
-Builds: `base` (the parent), `repair` (the commit) and `control` (the commit with one line of `#noteUserTurn` taken
-out). The control must give other fork numbers than the repair, else this probe cannot see what it claims to read.
+LT_CASES: `positions` (omp in RPC mode, short sessions, every step on all four builds), `times` (330,000 entries, base
+and repair, three rounds in turn), `terminal` (the status line itself, in tmux).
 
-Per build and session file: open it, then user messages, `navigate_tree` back to an early entry, more user messages.
-After each step the extension `marks-ext.ts` writes the leaf's place in the tree (the status line's fork number and the
-turns ahead) and what the inserts into the index cost. SC_TREE is the tree, LT_OMP its argv, LT_N the entries of the
-long file (default 330,000), LT_SMALL the entries of the files the positions are read from (default 3,000).
+The session files are made here from lines that the omp under test wrote itself, so that the model and the header fit.
+Each omp gets its own HOME and its own copy, because omp appends to the file. A step names entries by their place
+(`e12`: entry 12 of the file, `s7.0`: the first entry that step 7 appended), because appended IDs differ per run.
 """
 import importlib.util
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -29,353 +30,405 @@ spec = importlib.util.spec_from_file_location("probe10", HERE / "probe10.py")
 p10 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p10)
 p4, RES, OMP, VARIANT = p10.p4, p10.RES, p10.OMP, p10.VARIANT
-SC = Path(os.environ["SC"])
 TREE = Path(os.environ["SC_TREE"])
 FILE = "packages/coding-agent/src/session/session-manager.ts"
-REPAIR = "84e6630aa6e00992f54e90bf46eccfd854778338"
-BASE = "bbdaacd58cdbd310b17137ad3f20cbcf48556da0"
-# Two controls OmpRepairs measured on the class: A takes the note of a user turn out of `insert`, B stops the climb
-# of `#noteUserTurn` after the line of the new entry. Both must read other positions than the base, else this probe
-# reads something that cannot differ.
-CONTROLS = {"control-note": ("\t\t\tthis.#noteUserTurn(place);\n", ""),
-            "control-climb": ("\t\t\tif (known) return;\n", "\t\t\treturn;\n")}
-BIG = int(os.environ.get("LT_N", "330000"))
-SMALL = int(os.environ.get("LT_SMALL", "3000"))
-ROWS = []
-COUNT = [0]
+REPAIR, BASE = "84e6630aa6e00992f54e90bf46eccfd854778338", "bbdaacd58cdbd310b17137ad3f20cbcf48556da0"
+CONTROLS = {"note": ("\t\t\tthis.#noteUserTurn(place);\n", ""),
+            "climb": ("\t\t\tcursor = this.#placeOf(cursor.line.parentId);\n\t\t}\n\t}\n", "\t\t\treturn;\n\t\t}\n\t}\n")}
+EXT = TREE / "packages/coding-agent/lt-marks-ext.ts"
+BIG, SMALL, MIXED = int(os.environ.get("LT_N", "330000")), 3000, 4000
+CONFIG = {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False},
+          "statusLine": {"preset": "custom", "leftSegments": ["tree"], "rightSegments": []}}
+ROWS, COUNT, HEAD, KIND = [], [0], {}, {}
 
 
-def say(*a):
-    print(*a, flush=True)
-
-
-def keep():
+def keep(row=None, show=1500):
+    if row is not None:
+        ROWS.append(row)
+        print("ROW", json.dumps(row)[:show], flush=True)
     (RES / f"probe-marks-{VARIANT}.json").write_text(json.dumps(ROWS, indent=1))
 
 
-def git(*a):
-    return subprocess.run(["git", "-C", str(TREE), *a], capture_output=True, text=True, check=True).stdout
-
-
 def build(name):
-    """Write the one file that differs, so the next omp runs that build."""
-    text = git("show", f"{BASE if name == 'base' else REPAIR}:{FILE}")
+    text = subprocess.run(["git", "-C", str(TREE), "show", f"{BASE if name == 'base' else REPAIR}:{FILE}"],
+                          capture_output=True, text=True, check=True).stdout
     if name in CONTROLS:
         old, new = CONTROLS[name]
         if text.count(old) != 1:
-            raise RuntimeError(f"UNKNOWN: the line of {name} is in the file {text.count(old)} times")
+            raise RuntimeError(f"UNKNOWN: the text of control {name} is in the file {text.count(old)} times")
         text = text.replace(old, new)
     (TREE / FILE).write_text(text)
-    return {"build": name, "bytes": len(text)}
 
 
-def make(dir, n):
-    """The session files, written by the tree's own code (the shapes of the author's measurement)."""
-    bench = TREE / "packages/coding-agent/test/zz-marks.ts"
-    shutil.copyfile(HERE / "marks-bench.ts", bench)
-    dir.mkdir(parents=True, exist_ok=True)
-    began = time.time()
-    p = subprocess.run([p4.BUN, str(bench), "make", str(dir), str(n)], cwd=TREE / "packages/coding-agent",
-                       capture_output=True, text=True, timeout=2400,
-                       env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]})
-    bench.unlink(missing_ok=True)
-    row = {"step": "the session files", "entries": n, "dir": str(dir), "s": round(time.time() - began, 1),
-           "said": (p.stdout + p.stderr).strip()[-500:], "exit": p.returncode}
-    if p.returncode:
-        raise RuntimeError(f"UNKNOWN: the session files were not written: {row}")
-    return row
+class Seen(list):
+    """The prompts that reached the fake model, with the time of each."""
+
+    def __init__(self):
+        super().__init__()
+        self.at = []
+
+    def append(self, text):
+        self.at.append((time.time(), text))
+        super().append(text)
+
+
+def home(model):
+    """A new HOME and working directory; the fake model there can think, so that a thinking level adds an entry."""
+    COUNT[0] += 1
+    t = p10.term(f"lt{COUNT[0]:03d}", model, config=CONFIG, start=False)
+    t.name = f"lt{COUNT[0]:03d}"
+    f = t.home / ".omp" / "agent" / "models.yml"
+    m = json.loads(f.read_text())
+    m["providers"]["fake"]["models"][0]["reasoning"] = True
+    f.write_text(json.dumps(m))
+    return t
 
 
 class Rpc:
-    """omp in RPC mode: frames in, frames out, each answer timed."""
-
-    def __init__(self, name, model, ext, resume=None, way="--resume the file", cwd=None):
-        self.t = p10.term(name, model, start=False)
-        # The fake model answers to a thinking level only when it says it can think.
-        f = self.t.home / ".omp" / "agent" / "models.yml"
-        m = json.loads(f.read_text())
-        m["providers"]["fake"]["models"][0]["reasoning"] = True
-        f.write_text(json.dumps(m))
-        self.frames, self.lock, self.id, self.ended = [], threading.Lock(), 0, None
-        self.logged = RES / "logs" / f"rpc-{name}.log"
-        self.log = self.logged.open("w")
-        env = dict(self.t.env)
-        more = []
-        if resume and way == "the session directory and --continue":
-            env["PI_CODING_AGENT_SESSION_DIR"] = str(Path(resume).parent)
-            more = ["--continue"]
-        elif resume:
-            more = ["--resume", str(resume)]
+    def __init__(self, t, *args):
+        self.t, self.frames, self.lock, self.id, self.asked = t, [], threading.Lock(), 0, 0
+        self.log = (t.dir / "rpc.log").open("w")
         began = time.time()
-        # --model names the model, so a resume whose saved model cannot be resolved does not exit 1 (docs/rpc.md:33).
-        self.p = subprocess.Popen([*OMP, "--mode", "rpc", "--no-lsp", "--model", "fake/m", "-e", str(ext), *more],
-                                  cwd=str(cwd or self.t.work), env=env,
+        self.p = subprocess.Popen([*OMP, "--mode", "rpc", "--no-lsp", "--no-title", "-e", str(EXT), *args], cwd=t.work, env=t.env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
         threading.Thread(target=self.reader, daemon=True).start()
-        at, _ = self.wait_for(lambda f: f.get("type") == "ready", 900, "the ready frame")
-        self.opened = round((at - began) * 1000, 2)
-
-    def said(self):
-        """What omp wrote to its error output, for a start that gave no ready frame."""
-        try:
-            self.log.flush()
-            return self.logged.read_text()[-400:].replace("\n", " | ")
-        except OSError as e:
-            return f"UNKNOWN: {e}"
+        at, _ = self.wait_for(lambda f: f.get("type") == "ready", 600, "the ready frame")
+        self.opened = round((at - began) * 1000)
 
     def reader(self):
         for line in self.p.stdout:
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
             try:
                 frame = json.loads(line)
             except ValueError:
                 continue
             with self.lock:
                 self.frames.append((time.time(), frame))
-        self.ended = self.p.poll()
 
     def wait_for(self, fits, seconds, what, since=0):
-        end = time.time() + seconds
-        seen = since
+        end, at = time.time() + seconds, since
         while time.time() < end:
+            dead = self.p.poll() is not None
             with self.lock:
-                rows, seen = self.frames[seen:], len(self.frames)
-            for at, frame in rows:
-                if fits(frame):
-                    return at, frame
-            if self.p.poll() is not None and not rows:
-                raise RuntimeError(f"UNKNOWN: omp ended with {self.p.returncode} while waiting for {what}")
-            time.sleep(0.002)
+                rows, at = self.frames[at:], len(self.frames)
+            for row in rows:
+                if fits(row[1]):
+                    return row
+            if dead and not rows:
+                notes = [f for _, f in self.frames if f.get("type") == "notice"]
+                raise RuntimeError(f"UNKNOWN: omp ended with {self.p.returncode} before {what}: {json.dumps(notes)[:400]} "
+                                   f"{(self.t.dir / 'rpc.log').read_text(errors='replace')[-500:]}")
+            time.sleep(0.001)
         raise RuntimeError(f"UNKNOWN: {what} did not come in {seconds} s")
 
-    def send(self, command, seconds=900, settle=False):
+    def send(self, type, seconds=300, settle=False, **more):
         self.id += 1
         mark = f"c{self.id}"
         with self.lock:
             since = len(self.frames)
         began = time.time()
-        self.p.stdin.write(json.dumps({**command, "id": mark}) + "\n")
+        self.p.stdin.write(json.dumps({"id": mark, "type": type, **more}) + "\n")
         self.p.stdin.flush()
-        at, frame = self.wait_for(lambda f: f.get("id") == mark, seconds, command["type"], since)
-        row = {"ms": round((at - began) * 1000, 2), "ok": frame.get("success", frame.get("type") != "error")}
-        if not row["ok"]:
-            row["said"] = json.dumps(frame)[:200]
+        at, frame = self.wait_for(lambda f: f.get("id") == mark and f.get("type") == "response", seconds, f"the answer to {type}", since)
         if settle:
-            try:
-                at, _ = self.wait_for(lambda f: f.get("type") == "session_settled", 300, "session_settled", since)
-                row["settled ms"] = round((at - began) * 1000, 2)
-            except RuntimeError as e:
-                row["settled ms"] = str(e)[:90]
-        return row, frame
+            self.wait_for(lambda f: f.get("type") == "session_settled", seconds, "session_settled", since)
+        return began, at, frame
 
-    def position(self, step):
-        out = self.t.dir / f"pos-{step}.json"
-        row, frame = self.send({"type": "prompt", "message": f"/lt-pos {out}"}, 300)
-        for _ in range(500):
-            if out.exists():
-                return json.loads(out.read_text())
-            time.sleep(0.02)
-        return {"read": f"UNKNOWN: the command wrote nothing ({json.dumps(frame)[:160]})"}
+    def ask(self, place=True):
+        self.asked += 1
+        out = self.t.dir / f"pos-{self.asked}.json"
+        self.send("prompt", message=f"/lt-pos {out} {'place' if place else 'no'}")
+        return answer(out)
+
+    def beside(self, who, many=1):
+        """User messages under `who` while the leaf stays: no RPC command does it, so the extension calls the method."""
+        self.asked += 1
+        out = self.t.dir / f"pos-{self.asked}.json"
+        began, at, frame = self.send("prompt", message=f"/lt-branch {out} {who} {many}")
+        got = answer(out)
+        if got["leaf"] != got["left"]:
+            raise RuntimeError(f"UNKNOWN: the leaf moved from {got['leaf']} to {got['left']}")
+        return began, at, frame
 
     def close(self):
         try:
             self.p.stdin.close()
-        except OSError:
-            pass
-        try:
-            self.p.wait(timeout=30)
-        except subprocess.TimeoutExpired:
+            self.p.wait(timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
             self.p.kill()
+            self.p.wait()
         self.log.close()
 
 
-def entry(i):
+def answer(out, seconds=60):
+    """The file that /lt-pos wrote; it is renamed into place, so it is whole when it is there."""
+    end = time.time() + seconds
+    while time.time() < end:
+        if out.exists():
+            got = json.loads(out.read_text())
+            if got["read"] != "ok":
+                raise RuntimeError(got["read"])
+            return got
+        time.sleep(0.005)
+    raise RuntimeError("UNKNOWN: /lt-pos wrote nothing")
+
+
+def template(model):
+    """The header, a user message and a reply, as the omp under test writes them."""
+    t = home(model)
+    rpc = Rpc(t)
+    try:
+        rpc.send("prompt", settle=True, message="template message")
+        file = Path(rpc.send("get_state")[2]["data"]["sessionFile"])
+    finally:
+        rpc.close()
+    lines = [json.loads(x) for x in file.read_text().splitlines() if x.strip()]
+    HEAD.update(lines=[x for x in lines if "parentId" not in x], file=str(file), name=t.name, work=str(t.work))
+    said = lambda role: next(x for x in lines if x.get("type") == "message" and x["message"]["role"] == role)
+    KIND.update(user=said("user"), reply=said("assistant"))
+    KIND["record"] = {"type": "custom", "customType": "record", "data": {"value": 1}, "timestamp": KIND["user"]["timestamp"]}
+    if not any(x.get("type") == "session" for x in HEAD["lines"]):
+        raise RuntimeError(f"UNKNOWN: no header in the file omp wrote: {[x.get('type') for x in lines]}")
+    keep({"template": [x.get("type") for x in lines], "file": file.name})
+
+
+def ident(i):
     return format(0x10000000 + i, "x")
 
 
-def session(model, ext, name, file, shape, n, rounds, abort=False):
-    """One omp on one session file: open, user messages, back to early entries, more user messages.
+def shapes(kind, n):
+    """[(kind, parent or None)]: entry i of the file is row i."""
+    other = lambda i, every: "reply" if i % every == 5 else "record"
+    every = 1000 if n > 10000 else 10
+    if kind == "alone":  # one user message, then none
+        return [("user", None)] + [(other(i, every), i - 1) for i in range(1, n)]
+    if kind == "siblings":  # the same with a sibling beside each entry; it ends on a short branch from the root
+        rows = [("user", None)]
+        line = 0
+        for i in range(1, n):
+            rows.append((other(i, every), line))
+            rows.append(("record", line))
+            line = len(rows) - 2
+        return rows + [("user", 0), ("reply", len(rows))]
+    r = random.Random(8499)  # mixed, unordered: many forks, most of them without a user turn, some new roots
+    rows = [("user", None)]
+    for i in range(1, n):
+        x = r.random()
+        parent = i - 1 if x < 0.86 else None if x > 0.998 else r.randrange(max(0, i - 40), i) if x < 0.94 else r.randrange(i)
+        rows.append((r.choices(("user", "reply", "record"), (6, 24, 70))[0], parent))
+    return rows
 
-    `abort` is for the long file: the prompt is acknowledged once the session has admitted the message, which is where
-    the user turn is appended and the index does its work, so the turn itself is stopped right after. Else omp would
-    send a conversation of 330,000 entries to the model, and that cost would hide the one under test.
-    """
-    row = {"build": name, "shape": shape, "entries": n, "file": str(file), "steps": []}
-    # Its own copy: omp appends to the file it opened, so a shared one would make each build read what the build
-    # before it wrote. The copy's header names the directory omp then runs in, because omp refuses a session
-    # recorded in another directory than the one it works in (docs/rpc.md:278, found with OmpRepairs).
-    COUNT[0] += 1
-    place = p4.BASE / f"file-{COUNT[0]}"
-    place.mkdir(parents=True, exist_ok=True)
-    mine = place / f"{shape}.jsonl"
-    with open(file) as source, open(mine, "w") as copy:
-        head = json.loads(source.readline())
-        head["cwd"] = str(place)
-        copy.write(json.dumps(head) + "\n")
-        shutil.copyfileobj(source, copy)
-    rpc, ways = None, []
-    for way in ("--resume the file", "the session directory and --continue"):
-        try:
-            rpc = Rpc(f"marks-{name}-{shape}-{n}-{COUNT[0]}", model, ext, resume=mine, way=way, cwd=place)
-        except Exception as e:
-            ways.append({"way": way, "error": f"{type(e).__name__}: {e}"[:200], "said": rpc.said() if rpc else ""})
-            rpc = None
-            continue
-        at = rpc.position(f"{shape}-open-{len(ways)}")
-        leaf, read = at.get("leaf") or "", at.get("entries") or 0
-        if read >= n * 0.9 and leaf.startswith("1000"):
-            ways.append({"way": way, "opened": True, "entries": read, "leaf": leaf, "ms": rpc.opened})
-            break
-        ways.append({"way": way, "opened": False, "entries": read, "leaf": leaf, "said": rpc.said()})
-        rpc.close()
-        rpc = None
-    row["ways"] = ways
-    if rpc is None:
-        row["error"] = "UNKNOWN: no way opened the session file under test"
-        return row
 
-    def message(step_name, text, mark, **more):
-        step, _ = rpc.send({"type": "prompt", "message": text}, 600, settle=not abort)
-        if abort:
-            rpc.send({"type": "abort"}, 300)
-        row["steps"].append({"step": step_name, **more, **step, "position": rpc.position(mark)})
+def write(t, kind, n):
+    """The session file for this HOME. In `unordered` 150 entries stand before their parent."""
+    rows = shapes(kind, n)
+    ms = int(time.time() * 1000) - 2 * len(rows) - 60_000
+    order = list(range(len(rows)))
+    if kind == "unordered":
+        r = random.Random(77)
+        for i in r.sample(range(2, len(rows) - 2, 2), 150):
+            order[i], order[i + 1] = order[i + 1], order[i]
+    path = Path(HEAD["file"].replace(HEAD["name"], t.name))
+    if t.name not in str(path.parent):
+        path = t.dir / path.name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as f:
+        for x in HEAD["lines"]:
+            f.write(json.dumps({**x, "cwd": str(t.work)} if x.get("type") == "session" else x, separators=(",", ":")) + "\n")
+        for i in order:
+            what, parent = rows[i]
+            at = ms + i
+            x = {**KIND[what], "id": ident(i), "parentId": None if parent is None else ident(parent),
+                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at // 1000)) + f".{at % 1000:03d}Z"}
+            if what != "record":
+                x["message"] = {**x["message"], "timestamp": at}
+            f.write(json.dumps(x, separators=(",", ":")) + "\n")
+    return path, rows
 
+
+def fixed(kind, n):
+    """Steps: the one of control `climb` first, then the long line, early entries (one twice), the root, a second root."""
+    main = (lambda i: i) if kind == "alone" else (lambda i: 0 if i == 0 else 2 * i - 1)
+    deep, last = main(n * 2 // 3 // 10 * 10 + 5), main(n - 1)
+    steps = [("nav", deep), ("think", "low"), ("think", "high"), ("nav", ("s", 1)), ("prompt",), ("nav", last), ("prompt",), ("prompt",)]
+    for early in (main(10), main(15), main(10), *([main(12) + 1] if kind == "siblings" else [])):
+        steps += [("nav", early), ("prompt",), ("nav", last), ("prompt",)]
+    steps += [("beside", main(20)), ("beside", main(n // 2)), ("beside", main(20)), ("nav", main(30)), ("beside", main(25)), ("prompt",), ("beside", last), ("nav", last)]
+    return steps + [("nav", 0), ("prompt",), ("prompt",), ("nav", main(15)), ("nav", last), ("prompt",)]
+
+
+def drawn(rows, seed, count=120):
+    """Seeded steps: entries anywhere, near the root, and ones added on the way; messages, thinking levels, labels."""
+    r, steps, added, level = random.Random(seed), [], [], "low"
+    while len(steps) < count:
+        x = r.random()
+        target = ("s", r.choice(added)) if added and x < 0.3 else r.randrange(30) if x < 0.42 else r.randrange(len(rows))
+        steps.append(("nav", target))
+        for _ in range(r.choice((0, 1, 1, 2))):
+            what = r.choices(("prompt", "think", "beside", "label"), (6, 3, 4, 1))[0]
+            if what == "think":
+                level = "high" if level == "low" else "low"
+            steps.append({"prompt": ("prompt",), "think": ("think", level), "beside": ("beside", r.randrange(len(rows))), "label": ("label", r.randrange(len(rows)))}[what])
+            if what != "label":
+                added.append(len(steps) - 1)
+    return steps
+
+
+def walk(model, seen, name, kind, n, steps, every=1):
+    """One omp on its own copy of the session: each step, and the leaf's place after every `every`th one."""
+    t = home(model)
+    row = {"build": name, "shape": kind, "every": every, "read": []}
+    rpc = None
     try:
-        # The session is opened by the start itself (--resume <file>), so the extension reads the session under test
-        # and no switch can leave it on another one. The first reading says whether that worked: the entries of the
-        # file, and a leaf from the file's own id space (0x10000000 and up).
-        at = rpc.position(f"{shape}-open")
-        row["steps"].append({"step": "open the session file", "ms": rpc.opened, "ok": True, "position": at})
-        leaf = at.get("leaf") or ""
-        read = at.get("entries") or 0
-        if read < n * 0.9 or not leaf.startswith("1000") or int(leaf, 16) < 0x10000000:
-            raise RuntimeError(f"UNKNOWN: the session under test was not opened: {read} entries, leaf {leaf}")
-        if not abort:
-            # The step OmpRepairs measured for control B (a side line without a user turn that has one of its own),
-            # first and on the fresh session, because a fork higher up would read the same and hide a difference.
-            deep = entry(int(n * 2 / 3) // 2 * 2)
-            step, _ = rpc.send({"type": "navigate_tree", "entryId": deep}, 900)
-            row["steps"].append({"step": "B1 navigate_tree to a reply two thirds down", "entry": deep, **step,
-                                 "position": rpc.position(f"{shape}-b1")})
-            if not step["ok"]:
-                raise RuntimeError(f"UNKNOWN: the step to {deep} was refused: {step.get('said')}")
-            marks = []
-            for level in ("medium", "high"):
-                step, _ = rpc.send({"type": "set_thinking_level", "level": level}, 300)
-                at = rpc.position(f"{shape}-b-{level}")
-                row["steps"].append({"step": f"B set_thinking_level {level}", **step, "position": at})
-                marks.append(at.get("leaf"))
-            if marks[0] in (None, deep) or marks[1] in (None, marks[0]):
-                raise RuntimeError(f"UNKNOWN: set_thinking_level added no entry of its own: {marks}")
-            step, _ = rpc.send({"type": "navigate_tree", "entryId": marks[0]}, 900)
-            row["steps"].append({"step": "B4 navigate_tree to the first thinking entry", "entry": marks[0], **step,
-                                 "position": rpc.position(f"{shape}-b4")})
-            message("B5 a user message under the first thinking entry", "a user message under the first thinking entry", f"{shape}-b5")
-            last = entry(n - 1)
-            step, _ = rpc.send({"type": "navigate_tree", "entryId": last}, 900)
-            row["steps"].append({"step": "B6 navigate_tree to the last entry of the long line", "entry": last, **step,
-                                 "position": rpc.position(f"{shape}-b6")})
-        for k in range(rounds):
-            message("user message after the stretch", f"a user message after the long stretch, round {k}", f"{shape}-msg-{k}", round=k)
-            message("the next user message", f"the next user message, round {k}", f"{shape}-next-{k}", round=k)
-            for target in ([entry(10 + k)] if shape != "siblings" else [entry(10 + k), entry(n + 11 + k)]):
-                step, frame = rpc.send({"type": "navigate_tree", "entryId": target}, 900)
-                row["steps"].append({"step": "navigate_tree to an earlier entry", "round": k, "entry": target, **step,
-                                     "gave": json.dumps((frame.get("data") or {}))[:120],
-                                     "position": rpc.position(f"{shape}-back-{target}")})
-                if not step["ok"]:
-                    raise RuntimeError(f"UNKNOWN: the step to {target} was refused: {step.get('said')}")
-                message("user message after the return", f"a user message after the return to {target}", f"{shape}-after-{target}", round=k, entry=target)
-        # The root is a user message: the leaf moves to its parent, which is nothing, and the next message is a second root.
-        step, frame = rpc.send({"type": "navigate_tree", "entryId": entry(0)}, 900)
-        row["steps"].append({"step": "navigate_tree to the root user message", "entry": entry(0), **step,
-                             "gave": json.dumps((frame.get("data") or {}))[:120], "position": rpc.position(f"{shape}-root")})
-        message("user message at the root", "a user message at the root", f"{shape}-after-root")
+        path, rows = write(t, kind, n)
+        rpc = Rpc(t, "--resume", str(path))
+        names = {ident(i): f"e{i}" for i in range(len(rows))}
+        first = rpc.ask()
+        row.update(entries=first["entries"], wanted=len(rows), opened=rpc.opened, load=first["cost"]["inserts"])
+        if first["entries"] < len(rows) or first["entries"] > len(rows) + 5:
+            raise RuntimeError(f"UNKNOWN: omp holds {first['entries']} entries, the file has {len(rows)}")
+        row["read"].append({"step": "open", "place": first["place"], "leaf": names.get(first["leaf"], "new" if first["leaf"] else None)})
+        added = {}
+        for k, step in enumerate(steps):
+            target = step[1] if len(step) > 1 else None
+            if step[0] in ("nav", "label", "beside"):
+                who = added[target[1]] if isinstance(target, tuple) else ident(target)
+                if who is None:
+                    raise RuntimeError(f"UNKNOWN: step {target[1]} appended nothing to go to")
+            text = f"message of step {k} {name}"
+            began, at, frame = (rpc.send("navigate_tree", entryId=who) if step[0] == "nav" else
+                                rpc.beside(who) if step[0] == "beside" else
+                                rpc.send("set_label", entryId=who, label=f"mark {k}") if step[0] == "label" else
+                                rpc.send("set_thinking_level", level=step[1]) if step[0] == "think" else
+                                rpc.send("prompt", settle=True, message=text))
+            if not frame.get("success") or (frame.get("data") or {}).get("cancelled"):
+                raise RuntimeError(f"UNKNOWN: step {k} {step} was refused: {json.dumps(frame)[:300]}")
+            got = rpc.ask((k + 1) % every == 0)
+            for j, x in enumerate(got["added"]):
+                names[x["id"]] = f"s{k}.{j}"
+            # A step is gone back to at the entry it is about: the user message's reply, or the thinking level.
+            added[k] = got["added"][-1]["id"] if got["added"] else None
+            read = {"step": f"{k} {step[0]} {target if target is not None else ''}".strip(), "place": got["place"],
+                    "leaf": names.get(got["leaf"], got["leaf"]), "added": [x["kind"] for x in got["added"]]}
+            if n > 10000:
+                sent = [a for a, x in seen.at if x == text]
+                read.update({"answered ms": round((at - began) * 1000, 1), "at the model ms": round((sent[0] - began) * 1000, 1) if sent else None,
+                             "index": got["cost"]["index"], "append": got["cost"]["append"]})
+            row["read"].append(read)
     except Exception as e:
-        row["error"] = f"{type(e).__name__}: {e}"[:400]
+        row["error"] = f"{type(e).__name__}: {e}"[:1200]
     finally:
-        rpc.close()
+        if rpc:
+            rpc.close()
+        shutil.rmtree(t.dir, ignore_errors=True)
     return row
 
 
-def main():
-    """LT_CASES picks the work: `positions` the three builds on short files, `times` the two builds on the long one."""
-    (RES / "logs").mkdir(parents=True, exist_ok=True)
-    cases = os.environ.get("LT_CASES", "") or "positions"
-    model = p10.Model()
-    # In the tree: an extension outside it cannot resolve `@oh-my-pi/pi-coding-agent`, and the index it wraps must be
-    # the module the session uses, not a second copy.
-    ext = TREE / "lt-marks-ext.ts"
-    shutil.copyfile(HERE / "marks-ext.ts", ext)
-    files = SC / "marks-files"
-    builds = ("base", "repair", "control-note", "control-climb") if cases == "positions" else ("base", "repair", "base", "repair")
-    try:
-        ROWS.append(make(files / ("small" if cases == "positions" else "big"), SMALL if cases == "positions" else BIG))
-    except Exception as e:
-        ROWS.append({"step": "the session files", "error": f"{type(e).__name__}: {e}"[:500]})
-        keep()
-        say("UNKNOWN: no session file, nothing ran")
-        sys.exit(1)
-    keep()
-    for turn, name in enumerate(builds):
-        ROWS.append(build(name))
-        if cases == "positions":
-            for shape in ("ordinary", "alone", "siblings"):
-                ROWS.append(session(model, ext, name, files / "small" / f"{shape}.jsonl", shape, SMALL, 2))
-                say("MARKS", json.dumps(ROWS[-1])[:900])
-                keep()
-        else:
-            for shape in ("alone", "ordinary"):
-                ROWS.append({**session(model, ext, name, files / "big" / f"{shape}.jsonl", shape, BIG, 1, abort=True), "turn": turn})
-                say("MARKS BIG", json.dumps(ROWS[-1])[:1400])
-                keep()
+def compare(what, got):
+    """The repair against the base, step by step; the controls must differ somewhere."""
+    bad = {k: v["error"][:300] for k, v in got.items() if "error" in v}
+    if bad:
+        return {"case": what, "verdict": "UNKNOWN", "why": bad}
+    view = lambda r: [(x["step"], json.dumps(x["place"]), x["leaf"], x.get("added")) for x in r["read"]]
+    base = view(got["base"])
+    differ = {k: [f"{b} != {o}" for b, o in zip(base, view(v)) if b != o] for k, v in got.items() if k != "base"}
+    places = {b[1] for b in base} - {"null", '"not asked"'}
+    fork = {p for p in places if "branch" in p}
+    fires = [k for k in CONTROLS if differ[k]]
+    return {"case": what, "steps": len(base), "different places on the base": len(places), "of them at a fork": len(fork),
+            "examples": sorted(places)[:4], "repair differs": len(differ["repair"]), "first": differ["repair"][:3],
+            "controls differ": {k: len(differ[k]) for k in CONTROLS},
+            "verdict": "FAIL" if differ["repair"] else "PASS" if len(fork) > 1 and len(fires) == len(CONTROLS) else f"UNKNOWN: controls that fire: {fires}, places at a fork: {len(fork)}"}
+
+
+def positions(model, seen):
+    mixed = shapes("mixed", MIXED)
+    cases = [("alone", SMALL, fixed("alone", SMALL), 1), ("siblings", SMALL, fixed("siblings", SMALL), 1),
+             ("mixed", MIXED, drawn(mixed, 1), 1), ("mixed", MIXED, drawn(mixed, 2), 1), ("mixed", MIXED, drawn(mixed, 3), 3),
+             ("unordered", MIXED, drawn(mixed, 4), 1)]
+    got = [{} for _ in cases]
+    for name in ("base", "repair", *CONTROLS):
+        build(name)
+        for k, (kind, n, steps, every) in enumerate(cases):
+            got[k][name] = walk(model, seen, name, kind, n, steps, every)
+            keep({"case": k, **got[k][name]}, 420)
     build("repair")
-    compare() if cases == "positions" else timed()
-    keep()
+    for k, (kind, n, steps, every) in enumerate(cases):
+        keep(compare(f"{k} {kind}, read after every {every}. step", got[k]))
 
 
-def places(name, shape):
-    """[(step, the position it read)] of one build on one shape. The leaf is left out: every run gives the entries it
-    appends other ids, so a comparison holding them differs at every step whatever the position says."""
-    for row in ROWS:
-        if row.get("build") == name and row.get("shape") == shape and row.get("entries") == SMALL:
-            return [(f"{s['step']} {s.get('round', '')} {s.get('entry', '')}".strip(),
-                     json.dumps((s.get("position") or {}).get("position")))
-                    for s in row["steps"]], row.get("error")
-    return [], "UNKNOWN: the run is missing"
+def times(model, seen):
+    """Two orders per shape: the message at the end of the long line first, or the one after the return first."""
+    for turn in range(3):
+        for name in ("base", "repair"):
+            build(name)
+            for kind in ("alone", "siblings"):
+                last, early = (BIG - 1, 15) if kind == "alone" else (2 * (BIG - 1) - 1, 2 * 15 - 1)
+                for order, steps in (("the end first", [("nav", last), ("prompt",), ("prompt",), ("nav", early), ("prompt",), ("nav", last), ("prompt",)]),
+                                     ("the return first", [("nav", early), ("prompt",), ("nav", last), ("prompt",), ("nav", early + 20), ("prompt",)])):
+                    keep({"turn": turn, "order": order, **walk(model, seen, name, kind, BIG, steps)}, 2600)
+    build("repair")
 
 
-def compare():
-    names = ("base", "repair", "control-note", "control-climb")
-    for shape in ("ordinary", "alone", "siblings"):
-        rows = {name: places(name, shape) for name in names}
-        if any(bad for _, bad in rows.values()) or len({len(got) for got, _ in rows.values()}) != 1 or not rows["base"][0]:
-            ROWS.append({"compared": shape, "verdict": "UNKNOWN", "why": {k: (v[1] or len(v[0])) for k, v in rows.items()}})
-            say("COMPARED", json.dumps(ROWS[-1])[:900])
-            continue
-        base = rows["base"][0]
-        read = sorted({value for _, value in base} - {"null"})
-        differ = {k: [b[0] for b, c in zip(base, rows[k][0]) if b != c] for k in names[1:]}
-        fires = [k for k in ("control-note", "control-climb") if differ[k]]
-        ROWS.append({"compared": shape, "steps": len(base), "positions the base read": read[:8],
-                     "the commit differs from the base at": differ["repair"],
-                     "the controls differ from the base at": {k: differ[k] for k in ("control-note", "control-climb")},
-                     "verdict": "UNKNOWN: the base read no position at all" if not read
-                     else "UNKNOWN: no control reads anything else than the base" if not fires
-                     else "FAIL" if differ["repair"] else "PASS"})
-        say("COMPARED", json.dumps(ROWS[-1])[:1200])
+LABEL = re.compile(r"\d+/\d+ · \d+ ahead|\d+/\d+|\d+ ahead")
 
 
-def timed():
-    """What each user message on the long file cost: the whole admission, and the inserts into the index."""
-    for row in list(ROWS):
-        if row.get("entries") != BIG or "steps" not in row:
-            continue
-        ROWS.append({"timed": row["build"], "turn": row.get("turn"), "shape": row["shape"], "entries": BIG,
-                     "steps": [[s["step"], s.get("ms"), (s.get("position") or {}).get("index")] for s in row["steps"]]})
-        say("TIMED", json.dumps(ROWS[-1])[:1100])
+def terminal(model, seen):
+    """The status line in tmux: what stands there against what the session manager says, at the same steps on each build."""
+    rows = shapes("mixed", MIXED)
+    r = random.Random(5)
+    targets = r.sample([i for i, x in enumerate(rows) if x[0] != "user"], 9)
+    for name in ("base", "repair", "note"):
+        build(name)
+        t = home(model)
+        row = {"build": name, "read": []}
+        try:
+            path, _ = write(t, "mixed", MIXED)
+            t.start()
+            t.keys(" ".join([*OMP, "--no-lsp", "--no-title", "-e", str(EXT), "--resume", str(path)]), literal=True)
+            t.keys("Enter")
+            p10.rest(t, model, 8)
+            for k, target in enumerate(targets):
+                for line in (f"/lt-go {ident(target)}", *([f"hello {k}"] if k % 3 == 2 else [])):
+                    t.keys(line, literal=True)
+                    time.sleep(0.6)
+                    t.keys("Enter")
+                    p10.rest(t, model, 1.5, limit=60, still=1.5)
+                out = t.dir / f"term-{k}.json"
+                shown = [m.group(0) for x in t.screen().splitlines() for m in LABEL.finditer(x)]
+                screen = p10.shown(t, 6)
+                t.keys(f"/lt-pos {out} place", literal=True)
+                time.sleep(0.6)
+                t.keys("Enter")
+                place = answer(out)["place"]
+                parts = ([f"{place['branch']['index']}/{place['branch']['count']}"] if place and place.get("branch") else []) + ([f"{place['ahead']} ahead"] if place and place["ahead"] else [])
+                row["read"].append({"target": f"e{target}", "place": place, "wanted": " · ".join(parts), "shown": shown, "screen": screen})
+        except Exception as e:
+            row["error"] = f"{type(e).__name__}: {e}"[:1500]
+        finally:
+            p10.kill(t)
+        row["as the session manager says"] = sum(x["shown"] == ([x["wanted"]] if x["wanted"] else []) for x in row["read"])
+        keep(row, 3000)
+    build("repair")
+    got = {x["build"]: x for x in ROWS if "build" in x}
+    if any("error" in x for x in got.values()):
+        return keep({"case": "terminal", "verdict": "UNKNOWN"})
+    line = lambda k: [(x["target"], x["shown"]) for x in got[k]["read"]]
+    differ = [f"{a} != {b}" for a, b in zip(line("base"), line("repair")) if a != b]
+    some = {json.dumps(x["shown"]) for x in got["base"]["read"] if x["shown"]}
+    keep({"case": "terminal", "steps": len(targets), "different texts on the base": len(some), "repair differs": differ, "control differs": line("base") != line("note"),
+          "verdict": "FAIL" if differ else "PASS" if len(some) > 1 and line("base") != line("note") and got["repair"]["as the session manager says"] == len(targets) else "UNKNOWN"})
+
+
+def main():
+    case = os.environ["LT_CASES"]
+    RES.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(HERE / "marks-ext.ts", EXT)
+    model = p10.Model()
+    model.seen = seen = Seen()
+    template(model)
+    {"positions": positions, "times": times, "terminal": terminal}[case](model, seen)
+    if any("error" in x for x in ROWS):
+        sys.exit("UNKNOWN: at least one omp did not run to its end")
 
 
 main()

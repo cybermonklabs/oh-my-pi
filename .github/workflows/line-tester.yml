@@ -32,7 +32,7 @@ jobs:
           # The fork numbers and the turns ahead of a long session: 84e6630aa6e0 against its base, both builds on one machine.
           - { probe: marks, variant: positions, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "", cases: "positions", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
           - { probe: marks, variant: times, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "", cases: "times", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
-          - { probe: none, variant: marks-tests, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "plan_marks.json", cases: "", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
+          - { probe: marks, variant: terminal, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "", cases: "terminal", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -75,7 +75,7 @@ jobs:
           bash tool/.github/sami-checks/bun.sh chrome
           PUPPETEER_EXECUTABLE_PATH=$(sed -n 's/^PUPPETEER_EXECUTABLE_PATH=//p' "$GITHUB_ENV" | tail -n 1) bash tool/.github/line-tester/setup-browsers.sh
       - name: Terminals and an editor
-        if: matrix.probe == 'handoff' || matrix.probe == 'focus' || matrix.probe == 'race' || matrix.probe == 'typing' || matrix.probe == 'view' || matrix.probe == 'jobs' || matrix.probe == 'signs' || matrix.probe == 'pick'
+        if: matrix.probe == 'handoff' || matrix.probe == 'focus' || matrix.probe == 'race' || matrix.probe == 'typing' || matrix.probe == 'view' || matrix.probe == 'jobs' || matrix.probe == 'signs' || matrix.probe == 'pick' || matrix.probe == 'marks'
         run: |
           sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q tmux xterm xdotool vim imagemagick fonts-dejavu-core xvfb > "$RUNNER_TEMP/apt.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt.log"; exit 1; }
