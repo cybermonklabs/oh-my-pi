@@ -30,9 +30,10 @@ jobs:
       matrix:
         include:
           # The fork numbers and the turns ahead of a long session: 84e6630aa6e0 against its base, both builds on one machine.
-          - { probe: marks, variant: positions, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "", cases: "positions", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
-          - { probe: marks, variant: times, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "", cases: "times", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
-          - { probe: marks, variant: terminal, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "", cases: "terminal", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
+          - { probe: marks, variant: positions, commit: a6bebbd0e72a0491235abda51dbcacc0f3d1039b, plan: "", cases: "positions", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
+          - { probe: marks, variant: times, commit: a6bebbd0e72a0491235abda51dbcacc0f3d1039b, plan: "", cases: "times", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
+          - { probe: marks, variant: terminal, commit: a6bebbd0e72a0491235abda51dbcacc0f3d1039b, plan: "", cases: "terminal", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
+          - { probe: none, variant: marks-tests, commit: a6bebbd0e72a0491235abda51dbcacc0f3d1039b, plan: "plan_marks.json", cases: "", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:

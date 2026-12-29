@@ -32,9 +32,13 @@ spec.loader.exec_module(p10)
 p4, RES, OMP, VARIANT = p10.p4, p10.RES, p10.OMP, p10.VARIANT
 TREE = Path(os.environ["SC_TREE"])
 FILE = "packages/coding-agent/src/session/session-manager.ts"
-REPAIR, BASE = "84e6630aa6e00992f54e90bf46eccfd854778338", "bbdaacd58cdbd310b17137ad3f20cbcf48556da0"
-CONTROLS = {"note": ("\t\t\tthis.#noteUserTurn(place);\n", ""),
-            "climb": ("\t\t\tcursor = this.#placeOf(cursor.line.parentId);\n\t\t}\n\t}\n", "\t\t\treturn;\n\t\t}\n\t}\n")}
+REPAIR, BASE = "a6bebbd0e72a0491235abda51dbcacc0f3d1039b", "bbdaacd58cdbd310b17137ad3f20cbcf48556da0"
+FIRST = "84e6630aa6e00992f54e90bf46eccfd854778338"
+# The two controls OmpRepairs measured at this head: `note` finds no new fork beside the branch (4 of 14 tests fail),
+# `climb` stops the note at the line of the new entry (1 of 14 fails). Each text stands once in the file.
+CONTROLS = {"note": ("\t\t\tconst parted = this.#noteUserTurn(place, extended ? undefined : memo);\n",
+                     "\t\t\tconst parted: number | undefined = undefined;\n"),
+            "climb": ("\t\t\tcursor = this.#placeOf(line.first.parentId);\n", "\t\t\treturn parted;\n")}
 EXT = TREE / "packages/coding-agent/lt-marks-ext.ts"
 BIG, SMALL, MIXED = int(os.environ.get("LT_N", "330000")), 3000, 4000
 CONFIG = {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False},
@@ -293,7 +297,9 @@ def walk(model, seen, name, kind, n, steps, every=1):
             if step[0] in ("nav", "label", "beside"):
                 who = added[target[1]] if isinstance(target, tuple) else ident(target)
                 if who is None:
-                    raise RuntimeError(f"UNKNOWN: step {target[1]} appended nothing to go to")
+                    # Both builds append the same entries, so a step left out here is left out on each of them.
+                    row["read"].append({"step": f"{k} {step[0]} {target}", "place": "skipped: it appended nothing"})
+                    continue
             text = f"message of step {k} {name}"
             began, at, frame = (rpc.send("navigate_tree", entryId=who) if step[0] == "nav" else
                                 rpc.beside(who) if step[0] == "beside" else

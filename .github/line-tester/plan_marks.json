@@ -1,12 +1,12 @@
 [
  {
-  "name": "5 fork marks: the tests of the commit as committed",
+  "name": "5 fork marks: the tests of the head as committed",
   "edits": [],
   "file": "test/session-manager/tree-position.test.ts",
   "expect": []
  },
  {
-  "name": "5 fork marks: control, the index before the repair",
+  "name": "5 fork marks: control, the index before both commits",
   "edits": [
    [
     "packages/coding-agent/src/session/session-manager.ts",
@@ -23,12 +23,26 @@
   ]
  },
  {
-  "name": "5 fork marks: control B, no climb above the line of the new entry",
+  "name": "5 fork marks: control, the index of the first commit (the walk beside the branch)",
   "edits": [
    [
     "packages/coding-agent/src/session/session-manager.ts",
-    "\t\t\tif (known) return;\n",
-    "\t\t\treturn;\n"
+    "@84e6630aa6e00992f54e90bf46eccfd854778338",
+    ""
+   ]
+  ],
+  "file": "test/session-manager/tree-position.test.ts",
+  "expect": [
+   "visits no more entries to index a user message beside a branch of many lines than beside one of few"
+  ]
+ },
+ {
+  "name": "5 fork marks: control A, no new fork found beside the branch",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/session-manager.ts",
+    "\t\t\tconst parted = this.#noteUserTurn(place, extended ? undefined : memo);\n",
+    "\t\t\tconst parted: number | undefined = undefined;\n"
    ]
   ],
   "file": "test/session-manager/tree-position.test.ts",
@@ -37,19 +51,17 @@
   ]
  },
  {
-  "name": "5 fork marks: control A, no note of a user turn at all",
+  "name": "5 fork marks: control B, no climb above the line of the new entry",
   "edits": [
    [
     "packages/coding-agent/src/session/session-manager.ts",
-    "\t\t\tthis.#noteUserTurn(place);\n",
-    ""
+    "\t\t\tcursor = this.#placeOf(line.first.parentId);\n",
+    "\t\t\treturn parted;\n"
    ]
   ],
   "file": "test/session-manager/tree-position.test.ts",
   "expect": [
-   "shows the branch at a fork, from either side, and keeps one object while it holds",
-   "equals its definition after every step of generated sessions, also indexed out of file order",
-   "visits at most two entries per append on a fork near the root, however long the branch"
+   "equals its definition after every step of generated sessions, also indexed out of file order"
   ]
  }
 ]
