@@ -1345,15 +1345,23 @@ jobs:
           python3 tool/.github/sami-checks/sc.py rust-findings "$SC/findings" "$SC/results/sc-res-rust-findings" ||
             echo "::error title=rust-findings::sc.py rust-findings failed, so the Rust rows' findings were not compared with the previous cut's"
           rc=0
-          # The run-time half of skip-forms, a unit of its row, which the summary reads with every
-          # other result (a findings file cut short reads UNKNOWN). This command fails when it
-          # cannot read the tested commit's list, which then judges none of its prints, or the
-          # results it was told to read: either way the step stops by name, with no verdict, as it
-          # does below for a known-failure list it cannot read.
+          # The tested commit's exception list is read on every run, whatever the run plans: it is
+          # one of the lists this step judges by, so a list it cannot read judges nothing and stops
+          # the step by name, with no verdict, as the known-failure list below does.
           not_markers=$SC_TREE/.github/sami-checks/skip-forms-not-markers.txt
-          python3 tool/.github/sami-checks/sc.py skip-lines "$SC/results" "$not_markers" \
-            > "$SC/results/sc-skip-lines/skip-lines.json" ||
-            { echo "::error title=skip-lines::sc.py skip-lines failed (above) on $not_markers, so the summary stops with UNKNOWN (exit 2) and writes no verdict"; exit 2; }
+          python3 tool/.github/sami-checks/sc.py skip-lines-list "$not_markers" ||
+            { echo "::error title=skip-lines::the tested commit's $not_markers could not be read (above), so the summary stops with UNKNOWN (exit 2) and writes no verdict"; exit 2; }
+          # The scan of this run's own output is the skip prints row's run-time unit and nothing
+          # else's, so it runs only on a run that plans that row (SC_ROWS, the plan's comma list;
+          # empty names every row). A report of this run that it cannot read is not a list: sc.py
+          # names the file and leaves this unit UNKNOWN, and a failure here at all leaves no result,
+          # which reads UNKNOWN too. Either way every other row keeps its verdict and the summary
+          # below still publishes one.
+          case ",${SC_ROWS:-skipforms}," in *,skipforms,*)
+            python3 tool/.github/sami-checks/sc.py skip-lines "$SC/results" "$not_markers" \
+              > "$SC/results/sc-skip-lines/skip-lines.json" ||
+              echo "::error title=skip-lines::sc.py skip-lines failed (above), so the skip prints row's run-time unit reads UNKNOWN" ;;
+          esac
           known=$SC_TREE/.github/sami-checks/known-failures.txt
           [ -f "$known" ] || echo "::warning title=known failures::the tested commit $SC_COMMIT has no .github/sami-checks/known-failures.txt here, so the summary stops with UNKNOWN (exit 2) and writes no verdict"
           python3 tool/.github/sami-checks/sc.py summary "$SC/results" "$SC/build" "$known" > "$SC/report/summary.md" || rc=$?

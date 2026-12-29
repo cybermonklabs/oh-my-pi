@@ -23,6 +23,8 @@
                                            file and SUMMARY read UNKNOWN, and the new exit line on stdout
   sc.py skip-forms TREE NOT_MARKERS        each print of TREE/crates that says skip is read or named (JSON)
   sc.py skip-lines RESULTS NOT_MARKERS     each skip line a passing test printed is read or named (JSON)
+  sc.py skip-lines-list NOT_MARKERS        reads NOT_MARKERS alone, the gate input every run needs, and says how many
+                                           entries it holds; a list it cannot read stops it by name, as skip-lines does
   sc.py flaky-failed RESULT KNOWN          the failed tests of one result with a `flaky: ` entry, one a line
   sc.py retried RESULT TEST REPORT SHAPE [SCOPE]   adds one retry (pass, partial, skip or fail) to RESULT;
                                            SCOPE whole-unit (the default) or own-process (nextest)
@@ -1708,31 +1710,50 @@ def cmd_skip_forms(tree, exceptions_path):
 def passing_outputs(results_dir, unreadable):
     """(report, test, output) of each test that passed in a results directory: the passing cases of
     each JUnit report (nextest, bun) and the `ok` events of each libtest log (the pi-shell set).
-    A report that does not parse is added to `unreadable`."""
+    Nothing read here is a list the tested commit is judged by, so nothing here stops sc.py: a
+    report that does not parse, one that cannot be read, and an event whose `stdout` is not text
+    are each named in `unreadable` (the file, and the line where one line is what could not be
+    read) and left out, so the unit reads UNKNOWN by name rather than passing, or raising and
+    taking the other rows' verdicts with it."""
     for dp, dirs, files in os.walk(results_dir):
         dirs.sort()
         for f in sorted(files):
             p = os.path.join(dp, f)
+            rel = os.path.relpath(p, results_dir)
             if f.endswith(".junit.xml"):
                 try:
                     cases = list(junit_cases(p))
                 except ET.ParseError:
-                    unreadable.append(os.path.relpath(p, results_dir))
+                    unreadable.append(rel)
+                    continue
+                except OSError as e:
+                    unreadable.append(f"{rel} ({e.strerror})")
                     continue
                 for name, kind, _, out, _ in cases:
                     if kind == "ok":
                         yield p, name, out
             elif f.endswith(".log"):
-                for line in open(p, encoding="utf-8", errors="replace"):
-                    ev = libtest_event(line)
-                    if ev and ev.get("type") == "test" and ev.get("event") == "ok":
-                        yield p, ev.get("name", "?"), ev.get("stdout") or ""
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        for n, line in enumerate(fh, 1):
+                            ev = libtest_event(line)
+                            if ev and ev.get("type") == "test" and ev.get("event") == "ok":
+                                out = ev.get("stdout") or ""
+                                if not isinstance(out, str):
+                                    unreadable.append(f"{rel}:{n} (`stdout` is {type(out).__name__}, not text)")
+                                    continue
+                                yield p, ev.get("name", "?"), out
+                except OSError as e:
+                    unreadable.append(f"{rel} ({e.strerror})")
 
 
 def skip_lines(results_dir, exceptions_path):
     """The run-time half of skip-forms: each line a passing test printed that SKIP_WORD selects must be
     read by SKIP_MARKER or match an entry of the exceptions file (its text from the line's start,
-    each `x` any text). Returns ({unread line: [report and test, ...]}, tests read, unreadable reports)."""
+    each `x` any text). The exceptions file is the tested commit's list, so a read of it that fails
+    stops sc.py by name (read_not_markers); this run's own reports are not, so one of them that
+    cannot be read is named in the third value and leaves the unit UNKNOWN. Returns ({unread line:
+    [report and test, ...]}, tests read, reports that could not be read)."""
     pats = [re.compile(r"[ \t]*" + ".*?".join(re.escape(p) for p in e[1].split("x")))
             for e in read_not_markers(exceptions_path)]
     unread, tests, unreadable = {}, 0, []
@@ -1750,10 +1771,10 @@ def cmd_skip_lines(results_dir, exceptions_path):
              for line, w in sorted(unread.items())]
     if fails:
         status, note = "FAIL", ""
+    elif unreadable:
+        status, note = "UNKNOWN", f"{len(unreadable)} report(s) could not be read: " + ", ".join(unreadable[:5])
     elif not tests:
         status, note = "UNKNOWN", f"no passing test's output under {results_dir}: nothing was read"
-    elif unreadable:
-        status, note = "UNKNOWN", f"{len(unreadable)} JUnit report(s) do not parse: " + ", ".join(unreadable[:5])
     else:
         status, note = "PASS", f"every skip line of {tests} passing tests is read or named as not a marker"
     return result("skipforms", "runtime", "runner", status, 0, 0, int(status == "PASS"), len(fails), failures=fails, note=note)
@@ -4504,15 +4525,17 @@ def selftest():
                 os.remove(os.path.join(tree, rel))
             os.symlink(target, os.path.join(tree, rel))
 
-    def run_step(planted, dangling=False, unwritable=None, lists=None, printed=None):
+    def run_step(planted, dangling=False, unwritable=None, lists=None, printed=None, rows="set-runner,checkts", logs=None):
         """(the step's exit, its output, the verdict file's verdict, summary.md, the step summary, the
-        notice's verdict, the skip-lines unit's status) of the Summary step on a private copy of the
-        passing results, with planted {unit: FAIL or UNKNOWN}. unwritable names one report the step
-        cannot write: output (the job's output), step-summary, or results-json. lists: (the dispatch
-        branch's lists that differ from the repository's {rel: text}, the tested commit's {rel:
-        text}, and the tested commit's {rel: text} that are links to a file outside its checkout),
-        as tool/ and tree/ hold them in the summary job (tested_tree); None: the repository's own in
-        both. printed: a line a passing test printed, in a libtest log among the results."""
+        notice's verdict, the skip-lines unit's status, the verdict file's rows) of the Summary step
+        on a private copy of the passing results, with planted {unit: FAIL or UNKNOWN}. unwritable
+        names one report the step cannot write: output (the job's output), step-summary, or
+        results-json. lists: (the dispatch branch's lists that differ from the repository's {rel:
+        text}, the tested commit's {rel: text}, and the tested commit's {rel: text} that are links
+        to a file outside its checkout), as tool/ and tree/ hold them in the summary job
+        (tested_tree); None: the repository's own in both. printed: a line a passing test printed,
+        in a libtest log among the results. rows: the plan's SC_ROWS. logs: {path under results:
+        its text, or None for a link to a file that is not there}, this run's own reports."""
         w = tempfile.mkdtemp(prefix="step-run-", dir=d)
         tool, tree = os.path.join(w, "tool"), os.path.join(w, "tree")
         if lists is None:
@@ -4533,11 +4556,24 @@ def selftest():
             os.symlink(os.path.join(w, "gone.json"), os.path.join(sc_dir, "results", "unreadable.json"))
         if unwritable == "results-json":
             os.makedirs(os.path.join(sc_dir, "report", "results.json"))
+        for rel, lines in (logs or {}).items():
+            at = os.path.join(sc_dir, "results", rel)
+            os.makedirs(os.path.dirname(at), exist_ok=True)
+            if lines is None:
+                os.symlink(os.path.join(w, "gone-" + os.path.basename(rel)), at)
+            else:
+                open(at, "w").write(lines)
+        if "skipforms" in rows.split(","):
+            # Where the run plans the skip prints row, the step writes its run-time unit itself, as
+            # the summary job's does: the passing fixture's own copy would be a second result for it.
+            fixture = os.path.join(sc_dir, "results", os.path.basename(paths[("skipforms", "runtime", "runner")]))
+            if os.path.exists(fixture):
+                os.remove(fixture)
         step_summary = "/dev/full" if unwritable == "step-summary" else os.path.join(w, "step-summary.md")
         env = dict(os.environ, SC=sc_dir, SC_VERDICT=os.path.join(sc_dir, "report", "verdict.json"),
                    GITHUB_STEP_SUMMARY=step_summary,
                    GITHUB_OUTPUT="/dev/full" if unwritable == "output" else os.path.join(w, "output"),
-                   SC_PLATFORMS="", SC_SILENT="", SC_PLANT="", SC_COMMIT="selftest", SC_ROWS="set-runner,checkts",
+                   SC_PLATFORMS="", SC_SILENT="", SC_PLANT="", SC_COMMIT="selftest", SC_ROWS=rows,
                    SC_RUST_TESTS="rust_test=success rust_test_macos=success", SC_TREE=tree)
         p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step_run], cwd=w, env=env,
                            capture_output=True, text=True)
@@ -4557,7 +4593,8 @@ def selftest():
             skip_lines_status = None
         return (p.returncode, out, json.loads(verdict_file)["verdict"] if verdict_file else None,
                 text(os.path.join(sc_dir, "report", "summary.md")), "" if step_summary == "/dev/full" else text(step_summary),
-                json.loads(notice)["verdict"] if notice else None, skip_lines_status)
+                json.loads(notice)["verdict"] if notice else None, skip_lines_status,
+                json.loads(verdict_file)["rows"] if verdict_file else None)
 
     # Each case is a step of its own on its own copy, so they run side by side (4 at a time, the
     # runner's cores): one after another they would add about 20 s to the plan job.
@@ -4582,16 +4619,32 @@ def selftest():
     step_cases["a fault, its entry the tree's file"] = ({set_a: "FAIL"}, False, None, ({}, {known_rel: fault_entry}))
     step_cases["a fault, its entry through a link"] = ({set_a: "FAIL"}, False, None, ({}, {}, {known_rel: fault_entry}))
     # skip-forms-not-markers.txt (sc.py skip-lines, the run-time half of skip-forms): a line a passing
-    # test printed that says it checked nothing, which only one of the lists names.
+    # test printed that says it checked nothing, which only one of the lists names. The scan of this
+    # run's output is that row's unit, so these cases plan the row; the list itself is read whatever
+    # the plan, which the link case below shows.
     not_markers_rel = ".github/sami-checks/skip-forms-not-markers.txt"
     nm_said = "selftest probe: it checked nothing of the kind"
     nm_entry = f"crates/probe/src/lib.rs\t{nm_said}\tselftest: no skip\n"
-    step_cases["skip-lines, the tree's list"] = ({}, False, None, ({not_markers_rel: "# none\n"}, {not_markers_rel: nm_entry}), nm_said)
-    step_cases["skip-lines, the tool's list"] = ({}, False, None, ({not_markers_rel: nm_entry}, {not_markers_rel: "# none\n"}), nm_said)
+    planned = "set-runner,checkts,skipforms"
+    step_cases["skip-lines, the tree's list"] = ({}, False, None, ({not_markers_rel: "# none\n"}, {not_markers_rel: nm_entry}), nm_said, planned)
+    step_cases["skip-lines, the tool's list"] = ({}, False, None, ({not_markers_rel: nm_entry}, {not_markers_rel: "# none\n"}), nm_said, planned)
     # A list the step cannot read judges no skip print of the tested commit: a skip-forms-not-markers.txt
-    # reached through a link stops the step by name, with no verdict, where the same entry as the tree's
-    # own regular file leaves the step passing (the control, the case above).
+    # reached through a link stops the step by name, with no verdict, on a run that does not even plan
+    # the row, where the same entry as the tree's own regular file leaves the step passing (the control).
     step_cases["skip-lines, a link"] = ({}, False, None, ({}, {}, {not_markers_rel: nm_entry}), nm_said)
+    # This run's own reports are not lists the tested commit is judged by. One the scan cannot read
+    # (a libtest line whose `stdout` is an object, a report that is not there) leaves the skip prints
+    # row UNKNOWN, named by file and line, where every other row keeps its verdict and the summary
+    # still publishes one; and on a run that does not plan that row the scan does not read it at all.
+    probe_log, gone_log = "sc-res-probe/logs/probe.log", "sc-res-probe/logs/gone.log"
+    probe_ok = {"type": "test", "event": "ok", "name": "probe::prints"}
+    object_out = json.dumps(dict(probe_ok, stdout={"text": "hello from the probe\n"})) + "\n"
+    text_out = json.dumps(dict(probe_ok, stdout="hello from the probe\n")) + "\n"
+    step_cases["a text stdout, the row planned"] = ({}, False, None, None, None, planned, {probe_log: text_out})
+    step_cases["an object stdout, the row planned"] = ({}, False, None, None, None, planned, {probe_log: object_out})
+    step_cases["an object stdout, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {probe_log: object_out})
+    step_cases["a report that is not there, the row planned"] = ({}, False, None, None, None, planned, {gone_log: None})
+    step_cases["a report that is not there, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {gone_log: None})
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         ran = dict(zip(step_cases, pool.map(lambda a: run_step(*a), step_cases.values())))
@@ -4608,6 +4661,18 @@ def selftest():
           {k: (ran[k][0], ran[k][2], ran[k][6], "is a link, so" in ran[k][1])
            for k in ("skip-lines, the tree's list", "skip-lines, a link")},
           {"skip-lines, the tree's list": (0, "PASS", "PASS", False), "skip-lines, a link": (2, None, None, True)})
+    check("summary step: a run-time report the scan cannot read reads UNKNOWN by name, keeps every other row's verdict, and is not read at all for a row the run does not plan",
+          {k: (ran[k][0], ran[k][2], ran[k][6], (ran[k][7] or {}).get("checkts"), name in ran[k][3])
+           for k, name in (("a text stdout, the row planned", "probe.log"),
+                           ("an object stdout, the row planned", "probe.log:1"),
+                           ("an object stdout, the row not planned", "probe.log"),
+                           ("a report that is not there, the row planned", "gone.log"),
+                           ("a report that is not there, the row not planned", "gone.log"))},
+          {"a text stdout, the row planned": (0, "PASS", "PASS", "PASS", False),
+           "an object stdout, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "an object stdout, the row not planned": (0, "PASS", None, "PASS", False),
+           "a report that is not there, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a report that is not there, the row not planned": (0, "PASS", None, "PASS", False)})
     # The rust-test-compare job's comparison step, run as that job runs it, reads the tested commit's
     # rust-test-known-failures.txt (tree/), the list the seeded and cold gates ran with (the gate
     # rows below), not the dispatch branch's (tool/). The two runs' attempts differ for a test of a
@@ -8269,6 +8334,8 @@ def main(argv):
         print(json.dumps(cmd_skip_forms(*a)))
     elif c == "skip-lines":
         print(json.dumps(cmd_skip_lines(*a)))
+    elif c == "skip-lines-list":
+        print(f"{len(read_not_markers(*a))} entries in {a[0]}")
     elif c == "flaky-failed":
         for f in flaky_failed(*a):
             print(f)
