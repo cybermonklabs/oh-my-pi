@@ -6,6 +6,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import {
 	__collectLegacyPiExtensionSourcesForTests,
+	__resetLegacyPiResolutionCache,
 	__rewriteLegacyExtensionSourceForTests,
 	loadLegacyPiModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
@@ -297,6 +298,83 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		} finally {
 			Reflect.deleteProperty(globalThis, "__ompUnchangedReloadEvaluations");
 		}
+	});
+
+	// The graph keeps both modules, with the same sources, when only the target of an import moves between them: the
+	// reload must still see the move. A plugin reload clears the resolution caches first, as `/reload-plugins` does.
+	it("evaluates the graph again when a package imports alias moves to another module of it", async () => {
+		const manifest = (target: string): string =>
+			JSON.stringify({ name: "alias-move-reload-ext", type: "module", imports: { "#selected": target } });
+		const dir = await writePackage({
+			"package.json": manifest("./first.js"),
+			"first.js": 'export const value = "first";',
+			"second.js": 'export const value = "second";',
+			"index.js": [
+				'import { value as selected } from "#selected";',
+				'import { value as first } from "./first.js";',
+				'import { value as second } from "./second.js";',
+				"export const values = [selected, first, second];",
+			].join("\n"),
+		});
+		const entry = path.join(dir, "index.js");
+		expect(await loadLegacyPiModule(entry)).toMatchObject({ values: ["first", "first", "second"] });
+		await fs.writeFile(path.join(dir, "package.json"), manifest("./second.js"), "utf8");
+		__resetLegacyPiResolutionCache();
+		expect(await loadLegacyPiModule(entry)).toMatchObject({ values: ["second", "first", "second"] });
+	});
+
+	it("evaluates the graph again when a bare dependency's entry moves to another module of it", async () => {
+		const manifest = (main: string): string =>
+			JSON.stringify({
+				name: "moving-entry-dep",
+				version: "1.0.0",
+				type: "module",
+				exports: { ".": main, "./a": "./a.js", "./b": "./b.js" },
+			});
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "bare-move-reload-ext", type: "module" }),
+			"node_modules/moving-entry-dep/package.json": manifest("./a.js"),
+			"node_modules/moving-entry-dep/a.js": 'export const value = "a";',
+			"node_modules/moving-entry-dep/b.js": 'export const value = "b";',
+			"index.js": [
+				'import { value as main } from "moving-entry-dep";',
+				'import { value as a } from "moving-entry-dep/a";',
+				'import { value as b } from "moving-entry-dep/b";',
+				"export const values = [main, a, b];",
+			].join("\n"),
+		});
+		const entry = path.join(dir, "index.js");
+		expect(await loadLegacyPiModule(entry)).toMatchObject({ values: ["a", "a", "b"] });
+		await fs.writeFile(path.join(dir, "node_modules/moving-entry-dep/package.json"), manifest("./b.js"), "utf8");
+		__resetLegacyPiResolutionCache();
+		expect(await loadLegacyPiModule(entry)).toMatchObject({ values: ["b", "a", "b"] });
+	});
+
+	// A JSON file is no module of the graph (Bun reads it itself), but the load imports it again under its reload tag.
+	it("evaluates the graph again when only a JSON file it imports changed", async () => {
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "json-edit-reload-ext", type: "module" }),
+			"settings.json": JSON.stringify({ value: "first" }),
+			"index.js": 'import settings from "./settings.json"; export const value = settings.value;',
+		});
+		const entry = path.join(dir, "index.js");
+		expect(await loadLegacyPiModule(entry)).toMatchObject({ value: "first" });
+		await fs.writeFile(path.join(dir, "settings.json"), JSON.stringify({ value: "second" }), "utf8");
+		expect(await loadLegacyPiModule(entry)).toMatchObject({ value: "second" });
+	});
+
+	it("evaluates the graph again when only a JSON file of a bare dependency it imports changed", async () => {
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "bare-json-edit-reload-ext", type: "module" }),
+			"node_modules/json-data-dep/package.json": JSON.stringify({ name: "json-data-dep", version: "1.0.0" }),
+			"node_modules/json-data-dep/data.json": JSON.stringify({ value: "first" }),
+			"index.js": 'import data from "json-data-dep/data.json"; export const value = data.value;',
+		});
+		const entry = path.join(dir, "index.js");
+		expect(await loadLegacyPiModule(entry)).toMatchObject({ value: "first" });
+		const data = path.join(dir, "node_modules/json-data-dep/data.json");
+		await fs.writeFile(data, JSON.stringify({ value: "second" }), "utf8");
+		expect(await loadLegacyPiModule(entry)).toMatchObject({ value: "second" });
 	});
 
 	it("reloads an edited relative helper module on same-process re-import", async () => {

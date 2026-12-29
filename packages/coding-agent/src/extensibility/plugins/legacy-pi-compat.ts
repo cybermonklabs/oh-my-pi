@@ -2902,21 +2902,82 @@ async function ensureExtensionGraphHook(
 const reloadedExtensionGraphs = new Map<string, { fingerprint: string; load: Promise<ReloadedLegacyPiModule> }>();
 
 /**
- * The paths and sources of a graph's modules, hashed in path order, and the entry's bytes: equal exactly when no
- * module changed and the entry would run the same bytes.
+ * What a load of `graph` evaluates, hashed: equal exactly when a load would run the same code on the same data.
+ * - Each module's path and the text the load runs for it. A module the load rewrites (an ESM one, whose `onLoad` hook
+ *   rewrites it as it is imported) is hashed as that rewrite gives it, which spells out the file each package
+ *   `imports` alias (`#…`), bare dependency and `require()` of it resolves to: one that resolves elsewhere changes
+ *   the hash even when both targets stay in the graph with the same sources. A CommonJS or synchronous module is held
+ *   rewritten already.
+ * - The path and bytes of each file a relative, alias or bare dependency specifier resolves to that is no module of
+ *   the graph: JSON settings, a text asset, any file Bun reads itself. An edit to one evaluates the graph again, which
+ *   imports a relative one and a bare dependency's again under its reload tag, although no source of it changed.
+ * - The entry's bytes, which the load runs (`entryBytes`).
+ * A rewrite, a parse or a read that fails is hashed as that failure, so a graph the load cannot run never matches one
+ * it ran. Every field is hashed as its label, its byte length and its bytes.
  */
-function extensionGraphFingerprint(graph: ExtensionModuleGraph): string {
+async function extensionGraphFingerprint(graph: {
+	readonly modules: ReadonlyMap<string, string>;
+	readonly commonJsPaths: ReadonlySet<string>;
+	readonly synchronousSourcePaths: ReadonlySet<string>;
+	readonly entryBytes?: Uint8Array;
+}): Promise<string> {
 	const hasher = new Bun.CryptoHasher("sha256");
+	const utf8 = new TextEncoder();
+	const field = (label: string, value: string | Uint8Array): void => {
+		const bytes = typeof value === "string" ? utf8.encode(value) : value;
+		hasher.update(`${label}\0${bytes.byteLength}\0`);
+		hasher.update(bytes);
+	};
+	const failure = (error: unknown): string => `\0failed: ${error instanceof Error ? error.message : String(error)}`;
+	const dataFiles = new Set<string>();
 	for (const modulePath of [...graph.modules.keys()].sort()) {
 		const source = graph.modules.get(modulePath)!;
-		// A path holds no NUL, and the length bounds the source: no two graphs hash the same bytes.
-		hasher.update(`${modulePath}\0${source.length}\0`);
-		hasher.update(source);
+		let loaded: string;
+		if (graph.commonJsPaths.has(modulePath) || graph.synchronousSourcePaths.has(modulePath)) loaded = source;
+		else {
+			try {
+				loaded = await rewriteLegacyExtensionSource(source, modulePath);
+			} catch (error) {
+				loaded = `${source}${failure(error)}`;
+			}
+		}
+		field(`module ${modulePath}`, loaded);
+		let references: readonly ExtensionSpecifierReference[];
+		try {
+			references = getExtensionSourceAnalysis(source, modulePath).references;
+		} catch (error) {
+			field(`references ${modulePath}`, failure(error));
+			continue;
+		}
+		for (const { kind, specifier } of references) {
+			// A host package (a legacy `pi-*` name, TypeBox) is the host's code, the same across reloads.
+			if (remapLegacyPiSpecifier(specifier) || specifier === "typebox" || specifier === "@sinclair/typebox")
+				continue;
+			const label = `${kind} ${modulePath} ${specifier}`;
+			let target: string | null;
+			try {
+				if (specifier.startsWith(".")) target = Bun.resolveSync(specifier, path.dirname(modulePath));
+				else if (specifier.startsWith("#")) {
+					target = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, modulePath));
+				} else target = await resolveExtensionBareDependency(specifier, modulePath);
+				if (target !== null) target = await realpathOrSelf(target);
+			} catch (error) {
+				field(label, failure(error));
+				continue;
+			}
+			// Not a file of the extension (a built-in, a name that resolves nowhere): the load reports it itself.
+			if (target === null) continue;
+			if (!graph.modules.has(target)) dataFiles.add(target);
+		}
 	}
-	if (graph.entryBytes) {
-		hasher.update(`\0entry bytes\0${graph.entryBytes.byteLength}\0`);
-		hasher.update(graph.entryBytes);
+	for (const dataFile of [...dataFiles].sort()) {
+		try {
+			field(`data ${dataFile}`, await Bun.file(dataFile).bytes());
+		} catch (error) {
+			field(`data ${dataFile}`, failure(error));
+		}
 	}
+	if (graph.entryBytes) field("entry bytes", graph.entryBytes);
 	return hasher.digest("hex");
 }
 
@@ -2930,10 +2991,11 @@ function extensionGraphFingerprint(graph: ExtensionModuleGraph): string {
  * rewrite ESM/TS sources and expose evaluated CommonJS namespaces directly.
  *
  * With `reload` (the default, through {@link reloadLegacyPiModule}), a call
- * evaluates the module graph again when a module of it changed since the
- * entry's last load, so an edited extension is picked up; an unchanged graph
- * gives the namespace of that load, so a process keeps one evaluation of each
- * version of an extension however many sessions load it. With `reload: false`
+ * evaluates the module graph again when a module of it, the target one of its
+ * imports resolves to, or a data file it imports changed since the entry's
+ * last load, so an edited extension is picked up; an unchanged graph gives the
+ * namespace of that load, so a process keeps one evaluation of each version of
+ * an extension however many sessions load it. With `reload: false`
  * the entry and its relative imports keep their plain paths, so Bun evaluates
  * them once per process and every importer shares them, as a native `import()`
  * would.
@@ -2962,7 +3024,8 @@ export interface ReloadedLegacyPiModule {
 /**
  * Load a legacy Pi extension module with `reload` (see {@link loadLegacyPiModule}) and return the entry bytes it ran,
  * so a caller can hash exactly the entry code that ran without reading the file a second time. The graph is
- * evaluated again only when a module of it changed since the entry's last load; otherwise this returns that load.
+ * evaluated again only when what it evaluates changed since the entry's last load ({@link extensionGraphFingerprint});
+ * otherwise this returns that load.
  *
  * @throws When the entry was not loaded from the bytes this load read, which no graph hook should allow.
  */
@@ -2971,7 +3034,7 @@ export async function reloadLegacyPiModule(resolvedPath: string): Promise<Reload
 	const graph = await collectExtensionModules(entryRealPath);
 	// An entry the walk could not read (a bundled virtual one) has no fingerprint: it is evaluated again, as before.
 	if (!graph.modules.has(entryRealPath)) return importReloadedGraph(entryRealPath, graph);
-	const fingerprint = extensionGraphFingerprint(graph);
+	const fingerprint = await extensionGraphFingerprint(graph);
 	const last = reloadedExtensionGraphs.get(entryRealPath);
 	if (last?.fingerprint === fingerprint) return last.load;
 	// Recorded before the import settles, so concurrent loads of the same graph (a batch of isolated subagents
