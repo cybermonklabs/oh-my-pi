@@ -48,9 +48,20 @@ const fences = new Map<string, number>();
  */
 const callSites = { reads: 0, fenced: {} as Record<string, number>, nonEmpty: {} as Record<string, number> };
 let peakRss = 0;
+/**
+ * The process's RSS after a full collection before the first case: what the process held before this file's work.
+ * `bun test` runs many files in one process (sami-checks runs a whole shard so), and the RSS the files before this one
+ * left is theirs, so the bound below is on what this file adds to it.
+ */
+let baselineRss = 0;
+let peakGrowth = 0;
+/** The most RSS this file's comparisons may add to `baselineRss`. */
+const GROWTH_LIMIT = 1024 * 1024 * 1024;
 
 beforeAll(() => {
 	setSystemTime(new Date("2026-12-20T00:00:00.000Z"));
+	Bun.gc(true);
+	baselineRss = process.memoryUsage.rss();
 });
 afterAll(async () => {
 	setSystemTime();
@@ -67,6 +78,8 @@ afterAll(async () => {
 		readerComparisons: Object.fromEntries(readerComparisons),
 		fences: Object.fromEntries([...fences].sort(([a], [b]) => (a < b ? -1 : 1))),
 		peakRss,
+		baselineRss,
+		peakGrowth,
 		maxRssKiB: process.resourceUsage().maxRSS,
 	};
 	console.log(JSON.stringify(summary));
@@ -74,8 +87,12 @@ afterAll(async () => {
 });
 
 function observeMemory(): void {
-	peakRss = Math.max(peakRss, process.memoryUsage.rss());
-	if (peakRss > 1536 * 1024 * 1024) throw new Error(`Reducer comparison exceeded 1.5 GiB RSS: ${peakRss}`);
+	const rss = process.memoryUsage.rss();
+	peakRss = Math.max(peakRss, rss);
+	peakGrowth = Math.max(peakGrowth, rss - baselineRss);
+	if (peakGrowth > GROWTH_LIMIT) {
+		throw new Error(`Reducer comparison grew RSS by more than 1 GiB over its start (${baselineRss}): ${peakGrowth}`);
+	}
 }
 
 function compareCompaction(session: SessionManager, compactionId: string, label: string): void {
