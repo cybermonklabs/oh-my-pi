@@ -504,7 +504,14 @@ export class SessionStatusLine implements StatusLineModel {
 				existing.activeMs += Math.max(0, Date.now() - existing.since);
 				existing.since = undefined;
 			}
+			// A run first seen under way, or begun while another session was in view, counts from its own start.
+			const meter = this.#meter();
+			if (meter.since === undefined && session.runStartedAt !== undefined) {
+				meter.since = session.runStartedAt;
+				this.#watchOpenMeter(session);
+			}
 			this.#attach(session);
+			this.#clock.set(Date.now());
 			this.#syncClock();
 		}
 		this.refresh();
