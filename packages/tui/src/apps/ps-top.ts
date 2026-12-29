@@ -777,7 +777,9 @@ function scopeSpans(scope: PsScope): TspSpan[] {
 	spans.push(
 		scope.brokerPid !== undefined
 			? span(`broker pid ${scope.brokerPid}`, "success")
-			: span("broker not running", "dim"),
+			: scope.brokerUnknown !== undefined
+				? span(`broker unknown: ${scope.brokerUnknown}`, "warning")
+				: span("broker not running", "dim"),
 	);
 	return spans;
 }
@@ -806,15 +808,17 @@ const STATE_ICON: Record<TspTone, string> = {
 function describeProcess(scope: PsScope, daemon: PsDaemonRow): NativeNode {
 	const { snapshot } = daemon;
 	const terminal = TERMINAL_STATES[snapshot.state] === true;
-	const state = stateLabel(snapshot);
+	// A state no reading confirms shows as recorded with a `?`, and says why.
+	const state = daemon.stateUnknown !== undefined ? `${stateLabel(snapshot)}?` : stateLabel(snapshot);
 	const meta = [
 		snapshot.pid !== undefined && !terminal ? `pid ${snapshot.pid}` : undefined,
 		terminal ? undefined : formatDuration(Date.now() - snapshot.startedAt),
 		`${snapshot.restartCount} restart${snapshot.restartCount === 1 ? "" : "s"}`,
 		flagsCell(daemon) || undefined,
+		daemon.stateUnknown !== undefined ? `state unknown: ${daemon.stateUnknown}` : undefined,
 	].filter(part => part !== undefined);
 	const command = collapseCommand(daemon.command);
-	const tone = daemonTone(snapshot);
+	const tone = daemon.stateUnknown !== undefined ? "warning" : daemonTone(snapshot);
 	return node(
 		"item",
 		{

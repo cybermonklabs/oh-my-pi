@@ -11,8 +11,13 @@ export interface PsScope {
 	projectDir?: string;
 	/** Global service name (`kind === "global"`). */
 	service?: string;
-	/** Live broker PID; undefined when no broker owns the scope. */
+	/** Live broker PID; undefined when no broker owns the scope or {@link brokerUnknown} says why that is not known. */
 	brokerPid?: number;
+	/**
+	 * Why whether a broker owns this scope is not known: its `broker.pid` cannot be read or decoded, or it names a
+	 * process of another PID namespace or boot. Undefined where the lease shows a broker, live or gone.
+	 */
+	brokerUnknown?: string;
 }
 
 /** One process snapshot and its table display metadata. */
@@ -21,8 +26,13 @@ export interface PsDaemonRow {
 	/** Launch command from the persisted spec, when readable. */
 	command?: string;
 	cwd?: string;
-	/** False when the snapshot came from disk with no live broker supervising it. */
+	/** False when no broker answered for it: the snapshot came from disk. */
 	supervised: boolean;
+	/**
+	 * Why this row's state is not known: no broker answered for the scope and the process itself could not be read
+	 * either way. The snapshot keeps the state its broker last recorded, which is not a reading of it now.
+	 */
+	stateUnknown?: string;
 }
 
 /** Process rows grouped under their owning broker scope. */
@@ -57,11 +67,12 @@ export function daemonLabel(daemon: DaemonSnapshot): string {
 	return `${daemon.name}: ${daemon.state}${pid}${exit}`;
 }
 
-/** Colored STATE cell, e.g. `ready`, `exited(143)`. */
+/** Colored STATE cell, e.g. `ready`, `exited(143)`, `running?` for a state no reading confirms. */
 export function stateCell(row: PsDaemonRow): string {
 	const { snapshot } = row;
 	let text: string = snapshot.state;
 	if (TERMINAL_STATES[snapshot.state] && snapshot.exitCode !== undefined) text += `(${snapshot.exitCode})`;
+	if (row.stateUnknown !== undefined) return chalk.yellow(`${text}?`);
 	const paint =
 		snapshot.state === "ready" || snapshot.state === "running"
 			? chalk.green
@@ -111,6 +122,10 @@ export function scopeHeader(scope: PsScope): string {
 			? `global ${chalk.bold(scope.service ?? path.basename(scope.runtimeDir))}`
 			: `project ${chalk.bold(scope.projectDir ?? path.basename(scope.runtimeDir))}`;
 	const broker =
-		scope.brokerPid !== undefined ? chalk.green(`broker pid ${scope.brokerPid}`) : chalk.dim("broker not running");
+		scope.brokerPid !== undefined
+			? chalk.green(`broker pid ${scope.brokerPid}`)
+			: scope.brokerUnknown !== undefined
+				? chalk.yellow(`broker unknown: ${scope.brokerUnknown}`)
+				: chalk.dim("broker not running");
 	return `${label} ${chalk.dim("—")} ${broker}`;
 }
