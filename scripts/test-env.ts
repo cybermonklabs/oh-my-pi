@@ -67,6 +67,7 @@ const KEEP: Record<string, string> = {
 	BUN_ENV: "the runtime's test signal",
 	BUN_BE_BUN: "Bun's own re-exec marker",
 	OMP_FORCE_RUST_TASKS: "the test runner's own control (scripts/run-rs-task.ts)",
+	PI_PYTHON_INTEGRATION: "the opt-in of the integration tests that spawn a real Python (docs/python-repl.md)",
 	OMP_APPLEFM_SWIFTC: "the Swift compiler pi-natives' build.rs builds the macOS bridge with; test:rs builds first",
 	OMP_APPLEFM_MODULE_CACHE: "the Swift module cache pi-natives' build.rs builds the macOS bridge with",
 	APPVEYOR: "the CI system the run is on",

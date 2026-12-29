@@ -17,6 +17,7 @@ import {
 	spawnFailure,
 	threadNices,
 } from "../../../utils/test/helpers/tool-process";
+import { useInMemorySettings } from "../helpers/settings-test-state";
 
 /** The timeout of a case that starts interpreters: their runs, and the cleanup that ends them. */
 const RUN_TIMEOUT_MS = 20_000;
@@ -116,6 +117,7 @@ it.skipIf(!BELOW_TOOL_SCORE || !interpreter)(
 	KERNEL_SCORE,
 	async () => {
 		await belowToolScore(import.meta.path, KERNEL_SCORE, async before => {
+			using _settings = await useInMemorySettings();
 			using temp = TempDir.createSync("@python-oom-score-");
 			const kernel = await PythonKernel.start({ cwd: temp.path(), interpreter: interpreter ?? undefined });
 			try {
@@ -152,6 +154,7 @@ it.skipIf(!BELOW_TOOL_SCORE || !interpreter)(
 it.skipIf(!BELOW_TOOL_NICE || !interpreter)(
 	"sets nice 19 on each thread of a Python kernel started without its launcher, and on its child",
 	async () => {
+		using _settings = await useInMemorySettings();
 		const before = os.getPriority();
 		using temp = TempDir.createSync("@python-nice-");
 		const site = temp.join("site");
@@ -239,6 +242,7 @@ it.skipIf(!BELOW_TOOL_SCORE || !interpreter)(
 	KERNEL_SITE_SCORE,
 	async () => {
 		await belowToolScore(import.meta.path, KERNEL_SITE_SCORE, async before => {
+			using _settings = await useInMemorySettings();
 			using temp = TempDir.createSync("@python-site-score-");
 			const site = temp.join("site");
 			await fs.promises.mkdir(site);
@@ -262,6 +266,7 @@ it.skipIf(!BELOW_TOOL_SCORE || !interpreter)(
 it.skipIf(process.platform !== "linux" || !interpreter)(
 	"starts the Python kernel with its environment unchanged",
 	async () => {
+		using _settings = await useInMemorySettings();
 		using temp = TempDir.createSync("@python-env-");
 		const vars: Record<string, string> = { "BASH_FUNC_f%%": "() { echo f; }", "a.b": "1", IFS: ":", OPTIND: "5" };
 		const kernel = await PythonKernel.start({ cwd: temp.path(), interpreter: interpreter ?? undefined, env: vars });
@@ -326,6 +331,7 @@ describe.skipIf(process.platform !== "linux")("Python interpreters that cannot s
 	it(
 		"fail the kernel's start with the error of their exec",
 		async () => {
+			using _settings = await useInMemorySettings();
 			for (const body of CANNOT_EXEC) {
 				using temp = TempDir.createSync("@python-no-exec-");
 				const python = await fakePython(temp, body);
@@ -347,6 +353,7 @@ describe.skipIf(process.platform !== "linux")("Python interpreters that cannot s
 	it(
 		"leave a kernel that started and exited 127 reported by its exit",
 		async () => {
+			using _settings = await useInMemorySettings();
 			using temp = TempDir.createSync("@python-exit-127-");
 			const python = await fakePython(temp, "#!/bin/sh\nread -r request\nexit 127\n");
 			await expect(PythonKernel.start({ cwd: temp.path(), interpreter: python })).rejects.toThrow(
@@ -361,6 +368,7 @@ describe.skipIf(process.platform !== "linux")("Python interpreters that cannot s
 	it(
 		"fail the availability probe with the error of their exec",
 		async () => {
+			using _settings = await useInMemorySettings();
 			for (const body of CANNOT_EXEC) {
 				using temp = TempDir.createSync("@python-probe-no-exec-");
 				const python = await fakePython(temp, body);
@@ -377,6 +385,7 @@ describe.skipIf(process.platform !== "linux")("Python interpreters that cannot s
 	it(
 		"leave a probed interpreter that exited 127 reported by its exit",
 		async () => {
+			using _settings = await useInMemorySettings();
 			using temp = TempDir.createSync("@python-probe-exit-127-");
 			const python = await fakePython(temp, "#!/bin/sh\nexit 127\n");
 			const availability = await checkPythonKernelAvailability(temp.path(), python, { forceProbe: true });
@@ -396,6 +405,7 @@ describe.skipIf(process.platform !== "linux")("a Python kernel whose launcher st
 	it(
 		"ends the start at its deadline and at the caller's abort, and starts nothing in its place",
 		async () => {
+			using _settings = await useInMemorySettings();
 			using temp = TempDir.createSync("@python-stalled-launch-");
 			const python = await fakePython(temp, "#!/bin/sh\nexit 0\n");
 			const launcher = `/proc/${process.pid}/exe`;

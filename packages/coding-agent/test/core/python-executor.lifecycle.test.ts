@@ -10,6 +10,7 @@ import {
 	type KernelShutdownResult,
 	PythonKernel,
 } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
+import { scopeInMemorySettingsForSuite } from "../helpers/settings-test-state";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
 
@@ -71,6 +72,8 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 describe("executePython session lifecycle", () => {
+	scopeInMemorySettingsForSuite();
+
 	const originalStart = PythonKernel.start;
 
 	afterEach(async () => {

@@ -17,6 +17,7 @@ import {
 	textOf,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
+import { useInMemorySettings } from "./helpers/settings-test-state";
 
 /** A `--config` overlay a configuration sync rewrites under a running session: one-hour cache entries. */
 const LONG_ENTRIES = "providers:\n  cacheRetention: long\n";
@@ -143,6 +144,7 @@ const DECLARATION_PAIRS: MaskedPair[] = [
 		maskedChanged: `${LONG_ENTRIES}eval:\n  py: false\npython:\n  interpreter: ${BROKEN_PYTHON}\n`,
 		bothChanged: `${LONG_ENTRIES}eval:\n  py: true\npython:\n  interpreter: ${BROKEN_PYTHON}\n`,
 		seed: async dir => {
+			using _settings = await useInMemorySettings(dir.path());
 			await checkPythonKernelAvailability(dir.path(), BROKEN_PYTHON, { forceProbe: true });
 		},
 	},

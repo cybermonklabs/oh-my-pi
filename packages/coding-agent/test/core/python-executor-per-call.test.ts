@@ -3,6 +3,7 @@ import { executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { KernelExecuteOptions, KernelExecuteResult } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { scopeInMemorySettingsForSuite } from "../helpers/settings-test-state";
 
 interface KernelStub {
 	execute: (code: string, options?: KernelExecuteOptions) => Promise<KernelExecuteResult>;
@@ -49,6 +50,8 @@ function rejectOnStartupCancellation(options: KernelStartOptions): Promise<never
 }
 
 describe("executePython (per-call)", () => {
+	scopeInMemorySettingsForSuite();
+
 	afterEach(() => {
 		PythonKernel.start = originalStart;
 		Date.now = originalDateNow;

@@ -12,6 +12,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { scopeInMemorySettingsForSuite } from "./helpers/settings-test-state";
 
 const OK_EXECUTION = { status: "ok", cancelled: false, timedOut: false, stdinRequested: false } as const;
 
@@ -172,6 +173,8 @@ const createMockKernel = () => {
 };
 
 describe("AgentSession python cleanup", () => {
+	scopeInMemorySettingsForSuite();
+
 	const tempDirs: TempDir[] = [];
 	let originalNullPrompt: string | undefined;
 

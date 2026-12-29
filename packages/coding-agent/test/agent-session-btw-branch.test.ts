@@ -16,6 +16,7 @@ import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageVisionFallback from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { useInMemorySettings } from "./helpers/settings-test-state";
 
 function createBtwAssistant(): AssistantMessage {
 	return {
@@ -445,6 +446,7 @@ describe("AgentSession.branchFromBtw", () => {
 	});
 
 	it("refuses to branch /btw while user bash work is still running", async () => {
+		using _settings = await useInMemorySettings();
 		const activeSession = await createSession();
 		activeSession.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
 		await activeSession.sessionManager.flush();

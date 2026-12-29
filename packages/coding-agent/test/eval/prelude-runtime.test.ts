@@ -9,6 +9,7 @@ import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-age
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { normalizeModelContextMessages } from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { useInMemorySettings } from "../helpers/settings-test-state";
 
 const IMAGE_DATA = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
 
@@ -63,6 +64,7 @@ describe("eval prelude runtime", () => {
 
 	for (const language of ["js", "py"] satisfies ("js" | "py")[]) {
 		it(`preserves native frame pixels through ${language} bridge, print, Eval and provider normalization`, async () => {
+			using _settings = await useInMemorySettings();
 			const seed = Buffer.from(
 				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
 				"base64",
@@ -173,6 +175,7 @@ describe("eval prelude runtime", () => {
 	});
 
 	it("synchronizes Python definitions, preserves cell state, and gates captured handles", async () => {
+		using _settings = await useInMemorySettings();
 		const calls: unknown[] = [];
 		let current: readonly EvalPreludeDefinition[] = [definition("v1", calls)];
 		const toolSession = session(() => current);

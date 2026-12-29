@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import type { CustomTool } from "../../src/extensibility/custom-tools/types";
@@ -27,7 +26,9 @@ import {
 import { settingsThreadService } from "../../src/thread/services/settings";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
+import { Cleanups } from "../helpers/cleanup";
+import { startServiceWorker } from "../helpers/service-worker";
+import { useInMemorySettings } from "../helpers/settings-test-state";
 import { generateSession, MiB, recordsWithOffsets } from "../session/resume-tail-fixture";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
@@ -54,21 +55,25 @@ async function untilLogged(logPath: string, frame: string, timeoutMs = 5_000): P
 }
 
 describe("integrations thread service", () => {
+	const cleanups = new Cleanups();
 	let dir: string;
-	let authStorage: AuthStorage;
 	let registry: ModelRegistry;
 	let manager: MCPManager;
 	let frameLog: string;
-	let fixture: ServiceWorker<IntegrationsProbe>;
 	let probe: IntegrationsProbe;
 
 	beforeEach(async () => {
 		dir = path.join(os.tmpdir(), `omp-integrations-thread-${Snowflake.next()}`);
 		fs.mkdirSync(dir, { recursive: true });
+		cleanups.add(() => removeSyncWithRetries(dir));
+		const settingsScope = await useInMemorySettings(dir);
+		cleanups.add(() => settingsScope[Symbol.dispose]());
 		frameLog = path.join(dir, "frames.log");
-		authStorage = createInMemoryAuthStorage();
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.add(() => authStorage.close());
 		registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"));
 		manager = new MCPManager(dir, null, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
+		cleanups.add(() => manager.disconnectAll());
 		const configs: Record<string, MCPStdioServerConfig> = {
 			progress: { type: "stdio", command: process.execPath, args: [path.join(FIXTURES, "progress-mcp.ts")] },
 			cancel: {
@@ -80,20 +85,16 @@ describe("integrations thread service", () => {
 		await manager.connectServers(configs, {});
 		expect((await manager.waitForStartup(0)).failed).toEqual([]);
 		MCPManager.setInstance(manager);
-		fixture = await startServiceWorker<IntegrationsProbe>(
+		cleanups.add(() => MCPManager.resetForTests());
+		const fixture = await startServiceWorker<IntegrationsProbe>(
 			new URL("../fixtures/integrations-worker.ts", import.meta.url),
 			[settingsThreadService, authService, integrationsThreadService],
 		);
+		cleanups.add(() => fixture.stop());
 		probe = fixture.probe;
 	});
 
-	afterEach(async () => {
-		await fixture.stop();
-		MCPManager.resetForTests();
-		await manager.disconnectAll();
-		authStorage.close();
-		removeSyncWithRetries(dir);
-	});
+	afterEach(() => cleanups.run());
 
 	function toolNamed(suffix: string): string {
 		const name = manager.getTools().find(tool => tool.name.endsWith(suffix))?.name;

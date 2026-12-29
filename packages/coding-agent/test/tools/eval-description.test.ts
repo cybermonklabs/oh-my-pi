@@ -14,6 +14,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { scopeInMemorySettingsForSuite } from "../helpers/settings-test-state";
 
 function makeSession(opts: {
 	spawns?: string | null;
@@ -356,6 +357,8 @@ describe("eval tool description await markers", () => {
 	});
 
 	describe("Python", () => {
+		scopeInMemorySettingsForSuite();
+
 		afterAll(async () => {
 			await disposeAllKernelSessions();
 		});
