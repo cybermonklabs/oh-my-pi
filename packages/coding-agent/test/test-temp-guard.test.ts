@@ -526,31 +526,39 @@ describe("the test temp guard", () => {
 		}).toEqual({ agent: { exitCode: 0, changes: [] }, forced: checked, github: checked });
 	}, 60_000);
 
+	// Kills happen most in an agent's shell and on a developer's machine, where the check does not run.
 	it.skipIf(process.platform === "win32")(
-		"removes the directory of its own that a file killed before its last hook left",
+		"removes the directory of its own that a file killed before its last hook left, whether or not the check runs",
 		async () => {
-			using tmp = TempDir.createSync("@omp-temp-guard-");
-			const { system } = directories(tmp.path());
-			const guardDir = path.join(system, `omp-test-tmp-${process.getuid?.() ?? "user"}`);
-			const ownDirectories = () =>
-				fs
-					.readdirSync(guardDir, { withFileTypes: true })
-					.filter(entry => entry.isDirectory() && entry.name !== "windows")
-					.map(entry => entry.name);
-			writeFiles(tmp.path(), {
-				"killed.test.ts": `test("is killed", () => {
+			const killedThenLater = async (env: Record<string, string>) => {
+				using tmp = TempDir.createSync("@omp-temp-guard-");
+				const { system } = directories(tmp.path());
+				const guardDir = path.join(system, `omp-test-tmp-${process.getuid?.() ?? "user"}`);
+				const ownDirectories = () =>
+					fs
+						.readdirSync(guardDir, { withFileTypes: true })
+						.filter(entry => entry.isDirectory() && entry.name !== "windows")
+						.map(entry => entry.name);
+				writeFiles(tmp.path(), {
+					"killed.test.ts": `test("is killed", () => {
 	fs.writeFileSync(path.join(os.tmpdir(), "sentinel"), "x");
 	process.kill(process.pid, "SIGKILL");
 });
 `,
-				"later.test.ts": `test("runs after it", () => {});\n`,
-			});
-			await runBunTest(tmp.path(), ["--isolate", "./killed.test.ts"]);
-			const left = ownDirectories();
-			expect(left).toHaveLength(1);
-			expect(fs.readFileSync(path.join(guardDir, left[0]!, "sentinel"), "utf8")).toBe("x");
-			const later = await runBunTest(tmp.path(), ["--isolate", "./later.test.ts"]);
-			expect({ exitCode: later.exitCode, left: ownDirectories() }).toEqual({ exitCode: 0, left: [] });
+					"later.test.ts": `test("runs after it", () => {});\n`,
+				});
+				await runBunTest(tmp.path(), ["--isolate", "./killed.test.ts"], env);
+				const left = ownDirectories();
+				const sentinel = left.map(dir => fs.readFileSync(path.join(guardDir, dir, "sentinel"), "utf8"));
+				const later = await runBunTest(tmp.path(), ["--isolate", "./later.test.ts"], env);
+				return { sentinel, exitCode: later.exitCode, left: ownDirectories() };
+			};
+			const swept = { sentinel: ["x"], exitCode: 0, left: [] };
+			expect({
+				checked: await killedThenLater({ OMP_TEST_TEMP_GUARD: "1" }),
+				agent: await killedThenLater({ OMP_TEST_TEMP_GUARD: "", GITHUB_ACTIONS: "", CI: "true", AGENT: "1" }),
+				developer: await killedThenLater({ OMP_TEST_TEMP_GUARD: "", GITHUB_ACTIONS: "", CI: "", AGENT: "" }),
+			}).toEqual({ checked: swept, agent: swept, developer: swept });
 		},
 		60_000,
 	);

@@ -43,12 +43,13 @@
  * directory is not the run's alone: the runner's services make and remove entries of other users in it, which the
  * rules above leave out. It does not read `CI`: omp exports `CI=true` to every command an agent runs, and agents
  * share the machine's temporary directory with each other. `OMP_TEST_TEMP_GUARD=0` turns it off; the directory of
- * the file's own stays. When it runs, each file records its window (file, process, start and end) in
- * `omp-test-tmp-<uid>/windows`. A change fails every file whose window holds it, and the failure names the other
- * files whose windows overlap its own: in a run of parallel files any of them may have made it, and the check does
- * not guess which. A file whose process is killed before its last hook records no end and does not remove its own
- * directory; {@link readWindows} records an end for it and removes its directory, and removes the records that
- * can overlap no window still running or yet to start.
+ * the file's own stays. Each file records its window (file, process, start and end) in
+ * `omp-test-tmp-<uid>/windows`, whether or not the check runs. When it runs, a change fails every file whose
+ * window holds it, and the failure names the other files whose windows overlap its own: in a run of parallel files
+ * any of them may have made it, and the check does not guess which. A file whose process is killed before its
+ * last hook records no end and does not remove its own directory; {@link readWindows}, which each file runs as it
+ * starts, records an end for it and removes its directory whether or not the check runs, and removes the records
+ * that can overlap no window still running or yet to start.
  */
 import { afterAll } from "bun:test";
 import * as crypto from "node:crypto";
@@ -410,10 +411,11 @@ function describeWindow(window: Window): string {
 
 /**
  * Makes the test file's own temporary directory and points TMPDIR at it (TEMP and TMP on Windows), in
- * `process.env` and through `setProcessEnvironment` in the C environment, and registers the `afterAll` that
- * removes it. When the check runs, lists the system's temporary directory now, and that hook lists it again and
- * throws on what a test left. Outside the test runner (a `bun --preload … -e` child) there is no test file to
- * check, and the process's `exit` event removes the directory.
+ * `process.env` and through `setProcessEnvironment` in the C environment, records the file's window, and
+ * registers the `afterAll` that records its end and removes the directory. When the check runs, lists the
+ * system's temporary directory now, and that hook lists it again and throws on what a test left. Outside the test
+ * runner (a `bun --preload … -e` child) there is no test file to check, and the process's `exit` event removes the
+ * directory.
  */
 export function startTempGuard(setProcessEnvironment: SetProcessEnvironment): void {
 	const setEnv = (name: string, value: string) => {
@@ -438,8 +440,8 @@ export function startTempGuard(setProcessEnvironment: SetProcessEnvironment): vo
 		process.on("exit", remove);
 		return;
 	}
-	if (!checkRuns(process.env)) return;
-
+	// Each file records its window whether or not the check runs, so that a later file finds the own directory of
+	// one killed before its last hook and removes it (readWindows).
 	const ledger = path.join(guardDir, "windows");
 	fs.mkdirSync(ledger, { recursive: true });
 	// Before this window starts, so that a window found killed here ended before it.
@@ -453,16 +455,23 @@ export function startTempGuard(setProcessEnvironment: SetProcessEnvironment): vo
 	};
 	const record = `${process.pid}-${window.start}-${crypto.randomBytes(4).toString("hex")}.json`;
 	writeWindow(path.join(ledger, record), window);
-	const owner = ownUser(process.env);
-	const before = list(roots);
-	finish = () => {
-		const changes = compare(before, list(roots), owner);
+	const close = (): number => {
 		const end = Date.now();
 		window.end = end;
 		// Without --isolate one window spans every file of the process.
 		if (Bun.main !== window.file) window.file = `${window.file} through ${Bun.main}`;
 		writeWindow(path.join(ledger, record), window);
 		remove();
+		return end;
+	};
+	finish = close;
+	if (!checkRuns(process.env)) return;
+
+	const owner = ownUser(process.env);
+	const before = list(roots);
+	finish = () => {
+		const changes = compare(before, list(roots), owner);
+		const end = close();
 		if (changes.length === 0) return;
 		const others = [...readWindows(ledger)]
 			.filter(([name, other]) => name !== record && other.start <= end && (other.end ?? end) >= window.start)
