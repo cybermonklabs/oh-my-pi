@@ -528,3 +528,126 @@ async fn exec_runs_a_windows_path_spelled_with_backslashes() {
 		"naming the file, then `exec` of it"
 	);
 }
+
+#[cfg(windows)]
+async fn exec_windows_spelling_probe(spell: impl FnOnce(&std::path::Path) -> String) -> String {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let sub = dir.path().join("sub");
+	fs::create_dir(&sub).expect("probe subdirectory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let source = system.join("System32").join("cmd.exe");
+	let probe = dir.path().join("reader-exit.exe");
+	fs::copy(&source, &probe).expect("copy drive-relative fixture");
+	fs::copy(&source, sub.join("reader-exit.exe")).expect("copy mixed-separator fixture");
+	let spelling = spell(&probe);
+	let out = dir.path().join("codes");
+	let command = format!(
+		"{absolute} /c exit 7; a=$?; (exec {absolute} /c exit 7); b=$?; (exec {spelling} /c exit 7); printf '%s %s %s' \"$a\" \"$b\" \"$?\" > {out}",
+		absolute = quote_arg(probe.to_str().expect("absolute fixture")),
+		spelling = quote_arg(&spelling),
+		out = quote_arg(out.to_str().expect("output filename")),
+	);
+	let mut session = session_with(std::env::vars().collect(), dir.path());
+	session.run_test(command, &TestStdio::null()).await.expect("run probe");
+	fs::read_to_string(out).expect("probe result")
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn reader_exec_windows_mixed_separators() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let nested = dir.path().join("sub").join("deep");
+	fs::create_dir_all(&nested).expect("probe subdirectories");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let probe = nested.join("reader-exit.exe");
+	fs::copy(system.join("System32").join("cmd.exe"), &probe).expect("copy cmd.exe");
+	let absolute = probe.to_str().expect("absolute fixture");
+	let absolute_mixed = absolute.rsplit_once('\\').map(|(base, file)| format!("{base}/{file}")).expect("absolute mixed spelling");
+	let spellings = [
+		absolute,
+		absolute_mixed.as_str(),
+		r"sub/deep/reader-exit.exe",
+		r"sub\deep\reader-exit.exe",
+		r"sub\deep/reader-exit.exe",
+		r".\sub/deep/reader-exit.exe",
+	];
+	let out = dir.path().join("codes");
+	let errors = dir.path().join("stderr");
+	let stderr = fs::File::create(&errors).expect("capture shell diagnostics");
+	let stdio = TestStdio::null().stderr(&stderr);
+	let mut session = session_with(std::env::vars().collect(), dir.path());
+	let mut cases = Vec::new();
+	for spelling in spellings {
+		let word = quote_arg(spelling);
+		cases.push(format!("(exec {word} /c exit 7); printf '%s\\n' \"$?\""));
+	}
+	let command = format!("{{ {}; }} > {}", cases.join("; "), quote_arg(out.to_str().expect("output filename")));
+	session.run_test(command, &stdio).await.expect("run six path spellings");
+	let codes = fs::read_to_string(out).expect("probe result");
+	let diagnostics = fs::read_to_string(errors).expect("read diagnostics");
+	let got: Vec<_> = codes.lines().collect();
+	assert_eq!(got, ["7"; 6], "spellings={spellings:?}\nSTDERR={diagnostics}");
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn reader_exec_windows_drive_relative() {
+	let codes = exec_windows_spelling_probe(|probe| {
+		let path = probe.to_str().expect("Windows fixture path").as_bytes();
+		assert!(path[0].is_ascii_alphabetic() && path[1] == b':', "fixture must be on a drive");
+		format!("{}:reader-exit.exe", char::from(path[0]))
+	}).await;
+	assert_eq!(codes, "7 7 7", "ordinary, absolute exec control, same-drive relative spelling");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn reader_exec_unix_backslash_filename() {
+	use std::os::unix::fs::PermissionsExt as _;
+	let dir = tempfile::tempdir().expect("probe directory");
+	let plain = dir.path().join("reader-plain");
+	let slash = dir.path().join(r"reader\slash");
+	for program in [&plain, &slash] {
+		fs::write(program, b"#!/bin/sh\nexit 7\n").expect("write executable fixture");
+		fs::set_permissions(program, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+	}
+	let out = dir.path().join("codes");
+	let command = format!(
+		r#"(PATH={path}; exec reader-plain); a=$?; (PATH={path}; exec 'reader\slash'); b=$?; (PATH=/nonexistent; exec 'reader\slash'); printf '%s %s %s' "$a" "$b" "$?" > {out}"#,
+		path = quote_arg(dir.path().to_str().expect("fixture directory")),
+		out = quote_arg(out.to_str().expect("output filename")),
+	);
+	let config = ShellConfig {
+		session_env: None,
+		snapshot_path: None,
+		minimizer: None,
+		filesystem: Fs::native(),
+		seed: None,
+	};
+	let mut session = create_session(&config).await.expect("create session");
+	session.run_test(command, &TestStdio::null()).await.expect("run probe");
+	assert_eq!(fs::read_to_string(out).expect("probe result"), "7 7 127");
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn reader_extras_respect_session_pathext() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let probe = dir.path().join("reader-extension.exe");
+	fs::copy(system.join("System32").join("cmd.exe"), &probe).expect("copy cmd.exe");
+	let out = dir.path().join("codes");
+	let mut vars: HashMap<String, String> = std::env::vars().filter(|(k, _)| {
+		!k.eq_ignore_ascii_case("PATH") && !k.eq_ignore_ascii_case("PATHEXT")
+	}).collect();
+	vars.insert("PATH".into(), dir.path().to_string_lossy().into_owned());
+	fs::copy(&probe, dir.path().join("reader-excluded.exe")).expect("copy second command");
+	vars.insert("PATHEXT".into(), ".EXE".into());
+	let mut session = session_with(vars, dir.path());
+	let command = format!(
+		"reader-extension /c exit 7; a=$?; env reader-extension /c exit 7; b=$?; PATHEXT=.COM; reader-excluded /c exit 7; c=$?; env reader-excluded /c exit 7; printf '%s %s %s %s' \"$a\" \"$b\" \"$c\" \"$?\" > {out}",
+		out = quote_arg(out.to_str().expect("output filename")),
+	);
+	session.run_test(command, &TestStdio::null()).await.expect("run probe");
+	assert_eq!(fs::read_to_string(out).expect("probe result"), "7 7 127 127", "ordinary and env with .EXE, then .COM only");
+}
