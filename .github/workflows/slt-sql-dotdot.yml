@@ -1,0 +1,91 @@
+name: small losses tester, sql-dotdot
+
+# Scratch branch infra-8609/small-losses-tester only (INFRA-8609, tester SmallLossesTester, lane sql-dotdot). The real
+# program with sessions in a private SQLite file: does `history://` list when a stored session path holds `..`?
+# Trees: e02821018319 (takes 700908a0b541 out again), 623c69214c2d (its parent, with 700908a0b541: the control), and
+# the published release v18.18.6-sami.20261226-233647. Part `scale`: the time of a `history://` listing with many
+# stored paths. Gates nothing.
+on:
+  push:
+    branches: [infra-8609/small-losses-tester]
+    paths:
+      - .github/workflows/slt-sql-dotdot.yml
+      - .github/slt/sql-dotdot/**
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  RUNS: ${{ github.workspace }}/runs
+
+jobs:
+  real:
+    name: ${{ matrix.part }} on ${{ matrix.tree.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tree:
+          - { label: e028, ref: e02821018319f6c3535b6aa84728a985aab6790b, published: false }
+          - { label: c623, ref: 623c69214c2d7a379dcc916efb11244ae6a85556, published: false }
+          # The published binary; the tree e02821018319 only gives bun, packages and the store the seed writes through.
+          - { label: published, ref: e02821018319f6c3535b6aa84728a985aab6790b, published: true }
+        part: [dotdot, scale]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ matrix.tree.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun and packages (and the published binary)
+        run: |
+          bash tool/.github/slt/setup.sh "$GITHUB_WORKSPACE/tree"
+          if [ "${{ matrix.tree.published }}" = true ]; then bash tool/.github/slt/published.sh; fi
+          sudo ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
+          mkdir -p "$RUNS"
+      - name: cases (${{ matrix.part }})
+        working-directory: tool/.github/slt/sql-dotdot
+        env:
+          SEED_TREE: ${{ github.workspace }}/tree
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          if [ "${{ matrix.tree.published }}" = true ]; then
+            export OMP_CMD="[\"$OMP_PUBLISHED\"]"
+          else
+            export OMP_CMD="[\"bun\",\"$GITHUB_WORKSPACE/tree/packages/coding-agent/src/cli.ts\"]"
+          fi
+          echo "TREE $(git -C "$GITHUB_WORKSPACE/tree" rev-parse HEAD) program $OMP_CMD" | tee -a "$RUNS/${{ matrix.tree.label }}-${{ matrix.part }}.log"
+          if [ "${{ matrix.part }}" = dotdot ]; then
+            for i in 1 2; do
+              for v in none sib up; do
+                timeout 900 bun case.ts "${{ matrix.tree.label }}" "$v" 2>&1 | tee -a "$RUNS/${{ matrix.tree.label }}-dotdot.log" || true
+              done
+            done
+          else
+            for n in 0 200 5000; do
+              timeout 2400 bun case.ts "${{ matrix.tree.label }}" scale "$n" 2>&1 | tee -a "$RUNS/${{ matrix.tree.label }}-scale.log" || true
+            done
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-sql-dotdot-${{ matrix.part }}-${{ matrix.tree.label }}
+          path: ${{ github.workspace }}/runs/
+          retention-days: 14
