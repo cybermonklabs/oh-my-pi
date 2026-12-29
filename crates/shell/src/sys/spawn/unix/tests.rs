@@ -638,29 +638,35 @@ fn check_tool_nice(
 		return;
 	}
 	let env = EnvView::default();
-	// The value comes right after the exec: the shell waits for it.
-	let a = sh(&format!(
-		"i=0; while [ \"$(/usr/bin/cut -d' ' -f19 /proc/$$/stat)\" != {tool} ] && [ $i -lt 500 ]; \
-		 do i=$((i+1)); /bin/sleep 0.01; done; /usr/bin/cut -d' ' -f19 /proc/$$/stat; /usr/bin/cut \
-		 -d' ' -f19 /proc/self/stat; :"
-	));
+	// Held until the spawn returned: by then the program has the value.
+	let a = sh(
+		"read x; /usr/bin/cut -d' ' -f19 /proc/$$/stat; /usr/bin/cut -d' ' -f19 /proc/self/stat; :",
+	);
+	let mut hold = Hold::default();
 	let s = spawner(Sessions::Detach, Duration::from_secs(2));
 	let out = MemFile::default();
 	let mut sp = spec(&a, &env, NEW);
-	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
+	sp.stdio = [hold.stdin(), out.boxed(), StdioSpec::Null];
 	// A child that installs redirections is not waited for.
 	let waited = redirs.is_none();
 	sp.redirs = redirs;
+	// The other paths read a pipe that the end of the exec closes.
+	let vforked = !measured && changes.is_none();
 	let at_exec = Rc::new(Cell::new(None));
 	super::after_exec({
 		let at_exec = Rc::clone(&at_exec);
 		move |pid| {
 			// A measured program is the child of its helper.
 			let program = if measured { child_of(pid).pid } else { pid };
-			let runs = std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
+			// Before the wait below, so a value set before the exec shows.
 			// SAFETY: no pointers.
 			let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, program.cast_unsigned()) };
-			at_exec.set(Some((runs, nice)));
+			let runs = || std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
+			if vforked {
+				let own = std::fs::read_link("/proc/self/exe").unwrap();
+				until("the process has the new program", || runs() != own);
+			}
+			at_exec.set(Some((runs(), nice)));
 		}
 	});
 	let mut p = if measured {
@@ -674,6 +680,7 @@ fn check_tool_nice(
 		waited.then(|| (std::fs::canonicalize("/bin/sh").unwrap(), before)),
 		"what the process runs when its nice value is to be set, and the value it has then"
 	);
+	hold.release();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
 	assert_eq!(String::from_utf8_lossy(&out.captured()), format!("{tool}\n{tool}\n"));
 	let nices = thread_nices();
