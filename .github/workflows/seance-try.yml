@@ -1,6 +1,6 @@
 name: seance, ways back
 
-# Scratch branch infra-8609/seance-try only (INFRA-8609, WaitingPorts). Research, gates nothing. The published release
+# Scratch branch infra-8609/seance-try only (INFRA-8609, WaitingPorts). Research, gates nothing. drive_c: the finished extension in both programs. The published release
 # and the line's program from source, each with a scripted model: (c) a consult from outside by --fork, and (b) a
 # throwaway extension that puts an earlier session's conversation in front of a subagent's, beside the published consult.
 on:
@@ -43,9 +43,9 @@ jobs:
         run: |
           export TRY_OLD=$OMP_PUBLISHED TRY_NEW="[\"$(command -v bun)\",\"$GITHUB_WORKSPACE/tree/packages/coding-agent/src/cli.ts\"]"
           mkdir "$RUNNER_TEMP/r"
-          for t in drive drive_b; do
+          for t in drive_c; do
             echo "######## $t"
-            timeout 600 python3 -I "tree/.github/seance-try/$t.py" "$RUNNER_TEMP/r/$t" 2>&1 || echo "$t ended with $?"
+            timeout 1200 python3 -I "tree/.github/seance-try/$t.py" "$RUNNER_TEMP/r/$t" 2>&1 || echo "$t ended with $?"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
@@ -54,4 +54,5 @@ jobs:
           path: |
             ${{ runner.temp }}/r/*/log/
             ${{ runner.temp }}/r/**/*.jsonl
+            ${{ runner.temp }}/r/*/home/.omp/**/logs/
           retention-days: 14
