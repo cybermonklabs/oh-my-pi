@@ -34,7 +34,7 @@ import * as os from "node:os";
  * native library starts, and `_TOOL_NICE` of `runner.py`. The tests of what they
  * start compare it with this one.
  */
-export const TOOL_NICE = 19;
+export const TOOL_NICE = 10;
 
 /** The most threads of one process that {@link setToolNice} sets. */
 const THREADS_MAX = 500;
