@@ -173,9 +173,9 @@ export class ListingRoster<TApi extends Api> {
 	/**
 	 * `keep` picks which of two listings mapped to one row id stays: the last (the default) or
 	 * the first. `roster`: the endpoint's list is the provider's roster
-	 * (`ModelManagerConfig.redirected`), so an alias it lists without its target is offered and
-	 * keeps its authored target, which a gateway can serve without listing it. `endpoint`: the
-	 * base URL the listing came from; undefined is the provider's own.
+	 * (`ModelManagerConfig.redirected`), so it serves each id it lists, an alias it lists without
+	 * its target included. `endpoint`: the base URL the listing came from; undefined is the
+	 * provider's own.
 	 */
 	constructor(
 		readonly provider: string,
@@ -203,9 +203,9 @@ export class ListingRoster<TApi extends Api> {
 	 * list is not offered, since nothing listed serves it; a row left with no effort does not
 	 * reason. A route for `off` to an unlisted id is dropped, so thinking off is sent under the
 	 * row's own wire id. An alias whose target the endpoint does not list is not offered, except
-	 * on a roster endpoint, where it keeps its authored target: a gateway can serve a target it
-	 * does not list. The provider's own endpoint serves the wire ids its catalog and references
-	 * name, listed or not.
+	 * on a roster endpoint, which serves the alias's id itself: there it is sent as it was listed.
+	 * The provider's own endpoint serves the wire ids its catalog and references name, listed or
+	 * not.
 	 */
 	rows(): ModelSpec<TApi>[] {
 		const rows: ModelSpec<TApi>[] = [];
@@ -248,7 +248,7 @@ export class ListingRoster<TApi extends Api> {
 		const requestModelId =
 			aliasTarget === undefined
 				? row.requestModelId
-				: (this.#listedWireId(aliasTarget, row) ?? (this.roster ? aliasTarget : undefined));
+				: (this.#listedWireId(aliasTarget, row) ?? (this.roster ? this.#rowListings.get(row.id) : undefined));
 		if (aliasTarget !== undefined && requestModelId === undefined) return undefined;
 		const thinking = "thinking" in row ? row.thinking : bundled && toModelSpec(bundled).thinking;
 		const routing = thinking?.effortRouting;

@@ -258,13 +258,13 @@ describe("discovery sends only ids the endpoint listed", () => {
 	);
 });
 
-describe("at an endpoint whose list is the provider's roster, a listed alias keeps its authored target", () => {
-	// `redirected`: the endpoint's list is the roster (served-roster). An alias it lists without its
-	// target is offered and sent under its authored target, as upstream sends it: a gateway can serve
-	// a target it does not list. An alias listed under the prefix is its own row and sends its own
-	// listed id. Outside the roster the property above holds.
+describe("at an endpoint whose list is the provider's roster, a listed alias is the endpoint's own model", () => {
+	// `redirected`: the endpoint's list is the roster (served-roster). It serves each id it lists, so
+	// an alias it lists without its target is offered and sent under the id it was listed by; the
+	// target, which it did not list, is never sent. An alias listed under the prefix is its own row
+	// and sends its own listed id. Outside the roster the property above holds.
 	test.each([
-		{ listing: ["gpt-5.6-sol-pro"], id: "gpt-5.6-sol-pro", wire: "gpt-5.6-sol" },
+		{ listing: ["gpt-5.6-sol-pro"], id: "gpt-5.6-sol-pro", wire: "gpt-5.6-sol-pro" },
 		{ listing: ["openai/gpt-5.6-sol-pro"], id: "openai/gpt-5.6-sol-pro", wire: "openai/gpt-5.6-sol-pro" },
 		{ listing: ["gpt-5.6-sol-pro", "gpt-5.6-sol"], id: "gpt-5.6-sol-pro", wire: "gpt-5.6-sol" },
 	])("$listing sends $id as $wire", async ({ listing, id, wire }) => {
