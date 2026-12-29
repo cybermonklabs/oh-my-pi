@@ -395,6 +395,11 @@ CASES = {
     "filled-no-cpr": dict(n=1500, columns=120, lines=40, strip6n=True, stall=True, resume="log", runs=3),
     # Not known: no cursor report at start, and a screen (1000 rows) that the answer never fills.
     "unknown": dict(n=850, columns=120, lines=1000, strip6n=True, stall=True, resume="log", runs=3),
+    # The terminal reads again later than omp's second wait (which ends about 2 s after the quit).
+    "late-2.5": dict(n=1500, columns=120, lines=40, strip6n=False, stall=True, resume="2.5", runs=3),
+    "late-4": dict(n=1500, columns=120, lines=40, strip6n=False, stall=True, resume="4", runs=3),
+    "late-8": dict(n=1500, columns=120, lines=40, strip6n=False, stall=True, resume="8", runs=3),
+    "late-15": dict(n=1500, columns=120, lines=40, strip6n=False, stall=True, resume="15", runs=3),
     # A terminal that stays stalled: how long the exit takes.
     "stalled-forever": dict(n=1500, columns=120, lines=40, strip6n=False, stall=True, resume="never", runs=5),
     # The instrument: a terminal that never stops reading shows every row; and the exit time without a stall.

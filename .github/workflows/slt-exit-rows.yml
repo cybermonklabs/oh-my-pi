@@ -30,12 +30,14 @@ jobs:
       fail-fast: false
       matrix:
         variant: [green, red, published]
-        group: [rows, exit]
+        group: [rows, exit, late]
         include:
           - group: rows
             cases: known-log,known-delay,known-log-slow,filled-no-cpr,unknown,no-stall
           - group: exit
             cases: stalled-forever
+          - group: late
+            cases: late-2.5,late-4,late-8,late-15
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
