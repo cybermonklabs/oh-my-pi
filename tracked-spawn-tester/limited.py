@@ -5,8 +5,8 @@ import os
 import re
 import sys
 
-print("| file | calls | programs | wrote their file | of these reported | ENOSYS lines | 126, listener not passed | too many open files | other error lines | without file and error | calls not ended | slowest ms |")
-print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+print("| file | calls | programs | wrote their file | of these reported | ENOSYS lines | 126, listener not passed | too many open files | other error lines | without file and error | calls not ended | timed out | slowest ms |")
+print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
 for path in sys.argv[1:]:
     kinds = collections.defaultdict(collections.Counter)
     other = collections.Counter()
@@ -14,6 +14,8 @@ for path in sys.argv[1:]:
         r = json.loads(line)
         if r["kind"] == "error":
             print(f"ERROR {os.path.basename(path)}: {r['error'][:300]}")
+        if r["kind"] == "no_call":
+            print(f"calls never made, {os.path.basename(path)}: {r['ids']}; omp's own words: {r['why'][:4]}")
         if r["kind"] != "limited" or r["id"] in ("low-before", "low-after"):
             continue
         k = kinds[re.sub(r"-\d", "", r["id"])]
@@ -28,9 +30,10 @@ for path in sys.argv[1:]:
         k["other"] += lines - r["enosys"] - r.get("passing_failed", 0) - r["no_descriptor"]
         k["silent"] += max(0, r.get("programs", 0) - r["full_files"] - lines)
         k["hung"] += not r["ended"]
+        k["timed_out"] += r.get("timed_out", False)
         k["ms"] = max(k["ms"], r["ms"])
         for text, n in r["errors"]:
             other[text] += n
     for name, k in kinds.items():
-        print(f"| {os.path.basename(path)[:-6]} {name} | " + " | ".join(str(k[c]) for c in ("calls", "programs", "files", "reported", "enosys", "passing", "emfile", "other", "silent", "hung", "ms")) + " |")
+        print(f"| {os.path.basename(path)[:-6]} {name} | " + " | ".join(str(k[c]) for c in ("calls", "programs", "files", "reported", "enosys", "passing", "emfile", "other", "silent", "hung", "timed_out", "ms")) + " |")
     print(f"errors, {os.path.basename(path)}: {other.most_common(8)}")

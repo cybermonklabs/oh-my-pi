@@ -1,7 +1,7 @@
 {
   "programs": {
     "branch": {
-      "run": "52454444151"
+      "run": "52459907373"
     },
     "base": {
       "run": "52441321408"
@@ -12,29 +12,54 @@
   },
   "cost": [
     {
-      "program": "base",
-      "fill": "0.5",
-      "what": "calls",
-      "n": 1
-    },
-    {
-      "program": "base",
-      "fill": "10",
-      "what": "calls",
-      "n": 1
-    },
-    {
-      "program": "published",
-      "fill": "0.5",
-      "what": "calls",
-      "n": 1
-    },
-    {
-      "program": "published",
-      "fill": "10",
+      "program": "branch",
+      "fill": "4",
       "what": "calls",
       "n": 1
     }
   ],
-  "track": []
+  "track": [
+    {
+      "name": "limit-256",
+      "modes": "limit:256",
+      "programs": "base branch published",
+      "yama": "",
+      "autobg": ""
+    },
+    {
+      "name": "limit-192",
+      "modes": "limit:192",
+      "programs": "base branch published",
+      "yama": "",
+      "autobg": ""
+    },
+    {
+      "name": "limit-160",
+      "modes": "limit:160",
+      "programs": "base branch published",
+      "yama": "",
+      "autobg": ""
+    },
+    {
+      "name": "limit-128",
+      "modes": "limit:128",
+      "programs": "base branch published",
+      "yama": "",
+      "autobg": ""
+    },
+    {
+      "name": "threads-20",
+      "modes": "limit:u20",
+      "programs": "base branch published",
+      "yama": "",
+      "autobg": ""
+    },
+    {
+      "name": "threads-40",
+      "modes": "limit:u40",
+      "programs": "base branch published",
+      "yama": "",
+      "autobg": ""
+    }
+  ]
 }

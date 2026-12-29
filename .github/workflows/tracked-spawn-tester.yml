@@ -138,11 +138,11 @@ jobs:
           { nproc; uname -r; sysctl kernel.yama.ptrace_scope; ulimit -n; python3 --version; id; } | tee -a "$out/programs.txt"
           bad=0
           for m in ${{ matrix.row.modes }}; do
-            mode=${m%%:*}; nice=0; case $m in *:*) nice=${m##*:} ;; esac
+            mode=${m%%:*}; most=1500; [ "$mode" != limit ] || most=400; nice=0; case $m in *:*) nice=${m##*:} ;; esac
             files=()
             for p in ${{ matrix.row.programs }}; do
               f=$out/$mode-$nice-$p.jsonl
-              TRACK_AUTO_BACKGROUND="${{ matrix.row.autobg }}" TRACK_BASE=$HOME/tst EARLY=$RUNNER_TEMP/early timeout -k 5 1500 python3 -I tracked-spawn-tester/track.py "$(tracked-spawn-tester/fetch.sh "$p")" "$p" "$mode" "$f" --omp-nice "$nice" || { bad=1; echo "$p $m: exit $?"; }
+              TRACK_AUTO_BACKGROUND="${{ matrix.row.autobg }}" TRACK_BASE=$HOME/tst EARLY=$RUNNER_TEMP/early timeout -k 5 "$most" python3 -I tracked-spawn-tester/track.py "$(tracked-spawn-tester/fetch.sh "$p")" "$p" "$mode" "$f" --omp-nice "$nice" || { bad=1; echo "$p $m: exit $?"; }
               files+=("$f")
             done
             [ ${#files[@]} -gt 1 ] || files+=("${files[0]}")

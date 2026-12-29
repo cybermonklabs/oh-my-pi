@@ -310,7 +310,7 @@ def limited(id, end):
     count = re.search(r"seq (\d+)", cases[id]["command"])
     programs = int(count.group(1)) * (2 if "pipes" in id else 1) if count else 1
     out("limited", id=id, ms=round(end["ms"]), programs=programs, passing_failed=sum("cannot pass the seccomp listener" in line for line in lines), ended="ended" in end["text"] or "status 0" in end["text"], enosys=sum("not implemented" in line for line in lines),
-        no_descriptor=sum("Too many open files" in line for line in lines), files=len(disk), empty_files=len(disk) - len(full), full_files=len(full),
+        timed_out="timed out after" in end["text"], no_descriptor=sum("Too many open files" in line for line in lines), files=len(disk), empty_files=len(disk) - len(full), full_files=len(full),
         full_files_reported=len(full & set(got)), errors=collections.Counter(line[:160] for line in lines).most_common(8))
 
 
@@ -754,6 +754,17 @@ finally:
                 nices(id)
         else:
             out("case", id=id, missing=True, ok=False, wrong=["no result"], wrong_count=1)
+    if mode == "limit":
+        # Calls that a subagent never made, and what omp wrote down about descriptors or threads that it could not get.
+        why = collections.Counter()
+        for d, _, names in os.walk(agent_dir):
+            for name in names:
+                if name.endswith((".jsonl", ".log")):
+                    text = open(os.path.join(d, name), errors="replace").read()
+                    for m in re.findall(r"[^\"\n]{0,100}(?:Too many open files|EMFILE|Resource temporarily unavailable|EAGAIN)[^\"\n]{0,60}", text):
+                        if "/bin/sh: " not in m and "bin/python" not in m:
+                            why[re.sub(r"[0-9a-f-]{8,}|\d+", "N", m)[:200]] += 1
+        out("no_call", ids=[id for id in cases if id.startswith("low-") and id not in ends], why=why.most_common(6))
     # The main session's results as the RPC client got them: the same changes as the extension saw.
     rpc = {}
     for e in events:
