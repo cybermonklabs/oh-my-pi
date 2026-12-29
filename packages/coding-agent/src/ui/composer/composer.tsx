@@ -2034,7 +2034,7 @@ export class Composer {
 		// A pending refresh can leave old rows on screen. Never apply one to different text.
 		if (open.revision !== this.#revision || (enter && ((!open.chosen && item.descriptionMatch) || typedArg))) {
 			this.#closeCompletion();
-			if (enter) this.submit();
+			if (enter) this.#enter();
 			return;
 		}
 		const run = enter && name && value !== SKILL_NAMESPACE && this.#cursor() === this.#text().length;
@@ -2048,7 +2048,7 @@ export class Composer {
 		if (!this.#applyCompletionResult(result, start, mentionItem?.secretAtom)) return;
 		const isDir = Boolean(mentionItem?.isDirectory) || isDirectoryCompletionValue(value);
 		const isNamespace = Boolean(mentionItem?.isNamespaceShortcut);
-		if (run) this.submit();
+		if (run) this.#enter();
 		else if (name || isNamespace) void this.#complete();
 		else if (isDir) {
 			if (open.prefix.startsWith("@")) void this.#complete();
@@ -2384,7 +2384,7 @@ export class Composer {
 			return true;
 		}
 		if (submit && key.raw !== "\n") {
-			this.submit();
+			this.#enter();
 			return true;
 		}
 		if (tab) {
@@ -2485,7 +2485,7 @@ export class Composer {
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
 		if (this.#disableSubmit()) {
-			this.#refuseSubmit();
+			this.#refuseSubmit(false);
 			return;
 		}
 		// Sent with its attachments: one still loading holds the submission until it is in.
@@ -2613,12 +2613,17 @@ export class Composer {
 		if (sendRefused && refused.first && !this.expandedText().includes("\n")) this.submit();
 	}
 
-	/** An Enter that cannot submit yet ends its line, so what is typed or pasted behind it starts the next one. */
-	#refuseSubmit(): void {
+	/** The Enter key: one that cannot submit yet ends its line, so what is typed or pasted behind it starts the next one. */
+	#enter(): void {
+		if (this.#disableSubmit()) this.#refuseSubmit(true);
+		else this.submit();
+	}
+
+	#refuseSubmit(endsLine: boolean): void {
 		const text = this.#text();
 		if (text.trim() === "" || this.#refusedSubmit?.revision === this.#revision) return;
 		const first = this.#refusedSubmit === undefined;
-		const broke = this.#cursor() === text.length;
+		const broke = endsLine && this.#cursor() === text.length;
 		if (broke) this.#change(text.length, text.length, "\n", text.length + 1, "edit");
 		this.#refusedSubmit = { revision: this.#revision, first, broke };
 	}
