@@ -49,6 +49,12 @@ export interface MemoryJournalNsMap {
 	/** The incarnation of the journal at `path`: kept across appends and rewrites, new after an unlink or a rename. */
 	incarnation(path: string): string | undefined;
 	append(path: string, text: string): void;
+	/**
+	 * C1.1: record a capture reservation of `path`; the token releases it. While it is held, the store's rewrite,
+	 * title edit, rename and unlink of the path refuse.
+	 */
+	reserve(path: string): string;
+	release(token: string): void;
 }
 
 interface RetainedObject {
@@ -193,6 +199,15 @@ class MemoryTreeAdapter implements TreeAdapter {
 
 	async incarnationOf(key: string): Promise<string> {
 		return this.#incarnation(key);
+	}
+
+	/** C1.1: a reservation kept in the process, as the store is; `reserveCapture` then checks the source. */
+	async reserveCapture(source: { readonly key: string }): Promise<string | Unknown> {
+		return this.#failedWrite(source.key) ?? this.#ns.reserve(source.key);
+	}
+
+	async releaseCapture(token: string): Promise<void> {
+		this.#ns.release(token);
 	}
 
 	async readCapability(childKey: string): Promise<CapabilityState | undefined | Unknown> {

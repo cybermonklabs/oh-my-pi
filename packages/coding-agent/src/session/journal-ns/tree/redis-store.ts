@@ -231,6 +231,25 @@ class RedisTreeAdapter implements TreeAdapter {
 		return text === undefined ? UNBOUND : keyedIncarnation(key, text);
 	}
 
+	/** C1.1: a field of the generation hash (see `CAPTURE_SCRIPT`); `reserveCapture` then checks the source. */
+	async reserveCapture(source: { readonly key: string }): Promise<string | Unknown> {
+		const failed = this.#failedWrite(`the capture reservation of ${source.key}`);
+		if (failed) return failed;
+		try {
+			return await this.#redis.reserveCapture(source.key);
+		} catch (error) {
+			return this.#problem(`capture reservation of ${source.key}`, error);
+		}
+	}
+
+	async releaseCapture(token: string): Promise<void> {
+		try {
+			await this.#redis.releaseCapture(token);
+		} catch {
+			// Its renewals stopped: the reservation expires.
+		}
+	}
+
 	async readCapability(childKey: string): Promise<CapabilityState | undefined | NsRefusal | Unknown> {
 		const failed = this.#failedRead(childKey);
 		if (failed) return failed;

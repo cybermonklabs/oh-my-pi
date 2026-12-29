@@ -916,13 +916,14 @@ export async function sealSourceScope(
 	return { kind: "sealed", binding: { store: binding.store, rootKey: binding.rootKey, record: next }, inCut };
 }
 
-/** The durable reservation each capture holds on a store that keeps one (file), until it is retained or refused. */
+/** The durable reservation each capture holds on its store, until it is retained or refused. */
 const captureTokens = new WeakMap<CaptureReservation, string>();
 
 /**
- * C1.1: hold a source version for capture; the store's body at `key` must still start with that version. File storage
- * records a durable reservation under the source's gate, which makes the source's retirement refuse until
- * `retainFrontier` confirms or refuses the capture.
+ * C1.1: hold a source version for capture; the store's body at `key` must still start with that version. The store
+ * records a durable reservation, which makes every operation that ends the source's bytes refuse until
+ * `retainFrontier` confirms or refuses the capture. On a store that does not check the source as it reserves, the check
+ * runs after the reservation is recorded: a change before it is seen here, and one after it refuses.
  */
 export async function reserveCapture(
 	store: TreeStore,
@@ -931,15 +932,14 @@ export async function reserveCapture(
 	const adapter = adapterFor(store);
 	const key = adapter.canonicalKey(source.key);
 	if (isRefusal(key)) return key;
-	let token: string | undefined;
-	if (adapter.reserveCapture) {
-		const reserved = await adapter.reserveCapture({ key, incarnation: source.incarnation, version: source.version });
-		if (isProblem(reserved)) return reserved;
-		token = reserved;
-	} else {
+	const token = await adapter.reserveCapture({ key, incarnation: source.incarnation, version: source.version });
+	if (isProblem(token)) return token;
+	if (!adapter.captureChecksSource) {
 		const held = await holdsPrefix(adapter, key, source.incarnation, source.version);
-		if (isProblem(held)) return held;
-		if (!held) return changed(key, "the source no longer holds the version to capture");
+		if (isProblem(held) || !held) {
+			await adapter.releaseCapture(token);
+			return isProblem(held) ? held : changed(key, "the source no longer holds the version to capture");
+		}
 	}
 	const capture: CaptureReservation = {
 		__brand: "CaptureReservation",
@@ -947,7 +947,7 @@ export async function reserveCapture(
 		incarnation: source.incarnation,
 		version: source.version,
 	};
-	if (token !== undefined) captureTokens.set(capture, token);
+	captureTokens.set(capture, token);
 	return issued(capture, store);
 }
 
@@ -966,7 +966,7 @@ export async function retainFrontier(
 		// Confirmed or refused, the capture no longer depends on the live source (C1.1).
 		const token = captureTokens.get(capture);
 		captureTokens.delete(capture);
-		if (token !== undefined) await adapter.releaseCapture?.(token);
+		if (token !== undefined) await adapter.releaseCapture(token);
 	}
 }
 

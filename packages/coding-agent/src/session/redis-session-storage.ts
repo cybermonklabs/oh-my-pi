@@ -21,6 +21,7 @@ import {
 	MAX_STORED_SESSION_ID_CHARS,
 	SESSION_HEADER_PREFIX_BYTES,
 	SessionReadConflictError,
+	SessionCaptureReservedError,
 	SessionWriteConflictError,
 	sessionIdRowKey,
 	storedSessionId,
@@ -59,7 +60,15 @@ export interface RedisSessionStorageOptions {
 	 * Default 500.
 	 */
 	scanCount?: number;
+	/**
+	 * How long a journal-ns capture reservation this store makes lives on the server's clock (`expiryMs`), and how
+	 * often the store renews it (`heartbeatMs`); see `CAPTURE_SCRIPT`. Default 30 s and 10 s, the SQL lease's.
+	 */
+	captureLease?: { expiryMs: number; heartbeatMs: number };
 }
+
+/** A write script's first reply item when a live capture reservation holds a path it would end (see `CAPTURED`). */
+const CAPTURED_REPLY = -2;
 
 /** What a journal-ns tree script answers (see `TREE_CAS_SCRIPT` and `COMMIT_MUTATION_SCRIPT`). */
 export type RedisTreeReply =
@@ -125,6 +134,13 @@ export interface RedisTreeBackend {
 	bodyWithGeneration(path: string): Promise<{ readonly text: string; readonly generation: string } | undefined>;
 	commitMutation(input: RedisTreeMutation, mtimeMs: number): Promise<RedisTreeReply>;
 	receipt(path: string): Promise<{ readonly pending?: string; readonly settled?: string }>;
+	/**
+	 * C1.1: record a capture reservation of `path` (see `CAPTURE_SCRIPT`), renewed each heartbeat until
+	 * `releaseCapture`. A delete, rename, full write or title edit of the path then refuses with
+	 * {@link SessionCaptureReservedError}; a store that stopped renews nothing, so its reservations expire.
+	 */
+	reserveCapture(path: string): Promise<string>;
+	releaseCapture(token: string): Promise<void>;
 }
 
 let treeFault = "";
@@ -591,6 +607,65 @@ end`;
 // recorded.
 const SPEND_FIELD = `local SPEND = string.char(0) .. "spend" .. string.char(0)`;
 
+// C1.1: the journal-ns capture reservations of a path are the field CAPT .. path of the generation hash, a JSON object
+// of each reservation's token and its expiry in milliseconds of the server's clock, which the store that made it
+// renews each heartbeat (CAPTURE_SCRIPT). `captured` is true while one has not expired; a value it cannot read holds
+// too. A delete, a rename, a full write and a title edit of a path check it in their own script, before their first
+// write, and write nothing when it is true.
+const CAPTURED = `local CAPT = string.char(0) .. "capt" .. string.char(0)
+local function server_ms()
+	local now = redis.call("TIME")
+	return tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+end
+local function captured(generation, path)
+	local raw = redis.call("HGET", generation, CAPT .. path)
+	if not raw then return false end
+	local ok, held = pcall(cjson.decode, raw)
+	if not ok or type(held) ~= "table" then return true end
+	local now = server_ms()
+	for _, expires in pairs(held) do
+		if not tonumber(expires) or tonumber(expires) > now then return true end
+	end
+	return false
+end`;
+
+// KEYS[1] is the generation hash; ARGV the operation ("reserve", "renew" or "release"), the path, the token and the
+// expiry in milliseconds. A reservation, and a renewal of a token still held, set the token's expiry to the server's
+// clock plus that expiry; a release removes the token. Each drops the expired ones, and the field once none is left.
+// Returns 1, or 0 for a renewal of a token no longer held (it expired), which writes nothing.
+const CAPTURE_SCRIPT = `-- OMP_CAPTURE
+${CAPTURED}
+local field = CAPT .. ARGV[2]
+local held = {}
+local raw = redis.call("HGET", KEYS[1], field)
+if raw then
+	local ok, decoded = pcall(cjson.decode, raw)
+	if ok and type(decoded) == "table" then held = decoded end
+end
+local now = server_ms()
+local kept = {}
+local count = 0
+for token, expires in pairs(held) do
+	if tonumber(expires) and tonumber(expires) > now then
+		kept[token] = tonumber(expires)
+		count = count + 1
+	end
+end
+if ARGV[1] == "renew" and not kept[ARGV[3]] then return 0 end
+if ARGV[1] == "release" then
+	if kept[ARGV[3]] then count = count - 1 end
+	kept[ARGV[3]] = nil
+else
+	if not kept[ARGV[3]] then count = count + 1 end
+	kept[ARGV[3]] = now + tonumber(ARGV[4])
+end
+if count == 0 then
+	redis.call("HDEL", KEYS[1], field)
+else
+	redis.call("HSET", KEYS[1], field, cjson.encode(kept))
+end
+return 1`;
+
 // `bound_spend` gives the summary text of the spend field (SPEND_FIELD) of `path` while it is bound, else nil:
 // `file` is the path's file key, `meta` the meta hash and `generation` the generation hash. It only reads them, its
 // STRLEN through `redis.pcall`, so a key of another type leaves the field unbound instead of failing the script.
@@ -630,6 +705,7 @@ ${idRows("KEYS[#KEYS]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${SPEND_FIELD}
+${CAPTURED}
 local expected = ARGV[6]
 if expected ~= "" then
 	local actual = -1
@@ -639,6 +715,9 @@ if expected ~= "" then
 	if actual ~= tonumber(expected) then
 		return {0, actual, INDEXED and 1 or 0}
 	end
+end
+if captured(KEYS[4], ARGV[2]) then
+	return {${CAPTURED_REPLY}, 0, INDEXED and 1 or 0}
 end
 redis.call("HGET", KEYS[2], ARGV[2])
 redis.call("HGET", KEYS[3], ARGV[2])
@@ -703,6 +782,7 @@ ${idRows("KEYS[#KEYS]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${SPEND_FIELD}
+${CAPTURED}
 local expected = ARGV[5]
 if expected ~= "" then
 	local actual = -1
@@ -718,6 +798,10 @@ local staged = redis.call("STRLEN", KEYS[1])
 if staged ~= tonumber(ARGV[6]) then
 	redis.call("DEL", KEYS[1])
 	return {-1, staged, INDEXED and 1 or 0}
+end
+if captured(KEYS[5], ARGV[1]) then
+	redis.call("DEL", KEYS[1])
+	return {${CAPTURED_REPLY}, 0, INDEXED and 1 or 0}
 end
 redis.call("HGET", KEYS[3], ARGV[1])
 redis.call("HGET", KEYS[4], ARGV[1])
@@ -1105,8 +1189,12 @@ ${indexMode(4)}
 ${HELD_TOKEN}
 ${idRows("KEYS[1]")}
 ${BOUND_SPEND}
+${CAPTURED}
 if redis.call("EXISTS", KEYS[4]) == 0 then
 	return {0, INDEXED and 1 or 0}
+end
+if captured(KEYS[3], ARGV[1]) then
+	return {${CAPTURED_REPLY}, INDEXED and 1 or 0}
 end
 local token = held_token(KEYS[1], KEYS[3], ARGV[1]) or ARGV[4]
 redis.call("HGET", KEYS[2], ARGV[1])
@@ -1419,8 +1507,12 @@ ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${HEADER}
 ${BOUND_SPEND}
+${CAPTURED}
 if ARGV[4] == "1" and redis.call("EXISTS", KEYS[2]) == 1 then
 	return {0, INDEXED and 1 or 0}
+end
+if ARGV[1] ~= ARGV[2] and (captured(KEYS[5], ARGV[1]) or captured(KEYS[5], ARGV[2])) then
+	return {${CAPTURED_REPLY}, INDEXED and 1 or 0}
 end
 local title = redis.call("HGET", KEYS[4], ARGV[1])
 redis.call("HGET", KEYS[3], ARGV[1])
@@ -1537,6 +1629,7 @@ local legacy = not INDEXED and ARGV[2] == ""
 ${idRows("KEYS[wide and 8 or 3]")}
 ${COMPLETE_WRITE}
 ${SPEND_FIELD}
+${CAPTURED}
 local prefix = ARGV[1]
 local paths = {}
 local seen = {}
@@ -1558,6 +1651,9 @@ local declared = {}
 for i = (wide and 9 or 4), #KEYS do declared[KEYS[i]] = true end
 for _, path in ipairs(paths) do
 	if not declared[prefix .. path] then return {0, paths, INDEXED and 1 or 0} end
+end
+for _, path in ipairs(paths) do
+	if captured(KEYS[3], path) then return {${CAPTURED_REPLY}, path, INDEXED and 1 or 0} end
 end
 if #paths > 0 then
 	redis.call("HGET", KEYS[1], paths[1])
@@ -1597,7 +1693,7 @@ for i = 2, #deletes do redis.call(unpack(deletes[i])) end
 for i, path in ipairs(paths) do
 	redis.call("HDEL", KEYS[1], path)
 	redis.call("HDEL", KEYS[2], path)
-	redis.call("HDEL", KEYS[3], path, SPEND .. path)
+	redis.call("HDEL", KEYS[3], path, SPEND .. path, CAPT .. path)
 	id_settle(KEYS[4], KEYS[5], path, olds[i], "")
 	if INDEXED then redis.call("HDEL", KEYS[7], path) end
 	if INDEXED then
@@ -2045,11 +2141,35 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * runs the script with `EVAL_RO` (Redis 7 and later, for a user whose key grant is read-only); see `#evalRead`.
 	 */
 	#readCommand: "EVAL" | "EVAL_RO" = "EVAL";
+	readonly #captureLease: { expiryMs: number; heartbeatMs: number };
+	/** Each capture reservation this store made, by token: its path and its renewal timer (see `CAPTURE_SCRIPT`). */
+	readonly #captureBeats = new Map<string, { path: string; timer: ReturnType<typeof setInterval> }>();
 
 	constructor(options: RedisSessionStorageOptions) {
 		this.#client = options.client;
 		this.#prefix = options.prefix ?? DEFAULT_PREFIX;
 		this.#scanCount = options.scanCount ?? DEFAULT_SCAN_COUNT;
+		const lease = options.captureLease ?? { expiryMs: 30_000, heartbeatMs: 10_000 };
+		if (!(lease.heartbeatMs > 0 && lease.expiryMs > lease.heartbeatMs)) {
+			throw new Error(
+				`RedisSessionStorage: captureLease.expiryMs must exceed captureLease.heartbeatMs, which must be positive (got ${JSON.stringify(lease)})`,
+			);
+		}
+		this.#captureLease = lease;
+	}
+
+	/** Run `CAPTURE_SCRIPT` for `op` on `path`'s reservation `token`; true unless a renewal found it expired. */
+	async #capture(op: "reserve" | "renew" | "release", path: string, token: string): Promise<boolean> {
+		const reply = await this.#client.send("EVAL", [
+			CAPTURE_SCRIPT,
+			"1",
+			this.#generationKey(),
+			op,
+			path,
+			token,
+			String(this.#captureLease.expiryMs),
+		]);
+		return Number(reply) === 1;
 	}
 
 	/** {@link SessionStorageBackend.scopeReads}: a directory by one bounded lexicographic set read, a path by its key. */
@@ -2608,9 +2728,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			storedSessionId(content) ?? "",
 			spendArg(spend),
 		]);
-		if (expectedSize === undefined) return;
 		const [status, size] = writeReply(result);
-		if (status === 1) return;
+		if (status === CAPTURED_REPLY) throw new SessionCaptureReservedError(path);
+		if (expectedSize === undefined || status === 1) return;
 		throw sizeConflict(path, expectedSize, size);
 	}
 
@@ -2674,6 +2794,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		}
 		const [status, size] = writeReply(result);
 		if (status === 1) return;
+		if (status === CAPTURED_REPLY) throw new SessionCaptureReservedError(path);
 		if (status === 0) throw sizeConflict(path, expectedSize ?? null, size);
 		throw new Error(
 			`RedisSessionStorage: the staging key of a full write of ${path} held ${size} bytes, not ${byteLength}`,
@@ -2716,7 +2837,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			encodeTitleMeta(title),
 			crypto.randomUUID(),
 		]);
-		if (writeReply(updated)[0] !== 1) throw enoent(path);
+		const [status] = writeReply(updated);
+		if (status === CAPTURED_REPLY) throw new SessionCaptureReservedError(path);
+		if (status !== 1) throw enoent(path);
 	}
 
 	async truncate(path: string, mtimeMs: number): Promise<void> {
@@ -2774,6 +2897,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				[filePrefix, ...bounds, String(files.length), ...paths],
 				tryWide,
 			);
+			if (Array.isArray(reply) && Number(reply[0]) === CAPTURED_REPLY) {
+				throw new SessionCaptureReservedError(String(reply[1]));
+			}
 			if (!Array.isArray(reply) || Number(reply[0]) !== 0) return;
 			if (discoveries > REMOVE_REPEATS) {
 				throw new Error(
@@ -2802,7 +2928,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			noReplace ? "1" : "0",
 			crypto.randomUUID(),
 		]);
-		if (writeReply(moved)[0] !== 1) throw eexist(dst);
+		const [status] = writeReply(moved);
+		if (status === CAPTURED_REPLY) throw new SessionCaptureReservedError(src);
+		if (status !== 1) throw eexist(dst);
 	}
 
 	/**
@@ -2998,6 +3126,25 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 					...(stored.pending === undefined ? {} : { pending: stored.pending }),
 					...(stored.settled === undefined ? {} : { settled: stored.settled }),
 				};
+			},
+			reserveCapture: async path => {
+				const token = crypto.randomUUID();
+				await this.#capture("reserve", path, token);
+				const timer = setInterval(() => {
+					this.#capture("renew", path, token).catch(() => {
+						// A renewal that fails leaves the reservation to expire, as a stopped store's does.
+					});
+				}, this.#captureLease.heartbeatMs);
+				timer.unref?.();
+				this.#captureBeats.set(token, { path, timer });
+				return token;
+			},
+			releaseCapture: async token => {
+				const held = this.#captureBeats.get(token);
+				if (!held) return;
+				clearInterval(held.timer);
+				this.#captureBeats.delete(token);
+				await this.#capture("release", held.path, token);
 			},
 		};
 	}

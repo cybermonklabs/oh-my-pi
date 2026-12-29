@@ -321,16 +321,21 @@ export interface TreeAdapter {
 	commitMutation(input: MutationInput): Promise<MutationReceipt | NsRefusal | Unknown>;
 	readReceipt(key: string): Promise<ReceiptState | undefined | NsRefusal | Unknown>;
 	/**
-	 * C1.1 on a store whose module deletes a source (file): a durable capture reservation of `key` in `version`, made
-	 * once the store shows it holds that incarnation and byte prefix; its token releases it. A store without it checks
-	 * the prefix alone.
+	 * C1.1: a capture reservation of `key` in `version`, as durable as the store (file: a receipt file; SQL: a row of
+	 * `<t>_capt`; Redis: a field of the generation hash; memory: the process). Its token releases it. Every operation
+	 * of the store that ends the source's bytes (delete, rename, rewrite, title edit, and on file the module's
+	 * retirement) checks it in the same step as its change and refuses while it is live; a reservation whose owner is
+	 * gone (by the store's liveness signal) is not. The file store shows under the family's gate that the source holds
+	 * the version before it records one (`captureChecksSource`); on the others `reserveCapture` checks it after.
 	 */
-	reserveCapture?(source: {
+	reserveCapture(source: {
 		readonly key: string;
 		readonly incarnation: string;
 		readonly version: ByteProof;
 	}): Promise<string | NsRefusal | Unknown>;
-	releaseCapture?(token: string): Promise<void>;
+	releaseCapture(token: string): Promise<void>;
+	/** Set when `reserveCapture` itself shows that the source holds the version (file, under the family's gate). */
+	readonly captureChecksSource?: boolean;
 }
 
 const adapters = new WeakMap<TreeStore, TreeAdapter>();

@@ -110,6 +110,7 @@ const TREE_SUFFIXES = [
 	"rtnp",
 	"rtnr",
 	"rcpt",
+	"capt",
 ];
 
 for (const { adapter, url } of LEASE_BACKENDS) {

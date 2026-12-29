@@ -172,6 +172,20 @@ export class SessionWriteConflictError extends Error {
 }
 
 /**
+ * A delete, rename, rewrite or title edit of a session file that a journal-ns capture reservation holds (C1.1: a
+ * capture reserved and not yet retained or refused). The store changed nothing: the file keeps its bytes.
+ */
+export class SessionCaptureReservedError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file has a capture reserved and not yet retained: ${path}.`);
+		this.name = "SessionCaptureReservedError";
+		this.path = path;
+	}
+}
+
+/**
  * A chunked read ({@link SessionStorage.readChunks}) met a session that a full
  * write or a delete replaced after the read began, so the bytes it had yielded
  * and the rest would mix two bodies. Reading the session again from its start
@@ -4331,6 +4345,13 @@ export class MemorySessionStorage implements SessionStorage {
 	 * a rename, or a write whose session header names another session than the one it replaces.
 	 */
 	#incarnations = new Map<string, string>();
+	/**
+	 * The journal-ns capture reservations of each path, by token (C1.1). They live in the process, as this store does,
+	 * and go with it. A path that has one refuses a rewrite, a title edit, a rename from it or onto it, and an unlink.
+	 */
+	#captures = new Map<string, Set<string>>();
+	/** The path of each capture reservation, by token. */
+	#captureKeys = new Map<string, string>();
 
 	/**
 	 * The journal-ns tree ledger's view of this store (build plan D.11, memory): the backing map is the namespace,
@@ -4355,7 +4376,28 @@ export class MemorySessionStorage implements SessionStorage {
 				return incarnation;
 			},
 			append: (key, text) => this.appendSync(key, text),
+			reserve: key => {
+				const token = crypto.randomUUID();
+				const held = this.#captures.get(key) ?? new Set<string>();
+				held.add(token);
+				this.#captures.set(key, held);
+				this.#captureKeys.set(token, key);
+				return token;
+			},
+			release: token => {
+				const key = this.#captureKeys.get(token);
+				if (key === undefined) return;
+				this.#captureKeys.delete(token);
+				const held = this.#captures.get(key);
+				held?.delete(token);
+				if (held?.size === 0) this.#captures.delete(key);
+			},
 		};
+	}
+
+	/** The refusal of a change that ends the bytes at `path` while a capture reservation holds it. */
+	#captured(path: string): SessionCaptureReservedError | undefined {
+		return this.#captures.has(path) ? new SessionCaptureReservedError(path) : undefined;
 	}
 
 	#requireEntry(path: string): MemoryFileEntry {
@@ -4382,6 +4424,8 @@ export class MemorySessionStorage implements SessionStorage {
 		if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
 			throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
 		}
+		const captured = this.#captured(path);
+		if (captured) throw captured;
 		const previous = this.#files.get(path);
 		const entry = createMemoryFileEntry(content, Date.now());
 		if (previous) {
@@ -4396,6 +4440,8 @@ export class MemorySessionStorage implements SessionStorage {
 
 	async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
 		const entry = this.#requireEntry(path);
+		const captured = this.#captured(path);
+		if (captured) throw captured;
 		const next = createMemoryFileEntry(overlayTitleSlotContent(materializeMemoryEntry(entry), update), Date.now());
 		this.#files.set(path, next);
 		// A title changes no spend: a summary valid before stays valid.
@@ -4535,6 +4581,8 @@ export class MemorySessionStorage implements SessionStorage {
 	rename(path: string, nextPath: string): Promise<void> {
 		const entry = this.#files.get(path);
 		if (!entry) return Promise.reject(memoryFileNotFound(path));
+		const captured = this.#captured(path) ?? this.#captured(nextPath);
+		if (captured) return Promise.reject(captured);
 		this.#files.set(nextPath, entry);
 		this.#files.delete(path);
 		this.#incarnations.delete(path);
@@ -4543,6 +4591,8 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 
 	unlink(path: string): Promise<void> {
+		const captured = this.#captured(path);
+		if (captured) return Promise.reject(captured);
 		this.#files.delete(path);
 		this.#incarnations.delete(path);
 		return Promise.resolve();

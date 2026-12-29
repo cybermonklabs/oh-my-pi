@@ -1605,6 +1605,7 @@ const fileAdapter: TreeAdapter = {
 	incarnationOf,
 	reserveCapture,
 	releaseCapture,
+	captureChecksSource: true,
 	readCapability,
 	readBody,
 	listMembers,

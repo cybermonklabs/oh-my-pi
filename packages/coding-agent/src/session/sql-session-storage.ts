@@ -41,6 +41,7 @@ import {
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
+	SessionCaptureReservedError,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
@@ -161,6 +162,11 @@ export interface SqlTreeTables {
 	readonly retainedRefs: string;
 	/** `<t>_rcpt`: per key, the pending and settled mutation receipts and the child slot's L1 capability state. */
 	readonly receipts: string;
+	/**
+	 * `<t>_capt`: the capture reservations of each path (C1.1), by token, each live until its expiry on the database
+	 * clock, which the store that made it renews each heartbeat.
+	 */
+	readonly captures: string;
 }
 
 /**
@@ -182,6 +188,22 @@ export interface SqlTreeBackend {
 	read<T>(work: (executor: SqlSessionStorageTransaction) => Promise<T>): Promise<T>;
 	/** Run `work` in one transaction of the store; a throw rolls all of it back. The tables exist first. */
 	write(work: (executor: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
+	/**
+	 * C1.1: record a capture reservation of `path`, in one transaction that locks its session row first, live for the
+	 * store's lease expiry on the database clock and renewed each heartbeat until `releaseCapture`. Every delete,
+	 * rename, rewrite and title edit of the path reads its live reservations last in its own transaction, under its
+	 * row locks, and refuses with {@link SessionCaptureReservedError}. A store that stopped (its process killed, its
+	 * connection gone) renews nothing, so its reservations expire.
+	 */
+	reserveCapture(path: string): Promise<string>;
+	releaseCapture(token: string): Promise<void>;
+}
+
+/** Milliseconds since the epoch on the database clock, read when the statement runs. */
+function databaseNowMs(adapter: SqlSessionStorageAdapter): string {
+	if (adapter === "mysql") return "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)";
+	if (adapter === "postgres") return "(extract(epoch from clock_timestamp()) * 1000)::bigint";
+	return "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
 }
 
 /**
@@ -208,6 +230,8 @@ function treeTableStatements(adapter: SqlSessionStorageAdapter, tables: SqlTreeT
 			`PRIMARY KEY (object_id, holder)${end}`,
 		`CREATE TABLE IF NOT EXISTS ${tables.receipts} (path ${key} PRIMARY KEY, pending ${text} NULL, ` +
 			`settled ${text} NULL, capability ${text} NULL${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.captures} (path ${key}, token ${id}, expires_ms ${integer} NOT NULL, ` +
+			`PRIMARY KEY (path, token)${end}`,
 	];
 }
 
@@ -4751,6 +4775,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#tree: SqlTreeBackend | undefined;
 	/** The tree tables' creation, once per store; a failed one runs again on the next use. */
 	#treeTables: Promise<void> | undefined;
+	/** Each capture reservation this store made, by token: its path and its renewal timer (see `reserveCapture`). */
+	readonly #captureBeats = new Map<string, { path: string; timer: ReturnType<typeof setInterval> }>();
+	/** Whether `<t>_capt` was found: a table once made stays, so later checks skip the look (see #refuseCaptured). */
+	#capturesSeen = false;
 	readonly #expiryMs: number;
 	readonly #heartbeatMs: number;
 	/**
@@ -7292,6 +7320,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			retainedParts: relation("rtnp"),
 			retainedRefs: relation("rtnr"),
 			receipts: relation("rcpt"),
+			captures: relation("capt"),
 		};
 		const ready = () => {
 			this.#treeTables ??= this.#createTreeTables(tables).catch((error: unknown) => {
@@ -7322,6 +7351,36 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			write: async work => {
 				await ready();
 				await this.#transaction("tree.write", work);
+			},
+			reserveCapture: async path => {
+				await ready();
+				const token = randomBytes(16).toString("hex");
+				const insert = statement(
+					this.#adapter,
+					`INSERT INTO ${tables.captures} (path, token, expires_ms) VALUES (@path, @token, ` +
+						`${databaseNowMs(this.#adapter)} + ${Math.trunc(this.#expiryMs)})`,
+				);
+				await this.#transaction("tree.write", async transaction => {
+					// The session row first: a delete, rename or rewrite that holds it commits before this
+					// reservation, and its change then fails the source check that follows.
+					await this.#lockSize(transaction, path);
+					await run(transaction, insert, { path, token });
+				});
+				this.#beatCapture(tables.captures, path, token);
+				return token;
+			},
+			releaseCapture: async token => {
+				const held = this.#captureBeats.get(token);
+				if (!held) return;
+				clearInterval(held.timer);
+				this.#captureBeats.delete(token);
+				const remove = statement(
+					this.#adapter,
+					`DELETE FROM ${tables.captures} WHERE path = @path AND token = @token`,
+				);
+				await this.#transaction("tree.write", async transaction => {
+					await run(transaction, remove, { path: held.path, token });
+				});
 			},
 		};
 		return this.#tree;
@@ -8448,6 +8507,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await this.#setSpendRow(transaction, path, mtimeMs, spend);
 				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
 				await this.#addRefs(transaction, path, named, allowGone, true);
+				await this.#refuseCaptured(transaction, [path]);
 			}),
 		);
 	}
@@ -8539,6 +8599,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// As in writeFull, the content is replaced whole, and so are its references: dropped only after
 					// the blob rows' locks.
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
+					await this.#refuseCaptured(transaction, [path]);
 				}),
 			);
 		} catch (err) {
@@ -8586,6 +8647,60 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
 		}
 		await run(transaction, this.#q.upsertRow, row);
+	}
+
+	/**
+	 * C1.1: refuse the change this transaction made to `paths` while one of them has a live capture reservation (its
+	 * expiry ahead of the database clock), with {@link SessionCaptureReservedError}; the throw rolls it all back. It
+	 * runs last, under the change's row locks: a reservation committed before them is read here (on MySQL by a locking
+	 * read, which reads the latest committed rows), and one made after waits on them (`reserveCapture` locks the row
+	 * first), then finds the source changed. Until `<t>_capt` is found, it looks for the table first: a store that
+	 * never used the tree ledger has none, and then no reservation exists.
+	 */
+	async #refuseCaptured(transaction: SqlSessionStorageTransaction, paths: readonly string[]): Promise<void> {
+		const unique = [...new Set(paths)].sort();
+		if (unique.length === 0) return;
+		const name = `${this.#table}_capt`;
+		if (!this.#capturesSeen) {
+			const look =
+				this.#adapter === "sqlite"
+					? "SELECT name FROM sqlite_master WHERE type = 'table' AND name = @name"
+					: this.#adapter === "postgres"
+						? "SELECT 1 AS present WHERE pg_catalog.to_regclass(@name) IS NOT NULL"
+						: "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = @name";
+			const relation = this.#adapter === "postgres" ? this.#relation(name) : name;
+			if ((await run(transaction, statement(this.#adapter, look), { name: relation })).length === 0) return;
+			this.#capturesSeen = true;
+		}
+		const lock = this.#adapter === "mysql" ? " LOCK IN SHARE MODE" : "";
+		for (const batch of batches(unique, BLOB_READ_BATCH)) {
+			const list = batch.map((_path, index) => `@p${index}`).join(", ");
+			const live = statement(
+				this.#adapter,
+				`SELECT path FROM ${this.#relation(name)} WHERE path IN (${list}) ` +
+					`AND expires_ms > ${databaseNowMs(this.#adapter)}${lock}`,
+			);
+			const [row] = (await run(transaction, live, listValues("p", batch))) as Array<{ path: string }>;
+			if (row) throw new SessionCaptureReservedError(String(row.path));
+		}
+	}
+
+	/** Renew the capture reservation `token` of `path` each heartbeat, until it is released. */
+	#beatCapture(captures: string, path: string, token: string): void {
+		const renew = statement(
+			this.#adapter,
+			`UPDATE ${captures} SET expires_ms = ${databaseNowMs(this.#adapter)} + ${Math.trunc(this.#expiryMs)} ` +
+				"WHERE path = @path AND token = @token",
+		);
+		const timer = setInterval(() => {
+			this.#transaction("tree.write", async transaction => {
+				await run(transaction, renew, { path, token });
+			}).catch(() => {
+				// A renewal that fails leaves the reservation to expire, as a stopped store's does.
+			});
+		}, this.#heartbeatMs);
+		timer.unref?.();
+		this.#captureBeats.set(token, { path, timer });
 	}
 
 	async #lockSize(transaction: SqlSessionStorageTransaction, path: string): Promise<number | null> {
@@ -8693,6 +8808,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (!stored) throw enoent(path);
 			}
 			if (state) await this.#carrySpend(transaction, path, unchanged ? state : undefined, mtimeMs);
+			await this.#refuseCaptured(transaction, [path]);
 		});
 	}
 
@@ -9637,6 +9753,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// path's. They are kept and recorded, never deleted here: this transaction can read the index, not the
 			// transcripts a hash may still be named in (see #keepOrphans).
 			await this.#keepOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
+			await this.#refuseCaptured(transaction, [...owned, ...lockedUnder]);
 		});
 	}
 
@@ -9862,6 +9979,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// A rename over a destination takes that session's references, and the blobs they named are kept and
 			// recorded, as a delete's are: the same door onto the same hazard (see #keepOrphans).
 			await this.#keepOrphans(transaction, replaced);
+			await this.#refuseCaptured(transaction, [src, dst]);
 		});
 	}
 

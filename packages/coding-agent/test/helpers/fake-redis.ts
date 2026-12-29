@@ -243,6 +243,21 @@ export function createFakeRedis(): FakeRedis {
 
 	/** The field of the generation hash that keeps `path`'s spend summary, as the scripts' `SPEND` names it. */
 	const spendField = (path: string): string => `\0spend\0${path}`;
+	/** The generation hash field of a path's capture reservations, as the storage's `CAPTURED` names it. */
+	const captureField = (path: string): string => `\0capt\0${path}`;
+	/** Whether a live capture reservation holds `path`, as the storage's `captured` decides it, on this clock. */
+	const captured = (generationKey: string, path: string): boolean => {
+		const raw = fieldOf(generationKey, captureField(path));
+		if (raw === null) return false;
+		let held: unknown;
+		try {
+			held = JSON.parse(raw);
+		} catch {
+			return true;
+		}
+		if (typeof held !== "object" || held === null) return true;
+		return Object.values(held).some(expires => typeof expires !== "number" || expires > Date.now());
+	};
 
 	/**
 	 * The summary text of `path`'s spend field while it is bound, as the scripts' `bound_spend` reads it: its summary
@@ -487,11 +502,37 @@ export function createFakeRedis(): FakeRedis {
 			deleteKey(objectKey);
 			return ["retired"];
 		},
+		"-- OMP_CAPTURE": ([generationKey], [op, path, token, expiryMs]) => {
+			const field = captureField(path);
+			const raw = fieldOf(generationKey, field);
+			let held: Record<string, unknown> = {};
+			try {
+				const parsed: unknown = raw === null ? {} : JSON.parse(raw);
+				if (typeof parsed === "object" && parsed !== null) held = parsed as Record<string, unknown>;
+			} catch {
+				// An unreadable value holds nothing a reservation keeps, as the script's pcall decides.
+			}
+			const now = Date.now();
+			const kept: Record<string, number> = {};
+			for (const [owner, expires] of Object.entries(held)) {
+				if (typeof expires === "number" && expires > now) kept[owner] = expires;
+			}
+			if (op === "renew" && kept[token] === undefined) return 0;
+			if (op === "release") delete kept[token];
+			else kept[token] = now + Number(expiryMs);
+			runWrites([
+				Object.keys(kept).length === 0
+					? ["hdel", () => deleteField(generationKey, field)]
+					: ["hset", () => setField(generationKey, field, JSON.stringify(kept))],
+			]);
+			return 1;
+		},
 		"-- OMP_WRITE_FULL": (keys, [content, path, mtimeMs, hasTitle, title, expected, token, _id, summary]) => {
 			const [fileKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 4);
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
 			if (expected !== "" && Number(expected) !== actual) return [0, actual, Number(index)];
+			if (captured(generationKey, path)) return [-2, 0, Number(index)];
 			// The script's reads of the hashes it writes, before its first write.
 			fieldOf(metaKey, path);
 			fieldOf(titleKey, path);
@@ -541,6 +582,10 @@ export function createFakeRedis(): FakeRedis {
 			if (staged !== Number(size)) {
 				runWrites([["del", () => deleteKey(stagingKey)]]);
 				return [-1, staged, Number(index)];
+			}
+			if (captured(generationKey, path)) {
+				runWrites([["del", () => deleteKey(stagingKey)]]);
+				return [-2, 0, Number(index)];
 			}
 			// The script's reads of the hashes it writes, before its first write.
 			fieldOf(metaKey, path);
@@ -614,6 +659,7 @@ export function createFakeRedis(): FakeRedis {
 			const [metaKey, titleKey, generationKey, fileKey] = keys;
 			const index = indexed(keys, 4);
 			if (!strings.has(fileKey)) return [0, Number(index)];
+			if (captured(generationKey, path)) return [-2, Number(index)];
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
 			// The script's read of the title hash, before its first write.
 			fieldOf(titleKey, path);
@@ -756,6 +802,7 @@ export function createFakeRedis(): FakeRedis {
 			const [srcKey, dstKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 5);
 			if (noReplace === "1" && strings.has(dstKey)) return [0, Number(index)];
+			if (src !== dst && (captured(generationKey, src) || captured(generationKey, dst))) return [-2, Number(index)];
 			// The script's reads of the hashes it writes, before its first write; the first, the title read, fails the
 			// script there, as the test set.
 			checkFailure("hget");
@@ -887,6 +934,8 @@ export function createFakeRedis(): FakeRedis {
 			}
 			const declared = new Set(keys.slice(wide ? 8 : 3));
 			if (paths.some(path => !declared.has(prefix + path))) return [0, paths, Number(index)];
+			const reserved = paths.find(path => captured(generationKey, path));
+			if (reserved !== undefined) return [-2, reserved, Number(index)];
 			// The script's reads of the hashes it writes, before its first write.
 			if (paths.length > 0) {
 				fieldOf(metaKey, paths[0]);
@@ -908,6 +957,7 @@ export function createFakeRedis(): FakeRedis {
 							() => {
 								deleteField(generationKey, path);
 								deleteField(generationKey, spendField(path));
+								deleteField(generationKey, captureField(path));
 							},
 						],
 						...(index ? ([["hdel", () => deleteField(sizesKey, path)]] as FakeWrite[]) : []),
