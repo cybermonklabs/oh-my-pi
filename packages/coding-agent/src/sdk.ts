@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { types as utilTypes } from "node:util";
 import {
 	Agent,
 	agentPauseGate,
@@ -2150,6 +2151,103 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
 	const mode = extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge");
 	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
+}
+
+// Captured at module load: code installed later (a replaced intrinsic or getter) must not run when a failure is
+// described. test/sdk-dispose-callbacks.test.ts reads these declarations: a child process there hooks each capture,
+// and a declaration whose capture it cannot tell fails it.
+const { getOwnPropertyDescriptor, getPrototypeOf, hasOwn } = Object;
+const { isNativeError, isProxy } = utilTypes;
+const toText = String;
+const IntrinsicError = Error;
+const symbolDescription = capturedGetter<symbol, string | undefined>(Symbol.prototype, "description");
+const domExceptionName = capturedGetter<object, string>(DOMException.prototype, "name");
+const domExceptionMessage = capturedGetter<object, string>(DOMException.prototype, "message");
+const NATIVE_ERROR_LABELS = new Map<object, string>(
+	[Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError, AggregateError].map(ctor => [
+		ctor.prototype,
+		ctor.name,
+	]),
+);
+const nativeErrorLabel = Map.prototype.get.bind(NATIVE_ERROR_LABELS);
+const THROWN_FIELD_MAX = 1_000;
+const THROWN_BIGINT_LIMIT = 10n ** 999n;
+const THROWN_BIGINT_MIN = -THROWN_BIGINT_LIMIT;
+/** The most frames the error a DOMException getter throws for a foreign receiver may capture. */
+const THROWN_STACK_FRAMES_MAX = 100;
+const THROWN_UNSHOWABLE = "(a thrown value that cannot be shown)";
+
+/** The getter of `target[key]` as it is now, called with its receiver as the first argument. */
+function capturedGetter<Receiver, Value>(target: object, key: PropertyKey): (receiver: Receiver) => Value {
+	return Function.prototype.call.bind(getOwnPropertyDescriptor(target, key)!.get!) as (receiver: Receiver) => Value;
+}
+
+function boundedText(text: string): string {
+	return text.length > THROWN_FIELD_MAX ? `(${text.length} characters, not shown)` : text;
+}
+
+/** Own string data property of a native Error: an ordinary object, so the lookup runs none of its code. */
+function ownErrorText(error: Error, key: "name" | "message"): string | undefined {
+	const descriptor = getOwnPropertyDescriptor(error, key);
+	return descriptor !== undefined && hasOwn(descriptor, "value") && typeof descriptor.value === "string"
+		? boundedText(descriptor.value)
+		: undefined;
+}
+
+/**
+ * `<name>: <message>` of a DOMException (an aborted signal's reason), read through the getters captured at load, or
+ * "an object". A getter called on anything else throws an error that captures up to `Error.stackTraceLimit` frames,
+ * so the getters run only while that limit is an own data property from 0 to {@link THROWN_STACK_FRAMES_MAX}.
+ */
+function describeDomException(thrown: object): string {
+	const limit = getOwnPropertyDescriptor(IntrinsicError, "stackTraceLimit");
+	if (
+		limit === undefined ||
+		!hasOwn(limit, "value") ||
+		typeof limit.value !== "number" ||
+		!(limit.value >= 0 && limit.value <= THROWN_STACK_FRAMES_MAX)
+	) {
+		return "an object";
+	}
+	try {
+		return `${boundedText(domExceptionName(thrown))}: ${boundedText(domExceptionMessage(thrown))}`;
+	} catch {
+		return "an object";
+	}
+}
+
+/**
+ * Text for a thrown value, for a log record. It runs none of the value's code (inspection hooks, getters, proxy
+ * traps, conversions, stack formatting) and nothing installed after load, and its work and its text stay bounded.
+ */
+function describeThrown(thrown: unknown): string {
+	try {
+		switch (typeof thrown) {
+			case "string":
+				return boundedText(thrown);
+			case "bigint":
+				return thrown > THROWN_BIGINT_MIN && thrown < THROWN_BIGINT_LIMIT
+					? `(bigint) ${toText(thrown)}`
+					: "(a bigint too large to show)";
+			case "symbol": {
+				const description = symbolDescription(thrown);
+				return description === undefined ? "(symbol)" : `(symbol) ${boundedText(description)}`;
+			}
+			case "object":
+			case "function":
+				break;
+			default:
+				return `(${typeof thrown}) ${toText(thrown)}`;
+		}
+		if (thrown === null) return "(null)";
+		if (isProxy(thrown)) return "a Proxy (not read)";
+		if (!isNativeError(thrown)) return typeof thrown === "function" ? "a function" : describeDomException(thrown);
+		const label = ownErrorText(thrown, "name") || nativeErrorLabel(getPrototypeOf(thrown)) || "Error";
+		const message = ownErrorText(thrown, "message");
+		return message === undefined ? label : `${label}: ${message}`;
+	} catch {
+		return THROWN_UNSHOWABLE;
+	}
 }
 
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
@@ -6351,8 +6449,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					restoreProviderToggles?.();
 					unsubscribeMcpNotifications?.();
 					unregisterMcpPostmortem?.();
-					for (const callback of disposeCallbacks) callback();
+					// One cleanup that throws must not cost the others theirs, whatever it throws. Failures are logged
+					// once every cleanup has run, so nothing that logging runs can change which cleanups run. Each is
+					// logged as text built without running the thrown value's code: a value the logger cannot write as
+					// JSON (an error with a BigInt cause, an object that refers to itself) would cost the record.
+					const failures: unknown[] = [];
+					for (const callback of disposeCallbacks) {
+						try {
+							callback();
+						} catch (error) {
+							failures.push(error);
+						}
+					}
 					disposeCallbacks.clear();
+					for (const error of failures) {
+						logger.warn("Session dispose: cleanup callback failed", { error: describeThrown(error) });
+					}
 					// Drop refs so the process-global postmortem list doesn't retain
 					// the bridge closure past explicit dispose.
 					unsubscribeMcpNotifications = undefined;
