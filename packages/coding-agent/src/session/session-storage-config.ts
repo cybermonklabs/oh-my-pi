@@ -152,6 +152,7 @@ type OptionalStorageMethod = {
 }[keyof SessionStorage];
 
 const OPTIONAL_STORAGE_METHODS = {
+	drainSessions: true,
 	confirmWrites: true,
 	existsConfirmedSync: true,
 	writeLinesSync: true,
@@ -193,6 +194,8 @@ const OPTIONAL_STORAGE_METHODS = {
 	releaseHeldClaims: true,
 	deleteSessionWithArtifactsIf: true,
 	waitForAppendAdmission: true,
+	pendingWritePaths: true,
+	refusedWritePaths: true,
 } satisfies Record<OptionalStorageMethod, true>;
 
 function isSessionStorage(value: unknown): value is SessionStorage {
