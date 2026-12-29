@@ -3438,7 +3438,12 @@ fn bash_keeps_a_job_a_function_substitution_or_lastpipe_marked_reported() {
 /// 5.9 (compared live only with a zsh 5.9, `zsh_oracle::version_is_5_9`);
 /// pids masked; a row whose shell is still running after [`EVENT_LIMIT`]
 /// fails. The job of [`KILLER`]'s form ends once the shell blocks, in
-/// `wait`; the one waiting for `FLAG` once the trap made it.
+/// `wait`; the one waiting for `FLAG` once the trap made it. A trap that
+/// can run while `GONE`'s loop waits for a job's end sends its `wait`'s
+/// warning to standard output (`2>&1`): zsh 5.9 can run the trap while the
+/// loop's `kill -0 $! 2>/dev/null` holds standard error on `/dev/null`, and
+/// the warning then went there (10 of 1600 runs without `2>&1`, 0 of 600
+/// with it; platform-checks runs 52428955642 and 52449595040).
 #[test]
 fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	const X3: &str = "/bin/sh -c 'exit 3'";
@@ -3450,7 +3455,7 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	let flag = dir.path().join("flag");
 	let flag = flag.display();
 	let f5 = format!("/bin/sh -c 'while [ ! -e {flag} ]; do sleep 0.01; done; exit 5'");
-	let two = "trap 'print chld; wait $a; print a=$?; wait $b; print b=$?' CHLD";
+	let two = "trap 'print chld; wait $a 2>&1; print a=$?; wait $b 2>&1; print b=$?' CHLD";
 	let mut rows: Vec<(String, String)> = vec![
 		(
 			format!(
@@ -3485,8 +3490,8 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 			"chld\nzsh:wait:1: %1: no such job\nin=127\nst=137\nnext\n".to_owned(),
 		),
 		(
-			"trap 'print chld; wait $p; print in=$?' CHLD; /bin/sh -c 'exit 3' & p=$!; while kill -0 \
-			 $! 2>/dev/null; do :; done; print mid; wait $p; print st=$?"
+			"trap 'print chld; wait $p 2>&1; print in=$?' CHLD; /bin/sh -c 'exit 3' & p=$!; while \
+			 kill -0 $! 2>/dev/null; do :; done; print mid; wait $p; print st=$?"
 				.to_owned(),
 			format!("chld\n{gone}in=127\nmid\nst=3\n"),
 		),
@@ -3502,8 +3507,8 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 		),
 		(
 			format!(
-				"trap 'print chld; wait %1; print a=$?; wait %2; print b=$?' CHLD; {X3} & a=$!; \
-				 {GONE}; {e} & b=$!; wait $b; print st=$?\nprint next"
+				"trap 'print chld; wait %1 2>&1; print a=$?; wait %2 2>&1; print b=$?' CHLD; {X3} & \
+				 a=$!; {GONE}; {e} & b=$!; wait $b; print st=$?\nprint next"
 			),
 			"chld\nzsh:wait:1: %1: no such job\na=127\nzsh:wait:1: %2: no such \
 			 job\nb=127\nchld\nzsh:wait:1: %1: no such job\na=127\nzsh:wait:1: %2: no such \
