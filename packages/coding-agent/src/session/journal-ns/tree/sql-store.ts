@@ -13,6 +13,9 @@ import type { NsRefusal, Unknown } from "../errors";
 import { type ByteProof, proofOfBytes, sameProof } from "../proof";
 import { parseTreeRecord } from "./file-store";
 import {
+	CAPTURE_RESERVATION_LOST,
+	CAPTURE_SOURCE_GONE,
+	captureUnprotected,
 	casRefusal,
 	type KeyedJournalNs,
 	keyedChain,
@@ -344,6 +347,7 @@ class SqlTreeAdapter implements TreeAdapter {
 		readonly recordBoundary: number;
 		readonly bytes: Uint8Array;
 		readonly proof: ByteProof;
+		readonly capture?: { readonly token: string };
 	}): Promise<RetainedRef | NsRefusal | Unknown> {
 		const failed = this.#failedWrite("retained");
 		if (failed) return failed;
@@ -355,8 +359,23 @@ class SqlTreeAdapter implements TreeAdapter {
 		const { tables } = this.#sql;
 		const proof = JSON.stringify(input.proof);
 		let ref: RetainedRef | undefined;
+		let unprotected: NsRefusal | undefined;
 		try {
 			await this.#sql.write(async executor => {
+				ref = undefined;
+				unprotected = undefined;
+				// C1.1: the reservation and the source, read in the transaction that writes the retention and under
+				// the session row's lock, so nothing is written for bytes the store no longer protected.
+				if (input.capture) {
+					const holds = await this.#sql.captureStillHolds(executor, input.originKey, input.capture.token);
+					if (!holds.reservation || !holds.source) {
+						unprotected = captureUnprotected(
+							input.originKey,
+							holds.reservation ? CAPTURE_SOURCE_GONE : CAPTURE_RESERVATION_LOST,
+						);
+						return;
+					}
+				}
 				const found = await this.#run(
 					executor,
 					`SELECT object_id, record_boundary FROM ${tables.retained} ` +
@@ -407,6 +426,7 @@ class SqlTreeAdapter implements TreeAdapter {
 		} catch (error) {
 			return this.#problem("retained write", error);
 		}
+		if (unprotected) return unprotected;
 		return ref ?? unknown("the retained write answered no object", input.originKey);
 	}
 

@@ -974,6 +974,8 @@ export async function reserveCapture(
 /**
  * C1: stream the captured bytes into an immutable retained object, sealed and verified before the reference is
  * returned. Bytes that are not the captured version are refused: a frontier is never acknowledged without them.
+ * Neither is one whose reservation was not live, or whose source was gone, where the store wrote the retention: the
+ * store proves both in the step that writes it, and the caller captures the source again (C1.1).
  */
 export async function retainFrontier(
 	capture: CaptureReservation,
@@ -1004,12 +1006,16 @@ async function retainCaptured(
 	}
 	const unprotected = captureLost(adapter, capture);
 	if (unprotected) return unprotected;
+	// The store's own proof, in the step that writes the retention: the in-process signal above only speaks once a
+	// renewal has observed the loss, and nothing has renewed between an expiry and this write.
+	const token = captureTokens.get(capture);
 	const ref = await adapter.putRetained({
 		originKey: capture.sourceKey,
 		incarnation: capture.incarnation,
 		recordBoundary: recordBoundaryOf(all),
 		bytes: all,
 		proof: capture.version,
+		...(token === undefined ? {} : { capture: { token } }),
 	});
 	if (isUnknown(ref)) return { kind: "needs-recovery", path: capture.sourceKey, reason: ref.reason, evidence: [] };
 	if (isRefusal(ref)) return ref;

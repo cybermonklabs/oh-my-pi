@@ -102,12 +102,16 @@ async function redisStores(url: string | undefined): Promise<Stores> {
 	};
 }
 
-async function sqlStores(adapter: (typeof LEASE_BACKENDS)[number]["adapter"], url: string): Promise<Stores> {
+async function sqlStores(
+	adapter: (typeof LEASE_BACKENDS)[number]["adapter"],
+	url: string,
+	lease = SHORT_LEASE,
+): Promise<Stores> {
 	const db = await openLeaseDb(adapter, url);
 	const state = { cut: false };
 	const reserving = await db.open({
 		claims: false,
-		lease: SHORT_LEASE,
+		lease,
 		wrap: (client: SqlSessionStorageClient) => cuttable(client, state),
 	});
 	const other = await db.open({ claims: false });
@@ -344,5 +348,39 @@ for (const { name, enabled, keyed, reaches, open } of STORES) {
 				await stores.dispose();
 			}
 		});
+	});
+}
+
+// C1.1: the interval after a reservation expires on the store's clock and before the store's own renewal observes
+// it. The source is deleted by another client in that interval, so the capture protected nothing: the retention
+// refuses where it is written, whatever the in-process signal still says.
+for (const { adapter, url } of LEASE_BACKENDS) {
+	describe.skipIf(!url)(`a reservation whose renewal has yet to run on ${adapter}`, () => {
+		for (const expire of [false, true]) {
+			const title = expire
+				? "refuses retention after the other client deleted the expired source"
+				: "retains a live reservation that still blocks the peer (control)";
+			it(title, async () => {
+				// A lease long enough that no renewal runs during the case: the expiry below is the only change.
+				const stores = await sqlStores(adapter, url!, { expiryMs: 30000, heartbeatMs: 10000 });
+				try {
+					const { reserver, other, captures } = stores;
+					const key = reserver.key("expiry-before-heartbeat.jsonl");
+					const bytes = header("expiry-before-heartbeat");
+					const capture = await reserved(reserver, key, bytes);
+					await refreshed(other);
+					expect(await outcome(() => other.storage.unlink(key))).toBe(REFUSED);
+					if (expire) {
+						await captures!.expire();
+						expect(await outcome(() => other.storage.unlink(key))).toBe("done");
+						expect(await other.read(key)).toBeUndefined();
+					}
+					const answer = await retainFrontier(capture, once(bytes));
+					expect("objectId" in answer ? "retained" : answer.kind).toBe(expire ? "changed" : "retained");
+				} finally {
+					await stores.dispose();
+				}
+			});
+		}
 	});
 }

@@ -200,6 +200,17 @@ export interface SqlTreeBackend {
 	releaseCapture(token: string): Promise<void>;
 	/** C1.1: false once a renewal found `token`'s reservation expired; true while the store still holds it. */
 	captureHeld(token: string): boolean;
+	/**
+	 * C1.1: inside `executor`'s transaction, whether the reservation `token` of `path` is still live on the database
+	 * clock and whether `path` still holds a row. It locks the session row first, as `reserveCapture` does, so a
+	 * delete or rewrite that holds it commits before this reads either. A retention written in the same transaction
+	 * depends on both answers: the in-process {@link captureHeld} only speaks after a renewal observed the loss.
+	 */
+	captureStillHolds(
+		executor: SqlSessionStorageTransaction,
+		path: string,
+		token: string,
+	): Promise<{ readonly reservation: boolean; readonly source: boolean }>;
 }
 
 /** Milliseconds since the epoch on the database clock, read when the statement runs. */
@@ -7389,6 +7400,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				});
 			},
 			captureHeld: token => !this.#captureLost.has(token),
+			captureStillHolds: async (executor, path, token) => {
+				// The session row first, as a reservation does: a delete or rewrite holding it commits before these
+				// reads, so a retention written in this transaction never passes on a source that is already gone.
+				const size = await this.#lockSize(executor, path);
+				const live = statement(
+					this.#adapter,
+					`SELECT token FROM ${tables.captures} WHERE path = @path AND token = @token ` +
+						`AND expires_ms > ${databaseNowMs(this.#adapter)}`,
+				);
+				const rows = await run(executor, live, { path, token });
+				return { reservation: rows.length > 0, source: size !== null };
+			},
 		};
 		return this.#tree;
 	}

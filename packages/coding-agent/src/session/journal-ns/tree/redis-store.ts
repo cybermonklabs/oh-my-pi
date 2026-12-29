@@ -15,6 +15,9 @@ import { parseTreeRecord } from "./file-store";
 import {
 	capabilityRefusal,
 	capabilityStateRefusal,
+	CAPTURE_RESERVATION_LOST,
+	CAPTURE_SOURCE_GONE,
+	captureUnprotected,
 	identityOf,
 	isCapabilityState,
 	type KeyedJournalNs,
@@ -289,6 +292,7 @@ class RedisTreeAdapter implements TreeAdapter {
 		readonly recordBoundary: number;
 		readonly bytes: Uint8Array;
 		readonly proof: ByteProof;
+		readonly capture?: { readonly token: string };
 	}): Promise<RetainedRef | NsRefusal | Unknown> {
 		const failed = this.#failedWrite("retained");
 		if (failed) return failed;
@@ -305,13 +309,22 @@ class RedisTreeAdapter implements TreeAdapter {
 			recordBoundary: input.recordBoundary,
 			proof: input.proof,
 		};
+		let answer: string;
 		try {
-			if (!(await this.#redis.retainedPut(ref.objectId, retainedMeta(ref), text))) {
-				return unknown(`the retained object ${ref.objectId} exists`, input.originKey);
-			}
+			// C1.1: with a capture, the script reads the reservation and the source before it writes anything.
+			answer = await this.#redis.retainedPut(
+				ref.objectId,
+				retainedMeta(ref),
+				text,
+				input.capture ? { path: input.originKey, token: input.capture.token } : undefined,
+			);
 		} catch (error) {
 			return this.#problem("retained write", error);
 		}
+		if (answer === "lost") return captureUnprotected(input.originKey, CAPTURE_RESERVATION_LOST);
+		if (answer === "gone") return captureUnprotected(input.originKey, CAPTURE_SOURCE_GONE);
+		if (answer === "exists") return unknown(`the retained object ${ref.objectId} exists`, input.originKey);
+		if (answer !== "ok") return unknown(`the retained write answered ${answer}`, input.originKey);
 		return ref;
 	}
 

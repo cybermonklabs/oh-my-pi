@@ -127,7 +127,17 @@ export interface RedisTreeBackend {
 	readonly namespace: { readonly kind: "redis"; readonly database: string; readonly prefix: string };
 	treeKey(rootKey: string): string;
 	treeCas(input: RedisTreeCas): Promise<RedisTreeReply>;
-	retainedPut(objectId: string, meta: string, text: string): Promise<boolean>;
+	/**
+	 * Write a retained object, only when its key is new. With `capture`, C1.1: the reservation `token` of `path` must
+	 * still be held unexpired and the source must still have its key, both read in the same script as the write.
+	 * The script's own answer: "ok", "exists" (a key already there), "lost" (the reservation) or "gone" (the source).
+	 */
+	retainedPut(
+		objectId: string,
+		meta: string,
+		text: string,
+		capture?: { readonly path: string; readonly token: string },
+	): Promise<string>;
 	retainedRead(objectId: string): Promise<{ readonly meta: string; readonly text: string } | undefined>;
 	retainedRef(objectId: string, op: "add" | "remove" | "retire", meta: string, holder: string): Promise<string[]>;
 	/** The body at `path` and its write generation, the generation read first (a write between makes them disagree). */
@@ -1151,12 +1161,27 @@ redis.call("HSET", RECEIPT, "settled", ARGV[9])
 redis.call("HDEL", RECEIPT, "pending")
 return {"ok", appended[1], appended[2]}`;
 
-// KEYS[1] is a retained object's hash. ARGV[1] its identity (origin key, incarnation, record boundary and proof),
-// ARGV[2] its text. Writes both fields at once, only when the object is new; returns 1, or 0 when it exists.
+// KEYS[1] is a retained object's hash, KEYS[2] the generation hash and KEYS[3] the source's file key. ARGV[1] the
+// object's identity (origin key, incarnation, record boundary and proof), ARGV[2] its text, ARGV[3] the capture
+// reservation's token ("" for a write that holds none) and ARGV[4] the source's path. With a token, C1.1: the
+// reservation must still hold that token unexpired on the server's clock and the source must still have its key,
+// both read in this script, which writes nothing otherwise. Writes both fields at once, only when the object is new.
+// Returns {"ok"}, {"exists"}, {"lost"} (the reservation) or {"gone"} (the source).
 const RETAINED_PUT_SCRIPT = `-- OMP_RETAINED_PUT
-if redis.call("EXISTS", KEYS[1]) == 1 then return 0 end
+${CAPTURED}
+if ARGV[3] ~= "" then
+	local raw = redis.call("HGET", KEYS[2], CAPT .. ARGV[4])
+	if not raw then return {"lost"} end
+	local ok, held = pcall(cjson.decode, raw)
+	if not ok or type(held) ~= "table" then return {"lost"} end
+	local expires = held[ARGV[3]]
+	if not expires then return {"lost"} end
+	if tonumber(expires) and tonumber(expires) <= server_ms() then return {"lost"} end
+	if redis.call("EXISTS", KEYS[3]) == 0 then return {"gone"} end
+end
+if redis.call("EXISTS", KEYS[1]) == 1 then return {"exists"} end
 redis.call("HSET", KEYS[1], "meta", ARGV[1], "text", ARGV[2])
-return 1`;
+return {"ok"}`;
 
 // KEYS[1] is a retained object's hash, KEYS[2] its references (a hash of holders). ARGV[1] the operation ("add",
 // "remove", "retire"), ARGV[2] the identity the reference names, ARGV[3] the holder. An addition or a retirement
@@ -3067,9 +3092,11 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				const reply = await client.send("EVAL", [TREE_CAS_SCRIPT, String(keys.length), ...keys, ...argv]);
 				return treeReply(reply, input.trees.length, input.receipts.length);
 			},
-			async retainedPut(objectId, meta, text) {
-				const reply = await client.send("EVAL", [RETAINED_PUT_SCRIPT, "1", retainedKey(objectId), meta, text]);
-				return Number(reply) === 1;
+			retainedPut: async (objectId, meta, text, capture) => {
+				const keys = [retainedKey(objectId), this.#generationKey(), this.#fileKey(capture?.path ?? "")];
+				const argv = [meta, text, capture?.token ?? "", capture?.path ?? ""];
+				const reply = await client.send("EVAL", [RETAINED_PUT_SCRIPT, "3", ...keys, ...argv]);
+				return Array.isArray(reply) ? String(reply[0]) : String(reply);
 			},
 			async retainedRead(objectId) {
 				const stored = await client.hgetall(retainedKey(objectId));

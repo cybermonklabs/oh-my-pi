@@ -4392,6 +4392,7 @@ export class MemorySessionStorage implements SessionStorage {
 				held?.delete(token);
 				if (held?.size === 0) this.#captures.delete(key);
 			},
+			held: token => this.#captureKeys.has(token),
 		};
 	}
 

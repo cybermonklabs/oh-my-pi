@@ -53,6 +53,9 @@ import { holdsReservation, type IdReservation, reserveSessionId } from "../reser
 import { createStage, releaseStage, type SealedStage, sealStageSync } from "../stage";
 import {
 	capabilityRefusal,
+	CAPTURE_RESERVATION_LOST,
+	CAPTURE_SOURCE_GONE,
+	captureUnprotected,
 	casRefusal,
 	isProblem,
 	isUnknown,
@@ -1367,11 +1370,26 @@ async function putRetained(input: {
 	readonly recordBoundary: number;
 	readonly bytes: Uint8Array;
 	readonly proof: ByteProof;
+	readonly capture?: { readonly token: string };
 }): Promise<RetainedRef | NsRefusal | Unknown> {
 	const located = retainedDir(input.originKey);
 	if (isRefusal(located)) return located;
 	const { dir, ref } = located;
 	return withGatesRetrying([ref], (): RetainedRef | NsRefusal => {
+		// C1.1: the reservation's own file and the source's name, read under the gate that writes the retention. A
+		// deletion of either holds this gate first, so neither can go between these reads and the write below.
+		if (input.capture) {
+			let reserved: fs.Stats | undefined;
+			try {
+				reserved = fs.lstatSync(input.capture.token, { throwIfNoEntry: false });
+			} catch (error) {
+				return ioRefusal(input.capture.token, error);
+			}
+			if (!reserved) return captureUnprotected(input.originKey, CAPTURE_RESERVATION_LOST);
+			const name = nameState(input.originKey);
+			if (isRefusal(name)) return name;
+			if (!name.present) return captureUnprotected(input.originKey, CAPTURE_SOURCE_GONE);
+		}
 		const existing = findRetained(dir, input.proof, input.originKey, input.incarnation);
 		if (existing) return refOf(existing);
 		const objectId = randomBytes(16).toString("hex");

@@ -481,11 +481,32 @@ export function createFakeRedis(): FakeRedis {
 			deleteField(receiptKey, "pending");
 			return ["ok", grown, index];
 		},
-		"-- OMP_RETAINED_PUT": ([objectKey], [meta = "", text = ""]) => {
-			if (strings.has(objectKey) || hashes.has(objectKey)) return 0;
+		"-- OMP_RETAINED_PUT": (
+			[objectKey, generationKey, sourceKey],
+			[meta = "", text = "", token = "", path = ""],
+		) => {
+			if (token !== "") {
+				const raw = fieldOf(generationKey, captureField(path));
+				if (raw === null) return ["lost"];
+				let held: Record<string, unknown> | undefined;
+				try {
+					const parsed: unknown = JSON.parse(raw);
+					if (typeof parsed === "object" && parsed !== null) held = parsed as Record<string, unknown>;
+				} catch {
+					// As the script's pcall decides: a value it cannot read proves no live reservation.
+				}
+				if (!held) return ["lost"];
+				const expires = held[token];
+				if (expires === undefined) return ["lost"];
+				// A value that is not a number holds, as `captured` reads one it cannot measure.
+				const ms = Number(expires);
+				if (Number.isFinite(ms) && ms <= Date.now()) return ["lost"];
+				if (!strings.has(sourceKey)) return ["gone"];
+			}
+			if (strings.has(objectKey) || hashes.has(objectKey)) return ["exists"];
 			setField(objectKey, "meta", meta);
 			setField(objectKey, "text", text);
-			return 1;
+			return ["ok"];
 		},
 		"-- OMP_RETAINED_REF": ([objectKey, refsKey], [op, meta, holder = ""]) => {
 			if (op === "remove") {

@@ -283,6 +283,21 @@ export interface MutationInput {
 	readonly tree?: TreeWrite;
 }
 
+/**
+ * C1.1: the reason a store refuses a retention whose reservation was no longer live where the store keeps it. The
+ * in-process signal (`captureHeld`) only speaks after a renewal observed the loss, so the proof that matters is the
+ * store's own, read in the step that writes the retention.
+ */
+export const CAPTURE_RESERVATION_LOST = "the capture reservation was not live when the frontier was retained";
+
+/** C1.1: the reason a store refuses a retention whose source no longer held bytes when the retention was written. */
+export const CAPTURE_SOURCE_GONE = "the captured source was gone when the frontier was retained";
+
+/** The refusal a store returns for a capture that no longer protected its source (`CAPTURE_*` above). */
+export function captureUnprotected(originKey: string, reason: string): NsRefusal {
+	return { kind: "changed", path: originKey, reason };
+}
+
 export interface TreeAdapter {
 	readonly namespace: StoreNamespace;
 	/** The exact key the store compares: keyed stores keep the spelling; file follows the physical route. */
@@ -304,12 +319,20 @@ export interface TreeAdapter {
 		readonly exactKeys: readonly string[];
 		readonly dirs: readonly string[];
 	}): Promise<MemberListing | NsRefusal | Unknown>;
+	/**
+	 * Write the retained object. With `capture`, the store proves in the same step that writes it (SQL: the
+	 * transaction; Redis: the script; file: under the scope's gate; memory: the process) that the named reservation
+	 * is still live on the store's own clock and that the source still holds a body. When either is gone it writes
+	 * nothing and refuses with {@link CAPTURE_RESERVATION_LOST} or {@link CAPTURE_SOURCE_GONE}: the bytes were
+	 * unprotected, so the caller captures the source again rather than acknowledging a frontier for them.
+	 */
 	putRetained(input: {
 		readonly originKey: string;
 		readonly incarnation: string;
 		readonly recordBoundary: number;
 		readonly bytes: Uint8Array;
 		readonly proof: ByteProof;
+		readonly capture?: { readonly token: string };
 	}): Promise<RetainedRef | NsRefusal | Unknown>;
 	/** The retained bytes; their proof must still be the reference's. */
 	readRetained(ref: RetainedRef): Promise<Uint8Array | NsRefusal | Unknown>;

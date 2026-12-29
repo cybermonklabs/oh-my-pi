@@ -10,6 +10,9 @@ import { type ByteProof, proofOfBytes, sameProof } from "../proof";
 import {
 	capabilityRefusal,
 	capabilityStateRefusal,
+	CAPTURE_RESERVATION_LOST,
+	CAPTURE_SOURCE_GONE,
+	captureUnprotected,
 	casRefusal,
 	type MemberListing,
 	type MutationInput,
@@ -55,6 +58,8 @@ export interface MemoryJournalNsMap {
 	 */
 	reserve(path: string): string;
 	release(token: string): void;
+	/** C1.1: whether `token` is still a reservation of this store (it holds them while the process lives). */
+	held(token: string): boolean;
 }
 
 interface RetainedObject {
@@ -250,9 +255,20 @@ class MemoryTreeAdapter implements TreeAdapter {
 		readonly recordBoundary: number;
 		readonly bytes: Uint8Array;
 		readonly proof: ByteProof;
-	}): Promise<RetainedRef | Unknown> {
+		readonly capture?: { readonly token: string };
+	}): Promise<RetainedRef | NsRefusal | Unknown> {
 		const failed = this.#failedWrite("retained");
 		if (failed) return failed;
+		// C1.1: the reservation and the source, in the step that writes the retention. This store keeps both in the
+		// process, so the two reads and the write below cannot be interleaved by another client.
+		if (input.capture) {
+			if (!this.#ns.held(input.capture.token)) {
+				return captureUnprotected(input.originKey, CAPTURE_RESERVATION_LOST);
+			}
+			if (this.#ns.read(input.originKey) === undefined) {
+				return captureUnprotected(input.originKey, CAPTURE_SOURCE_GONE);
+			}
+		}
 		for (const object of this.#ledger.retained.values()) {
 			const { ref } = object;
 			const same = sameProof(ref.proof, input.proof) && ref.originKey === input.originKey;
