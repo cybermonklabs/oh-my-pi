@@ -70,7 +70,7 @@ import { acquireSlotLease, probeSlotLease } from "./slots";
 import { checkSealedStage, type SealedStage, type StageState } from "./stage";
 import { fileAdmissionCheck } from "./tree/file-store";
 import type { CapabilityState, ProducerCapability } from "./tree/types";
-import { bindPublished, type WriterBinding } from "./writer";
+import { bindPublished, sessionBoundElsewhere, type WriterBinding } from "./writer";
 
 /**
  * "recorded" exactly when the primary's slot holds an unsettled backup recovery record that names this candidate and
@@ -621,6 +621,10 @@ function publishSlot(
 	const stage = sealed!;
 	const planned = planIntent(gates, target, state, stage, intent);
 	if (isRefusal(planned)) return planned;
+	// A reservation binds one family (D.4): a session this process binds at another slot refuses before any write.
+	if (intent.kind === "journal" && intent.bind === "owner" && sessionBoundElsewhere(intent.sessionId, target)) {
+		return { kind: "occupied", path: target.path };
+	}
 	const admitted = intent.kind === "journal" ? admissionUnderGates(gates, target, intent, rebindOperationId) : {};
 	if (isRefusal(admitted)) return admitted;
 	const domain = domainUnderGate(gates, target);

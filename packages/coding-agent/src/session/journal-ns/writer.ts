@@ -132,6 +132,12 @@ function dropSession(sessionId: string): void {
 	if (bound.count <= 0) boundSessions.delete(sessionId);
 }
 
+/** Whether this process binds `sessionId` at another slot than `family`'s (D.4: a reservation binds one family). */
+export function sessionBoundElsewhere(sessionId: string, family: FamilyRef): boolean {
+	const bound = boundSessions.get(sessionId);
+	return bound !== undefined && bound.slot !== `${identityKey(family.dirIdentity)}/${family.slotKey}`;
+}
+
 /** The gate targets of a route: the link's directory and the referent's, one deduplicated set. */
 export function routeTargets(route: WriterRoute): GateTarget[] {
 	return route.alias ? [route.alias.link, route.family] : [route.family];
@@ -424,6 +430,15 @@ export async function prepareWriterBinding(input: {
 			proof = undefined;
 		}
 		if (!proof || !sameProof(proof, pinned.version)) {
+			// A record that moved during the stream is a protocol write (an edit by the lease holder), not one
+			// outside the protocol: the preparation is stale, never needs-recovery.
+			const still = await withGatesRetrying(routeTargets(route), gates => {
+				const found = decisionUnderGate(gates, family);
+				if (isRefusal(found)) return found;
+				return found?.record.decisionId === pinned.decisionId && found.record.revision === pinned.revision;
+			});
+			if (isRefusal(still)) return still;
+			if (!still) return changed(family.path, "decision-moved: the record moved while the binding was proved");
 			return needsRecovery(family.path, "the journal's bytes are not its confirmed version", [family.path]);
 		}
 		const header = headerSessionId(pinned.fd, pinned.version.length, family.path, "journal");
@@ -843,7 +858,13 @@ function appendUnderGate(gates: GateToken, state: WriterState, bytes: Uint8Array
 		return needsRecovery(family.path, reason, checked.evidence);
 	}
 	if (outcome.kind === "failed") {
-		// Roll back only this append's own bytes, through its descriptor, under the same gate.
+		// Roll back only this append's own bytes, through its descriptor, under the same gate: every byte beyond the
+		// predecessor must be a prefix of them, else another writer's bytes are there and the slot needs recovery.
+		const beyond = Number(fs.fstatSync(fd, { bigint: true }).size) - offset;
+		const found = beyond >= 0 && beyond <= bytes.length ? readExtent(fd, offset, beyond) : undefined;
+		if (!found || !Buffer.from(found).equals(Buffer.from(bytes.subarray(0, beyond)))) {
+			return needsRecovery(family.path, "bytes beyond the failed append are not its own", checked.evidence);
+		}
 		try {
 			fs.ftruncateSync(fd, offset);
 			fs.fsyncSync(fd);
@@ -1196,7 +1217,8 @@ export async function snapshot(writer: WriterBinding): Promise<JournalSnapshot |
 	let released = false;
 	return {
 		version: opened.version,
-		read: () => chunksOf(opened.fd, opened.version.length),
+		// The read proves the version as it streams, as snapshotReadOnly's does: a write after release is never read.
+		read: () => verifiedChunks(opened.fd, opened.version),
 		release() {
 			if (released) return;
 			released = true;

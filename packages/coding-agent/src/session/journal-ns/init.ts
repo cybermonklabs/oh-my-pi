@@ -347,7 +347,29 @@ export async function initializeExistingDirectory(
 		return writeInitializingRegistry(abs, identity, role, custom);
 	});
 	if (isRefusal(started)) return started;
-	if (started === "ready") return { dir: abs, state: "ready", registered: [], blocked: [] };
+	if (started === "ready") {
+		// A rerun on a ready directory validates it: a journal outside the completed inventory is reported.
+		const outside = withMigrationGate(abs, domain => {
+			if (!domain) return unavailable(abs, "the registry disappeared");
+			let names: string[];
+			try {
+				names = fs.readdirSync(abs);
+			} catch (error) {
+				return ioRefusal(abs, error);
+			}
+			const { namePolicy, customJournals } = domain.registry;
+			return names.sort().flatMap(name => {
+				if (name === NS_DIR || classifyNameUnder(name, namePolicy, customJournals).kind !== "journal") return [];
+				const file = path.join(abs, name);
+				if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return [];
+				const key = slotKeyFor(name, namePolicy, file);
+				if (!isRefusal(key) && domain.slots.has(key)) return [];
+				return [{ path: file, reason: "a journal outside the completed inventory" }];
+			});
+		});
+		if (isRefusal(outside)) return outside;
+		return { dir: abs, state: "ready", registered: [], blocked: outside };
+	}
 	const policy = withMigrationGate<Registry>(
 		abs,
 		domain => domain?.registry ?? unavailable(abs, "the registry disappeared"),
@@ -365,8 +387,17 @@ export async function initializeExistingDirectory(
 		if (name === NS_DIR) continue;
 		if (classifyNameUnder(name, policy.namePolicy, policy.customJournals).kind !== "journal") continue;
 		const file = path.join(abs, name);
-		// A leaf link is registered through its referent, in the referent's own directory.
-		if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+		// A leaf link is registered through its referent, in the referent's own directory. A dangling link and a link
+		// to a link cannot be proved: they are reported, never skipped.
+		if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+			const referent = path.resolve(abs, fs.readlinkSync(file));
+			if (!fs.statSync(file, { throwIfNoEntry: false })) {
+				blocked.push({ path: file, reason: "a dangling journal link" });
+			} else if (fs.lstatSync(referent, { throwIfNoEntry: false })?.isSymbolicLink()) {
+				blocked.push({ path: file, reason: "a link to a link cannot be proved" });
+			}
+			continue;
+		}
 		const sessionId = legacySessionId(file);
 		if (isRefusal(sessionId)) {
 			blocked.push({ path: file, reason: "reason" in sessionId ? sessionId.reason : sessionId.kind });

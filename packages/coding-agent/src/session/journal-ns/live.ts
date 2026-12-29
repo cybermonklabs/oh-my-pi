@@ -71,6 +71,9 @@ export function probeLiveEntries(
 			const pending =
 				record.intent?.operationId ??
 				record.write?.operationId ??
+				// A prepared move and an unsettled backup recovery are pending intents too (D.3).
+				(record.move?.phase === "prepared" ? record.move.operationId : undefined) ??
+				record.recovery?.operationId ??
 				(record.disposition === "retire-pending" || record.disposition === "recovery-pending"
 					? record.operationId
 					: undefined);
