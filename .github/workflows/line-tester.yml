@@ -29,9 +29,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One browser test that failed once in the CI run of 2a4835303dd0: how often does it fail at its parent?
-          - { probe: breaks, variant: browser-before, commit: 78336002de121fc411670a514fe871a7a4fe900c, plan: plan9.json, cases: "" }
-          - { probe: breaks, variant: browser-after, commit: 2a4835303dd0b362fcab9aaf8c888129d793e3d7, plan: plan9.json, cases: "" }
+          # The alias again: how long after the gateway's list omp takes it, a pick after that and one before it.
+          - { probe: alias, variant: before, commit: 78336002de121fc411670a514fe871a7a4fe900c, plan: "", cases: "" }
+          - { probe: alias, variant: after, commit: 2a4835303dd0b362fcab9aaf8c888129d793e3d7, plan: "", cases: "" }
+          - { probe: alias, variant: merged, commit: 35c34633fcce62c51c4bfb257652525aa6fce751, plan: "", cases: "", pick: 2a4835303dd0b362fcab9aaf8c888129d793e3d7 }
+          - { probe: alias, variant: published, commit: 2a4835303dd0b362fcab9aaf8c888129d793e3d7, plan: "", cases: "" }
+          - { probe: focus, variant: published, commit: d3bfd02ce773e8cce2cb939fc3f10212564d001e, plan: "", cases: "" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:

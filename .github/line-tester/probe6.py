@@ -49,7 +49,9 @@ class Model:
                     one = [{"name": n, "task": f"Hand in one result. You are {n}.", "solutionSpace": "one fixed answer"} for n in (LONG, SHORT)]
                     batch = "tasks" in (tools["task"].get("properties") or {})
                     call = ("task", {"context": "# Goal\nHand in one result.", "tasks": one}) if batch else ("task", one[0])
-                outer.log.append({"tools": sorted(tools), "last": last["role"], "answer": call[0] if call else text})
+                elif "wait" in tools and "SPAWN-THEM" in asked and sum(m["role"] == "tool" for m in body["messages"]) < 4:
+                    call = ("wait", {})  # -p may end before the subagents do
+                outer.log.append({"tools": sorted(tools), "last": last["role"], "said": json.dumps(last.get("content"))[:300], "answer": call[0] if call else text})
                 if call:
                     c = {"index": 0, "id": f"call_{len(outer.log)}", "type": "function", "function": {"name": call[0], "arguments": json.dumps(call[1])}}
                     parts = [({"role": "assistant", "tool_calls": [c]}, None), ({}, "tool_calls")]

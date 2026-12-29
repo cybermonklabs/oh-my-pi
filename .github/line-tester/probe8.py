@@ -149,6 +149,16 @@ class Rpc:
         models = (self.send(type="get_available_models").get("data") or {}).get("models") or []
         return sorted(f"{m.get('provider')}/{m.get('id')}" for m in models if m.get("provider") == "openai" and "5.6-sol" in str(m.get("id")))
 
+    def takes(self, gw, seconds=60):
+        """How long after the gateway sent its list omp offers what that list has (its catalog offers alias and target)."""
+        want = {m.rsplit("/", 1)[-1] for m in gw.listed if "5.6-sol" in m}
+        end = time.time() + seconds
+        while time.time() < end:
+            if gw.lists and {m.rsplit("/", 1)[-1] for m in self.offered()} == want:
+                return round(time.time() - gw.lists[0], 1)
+            time.sleep(0.2)
+        return f"not in {seconds} s"
+
     def stop(self):
         self.p.kill()
         self.p.wait()
@@ -184,28 +194,33 @@ def started_on(listed, model=ALIAS, by_variable=False, **gateway):
         provider, env = ({"apiKey": "gateway-key"}, {"OPENAI_BASE_URL": url}) if by_variable else ({"baseUrl": url, "apiKey": "gateway-key"}, {})
         rpc = Rpc(home, name + "-a", f"openai/{model}", provider, env)
         await_list(gw)
-        first = result(gw, rpc, rpc.turn("hello"))
+        taken = rpc.takes(gw, 15 if by_variable else 60)
+        first = {"list taken after": taken, **result(gw, rpc, rpc.turn("hello"))}
+        since = len(gw.requests)
+        repick = rpc.send(type="set_model", provider="openai", modelId=model)
+        again = result(gw, rpc, rpc.turn("hello"), since) if repick.get("success") else {"the pick was refused": str(repick.get("error"))[:200]}
         rpc.stop()
         since = len(gw.requests)
         rpc = Rpc(home, name + "-b", f"openai/{model}", provider, env)
         time.sleep(5)
         second = result(gw, rpc, rpc.turn("hello again"), since)
         rpc.stop()
-        return {"first start": first, "second start": second}
+        return {"first start": first, "picked again in the first start": again, "second start": second}
     return run
 
 
-def picked(listed, model=ALIAS):
-    """The session starts on another model; the user picks the alias once the list is there."""
+def picked(listed, model=ALIAS, early=False):
+    """The session starts on another model; the user picks the alias once omp offers what the list has, or `early`."""
     def run(home, name):
         gw = Gateway([OTHER, *listed])
         rpc = Rpc(home, name, f"openai/{OTHER}", {"baseUrl": f"http://127.0.0.1:{gw.port}/v1", "apiKey": "gateway-key"})
         await_list(gw)
+        taken = "not waited for" if early else rpc.takes(gw)
         r = rpc.send(type="set_model", provider="openai", modelId=model)
         if not r.get("success"):
-            got = {"offered": rpc.offered(), "the pick was refused": str(r.get("error"))[:200]}
+            got = {"list taken after": taken, "offered": rpc.offered(), "the pick was refused": str(r.get("error"))[:200]}
         else:
-            got = result(gw, rpc, rpc.turn("hello"))
+            got = {"list taken after": taken, **result(gw, rpc, rpc.turn("hello"))}
         rpc.stop()
         return got
     return run
@@ -233,12 +248,14 @@ def own_address(listed):
 (RES / "logs").mkdir(parents=True, exist_ok=True)
 subprocess.run(["sudo", "sh", "-c", "echo '127.0.0.1 api.openai.com' >> /etc/hosts; sysctl -q net.ipv4.ip_unprivileged_port_start=443"], check=True)
 case("picked: the gateway lists the alias, not its target", picked([ALIAS]))
+case("picked 1.5 s after the list: the alias, not its target", picked([ALIAS], early=True))
 case("picked: the gateway lists both", picked([ALIAS, TARGET]))
 case("picked: the gateway lists the target only", picked([TARGET]))
 case("picked: the gateway lists openai/<alias> only", picked([f"openai/{ALIAS}"], f"openai/{ALIAS}"))
 case("picked: the alias bare, the target only as openai/<target>", picked([ALIAS, f"openai/{TARGET}"]))
 case("started on it: the gateway lists the alias, not its target", started_on([ALIAS]))
 case("started on it: the gateway lists both", started_on([ALIAS, TARGET]))
+case("started on the bare alias: the gateway lists openai/<alias> only", started_on([f"openai/{ALIAS}"]))
 case("started on it, OPENAI_BASE_URL: the alias, not its target", started_on([ALIAS], by_variable=True))
 case("OpenAI's own address lists the alias, not its target", own_address([ALIAS]))
 case("OpenAI's own address lists both", own_address([ALIAS, TARGET]))
