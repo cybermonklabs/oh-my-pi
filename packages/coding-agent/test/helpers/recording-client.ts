@@ -4,29 +4,41 @@
  *
  * {@link ClientRecorder} gives the code under test a recording client: a proxy that logs every `get`, `has`,
  * `ownKeys`, property description and call made of the client, of its `options`, of a transaction handle it
- * passes and of a connection it reserves, each with its code site (a label used only to tell two accesses apart;
- * see "What a site is" below). {@link clientCensus} runs a scenario once to find its accesses,
+ * passes, of a connection it reserves, of what each call answers and of each row of a statement's answer, each
+ * with its code site (a label used only to tell two accesses apart; see "What a site is" below).
+ * {@link clientCensus} runs a scenario once to find its accesses,
  * then once more per access with that one access throwing a planted error (a call: once throwing, once
  * rejecting), and routes the access by where the planted error went. Each access is planted on its own, not
  * each site: one site can be met first under a `catch` that holds the error and later where nothing does,
  * and only a throw at the later access routes that one. An access is named by its site, its step and its
  * occurrence: it is the `n`th access of that member at that site in that step. The count starts again in
  * each step, so a store's own timer (a heartbeat), which meets the same sites as the steps do and beats a
- * different number of times in each run, moves only the count of the step it beat in. The routes:
+ * different number of times in each run, moves only the count of the step it beat in. A scenario may ask for one
+ * planted access per consumption point instead ({@link CensusScenario.point}, {@link censusPoint}: a site and what
+ * was read there, an answer's item at any index), where it makes thousands of accesses at a few dozen points and
+ * every one of them is inside one guard; it then plants the first access the first run made at each. The routes:
  *
  * - `held`: `SqlDriverError.of`, the constructor of every held client error, received it, and its text was
- *   shown nowhere. A read inside the store's boundary (its `read()`, its `call()`, its transaction's holding
- *   `catch`) is held wherever it is met, also where the store then swallows what it caught.
- * - `dropped`: nothing held it and nothing showed it: the code that met it let it go.
+ *   shown nowhere. A read inside the store's boundary (its `read()`, its `call()`, its adoption of what a call
+ *   answers and the copy it makes there of each row, its transaction's holding `catch`) is held wherever it is
+ *   met, also where the store then swallows what it caught.
+ * - `dropped`: nothing held it and nothing showed it: the code that met it let it go. A call's planted rejection
+ *   that the code never takes is let go too: the recorder takes each rejection it plants itself. Bun's test runner
+ *   fails the running test at a rejection nothing took, whatever `unhandledRejection` listener is set, and starts the
+ *   next test while that test's census still runs, its spies put back under it.
  * - `shown`: its text reached an error a step of the scenario met (its message or its printed form), a log
- *   line, a console warning or error, or a rejection nothing handled.
+ *   line, or a console warning or error.
  * - `unreached`: the run with that access armed never made it, so nothing is known of it.
  * - `hung`: the run with that access armed did not end within {@link RUN_BOUND_MS}; the census goes on without it.
  *
  * What a site is: `<directory>/<file>:<line>:<column>` of the innermost stack frame outside this file that
  * JavaScriptCore (Bun's engine) kept. It is a label, not always the line that made the access: the engine does not
  * keep every frame, and no census can name a frame the engine dropped. A frame is in this file when its whole path,
- * spaces and all, is this file's: a checkout path with a space (`/home/me/my work/...`) changes no site.
+ * spaces and all, is this file's: a checkout path with a space (`/home/me/my work/...`) changes no site. A frame may
+ * print its path as a POSIX path, a Windows path with its drive letter (`C:\...` or `C:/...`) or a `file://` URL;
+ * each is compared as a POSIX path is (a URL decoded, `\` as `/`, the drive letter in either case) and named by its
+ * last two parts. The Windows forms are pinned only on frames a row builds: no run of this file is on Windows, so how
+ * JavaScriptCore prints a frame there is not known here.
  *
  * - In strict code (every module) the engine drops the frame of a function that is not async at a call it makes
  *   in tail position (a proper tail call). An access made in that call (`Reflect.get(client, key)` as an arrow
@@ -59,8 +71,10 @@
  * never saw.
  *
  * What the census does not fail on: the recorder records only what it wraps, which is the client, its `options`, a
- * transaction handle, a reserved connection and a function read from one of them. It gives every other value as it
- * is, and nothing read or called beneath that value is recorded or planted, with no failure. That class is:
+ * transaction handle, a reserved connection, a function read from one of them, what a call of one of them answers
+ * (its promise, that promise's `then`, the value it fulfills with) and each item of a statement's answer (a row, or
+ * one statement's answer of several). It gives every other value as it is, and nothing read or called beneath that
+ * value is recorded or planted, with no failure. That class is:
  *
  * - A property description's value. A description is the client's own, so
  *   `Reflect.getOwnPropertyDescriptor(client, "options")?.value` is recorded as the lookup alone
@@ -70,11 +84,16 @@
  *   (`.ping.call(client)`) is neither recorded nor planted. Only what the method then reads of `client` is.
  * - An object below `options` (`options.ssl`), and any other object a read gives that is not `options`. The read is
  *   recorded (`options get ssl`); nothing read or called of what it gave is.
- * - What a call answers, but for the connection `reserve()` gives: a statement's answer, its `then` and its rows.
+ * - The value of a row's field that is an object (bytes, an array, an object). The read of the field is recorded
+ *   (`client.unsafe.result.0 get content`); nothing read of what it gave is: a proxy in its place would fail the
+ *   brand checks a copy of bytes makes. A row of the driver-text test pins the store's copy of such values.
+ * - What the calls of a client recorded with `answers: false` answer, but for the connection `reserve()` gives.
  *
  * The store censuses meet no property description (a row checks it), and nothing in the store reads its client's
- * prototype. Below `options` the store reads only `adapter`, `filename` and `max`, none of them an object. It does
- * read what its client's calls answer (the `then` of each answer, a statement's rows), and no throw is planted there.
+ * prototype. Below `options` the store reads only `adapter`, `filename` and `max`, none of them an object. The
+ * census from open to close records its client with `answers: false`, as each read of an answer and of each field
+ * of a row would plant a run of its own; the answer census records them, over a smaller scenario. The store copies
+ * each row inside its boundary as it adopts the answer, so it reads nothing of a row after that.
  *
  * A planted throw, not the stack of the access, tells whether a site is inside the boundary: what happens to a
  * throw there is the contract itself, whatever the code around the site is called, while a stack test would
@@ -97,7 +116,9 @@ export interface ClientAccess {
 	/**
 	 * `client` (or the name {@link ClientRecorder.instrument} was given), `options`, `transaction` (a handle the
 	 * client's `transaction()` passed), `reserved` (a connection `reserve()` gave), or `<on>.<member>` for a
-	 * function read from one of those.
+	 * function read from one of those; `<call>.result` for what the call `<call>` answered (its promise, and the value
+	 * that fulfills with), and `<call>.result.<index>` for an item of a statement's answer (a row, or one statement's
+	 * answer of several), unless the client is recorded with `answers: false` (see {@link ClientRecorder.client}).
 	 */
 	readonly on: string;
 	readonly trap: CensusTrap;
@@ -132,15 +153,38 @@ export interface CensusFault {
 	firedYet: boolean;
 }
 
-/** What a recorder wraps: the client, its `options`, a handle it gave, or a function read from one of those. */
-type Kind = "client" | "options" | "handle" | "function";
+/**
+ * What a recorder wraps: the client, its `options`, a handle it gave, a function read from one of those, what a call
+ * answered (`answer`) and a row of a statement's answer (`row`).
+ */
+type Kind = "client" | "options" | "handle" | "function" | "answer" | "row";
+
+/** How the recorder wraps a value beyond its kind. */
+interface Wrapping {
+	/** Whether what each call answers is recorded too (see {@link ClientRecorder.client}). */
+	readonly answers: boolean;
+	/** For a function read as an answer's `then`: the value the answer fulfills with, as its callback is given it. */
+	readonly fulfilled?: (value: unknown) => unknown;
+}
+
+/** An item's key in an array: a canonical index. */
+const INDEX = /^(?:0|[1-9]\d*)$/;
+
+/** What an answer's `then` is named, as a function read from what a call answered (`<call>.result.then`). */
+const ANSWER_THEN = /\.result\.then$/;
+
+/** Whether `value` can be wrapped, and read: an object or a function, never a primitive. */
+function isObjectLike(value: unknown): value is object {
+	return (typeof value === "object" && value !== null) || typeof value === "function";
+}
 
 const HERE = import.meta.path;
 /**
- * A stack frame as JavaScriptCore prints it, `at <name> (<path>:<line>:<column>)` or `at <path>:<line>:<column>`:
- * the path is all of it, spaces and parentheses too.
+ * A stack frame as JavaScriptCore prints it, `at <name> (<location>:<line>:<column>)` or
+ * `at <location>:<line>:<column>`: the location is all of it, spaces and parentheses too. It is a POSIX path
+ * (`/home/me/...`), a Windows path with its drive letter (`C:\Users\me\...` or `C:/Users/me/...`) or a `file://` URL.
  */
-const FRAME = /(?:\(|\bat )(\/.*):(\d+):(\d+)\)?$/;
+const FRAME = /(?:\(|\bat )((?:\/|[A-Za-z]:[\\/]|file:\/\/).*):(\d+):(\d+)\)?$/;
 const NEVER = new Promise<void>(() => {});
 
 /** Why the recorder cannot see beneath a value a proxy must give as it is. */
@@ -154,15 +198,39 @@ const FIXED_MEMBER =
 	"no new property), so no read of it is recorded or planted";
 
 /**
+ * The path a frame's location names, so that two spellings of one file compare equal: a `file://` URL as the path it
+ * names (percent escapes decoded), each `\` as `/`, and a Windows drive letter in upper case (a URL's path of a
+ * Windows file starts `/C:/`, its path `C:/`). A URL that does not parse is kept as it is printed.
+ */
+function framePath(location: string): string {
+	let path = location;
+	if (path.startsWith("file://")) {
+		try {
+			path = decodeURIComponent(new URL(path).pathname);
+		} catch {
+			// Kept as printed: it then names no file this one is, and a site is a label.
+		}
+	}
+	path = path.replaceAll("\\", "/");
+	const drive = /^\/?([A-Za-z]):\//.exec(path);
+	return drive?.[1] ? `${drive[1].toUpperCase()}:/${path.slice(drive[0].length)}` : path;
+}
+
+/**
  * The site in `stack`, an `Error`'s stack as JavaScriptCore prints it: `<directory>/<file>:<line>:<column>` of its
  * innermost frame whose path is not `own`, or empty when there is none. A path is compared whole: cut at a space (a
  * checkout at `/home/me/my work/`), the recorder's own frames would not be `own`, and its own line would name every
- * access.
+ * access. A frame's path may be a POSIX path, a Windows path with its drive letter (either separator) or a `file://`
+ * URL, and `own` either kind of path: each is compared, and named, as {@link framePath} gives it. The Windows and
+ * URL forms are read from frame strings the rows build; no run of this file on a Windows engine has printed one.
  */
 export function stackSite(stack: string, own: string): string {
+	const ownPath = framePath(own);
 	for (const line of stack.split("\n").slice(1)) {
 		const frame = FRAME.exec(line.trim());
-		if (frame?.[1] && frame[1] !== own) return `${frame[1].split("/").slice(-2).join("/")}:${frame[2]}:${frame[3]}`;
+		if (!frame?.[1]) continue;
+		const path = framePath(frame[1]);
+		if (path !== ownPath) return `${path.split("/").slice(-2).join("/")}:${frame[2]}:${frame[3]}`;
 	}
 	return "";
 }
@@ -218,9 +286,16 @@ export class ClientRecorder {
 		return this.#fault?.fired.promise ?? NEVER;
 	}
 
-	/** `client`, recorded: every read and call of it, of its `options`, and of what its calls give. */
-	client<T extends object>(client: T): T {
-		return this.#wrap(client, "client", "client") as T;
+	/**
+	 * `client`, recorded: every read and call of it, of its `options`, of a handle or a connection it gives, of what
+	 * each call answers (its promise, that promise's `then`, the value it fulfills with) and of each item of a
+	 * statement's answer (a row, or one statement's answer of several), as `<call>.result` and `<call>.result.<index>`.
+	 * A row's fields are given as they are: nothing read of a field's value is recorded (see the head of this file).
+	 * `answers: false` records no answer: a census whose subject is not what calls answer, and whose scenario would
+	 * plant far more runs with them, says so where it asks for that.
+	 */
+	client<T extends object>(client: T, options: { readonly answers?: boolean } = {}): T {
+		return this.#wrap(client, "client", "client", { answers: options.answers !== false }) as T;
 	}
 
 	/**
@@ -243,7 +318,7 @@ export class ClientRecorder {
 				get: () => {
 					if (this.#forwarding > 0) return read();
 					this.#throwIf(this.#note(on, "get", member));
-					return this.#dress(client, on, "client", member, read());
+					return this.#dress(client, on, "client", member, read(), { answers: false });
 				},
 			});
 			if (placed) taken.push({ member, original });
@@ -269,12 +344,13 @@ export class ClientRecorder {
 		await Promise.allSettled(this.#pending);
 	}
 
-	#wrap(target: object, on: string, kind: Kind): object {
+	#wrap(target: object, on: string, kind: Kind, wrapping: Wrapping): object {
 		const recorder = this;
 		const handler: ProxyHandler<object> = {
 			get(inner, key) {
 				const fault = recorder.#note(on, "get", key);
 				if (fault && on === "reserved") recorder.#giveBack(inner, String(key));
+				if (fault && kind === "answer" && key === "then") recorder.#letGo(inner, on);
 				recorder.#throwIf(fault);
 				return recorder.#dress(
 					inner,
@@ -282,6 +358,7 @@ export class ClientRecorder {
 					kind,
 					key,
 					recorder.#forward(() => Reflect.get(inner, key, inner)),
+					wrapping,
 				);
 			},
 			has(inner, key) {
@@ -301,9 +378,10 @@ export class ClientRecorder {
 			handler.apply = (inner, self, args) => {
 				const fault = recorder.#note(on, "apply", "");
 				if (fault && on.startsWith("reserved.")) recorder.#giveBack(self, on.slice("reserved.".length));
-				if (fault?.mode === "reject") return Promise.reject(fault.error);
+				if (fault && wrapping.fulfilled) recorder.#letGo(self, on);
+				if (fault?.mode === "reject") return recorder.#rejected(fault.error);
 				recorder.#throwIf(fault);
-				return recorder.#call(inner, on, self, args);
+				return recorder.#call(inner, on, self, args, wrapping);
 			};
 		}
 		const proxy = new Proxy(target, handler);
@@ -312,20 +390,34 @@ export class ClientRecorder {
 	}
 
 	/**
-	 * What a read of `key` gives: a function or the client's `options` recorded too, anything else as it is. One of
-	 * those that `inner` holds as a nonconfigurable, nonwritable property is given as it is, as a proxy must give
+	 * What a read of `key` gives: a function or the client's `options` recorded too, and with `answers`, an item of a
+	 * statement's answer (a row, or one statement's answer of several); anything else as it is, a row's field too. One
+	 * of those that `inner` holds as a nonconfigurable, nonwritable property is given as it is, as a proxy must give
 	 * that property's own value, and its path is noted in {@link unplantable}: nothing read or called of it would be
 	 * recorded.
 	 */
-	#dress(inner: object, on: string, kind: Kind, key: PropertyKey, value: unknown): unknown {
+	#dress(inner: object, on: string, kind: Kind, key: PropertyKey, value: unknown, wrapping: Wrapping): unknown {
 		// A function's own members (`call`, `apply`, `bind`) run it through its recording proxy already.
 		if (kind === "function") return value;
-		const recorded =
+		const { answers } = wrapping;
+		const object = typeof value === "object" && value !== null;
+		const item = kind === "answer" && object && Array.isArray(inner) && typeof key === "string" && INDEX.test(key);
+		const recorded: { on: string; kind: Kind; wrapping: Wrapping } | undefined =
 			typeof value === "function"
-				? { value, on: `${on}.${String(key)}`, kind: "function" as const }
-				: kind === "client" && key === "options" && typeof value === "object" && value !== null
-					? { value, on: "options", kind: "options" as const }
-					: undefined;
+				? {
+						on: `${on}.${String(key)}`,
+						kind: "function",
+						// An answer's `then` hands its callback the value the answer fulfills with: recorded too.
+						wrapping:
+							kind === "answer" && key === "then"
+								? { answers, fulfilled: wrapping.fulfilled ?? (settled => settled) }
+								: { answers },
+					}
+				: kind === "client" && key === "options" && object
+					? { on: "options", kind: "options", wrapping: { answers } }
+					: item
+						? { on: `${on}.${key}`, kind: Array.isArray(value) ? "answer" : "row", wrapping: { answers } }
+						: undefined;
 		if (!recorded) return value;
 		const own = Reflect.getOwnPropertyDescriptor(inner, key);
 		// The read itself is recorded and planted (a trap may always throw); what it gives cannot be.
@@ -333,35 +425,73 @@ export class ClientRecorder {
 			this.#cannotPlant(`${on}.${String(key)}`, FIXED_VALUE);
 			return value;
 		}
-		return this.#wrap(recorded.value, recorded.on, recorded.kind);
+		return this.#wrap(value as object, recorded.on, recorded.kind, recorded.wrapping);
 	}
 
-	#call(fn: object, on: string, self: unknown, args: unknown[]): unknown {
+	#call(fn: object, on: string, self: unknown, args: unknown[], wrapping: Wrapping): unknown {
 		// The function runs on the object it was read from, never on a proxy: a driver's method reads its own slots.
 		const receiver =
 			(typeof self === "object" || typeof self === "function") && self !== null
 				? (this.#targets.get(self) ?? self)
 				: self;
 		const member = on.slice(on.lastIndexOf(".") + 1);
+		const { answers, fulfilled } = wrapping;
 		const callback = args[0];
 		const passed =
 			member === "transaction" && typeof callback === "function"
 				? [
 						(handle: object, ...rest: unknown[]) =>
-							callback(this.#wrap(handle, "transaction", "handle"), ...rest),
+							callback(this.#wrap(handle, "transaction", "handle", { answers }), ...rest),
 						...args.slice(1),
 					]
-				: args;
+				: fulfilled && typeof callback === "function"
+					? [(value: unknown) => callback(fulfilled(value)), ...args.slice(1)]
+					: args;
 		const result = Reflect.apply(fn as (...values: unknown[]) => unknown, receiver, passed);
+		// What an answer's `then` returns is a promise of the engine's, which the code under test does not read.
+		if (fulfilled) return result;
+		if (member === "end" && result instanceof Promise) this.#pending.push(result);
+		if (answers && isObjectLike(result)) {
+			return this.#wrap(result, `${on}.result`, "answer", { answers, fulfilled: this.#fulfilled(on, member) });
+		}
 		if (member === "reserve") {
+			// A connection may be a function (Bun's is one, called as a tagged template): it is recorded all the same.
 			return Promise.resolve(result).then(connection =>
-				typeof connection === "object" && connection !== null
-					? this.#wrap(connection, "reserved", "handle")
-					: connection,
+				isObjectLike(connection) ? this.#wrap(connection, "reserved", "handle", { answers }) : connection,
 			);
 		}
-		if (member === "end" && result instanceof Promise) this.#pending.push(result);
 		return result;
+	}
+
+	/**
+	 * What the answer of the call `on` (its `member`) fulfills with, as the recorder hands it on: a statement's
+	 * answer recorded as `<on>.result`, the connection `reserve()` gives as `reserved` (a function too, as Bun's
+	 * is), anything else as it is.
+	 */
+	#fulfilled(on: string, member: string): (value: unknown) => unknown {
+		if (member !== "unsafe" && member !== "reserve") return value => value;
+		return value => {
+			if (!isObjectLike(value)) return value;
+			return member === "unsafe"
+				? this.#wrap(value, `${on}.result`, "answer", { answers: true })
+				: this.#wrap(value, "reserved", "handle", { answers: true });
+		};
+	}
+
+	/**
+	 * Take the client's `answer` (the call `on` answered) where a fault planted at its `then` (the read, or the
+	 * call) kept the code under test from taking it: a rejection nobody takes is no error of the run, and a
+	 * connection `reserve()` gives is released, as {@link giveBack} does for one that never reached the code.
+	 */
+	#letGo(answer: unknown, on: string): void {
+		if (!isObjectLike(answer)) return;
+		const target = this.#targets.get(answer) ?? answer;
+		const reserved = on.startsWith("client.reserve.result");
+		const taken = Promise.resolve(target).then(
+			value => (reserved ? this.#giveBack(value, "release") : undefined),
+			() => undefined,
+		);
+		this.#pending.push(taken);
 	}
 
 	/**
@@ -374,12 +504,22 @@ export class ClientRecorder {
 	#giveBack(connection: unknown, member: string): void {
 		const effect = member === "then" ? "release" : member;
 		if (effect !== "release" && effect !== "close") return;
-		if ((typeof connection !== "object" && typeof connection !== "function") || connection === null) return;
+		if (!isObjectLike(connection)) return;
 		const target = this.#targets.get(connection) ?? connection;
 		const run = Reflect.get(target, effect);
 		if (typeof run !== "function") return;
 		const given = Promise.resolve().then(() => run.call(target));
 		this.#pending.push(given.catch(() => undefined));
+	}
+
+	/**
+	 * A promise rejected with `error`, as a call planted rejecting answers, that the recorder takes itself too: one
+	 * the code under test never takes is let go (see `dropped` at the head of this file), not left to the test runner.
+	 */
+	#rejected(error: Error): Promise<never> {
+		const rejected = Promise.reject(error);
+		void rejected.catch(() => undefined);
+		return rejected;
 	}
 
 	#forward<T>(read: () => T): T {
@@ -439,6 +579,13 @@ export interface CensusScenario {
 	readonly sentinel: string;
 	/** One run, start to end: it makes its clients with `run.recorder`, and does each step through `run.step`. */
 	readonly run: (run: CensusRun) => Promise<void>;
+	/**
+	 * What one planted run stands for. Absent, every access the first run made is planted on its own. Given, only
+	 * the first access of each value it returns is ({@link censusPoint} gives each consumption point its own): a
+	 * census whose scenario makes thousands of accesses at a few dozen points, and which asks only whether each
+	 * point is inside the boundary, says so where it gives this.
+	 */
+	readonly point?: (access: ClientOccurrence) => string;
 }
 
 /** An access of a census, and the route a planted throw (or rejection) there took. */
@@ -486,14 +633,8 @@ export async function clientCensus(scenario: CensusScenario): Promise<Census> {
 		vi.spyOn(console, "error"),
 	];
 	const held = vi.spyOn(SqlDriverError, "of");
-	const unhandled: unknown[] = [];
-	const onUnhandled = (reason: unknown): void => {
-		unhandled.push(reason);
-	};
-	process.on("unhandledRejection", onUnhandled);
 	const once = async (fault?: CensusFault, faultStep?: string) => {
 		for (const spy of [...shownBy, held]) spy.mockClear();
-		unhandled.length = 0;
 		const recorder = new ClientRecorder(fault);
 		const met: Array<{ step: string; error: unknown }> = [];
 		const run: CensusRun = {
@@ -531,14 +672,13 @@ export async function clientCensus(scenario: CensusScenario): Promise<Census> {
 		}
 		if (hung) met.push({ step: recorder.step, error: new Error(`the run did not end within ${RUN_BOUND_MS} ms`) });
 		else await recorder.settle();
-		// One turn of the event loop: a rejection nothing handled has been reported by then.
+		// One turn of the event loop: a callback the run's last promises queued (a log line in a late catch) has run.
 		const turn = Promise.withResolvers<void>();
 		setImmediate(turn.resolve);
 		await turn.promise;
 		const text = [
 			...met.map(({ error }) => `${toError(error).message}\n${Bun.inspect(error, { depth: 8 })}`),
 			...shownBy.map(spy => Bun.inspect(spy.mock.calls, { depth: 8 })),
-			...unhandled.map(reason => Bun.inspect(reason, { depth: 8 })),
 		].join("\n");
 		return {
 			recorder,
@@ -554,8 +694,17 @@ export async function clientCensus(scenario: CensusScenario): Promise<Census> {
 		const entries: CensusEntry[] = [];
 		// A planted run can go where the first did not (a step's own error path): what it could not see is named too.
 		const unseen = new Set<string>();
+		const points = new Set<string>();
 		for (const at of first.recorder.accesses) {
-			const modes: ReadonlyArray<CensusFault["mode"]> = at.trap === "apply" ? ["throw", "reject"] : ["throw"];
+			if (scenario.point) {
+				const point = scenario.point(at);
+				if (points.has(point)) continue;
+				points.add(point);
+			}
+			// A call is also planted rejecting, but an answer's `then`: what it returns is read by no one, so a
+			// rejection there would only leave its answer unsettled.
+			const rejects = at.trap === "apply" && !ANSWER_THEN.test(at.on);
+			const modes: ReadonlyArray<CensusFault["mode"]> = rejects ? ["throw", "reject"] : ["throw"];
 			for (const mode of modes) {
 				const error = scenario.planted();
 				const fault: CensusFault = { at, mode, error, fired: Promise.withResolvers<void>(), firedYet: false };
@@ -568,7 +717,6 @@ export async function clientCensus(scenario: CensusScenario): Promise<Census> {
 		failUnseen([...unseen]);
 		return { baseline: { outcome: first.outcome, shown: first.shown }, entries };
 	} finally {
-		process.off("unhandledRejection", onUnhandled);
 		for (const spy of [...shownBy, held]) spy.mockRestore();
 	}
 }
@@ -604,6 +752,24 @@ export async function within(promise: Promise<unknown>, ms: number): Promise<voi
 /** `<on> <trap> <key>`: the member an access is of, whatever its site. */
 export function censusMember(access: Pick<ClientAccess, "on" | "trap" | "key">): string {
 	return [access.on, access.trap, access.key].filter(Boolean).join(" ");
+}
+
+/** An index in a path of what a call answered (`client.unsafe.result.12`), or the index read of an answer. */
+const ANSWER_INDEX = /(\.result(?:\.(?:0|[1-9]\d*))*)/g;
+
+/** {@link censusMember}, with every index of an answer's item, and an index read of an answer, as `N`. */
+export function answerMember(access: Pick<ClientAccess, "on" | "trap" | "key">): string {
+	const on = access.on.replace(ANSWER_INDEX, path => path.replace(/\.(?:0|[1-9]\d*)/g, ".N"));
+	const key = access.on.includes(".result") && INDEX.test(access.key) ? "N" : access.key;
+	return censusMember({ on, trap: access.trap, key });
+}
+
+/**
+ * `<site> <member>` ({@link answerMember}): where the code under test consumed what, the same point for each row and
+ * each statement's answer it reads there.
+ */
+export function censusPoint(access: Pick<ClientAccess, "on" | "trap" | "key" | "site">): string {
+	return `${access.site} ${answerMember(access)}`;
 }
 
 /** The members `entries` reached, each once, sorted. */

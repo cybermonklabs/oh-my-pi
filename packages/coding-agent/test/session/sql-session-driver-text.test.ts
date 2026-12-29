@@ -9,7 +9,10 @@
 
 import { SQL } from "bun";
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	driverText,
 	isIdleTransactionTimeout,
@@ -30,17 +33,20 @@ import {
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { heldDriver, heldDriverText, loggedText } from "../helpers/driver-text";
 import {
+	answerMember,
 	type Census,
 	type CensusScenario,
 	censusLine,
 	censusMember,
 	censusMembers,
+	censusPoint,
 	clientCensus,
 	outsideTheBoundary,
 	stackSite,
 	within,
 } from "../helpers/recording-client";
-import { LEASE_BACKENDS, openLeaseDb, transcript } from "./sql-session-lease-fixture";
+import type * as StackCapture from "../helpers/stack-capture";
+import { LEASE_BACKENDS, openLeaseDb, STILL, transcript } from "./sql-session-lease-fixture";
 
 const ID = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e47";
 const FILE = `/sessions/p/2026-11-21T08-00-00-000Z_${ID}.jsonl`;
@@ -106,6 +112,17 @@ function land(storage: SqlSessionStorage, hash: string): Promise<void> {
 	const tier: object = storage.blobTier;
 	if (!("land" in tier) || typeof tier.land !== "function") throw new Error("the blob tier has no land()");
 	return tier.land.call(tier, [hash]);
+}
+
+/** `SqlBlobTier.read`, which `SessionBlobTier` does not name: each blob of `hashes` the table holds, to `visit`. */
+function blobRead(
+	storage: SqlSessionStorage,
+	hashes: readonly string[],
+	visit: (hash: string, data: Buffer) => Promise<void>,
+): Promise<void> {
+	const tier: object = storage.blobTier;
+	if (!("read" in tier) || typeof tier.read !== "function") throw new Error("the blob tier has no read()");
+	return tier.read.call(tier, hashes, visit);
 }
 
 /** The planted text is under `driverError`, and in no message, printed error or log line. */
@@ -188,13 +205,66 @@ describe("a client whose members throw a pooler's text when they are read", () =
 	});
 });
 
+/** Where the answer {@link answeringClient} gives runs the client's code when the store reads it. */
+type AnswerPoint = "then read" | "then call" | "command" | "row timeout";
+const ANSWER_POINTS: readonly AnswerPoint[] = ["then read", "then call", "command", "row timeout"];
+
+/**
+ * A client of `sqlite` whose answer to `PRAGMA busy_timeout` (a start-up statement) is a thenable of the client's
+ * own: its `then` a getter, which hands on the database's answer as an array whose `command` is a getter, with a row
+ * whose `timeout` is a getter. Each calls `at` with its point when it runs, before it does anything else.
+ */
+function answeringClient(sqlite: SQL, at: (point: AnswerPoint) => void): SqlSessionStorageClient {
+	const getter = <T>(point: AnswerPoint, value: () => T) => ({
+		get(): T {
+			at(point);
+			return value();
+		},
+	});
+	return {
+		options: sqlite.options,
+		unsafe(query, values) {
+			const answer = sqlite.unsafe(query, values);
+			if (query !== "PRAGMA busy_timeout") return answer;
+			type Fulfil = (value: unknown) => void;
+			const then = (fulfil: Fulfil, refuse: (reason: unknown) => void): void => {
+				at("then call");
+				answer.then((result: SqlSessionStorageResult) => {
+					const timeout = (result[0] as { timeout?: unknown } | undefined)?.timeout;
+					const row = Object.defineProperty(
+						{},
+						"timeout",
+						getter("row timeout", () => timeout),
+					);
+					fulfil(
+						Object.defineProperty(
+							[row],
+							"command",
+							getter("command", () => undefined),
+						),
+					);
+				}, refuse);
+			};
+			return Object.defineProperty(
+				{},
+				// oxlint-disable-next-line unicorn/no-thenable
+				"then",
+				getter("then read", () => then),
+			) as Promise<SqlSessionStorageResult>;
+		},
+		transaction: callback => sqlite.transaction(callback),
+	};
+}
+
 /**
  * A client's error, or what its call answers, can be a value whose reads run the client's own code: an aggregate
  * whose member is a getter, a proxy whose prototype lookup throws (`instanceof` asks for it), a promise whose
- * `constructor` getter throws (`Promise.resolve` asks for it), `options` that are a function. Every read the store
- * makes of such a value goes through its boundary's guard, so what the read throws is held or dropped, and never
- * reaches the caller as it was thrown. A client's error the guard cannot read is held under one fixed message, with
- * no code field and no cause, and the message names no field.
+ * `constructor` getter throws (`Promise.resolve` asks for it), an answer whose `then` or `command` is a getter, a row
+ * whose field is one, bytes in a row whose own `buffer` is one, `options` that are a function. Every read the store
+ * makes of such a value goes through its boundary's guard: a statement's answer is copied there, each row by its own
+ * keys and each field's value with it, and the store reads only that copy. So what a read throws is held or dropped,
+ * and never reaches the caller as it was thrown. A client's error the guard cannot read is held under one fixed
+ * message, with no code field and no cause, and the message names no field.
  */
 describe("a client whose errors, answers or options run its code when they are read", () => {
 	const UNREADABLE = "SQL client error that could not be read";
@@ -399,6 +469,195 @@ describe("a client whose errors, answers or options run its code when they are r
 			expect(counts.length).toBeGreaterThan(0);
 			expect(counts.filter(count => count.reads !== 1)).toEqual([]);
 			expect(logged()).not.toContain(SENTINEL);
+		} finally {
+			await sqlite.end();
+		}
+	}, 30_000);
+
+	/**
+	 * Open a store on a SQLite database of its own through {@link answeringClient}: each point of its start-up answer
+	 * is noted in `met` when it runs, and the one at `throwing` throws the planted text.
+	 */
+	async function openingWithAnswer(
+		throwing: AnswerPoint | undefined,
+	): Promise<{ outcome: unknown; met: AnswerPoint[]; logged: string }> {
+		const sqlite = new SQL("sqlite://:memory:");
+		const logged = loggedText();
+		const met: AnswerPoint[] = [];
+		try {
+			const client = answeringClient(sqlite, point => {
+				met.push(point);
+				if (point === throwing) throw planted({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "XX000" })();
+			});
+			const outcome = await SqlSessionStorage.create({ client, claims: false }).then(
+				() => "opened",
+				(err: unknown) => err,
+			);
+			return { outcome, met, logged: logged() };
+		} finally {
+			await sqlite.end();
+		}
+	}
+
+	it("the control: a start-up statement's answer that runs the client's code and throws nowhere: the store opens, each point read once", async () => {
+		const { outcome, met } = await openingWithAnswer(undefined);
+		expect(outcome).toBe("opened");
+		expect(met).toEqual([...ANSWER_POINTS]);
+	});
+
+	for (const point of ANSWER_POINTS) {
+		it(`a start-up statement's answer that throws a pooler's text at its ${point}: held`, async () => {
+			const { outcome, met, logged } = await openingWithAnswer(point);
+			// The control: the store made that read, and the getter threw there.
+			expect(met).toContain(point);
+			expect(outcome).toBeInstanceOf(SqlDriverError);
+			expectHeldOnly(toError(outcome), () => logged);
+		});
+	}
+
+	/**
+	 * `client`, whose every statement's answer has each of its rows handed to `row` first (which may give a value of
+	 * its own in the row's place), on the client and in a transaction.
+	 */
+	function rowsThrough(client: SqlSessionStorageClient, row: (row: object) => object): SqlSessionStorageClient {
+		const through = (answer: Promise<SqlSessionStorageResult>): Promise<SqlSessionStorageResult> =>
+			answer.then(result => {
+				for (let index = 0; index < result.length; index++) {
+					const item: unknown = result[index];
+					if (typeof item === "object" && item !== null) result[index] = row(item);
+				}
+				return result;
+			});
+		return {
+			options: client.options,
+			unsafe: (query, values) => through(client.unsafe(query, values)),
+			transaction: callback =>
+				client.transaction(transaction =>
+					callback({ unsafe: (query, values) => through(transaction.unsafe(query, values)) }),
+				),
+		};
+	}
+
+	it("the control: a client whose statement throws a pooler's text: the store holds it", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		const logged = loggedText();
+		try {
+			let calls = 0;
+			const client: SqlSessionStorageClient = {
+				options: sqlite.options,
+				unsafe: () => {
+					calls++;
+					throw planted({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "XX000" })();
+				},
+				transaction: callback => sqlite.transaction(callback),
+			};
+			const outcome = await rejection(SqlSessionStorage.create({ client, claims: false }));
+			expect(calls).toBeGreaterThan(0);
+			expect(outcome).toBeInstanceOf(SqlDriverError);
+			expectHeldOnly(outcome, logged);
+		} finally {
+			await sqlite.end();
+		}
+	});
+
+	it("a statement's row whose field throws a pooler's text when it is read: the store holds it", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		const logged = loggedText();
+		try {
+			const read: string[] = [];
+			const hostile = (row: object): object =>
+				new Proxy(row, {
+					get(target, key, receiver) {
+						if (typeof key === "string" && key !== "then") {
+							read.push(key);
+							throw planted({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "XX000" })();
+						}
+						return Reflect.get(target, key, receiver);
+					},
+				});
+			const client = rowsThrough(
+				{
+					options: sqlite.options,
+					unsafe: sqlite.unsafe.bind(sqlite),
+					transaction: sqlite.transaction.bind(sqlite),
+				},
+				hostile,
+			);
+			const outcome = await rejection(SqlSessionStorage.create({ client, claims: false }));
+			// The control: the store read a row's field, and the getter threw there.
+			expect(read.length).toBeGreaterThan(0);
+			expect(outcome).toBeInstanceOf(SqlDriverError);
+			expectHeldOnly(outcome, logged);
+		} finally {
+			await sqlite.end();
+		}
+	});
+
+	it("bytes in a row whose own buffer, offset, length and size throw a pooler's text when they are read: the store reads its own copy", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		const logged = loggedText();
+		/** How many fields of bytes with those getters the client handed in each step, and how often a getter ran. */
+		const handed: Record<string, number> = {};
+		const getters = { ran: 0 };
+		let step = "open";
+		const throwing = {
+			get(): never {
+				getters.ran++;
+				throw planted({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "XX000" })();
+			},
+		};
+		const hostile = (bytes: Uint8Array): Uint8Array =>
+			Object.defineProperties(bytes, {
+				buffer: throwing,
+				byteOffset: throwing,
+				byteLength: throwing,
+				length: throwing,
+			});
+		try {
+			const client = rowsThrough(
+				{
+					options: sqlite.options,
+					unsafe: sqlite.unsafe.bind(sqlite),
+					transaction: sqlite.transaction.bind(sqlite),
+				},
+				row => {
+					for (const value of Object.values(row)) {
+						if (!(value instanceof Uint8Array)) continue;
+						hostile(value);
+						handed[step] = (handed[step] ?? 0) + 1;
+					}
+					return row;
+				},
+			);
+			const storage = await SqlSessionStorage.create({ client, claims: false });
+			const text = transcript(ID, "bytes the store copies");
+			step = "write";
+			await storage.writeText(FILE, text);
+			step = "read";
+			const read = await storage.readText(FILE);
+			const range = await storage.readBytesRange?.(FILE, 0, 16);
+			step = "blob";
+			const data = Buffer.from(`a session image the row lands ${sequence++}`);
+			const hash = new Bun.SHA256().update(data).digest("hex");
+			storage.blobTier.store(hash, data, "image/png");
+			await land(storage, hash);
+			const blobs = new Map<string, Buffer>();
+			await blobRead(storage, [hash], async (found, bytes) => {
+				blobs.set(found, Buffer.from(bytes));
+			});
+			await storage.drain();
+			expect({
+				read: read === text,
+				range: range === undefined ? "none" : Buffer.from(range).toString("utf8"),
+				blob: blobs.get(hash)?.equals(data),
+			}).toEqual({ read: true, range: text.slice(0, 16), blob: true });
+			// The store ran none of those getters: it copies a field's bytes by the engine's own slots, and reads the copy.
+			expect(getters.ran).toBe(0);
+			expect(logged()).not.toContain(SENTINEL);
+			// The control: the client handed bytes with those getters where the store reads them back, and a read of
+			// one does throw the planted text.
+			expect({ read: (handed.read ?? 0) > 0, blob: (handed.blob ?? 0) > 0 }).toEqual({ read: true, blob: true });
+			expect(() => hostile(new Uint8Array(1)).byteLength).toThrow(SENTINEL);
 		} finally {
 			await sqlite.end();
 		}
@@ -798,7 +1057,10 @@ const CENSUS_REACHES: Record<SqlSessionStorageAdapter, string[]> = {
  * A store on a database of its own on `adapter`, through a recording client, from open to close: it opens
  * (detecting its dialect), claims a session, writes it, reads it back, lists, finds it by id, lands a blob,
  * beats its heartbeat (where a claim is a lease row, whose beat reads the pool width below `options`), meets
- * the refusals {@link CENSUS_REFUSALS} names in a write, then releases its claim and drains.
+ * the refusals {@link CENSUS_REFUSALS} names in a write, then releases its claim and drains. It records the client
+ * and what it gives, but not what the calls answer: recorded, each read of an answer and of each field of each row
+ * would plant a run of its own (on PostgreSQL about 8,000 more, about twenty minutes). {@link answerCensus} records
+ * those over a smaller scenario.
  */
 function storeCensus(adapter: SqlSessionStorageAdapter, url: string): CensusScenario {
 	const refusal = CENSUS_REFUSALS[adapter];
@@ -817,6 +1079,7 @@ function storeCensus(adapter: SqlSessionStorageAdapter, url: string): CensusScen
 						wrap: client =>
 							recorder.client(
 								refusingStatements(client, query => refusing && refusal.statement.test(query), refusal.error),
+								{ answers: false },
 							),
 					});
 				});
@@ -850,6 +1113,82 @@ function storeCensus(adapter: SqlSessionStorageAdapter, url: string): CensusScen
 						refusing = false;
 					}
 				});
+				await step("close", async () => {
+					opened.release?.();
+					await store.releaseHeldClaims?.();
+					await store.drain();
+				});
+			} finally {
+				await cleanup("dispose", () => db[Symbol.asyncDispose]());
+			}
+		},
+	};
+}
+
+/**
+ * The members of what calls answer each database's answer census must reach, each item's index as `N`
+ * ({@link answerMember}), so a census that recorded no answer cannot pass: an answer's `then` (read and called), its
+ * `command`, a row's keys and the fields the store reads where it once read them outside its guard (SQLite's
+ * `timeout` of `PRAGMA busy_timeout`, MySQL's `version`, PostgreSQL's read-only `setting` and its claim's `locked`),
+ * and a stored session's `content`.
+ */
+const ANSWER_REACHES: Record<SqlSessionStorageAdapter, string[]> = {
+	sqlite: [
+		"client.unsafe.result get command",
+		"client.unsafe.result get then",
+		"client.unsafe.result.N get content",
+		"client.unsafe.result.N get timeout",
+		"client.unsafe.result.N ownKeys",
+		"client.unsafe.result.then apply",
+	],
+	postgres: [
+		"client.reserve.result get then",
+		"reserved.unsafe.result get command",
+		"reserved.unsafe.result get then",
+		"reserved.unsafe.result.N get content",
+		"reserved.unsafe.result.N get locked",
+		"reserved.unsafe.result.N get setting",
+		"reserved.unsafe.result.then apply",
+	],
+	mysql: [
+		"client.transaction.result get then",
+		"client.unsafe.result get command",
+		"client.unsafe.result get then",
+		"client.unsafe.result.N get content",
+		"client.unsafe.result.N get version",
+		"client.unsafe.result.then apply",
+		"transaction.unsafe.result get then",
+	],
+};
+
+/**
+ * A store on a database of its own on `adapter`, through a client recorded with what each call answers and each
+ * row of a statement's answer: it opens, claims a session, writes it, reads it back and releases its claim. Its
+ * lease beats no heartbeat in that time, so each run meets the same answers in each step. It plants the first access
+ * at each consumption point ({@link censusPoint}: a site and what was read there, an answer's item at any index), not
+ * each access: PostgreSQL's start-up alone reads about 6,000 answers and rows at a few dozen points, and a census of
+ * each would plant about 8,000 runs. Each point is planted on the first access of it the first run made.
+ */
+function answerCensus(adapter: SqlSessionStorageAdapter, url: string): CensusScenario {
+	return {
+		planted: () => new Error(ECHO),
+		sentinel: SENTINEL,
+		point: censusPoint,
+		async run({ recorder, step, cleanup }) {
+			const db = await openLeaseDb(adapter, url);
+			try {
+				const opened: { storage?: SqlSessionStorage; release?: (() => void) | null | undefined } = {};
+				await step("open", async () => {
+					opened.storage = await db.open({ lease: STILL, wrap: client => recorder.client(client) });
+				});
+				const store = opened.storage;
+				if (!store) return;
+				const file = path.join(db.dir.path(), "sessions", "-census-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+				await step("claim", async () => {
+					opened.release = await store.acquireSessionClaim?.(ID, file);
+				});
+				await step("write", () => store.writeText(file, transcript(ID, "census")));
+				await step("read", () => store.readText(file));
 				await step("close", async () => {
 					opened.release?.();
 					await store.releaseHeldClaims?.();
@@ -933,6 +1272,79 @@ describe("the census of every read and call a store makes of its client, at run 
 			"client get transaction: shown",
 		]);
 	});
+
+	it("the census's control for what a call answers: a read of a row a call gave is held where a catch holds it, and shown where none does", async () => {
+		const census = await clientCensus({
+			planted: planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+			sentinel: SENTINEL,
+			async run({ recorder, step }) {
+				// A client whose statement answers at once, with one row: no promise, so each read is one of the row. The
+				// call planted rejecting gives a promise instead, which this code never takes.
+				const client = recorder.client({ unsafe: () => [{ timeout: 0, version: "8.4" }] });
+				await step("held", async () => {
+					try {
+						void client.unsafe()[0]?.timeout;
+					} catch (err) {
+						throw SqlDriverError.of(err);
+					}
+				});
+				await step("shown", async () => {
+					void client.unsafe()[0]?.version;
+				});
+			},
+		});
+		const answers = census.entries.filter(entry => entry.on.includes(".result"));
+		expect(answers.map(entry => `${entry.step}: ${censusMember(entry)}: ${entry.route}`)).toEqual([
+			"held: client.unsafe.result get 0: held",
+			"held: client.unsafe.result.0 get timeout: held",
+			"shown: client.unsafe.result get 0: shown",
+			"shown: client.unsafe.result.0 get version: shown",
+		]);
+		// The census takes each rejection it plants: one nothing took is let go, and the test runner never sees it. Had
+		// the runner seen it, it would have failed this test at once and put the census's spies back under it, and the
+		// reads planted after it would read dropped.
+		const rejections = census.entries.filter(entry => entry.mode === "reject");
+		expect(rejections.map(entry => `${entry.step}: ${censusMember(entry)}: ${entry.route}`)).toEqual([
+			"held: client.unsafe apply: dropped",
+			"shown: client.unsafe apply: dropped",
+		]);
+	});
+
+	it("a census of a SQLite start-up plants each read of a statement's answer the client itself sees made: its then, read and called, its command and a row's field", async () => {
+		const seen: AnswerPoint[][] = [];
+		const census = await clientCensus({
+			planted: planted({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "XX000" }),
+			sentinel: SENTINEL,
+			async run({ recorder, step }) {
+				const sqlite = new SQL("sqlite://:memory:");
+				const met: AnswerPoint[] = [];
+				seen.push(met);
+				try {
+					await step("open", async () => {
+						const client = recorder.client(answeringClient(sqlite, point => met.push(point)));
+						await SqlSessionStorage.create({ client, claims: false });
+					});
+				} finally {
+					await sqlite.end();
+				}
+			},
+		});
+		// The control, counted by the client and not by the recorder: the first run met each point once.
+		expect(seen[0]).toEqual([...ANSWER_POINTS]);
+		expect(census.baseline.shown).toBe(false);
+		const where: Record<AnswerPoint, string> = {
+			"then read": "client.unsafe.result get then",
+			"then call": "client.unsafe.result.then apply",
+			command: "client.unsafe.result get command",
+			"row timeout": "client.unsafe.result.0 get timeout",
+		};
+		const members = censusMembers(census.entries);
+		expect(ANSWER_POINTS.filter(point => !members.includes(where[point]))).toEqual([]);
+		// The call that gave the answer is planted throwing and rejecting, and every read and call is held.
+		const calls = census.entries.filter(entry => censusMember(entry) === "client.unsafe apply");
+		expect(new Set(calls.map(entry => entry.mode))).toEqual(new Set(["throw", "reject"]));
+		expect(outsideTheBoundary(census.entries)).toEqual([]);
+	}, 60_000);
 
 	it("the census plants each access, not each site: a site met first where a catch holds and then where none does is shown the second time", async () => {
 		/** A read of `options` at one site in each step `steps` names: `held` holds a throw there, `unheld` passes it on. */
@@ -1045,10 +1457,98 @@ describe("the census of every read and call a store makes of its client, at run 
 				roots.map(root => [root, ...expected]),
 			);
 		}
-		// The control: the engine's own stack of this line, read the same way.
-		expect(stackSite(new Error().stack ?? "", "/no/such/recording-client.ts")).toMatch(
-			/^session\/sql-session-driver-text\.test\.ts:\d+:\d+$/,
-		);
+	});
+
+	it("the engine's own frames of a module at a path with a space and parentheses, loaded by its path or its file:// URL: two reads at two lines are two sites of this file", async () => {
+		const SITE = /^session\/sql-session-driver-text\.test\.ts:\d+:\d+$/;
+		const helper = Bun.resolveSync("../helpers/stack-capture", import.meta.dir);
+		// A copy of the helper where a checkout with a space and parentheses in its path would hold it.
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp census (copy) ")));
+		try {
+			const dir = path.join(root, "my checkout", "packages", "coding-agent", "test", "helpers");
+			fs.mkdirSync(dir, { recursive: true });
+			const loads = [
+				{ file: path.join(dir, "stack-capture.ts"), byUrl: false },
+				{ file: path.join(dir, "stack-capture-url.ts"), byUrl: true },
+			];
+			for (const { file, byUrl } of loads) {
+				fs.copyFileSync(helper, file);
+				// Loaded from where the copy is, made at run time: how the engine prints that path is what the row reads.
+				const capture = (await import(byUrl ? pathToFileURL(file).href : file)) as typeof StackCapture;
+				const stacks: string[] = [];
+				const target = capture.capturing({ read: 1 }, stacks);
+				void target.read;
+				void target.read;
+				// The control: the engine printed the module's own frames with its whole path, space and parentheses in
+				// it (or that path's URL), so a parser that cut the path there would not know them as the module's.
+				expect(capture.HERE).toBe(file);
+				const printed = stacks.map(
+					stack => stack.includes(`${file}:`) || stack.includes(`${pathToFileURL(file)}:`),
+				);
+				expect(printed).toEqual([true, true]);
+				const sites = stacks.map(stack => stackSite(stack, capture.HERE));
+				expect(sites).toEqual([expect.stringMatching(SITE), expect.stringMatching(SITE)]);
+				expect(sites[0]).not.toBe(sites[1]);
+			}
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("a frame's path in each form a frame may print it, a Windows path with its drive letter or a file:// URL, is compared whole and named as a POSIX path is", () => {
+		/**
+		 * A read's site, from a stack whose frames give paths at `frameRoot` (parts joined by `separator`): the
+		 * recorder's own frame, which is at `own` under `ownRoot`, then the reader's, with a name or `bare`.
+		 */
+		const site = (ownRoot: string, frameRoot: string, separator: string, bare: boolean): string => {
+			const own = [ownRoot, "helpers", "recording-client.ts"].join(separator);
+			const frame = (name: string, location: string) =>
+				bare ? `    at ${location}` : `    at ${name} (${location})`;
+			const ownFrame = frame("codeSite", `${[frameRoot, "helpers", "recording-client.ts"].join(separator)}:172:9`);
+			const reader = frame("reader", `${[frameRoot, "session", "reader.ts"].join(separator)}:16:26`);
+			return stackSite(["Error", ownFrame, reader].join("\n"), own);
+		};
+		const forms: Array<[string, string, string, string]> = [
+			["a POSIX path (the control)", "/home/ci/my checkout", "/home/ci/my checkout", "/"],
+			["a Windows path, its own separators", "C:\\ci\\my checkout", "C:\\ci\\my checkout", "\\"],
+			["a Windows path, forward slashes", "C:/ci/my checkout", "C:/ci/my checkout", "/"],
+			[
+				"a Windows path, a lower case drive letter in the frames",
+				"C:\\ci\\my checkout",
+				"c:\\ci\\my checkout",
+				"\\",
+			],
+			["file:// URLs of a POSIX path", "/home/ci/my checkout", "file:///home/ci/my%20checkout", "/"],
+			["file:// URLs of a Windows path", "C:\\ci\\my checkout", "file:///C:/ci/my%20checkout", "/"],
+		];
+		expect(
+			forms.map(([form, ownRoot, frameRoot, separator]) => [
+				form,
+				site(ownRoot, frameRoot, separator, false),
+				site(ownRoot, frameRoot, separator, true),
+			]),
+		).toEqual(forms.map(([form]) => [form, "session/reader.ts:16:26", "session/reader.ts:16:26"]));
+		// A Windows recorder whose frames name an anonymous reader, and a recorder known by its path whose own frame is
+		// a URL above a reader's URL and a plain path: each names the reader's frame.
+		const windows = "C:\\ci\\src\\packages\\coding-agent\\test\\helpers\\recording-client.ts";
+		const posix = "/home/ci/src/packages/coding-agent/test/helpers/recording-client.ts";
+		const stacks = {
+			windows: [
+				"Error",
+				`    at codeSite (${windows}:172:9)`,
+				"    at <anonymous> (C:\\ci\\src\\packages\\coding-agent\\test\\session\\x.test.ts:16:26)",
+			],
+			url: [
+				"Error",
+				`    at codeSite (file://${posix}:172:9)`,
+				"    at <anonymous> (file:///home/ci/src/packages/coding-agent/test/session/x.test.ts:16:26)",
+				"    at outer (/home/ci/src/packages/coding-agent/test/session/y.test.ts:30:5)",
+			],
+		};
+		expect({
+			windows: stackSite(stacks.windows.join("\n"), windows),
+			url: stackSite(stacks.url.join("\n"), posix),
+		}).toEqual({ windows: "session/x.test.ts:16:26", url: "session/x.test.ts:16:26" });
 	});
 
 	/** Each store census, run once for the rows that read it: one for each database and URL. */
@@ -1111,6 +1611,24 @@ describe("the census of every read and call a store makes of its client, at run 
 				expect(notOwn.map(censusLine)).toEqual([]);
 			},
 			600_000,
+		);
+	}
+
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		it.skipIf(!url)(
+			`${adapter}: every point where the store reads what a call answers or a row, from open to its claim's release, is held`,
+			async () => {
+				const census = await clientCensus(answerCensus(adapter, url ?? ""));
+				expect(census.baseline.shown).toBe(false);
+				expect(census.baseline.outcome).toEqual([]);
+				// A census that recorded no answer has observed nothing: it fails here, never passes.
+				const answers = census.entries.filter(entry => entry.on.includes(".result"));
+				expect(answers.length).toBeGreaterThan(0);
+				const members = new Set(census.entries.map(answerMember));
+				expect(ANSWER_REACHES[adapter].filter(member => !members.has(member))).toEqual([]);
+				expect(outsideTheBoundary(census.entries)).toEqual([]);
+			},
+			300_000,
 		);
 	}
 });
