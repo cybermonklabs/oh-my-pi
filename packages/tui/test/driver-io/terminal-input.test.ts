@@ -229,6 +229,16 @@ describe("ProcessTerminalInput lifecycle", () => {
 			expect(typed(h)).toBe("one\ntwo\n");
 		});
 
+		it("lets go of an Enter when nothing answers, also on a loop that is late every time", () => {
+			const h = begin({ probeTimeoutMs: 250 });
+			h.feed("hi\r");
+			for (let i = 0; i < 6; i++) {
+				h.clock.block(100);
+				h.clock.advance(0);
+			}
+			expect(typed(h)).toBe("hi<send>");
+		});
+
 		it("sends with Enter again once a terminal that answers nothing had its time", () => {
 			const h = begin({ replyTimeoutMs: 5000 });
 			h.feed("one\rtwo\r");

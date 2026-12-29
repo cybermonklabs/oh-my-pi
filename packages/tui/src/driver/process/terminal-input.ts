@@ -1016,15 +1016,18 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	/**
 	 * Schedule the end of a wait for input. Input that came in time goes first: what waits in the decoder for its
-	 * turn, and what a blocked loop (this timer is late) has not read yet.
+	 * turn, and what a blocked loop (this timer is late) has not read yet, which gets one more read.
 	 */
 	#scheduleAfterInput(ms: number, fn: () => void): () => void {
 		const due = this.#clock.now() + ms;
-		let cancel = this.#schedule(ms, () => {
-			if (this.#decoder.waiting || this.#clock.now() - due >= LATE_READ_MS) {
-				cancel = this.#scheduleAfterInput(LATE_READ_MS, fn);
-			} else fn();
-		});
+		let prolonged = false;
+		const end = (): void => {
+			const late = !prolonged && this.#clock.now() - due >= LATE_READ_MS;
+			if (!late && !this.#decoder.waiting) return fn();
+			prolonged = true;
+			cancel = this.#schedule(LATE_READ_MS, end);
+		};
+		let cancel = this.#schedule(ms, end);
 		return () => cancel();
 	}
 
