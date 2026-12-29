@@ -63,14 +63,21 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/res"
           git -C tree rev-parse HEAD
           cd tree/packages/coding-agent
-          end=$((SECONDS + 1500)); n=0; bad=0; slow=0
+          end=$((SECONDS + 1300)); n=0; bad=0; slow=0; files=()
+          # The eleven files of the run that failed, in its order; the line lacks one of them.
+          for f in test/acp-builtins.test.ts test/session/resume-tail-todo-command.test.ts test/share.test.ts \
+            test/async-job-manager.test.ts test/internal-urls/agent-message-jobs.test.ts \
+            test/registry/live-session-not-revivable.test.ts test/sdk-async-job-manager-singleton.test.ts \
+            test/thread/agents-bridge.test.ts test/thread/async-jobs-remote.test.ts test/tools/irc.test.ts test/tools/wait.test.ts; do
+            if [ -f "$f" ]; then files+=("$f"); else echo "not in this tree: $f"; fi
+          done
           while [ $n -lt 40 ] && [ $SECONDS -lt $end ]; do
             n=$((n + 1)); l=$GITHUB_WORKSPACE/res/$n.log
-            timeout 300 bun test --isolate ./test/thread/agents-bridge.test.ts > "$l" 2>&1; e=$?
+            timeout 600 bun test --isolate "${files[@]}" > "$l" 2>&1; e=$?
             grep -q 'did not start within' "$l" && slow=$((slow + 1))
             if [ $e != 0 ]; then bad=$((bad + 1)); echo "run $n exit $e"; grep '^(fail)' "$l"; else rm -f "$l"; fi
           done
-          echo "REPEATS ${{ matrix.at }}: $n runs, $bad failed, $slow with a worker that did not start" | tee "$GITHUB_WORKSPACE/res/sum.txt"
+          echo "REPEATS of the group, ${{ matrix.at }}: $n runs of ${#files[@]} files, $bad failed, $slow with a worker that did not start" | tee "$GITHUB_WORKSPACE/res/sum.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
