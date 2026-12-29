@@ -45,8 +45,8 @@ Use exactly this structure:
 1. [What should happen next]
 </output>
 
-{{#if additionalFocus}}
+{% if additionalFocus %}
 <instruction>
 Additional focus: {{additionalFocus}}
 </instruction>
-{{/if}}
+{% endif %}

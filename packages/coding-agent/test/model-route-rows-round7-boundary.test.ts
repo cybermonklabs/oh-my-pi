@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the seventh review of the member (e23d9142, comment f447384e)
+ * Model-route regression tests (round 7)
  * that hold the run boundary: findings 3, 9, 15 and 17, each named after its finding (`round 7, finding N (...)`).
  * A run keeps the route it was admitted on; a choice made during a run writes only the requested model, which the
  * next run serves. Each row drives an AgentSession (finding 15 also through the ACP agent) and fails at e23d9142
@@ -43,7 +43,7 @@ const PIXEL: ImageContent = {
 
 /** `model` restricted to the upstreams `only`, as an SDK caller sets an OpenRouter model's `openRouterRouting`. */
 function restrictedTo(model: Model, only: string[]): Model {
-	return { ...model, compat: { ...(model.compat ?? {}), openRouterRouting: { only } } } as Model;
+	return { ...model, compat: { ...model.compat, openRouterRouting: { only } } } as Model;
 }
 
 /** The upstream allowlist an OpenRouter request of `model` carries (`openRouterRouting.only`), if any. */
@@ -156,7 +156,7 @@ function modelOption(options: unknown): unknown {
 	return option && typeof option === "object" && "currentValue" in option ? option.currentValue : undefined;
 }
 
-describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary", () => {
+describe("model-route rows: review round 7, the run boundary", () => {
 	it("round 7, finding 3 (preserve upstream restrictions during metadata refresh): a session that requests GLM restricted to two upstreams while Opus serves for it keeps the restriction through discovery's window refresh, and its next request on GLM after the cooldown carries the allowlist", async () => {
 		const glm = rows.model("openrouter", "z-ai/glm-4.7");
 		const restricted = restrictedTo(glm, UPSTREAMS);

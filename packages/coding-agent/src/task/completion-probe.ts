@@ -26,10 +26,12 @@ import {
 	prompt,
 	sanitizeText,
 } from "@oh-my-pi/pi-utils";
+import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
 import completionProbePrompt from "../prompts/system/subagent-completion-probe.md" with { type: "text" };
 import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { completionRecord } from "../session/model-usage-journal";
 import { cfgTaskCompletionProbe } from "./settings";
 
 /**
@@ -50,8 +52,8 @@ const PROBE_EXPIRY_MARGIN_MS = 30_000;
 /**
  * Whether a probe that asks `promptText` now would read at least {@link PROBE_MIN_CACHED_SHARE} of its prompt
  * from the cache. The cache holds what the agent's newest request read or wrote. The probe sends more: that
- * request's reply, everything after it (tool results), the reply still streaming (its text and thinking; the
- * side turn drops its tool calls), the side-channel reminder and the question. Those are counted the way the
+ * request's reply, everything after it (tool results), the reply still streaming (the text and thinking the
+ * side turn preserves), the side-channel reminder and the question. Those are counted the way the
  * session counts its context: the provider's report for the request and reply, a local count for the rest.
  */
 function probePromptCached(session: AgentSession, promptText: string): boolean {
@@ -60,19 +62,31 @@ function probePromptCached(session: AgentSession, promptText: string): boolean {
 	if (!anchor) return false;
 	const { tokenizer } = session.agent;
 	const streaming = session.agent.state.streamMessage;
+	const model = session.model;
+	const keepUnsignedThinking = model !== undefined && readerIncludesThinking(model);
 	const streamingTokens =
 		streaming?.role === "assistant" && Array.isArray(streaming.content)
 			? tokenizer.countMessage({
 					...streaming,
-					content: streaming.content.filter(block => block.type !== "toolCall"),
+					content: streaming.content.filter(
+						block =>
+							block.type === "text" ||
+							(block.type === "thinking" && (keepUnsignedThinking || !!block.thinkingSignature?.trim())),
+					),
 				})
 			: 0;
-	const questionTokens = tokenizer.countMessage({
-		role: "user",
-		content: `${sideChannelNoToolsReminder}\n${promptText}`,
+	const reminderTokens = tokenizer.countMessage({
+		role: "developer",
+		content: [{ type: "text", text: sideChannelNoToolsReminder }],
 		timestamp: 0,
 	});
-	const probeTokens = estimateTranscriptTokens(messages, tokenizer) + streamingTokens + questionTokens;
+	const questionTokens = tokenizer.countMessage({
+		role: "user",
+		content: [{ type: "text", text: promptText }],
+		timestamp: 0,
+	});
+	const probeTokens =
+		estimateTranscriptTokens(messages, tokenizer) + streamingTokens + reminderTokens + questionTokens;
 	const { cacheRead, cacheWrite } = anchor.message.usage;
 	return cacheRead + cacheWrite >= PROBE_MIN_CACHED_SHARE * probeTokens;
 }
@@ -101,7 +115,7 @@ export interface CompletionProbeOptions {
 export interface CompletionEstimate {
 	/** Whole-number completion, 0–100. */
 	percent: number;
-	/** The agent's current step in its own words; ≤ {@link MAX_STAGE_CHARS} chars, one line. */
+	/** Short label for the task's current work item; ≤ {@link MAX_STAGE_CHARS} chars, one line. */
 	stage?: string;
 	/** Which output or metric shows the agent's progress and what target; ≤ {@link MAX_WATCH_CHARS} chars, one line. */
 	watch?: string;
@@ -227,8 +241,8 @@ function inflightToolCalls(session: AgentSession): InflightToolCall[] {
  * of the probe's prompt is in the cache (a provider that keeps no cache reports none;
  * a large tool result came back after the agent's last request), the entry ends within
  * {@link PROBE_EXPIRY_MARGIN_MS}, or no lifetime is known ({@link AgentSession.promptCacheExpiresAt});
- * the progress line keeps its last estimate. That cache is the serving route's, so a probe the
- * router would send to another route (a requested model whose cooldown ended) sends nothing
+ * the progress line keeps its last estimate. The serving route holds the agent's prompt cache, so a
+ * probe the router would send to another route (a requested model whose cooldown ended) sends nothing
  * (`servingRouteOnly`). Failures are logged. Every skip still advances the schedule.
  */
 export function startCompletionProbe(options: CompletionProbeOptions): void {
@@ -250,9 +264,9 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 		});
 		const cacheExpiresAt = session.promptCacheExpiresAt();
 		if (
-			!probePromptCached(session, promptText) ||
 			cacheExpiresAt === undefined ||
-			Date.now() >= cacheExpiresAt - PROBE_EXPIRY_MARGIN_MS
+			Date.now() >= cacheExpiresAt - PROBE_EXPIRY_MARGIN_MS ||
+			!probePromptCached(session, promptText)
 		) {
 			logger.debug("Subagent completion probe skipped: it could not read the agent's prompt cache", {
 				cacheExpiresAt,
@@ -268,20 +282,26 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 				promptText,
 				signal,
 				servingRouteOnly: true,
+				onUsage: message => {
+					if (!message.usage) return;
+					session.sessionManager.appendModelUsage(
+						{
+							purpose: "task-completion-probe",
+							api: message.api,
+							provider: message.provider,
+							model: message.model,
+							usage: message.usage,
+							stopReason: message.stopReason,
+							errorMessage: message.errorMessage,
+							duration: message.duration,
+							ttft: message.ttft,
+							// The prompt is a rendered template, so only the reply is kept.
+							completion: completionRecord(undefined, message),
+						},
+						usageOwner,
+					);
+				},
 			});
-			if (assistantMessage.usage) {
-				session.sessionManager.appendModelUsage(
-					{
-						purpose: "task-completion-probe",
-						api: assistantMessage.api,
-						provider: assistantMessage.provider,
-						model: assistantMessage.model,
-						usage: assistantMessage.usage,
-						stopReason: assistantMessage.stopReason,
-					},
-					usageOwner,
-				);
-			}
 			const estimate = parseCompletionEstimate(replyText);
 			if (signal.aborted) return;
 			if (estimate === undefined) {

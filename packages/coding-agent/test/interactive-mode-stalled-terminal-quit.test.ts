@@ -3,14 +3,13 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 
 const FIXTURE = path.join(import.meta.dir, "fixtures", "stalled-terminal-quit.ts");
-// What a settle's discard of the undelivered backlog is followed by.
-const SETTLE_RESET = "\x1b\\\x1b[?2026l\x1b[0m\x1b]8;;\x07\x1b[?25h";
-// ProcessTerminal.stop()'s restore writes: bracketed paste off, then enhanced
-// paste off. The exit-time blind restore follows ?2004l with ?2031l instead.
+// Current input-driver restore: bracketed paste and enhanced paste off.
 const STOP_RESTORE = "\x1b[?2004l\x1b[?5522l";
 const HINT = "Resume this session with";
+const TITLE_RESTORE = "\x1b]0;\x07\x1b[23;2t";
 
 /**
  * No pseudo-terminal here (Windows, a libc under another name such as musl's,
@@ -96,17 +95,8 @@ describe.skipIf(!canOpenPty())("quitting while the terminal is not reading", () 
 		const exitCleanupReached = Promise.withResolvers<true>();
 		const child = Bun.spawn([process.execPath, FIXTURE, dir], {
 			cwd: process.cwd(),
-			// A real terminal, not the test runtime: the child's ProcessTerminal
-			// paints through the native output pump. Input comes from a pipe that
-			// stays open. With stdin on the terminal, restoring its mode
-			// (setRawMode) makes stop() wait for the terminal to read, except on
-			// kernels without Linux commit 094fb49a2d0d ("tty: Prevent writing
-			// chars during tcsetattr TCSADRAIN/FLUSH"; in 5.4.243, 5.10.180,
-			// 5.15.111, 6.1.28 and 6.2.15 and later), which do not wait. The pipe
-			// stands in for every case where the quit reaches the hint with the
-			// backlog unread: stdin that is not the terminal (an embedded or SDK
-			// InteractiveMode), a quit before raw mode was ever enabled (the
-			// deferInput prepaint), and those kernels.
+			// The real process driver paints to a stalled PTY while stdin stays piped,
+			// so no raw-mode syscall can accidentally provide the output-drain guarantee.
 			env: { PATH: Bun.env.PATH ?? "", HOME: dir, TERM: "xterm-256color", LANG: "C.UTF-8" },
 			stdin: "pipe",
 			stdout: slave,
@@ -122,26 +112,117 @@ describe.skipIf(!canOpenPty())("quitting while the terminal is not reading", () 
 
 		// Nothing reads the terminal until the checks below are done.
 		const started = await within(Promise.race([shutdownStarted.promise, exited]), 60_000);
-		// The quit gets through the hint to its exit cleanup without the terminal
-		// reading: the hint queues behind the unread backlog instead of blocking
-		// on the terminal.
-		const reachedExitCleanup = await within(Promise.race([exitCleanupReached.promise, exited]), 60_000);
-		// Then the exit waits for the terminal instead of dropping what it holds.
-		const stillRunning = await within(exited, 3_000);
+		// The asynchronous terminal stop waits for the restore before the quit prints its hint.
+		const stillRunning = await within(exited, 5_000);
 		const output = await readTerminal(master);
+		const reachedExitCleanup = await within(exitCleanupReached.promise, 1_000);
 		const exitCode = await child.exited;
 
 		expect(output).toContain(HINT);
 		expect(started).toBe(true);
 		const hintAt = output.indexOf(HINT);
-		const resetAt = output.indexOf(SETTLE_RESET);
-		expect(resetAt).toBeGreaterThan(-1);
-		expect(resetAt).toBeLessThan(hintAt);
+		expect(output.slice(hintAt)).not.toContain("x".repeat(64));
 		const restoreAt = output.indexOf(STOP_RESTORE);
 		expect(restoreAt).toBeGreaterThan(-1);
 		expect(restoreAt).toBeLessThan(hintAt);
+		const titleAt = output.indexOf(TITLE_RESTORE);
+		expect(output).toContain("\x1b[22;2t");
+		expect(titleAt).toBeGreaterThan(-1);
+		expect(titleAt).toBeLessThan(restoreAt);
 		expect(reachedExitCleanup).toBe(true);
 		expect(stillRunning).toBe("timeout");
 		expect(exitCode).toBe(0);
 	}, 180_000);
+
+	it.each([
+		["exit", 0],
+		["signal", 143],
+		["fatal", 1],
+	] as const)(
+		"drains restoration synchronously on %s beyond the cleanup deadline",
+		async (exitPath, expectedCode) => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-stalled-exit-"));
+			cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const { master, slave } = openPty();
+			cleanups.push(() => fs.closeSync(master));
+			const shutdownStarted = Promise.withResolvers<true>();
+			const child = Bun.spawn([process.execPath, FIXTURE, dir, exitPath], {
+				cwd: process.cwd(),
+				// Piped stdin prevents tcsetattr(TCSADRAIN) from supplying the drain.
+				env: { PATH: Bun.env.PATH ?? "", HOME: dir, TERM: "xterm-256color", LANG: "C.UTF-8" },
+				stdin: "pipe",
+				stdout: slave,
+				stderr: slave,
+				ipc(message) {
+					if (message === "shutdown") shutdownStarted.resolve(true);
+				},
+			});
+			cleanups.push(() => child.kill());
+			fs.closeSync(slave);
+			const exited = child.exited.then(() => "exited" as const);
+			const started = await within(Promise.race([shutdownStarted.promise, exited]), 60_000);
+			// Longer than postmortem's 10 s pass deadline and fatal forced-exit timer.
+			const stillRunning = await within(exited, 12_000);
+			const output = await readTerminal(master);
+			const code = await child.exited;
+			const restoreAt = output.indexOf(STOP_RESTORE);
+			const reportAt = output.indexOf("terminal exit boundary");
+			expect(started).toBe(true);
+			expect(stillRunning).toBe("timeout");
+			expect(restoreAt).toBeGreaterThan(-1);
+			expect(reportAt).toBeGreaterThan(restoreAt);
+			const acceptedAt = output.replaceAll(STREAM_RESET, "").indexOf("x".repeat(4 * 1024 * 1024));
+			expect(acceptedAt).toBeGreaterThan(-1);
+			expect(output.slice(reportAt)).not.toContain("x".repeat(64));
+			expect(code).toBe(expectedCode);
+		},
+		180_000,
+	);
+
+	it.each([
+		["stop-exit", 0],
+		["stop-signal", 143],
+		["stop-fatal", 1],
+	] as const)(
+		"drains the released ordinary hand-back on %s beyond the cleanup deadline",
+		async (exitPath, expectedCode) => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-stalled-handoff-"));
+			cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const { master, slave } = openPty();
+			cleanups.push(() => fs.closeSync(master));
+			// Raw-mode release acts on a different PTY, so it cannot drain the stalled output.
+			const input = openPty();
+			cleanups.push(() => fs.closeSync(input.master));
+			const handoffPending = Promise.withResolvers<true>();
+			const child = Bun.spawn([process.execPath, FIXTURE, dir, exitPath], {
+				cwd: process.cwd(),
+				env: { PATH: Bun.env.PATH ?? "", HOME: dir, TERM: "xterm-256color", LANG: "C.UTF-8" },
+				stdin: input.slave,
+				stdout: slave,
+				stderr: slave,
+				ipc(message) {
+					if (message === "handoff-pending") handoffPending.resolve(true);
+				},
+			});
+			cleanups.push(() => child.kill());
+			fs.closeSync(slave);
+			fs.closeSync(input.slave);
+			const exited = child.exited.then(() => "exited" as const);
+			const reachedHandoff = await within(Promise.race([handoffPending.promise, exited]), 60_000);
+			const stillRunning = await within(exited, 12_000);
+			const output = await readTerminal(master);
+			const code = await child.exited;
+			const restoreAt = output.indexOf(STOP_RESTORE);
+			const reportAt = output.indexOf("terminal exit boundary");
+			expect(reachedHandoff).toBe(true);
+			expect(stillRunning).toBe("timeout");
+			expect(output).toContain(STREAM_RESET);
+			expect(output).toContain("\x1b[?25h");
+			expect(restoreAt).toBeGreaterThan(-1);
+			expect(reportAt).toBeGreaterThan(restoreAt);
+			expect(output.slice(reportAt)).not.toContain("x".repeat(64));
+			expect(code).toBe(expectedCode);
+		},
+		180_000,
+	);
 });

@@ -24,7 +24,7 @@ export class RepeatedPerCallMessages {
 	/**
 	 * `messages`, with each per-call message equal to the previous main request's at its position sent as history,
 	 * and `sent`, which makes them the previous main request's per-call messages once the provider answers that
-	 * request (the loop calls it from the request's `onResponse`).
+	 * request (the loop calls it from the request's `onResponse`, or equivalent legacy response evidence).
 	 */
 	settle(messages: Message[]): { messages: Message[]; sent: () => void } {
 		const current = new Map<number, Message>();

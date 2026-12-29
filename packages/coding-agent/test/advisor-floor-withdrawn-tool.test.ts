@@ -13,9 +13,9 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createInMemoryAuthStorage, fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { answer, gatewayModelsYml, mockGatewayFetch, textOf, wireToolTokens } from "./helpers/anthropic-gateway";
 
 /** An advisor `grep` whose definition is large next to an advisor update: a few thousand tokens. */
@@ -64,7 +64,7 @@ async function secondReviewCarriesFirstUpdate(withdraw: boolean): Promise<boolea
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry,
-			advisorTools: [grepTool],
+			advisorTools: fixedAdvisorTools(grepTool),
 		});
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();

@@ -1,24 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as timers from "node:timers/promises";
 import { MAX_TIMER_DELAY_MS, sleepLong } from "@oh-my-pi/pi-utils/async";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 
 function mockMonotonicScheduler(elapsedForWait: (delayMs: number) => number = delayMs => delayMs) {
 	const startedAt = 10_000;
 	let now = startedAt;
 	vi.spyOn(performance, "now").mockImplementation(() => now);
-	const wait = vi.spyOn(timers, "setTimeout").mockImplementation(async (delayMs, _value, options) => {
+	const wait = vi.spyOn(timers.scheduler, "wait").mockImplementation(async (delayMs, options) => {
 		options?.signal?.throwIfAborted();
-		now += elapsedForWait(delayMs ?? 0);
+		now += elapsedForWait(delayMs);
 		options?.signal?.throwIfAborted();
+	});
+	const unreferenced = vi.spyOn(timers, "setTimeout").mockImplementation(async (delayMs, _value, options) => {
+		await wait(delayMs ?? 0, options);
 		return undefined as never;
 	});
-	// A referenced wait stays on `scheduler.wait`, the clock the coding-agent tests drive.
-	vi.spyOn(timers.scheduler, "wait").mockImplementation(async (delayMs, options) => {
-		options?.signal?.throwIfAborted();
-		now += elapsedForWait(delayMs ?? 0);
-		options?.signal?.throwIfAborted();
-	});
-	return { elapsed: () => now - startedAt, wait };
+	return { elapsed: () => now - startedAt, wait, unreferenced };
 }
 
 afterEach(() => {
@@ -78,7 +76,7 @@ describe("sleepLong", () => {
 
 		await sleepLong(MAX_TIMER_DELAY_MS + 1_000, undefined, { ref: false });
 
-		expect(clock.wait.mock.calls.map(([, , options]) => options?.ref)).toEqual([false, false]);
+		expect(clock.unreferenced.mock.calls.map(([, , options]) => options?.ref)).toEqual([false, false]);
 	});
 
 	it("lets a process exit while an unreferenced long sleep is pending", async () => {
@@ -95,9 +93,12 @@ describe("sleepLong", () => {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		const exited = await Promise.race([proc.exited, timers.setTimeout(10_000).then(() => "timed out" as const)]);
-		if (exited === "timed out") proc.kill();
-		expect(await new Response(proc.stdout).text()).toContain("armed");
-		expect(exited).toBe(0);
+		try {
+			expect(await withTimeout(proc.exited, 10_000, "Child stayed alive for its unreferenced sleep")).toBe(0);
+			expect(await new Response(proc.stdout).text()).toContain("armed");
+		} finally {
+			if (proc.exitCode === null) proc.kill();
+			await proc.exited;
+		}
 	}, 20_000);
 });

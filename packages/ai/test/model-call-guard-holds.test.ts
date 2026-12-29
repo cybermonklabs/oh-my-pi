@@ -143,9 +143,9 @@ describe("a Codex steer behind a dispatch hold", () => {
 		};
 		const steers: unknown[] = [];
 		const socket = {
-			steer: async (previousResponseId: string, input: unknown[], onSent: () => void) => {
+			steer: async (previousResponseId: string, input: unknown[], _dispatch?: unknown, onSent?: () => void) => {
 				steers.push({ previousResponseId, input });
-				onSent();
+				onSent?.();
 				return { accepted: true as const, id: "steer_1" };
 			},
 		};

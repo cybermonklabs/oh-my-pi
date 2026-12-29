@@ -7,6 +7,10 @@ import * as parser from "@oh-my-pi/omp-stats/parser";
 import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import { getSessionsDir, getStatsDbPath, logger } from "@oh-my-pi/pi-utils";
 import type { MessageStatsInput } from "@oh-my-pi/omp-stats/types";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { BtwAssistantMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { createTestSession, disposeTestSessions } from "../../coding-agent/test/helpers/t-agent-session-7";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("@pi-stats-copied-fork-");
@@ -145,6 +149,55 @@ async function storeAsOlderSync(files: readonly string[]): Promise<void> {
 }
 
 describe("copied model calls in the stats database", () => {
+	for (const sourceFirst of [true, false]) {
+		it(`counts a default paid BTW answer once after JSON round-trip promotion (${sourceFirst ? "source" : "promoted"} journal first)`, async () => {
+			const side = createMockModel({ responses: [{ content: ["Paid side answer."], usage: original.usage }] });
+			const { session } = createTestSession({
+				sessionManager: "persisted",
+				config: { sideStreamFn: side.stream },
+			});
+			try {
+				const manager = session.sessionManager;
+				const leafId = manager.appendMessage({ role: "user", content: "Seed.", timestamp: Date.now() });
+				session.agent.replaceMessages(manager.buildSessionContext().messages);
+				await manager.ensureOnDisk();
+				const sourceFile = manager.getSessionFile();
+				if (!sourceFile) throw new Error("Expected the source journal");
+				const sourceId = manager.getSessionId();
+				const reply = await runBtwTurn(session, {
+					question: "Side question.",
+					conversationKey: "btw:stats-json",
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+				const billed = manager.getEntries().at(-1);
+				if (billed?.type !== "model_usage") throw new Error("Expected the side call's billing row");
+				const roundTripped: BtwAssistantMessage = JSON.parse(JSON.stringify(reply.assistantMessage));
+				expect(roundTripped.btwUsageOrigin?.entryId).toBe(billed.id);
+				expect(manager.getLeafId()).toBe(leafId);
+				expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 4100, cost: 0.06 });
+
+				const result = await session.branchFromBtw("Side question.", roundTripped, leafId, sourceId);
+
+				expect(result.cancelled).toBe(false);
+				expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 4100, cost: 0.06 });
+				await manager.flush();
+				const promotedFile = manager.getSessionFile();
+				if (!promotedFile || promotedFile === sourceFile) throw new Error("Expected the promoted journal");
+				const files = sourceFirst ? [sourceFile, promotedFile] : [promotedFile, sourceFile];
+				await syncAllSessions({ workers: 1, files });
+				expect(totals()).toEqual(once);
+				const database = await initDb();
+				expect(database.query("SELECT origin FROM messages").all()).toEqual([{ origin: billed.id }]);
+				// Re-syncing either representation never adds the same paid call again.
+				await syncAllSessions({ workers: 1, files });
+				expect(totals()).toEqual(once);
+			} finally {
+				await disposeTestSessions();
+			}
+		});
+	}
+
 	it("counts an original and its copies once through a full sync and later incremental syncs", async () => {
 		const file = `${getSessionsDir()}/--tmp--copied-usage/session.jsonl`;
 		await writeSession(file, [original, firstCopy]);
@@ -216,8 +269,7 @@ describe("copied model calls in the stats database", () => {
 		const before = getRecentRequests(10);
 		const beforeTotals = totals();
 		closeDb();
-		// This is the previous messages schema: the nullable origin column and its partial index are its only
-		// structural additions.
+		// The nullable origin column and its partial index are the only structural additions here.
 		const legacy = new Database(getStatsDbPath());
 		try {
 			legacy.run("DROP INDEX IF EXISTS idx_messages_origin_missing");
@@ -313,8 +365,7 @@ describe("copied model calls an older writer stored", () => {
 
 	it("re-derives, at the origin migration, transcripts whose marked copies an older reader stored as calls", async () => {
 		const journals = await syncedCopies("--tmp--legacy-migration");
-		// The database as an older reader left it: every marked copy stored as a call of its own, cursors at the
-		// files' ends, and no origin column yet.
+		// The old database counted marked copies separately, with end-of-file cursors and no origin column.
 		const database = await initDb();
 		const copies = (await Promise.all(journals.files.map(parsedRows)))
 			.flat()
@@ -417,7 +468,7 @@ describe("copied model calls an older writer stored", () => {
 			return { reads: reads.mock.calls.map(([file]) => file).sort(), ...state() };
 		};
 		try {
-			// Only the deleted journal needs repair. Even its first sync leaves every readable journal untouched.
+			// Only the deleted journal needs repair; readable journals remain untouched.
 			const { reads: repairReads, ...repaired } = await sync(journals.files);
 			expect({
 				reads: repairReads,
@@ -437,8 +488,7 @@ describe("copied model calls an older writer stored", () => {
 				],
 				otherCursors: untouchedCursors,
 			});
-			// Each later sync start finds those rows again: a full sync, which no longer lists the journal, and a sync
-			// that still names it.
+			// Full and targeted syncs continue to find those unrecoverable cached rows.
 			const later = [await sync(), await sync(journals.files)];
 			expect({ later, warnings }).toEqual({
 				later: [

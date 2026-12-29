@@ -3,7 +3,7 @@
  * class and message, whether the stored state changed, how many row writes the store attempted (a BEFORE ROW
  * trigger bumps a sequence, which does not roll back), and how long the call took; diff the lines of two builds.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, it } from "bun:test";
 import * as path from "node:path";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { getAgentDir, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";

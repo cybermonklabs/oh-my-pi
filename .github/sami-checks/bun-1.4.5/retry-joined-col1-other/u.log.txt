@@ -1,0 +1,14 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+2 | skipped: no cache for case 71 | export function throwFromHelper() { throw new Error("the helper failed"); }
+                                                                           ^
+error: the helper failed
+      at throwFromHelper (/mnt/scratch/sami/session-tmp/bunskip10.wNaWG6/gen/retry-joined-col1-other/helper.ts:1:72)
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunskip10.wNaWG6/gen/retry-joined-col1-other/case.test.ts:8:3)
+(pass) backs up (attempt 2) [0.03ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [42.00ms]

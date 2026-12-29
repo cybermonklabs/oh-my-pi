@@ -11,6 +11,7 @@ import {
 import {
 	buildDelegationContextAppend,
 	buildSessionContextAppend,
+	buildLiveSessionUpdate,
 	type LiveServerEvent,
 } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as natives from "@oh-my-pi/pi-natives";
@@ -221,6 +222,11 @@ describe("GPT-Live transport", () => {
 					event_id: expect.stringMatching(/^omp_\d+$/),
 				});
 			}
+			// Realtime endpoint settings are a different protocol; GPT-Live gets settings only in the session POST.
+			await expect(transport.send(buildLiveSessionUpdate("Changed instructions", "sol"))).rejects.toThrow(
+				"Unsupported GPT-Live client message: session.update",
+			);
+			expect(api.received).toHaveLength(cases.length);
 			const closing = api.message();
 			await transport.send({ type: "session.close" });
 			expect(await closing).toEqual({ type: "session.close", event_id: expect.stringMatching(/^omp_\d+$/) });

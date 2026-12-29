@@ -5,12 +5,13 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { dbPath as configuredDbPath } from "../config";
 import { closeQuietly } from "../db";
 import type { MemoryInput, Metadata } from "../types";
-import { AnnotationStore } from "./annotations";
+import { normalizeExpiry } from "../util/datetime";
 import { BankManager } from "./banks";
-import { BeamMemory, initBeam } from "./beam/index";
+import { BeamMemory, buildBeamAnnotations, initBeam } from "./beam/index";
 import { reconcileEmbeddingModel } from "./beam/store";
 import type { RecallEnhancedOptions, RecallOptions, RecallResult, SleepResult } from "./beam/types";
 import { EpisodicGraph } from "./episodic-graph";
+import { embedQuery, type Vector } from "./embeddings";
 import {
 	isPiAiModel,
 	type MnemopiEmbeddingRuntimeOptions,
@@ -59,7 +60,7 @@ export interface MnemopiOptions {
 	readonly debug?: boolean;
 	/**
 	 * Awaited before every remote request this instance makes. See
-	 * `MnemopiRuntimeOptions.beforeDispatch`.
+	 * `ResolvedMnemopiRuntimeOptions.beforeDispatch`.
 	 */
 	readonly beforeDispatch?: DispatchHold;
 	/**
@@ -195,28 +196,46 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 				? options.noEmbeddings
 				: nestedEmbeddings?.disabled;
 	const embeddingModel = options.embeddingModel ?? nestedEmbeddings?.model;
+	const embeddingAllowRemote = nestedEmbeddings?.allowRemote;
+	const embeddingAllowLocal = nestedEmbeddings?.allowLocal;
+	const embeddingAllowLocalLoad = nestedEmbeddings?.allowLocalLoad;
 	const embeddingApiUrl = options.embeddingApiUrl ?? nestedEmbeddings?.apiUrl;
 	const embeddingApiKey = options.embeddingApiKey ?? nestedEmbeddings?.apiKey;
 	const embeddingProvider = resolveEmbeddingProvider(nestedEmbeddings?.provider);
 	const embeddingMaxInputChars = nestedEmbeddings?.maxInputChars;
 	const embeddingBatchSize = nestedEmbeddings?.batchSize;
+	const embeddingQueryPrefix = nestedEmbeddings?.queryPrefix;
+	const embeddingInputType = nestedEmbeddings?.inputType;
+	const embeddingOnRequestFailed = nestedEmbeddings?.onRequestFailed;
 
 	const embeddings =
 		embeddingDisabled !== undefined ||
 		embeddingModel !== undefined ||
+		embeddingAllowRemote !== undefined ||
+		embeddingAllowLocal !== undefined ||
+		embeddingAllowLocalLoad !== undefined ||
 		embeddingApiUrl !== undefined ||
 		embeddingApiKey !== undefined ||
 		embeddingProvider !== undefined ||
 		embeddingMaxInputChars !== undefined ||
-		embeddingBatchSize !== undefined
+		embeddingBatchSize !== undefined ||
+		embeddingQueryPrefix !== undefined ||
+		embeddingInputType !== undefined ||
+		embeddingOnRequestFailed !== undefined
 			? {
 					disabled: embeddingDisabled,
 					model: embeddingModel,
+					allowRemote: embeddingAllowRemote,
+					allowLocal: embeddingAllowLocal,
+					allowLocalLoad: embeddingAllowLocalLoad,
 					apiUrl: embeddingApiUrl,
 					apiKey: embeddingApiKey,
 					provider: embeddingProvider,
 					maxInputChars: embeddingMaxInputChars,
 					batchSize: embeddingBatchSize,
+					queryPrefix: embeddingQueryPrefix,
+					inputType: embeddingInputType,
+					onRequestFailed: embeddingOnRequestFailed,
 				}
 			: undefined;
 
@@ -243,6 +262,7 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 						hasOwn(options, "llmModel")))
 				? true
 				: undefined;
+		const llmAllowRemote = nestedLlm?.allowRemote;
 		const llmBaseUrl = options.llmBaseUrl ?? nestedLlm?.baseUrl;
 		const llmApiKey = options.llmApiKey ?? nestedLlm?.apiKey;
 		const llmMaxTokens = nestedLlm?.maxTokens;
@@ -251,6 +271,7 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 		const llmConsolidationPrompt = nestedLlm?.consolidationPrompt;
 		if (
 			llmEnabled !== undefined ||
+			llmAllowRemote !== undefined ||
 			llmBaseUrl !== undefined ||
 			llmApiKey !== undefined ||
 			llmModel !== undefined ||
@@ -261,6 +282,7 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 		) {
 			llm = {
 				enabled: llmEnabled,
+				allowRemote: llmAllowRemote,
 				baseUrl: llmBaseUrl,
 				apiKey: llmApiKey,
 				model: llmModel,
@@ -306,7 +328,7 @@ function toRememberOptions(input: string | RememberInput, options: RememberFacad
 		source: options.source ?? memory?.source ?? "conversation",
 		importance: options.importance ?? memory?.importance ?? 0.5,
 		metadata: options.metadata ?? memory?.metadata ?? null,
-		valid_until: normalizeDate(options.valid_until ?? options.validUntil ?? memory?.valid_until),
+		valid_until: normalizeExpiry(options.valid_until ?? options.validUntil ?? memory?.valid_until),
 		scope: options.scope ?? memory?.scope ?? "session",
 		extractEntities:
 			options.extractEntities ??
@@ -373,19 +395,6 @@ function sourceCounts(db: Database): Record<string, number> {
 		counts[String(row.source ?? "") || "conversation"] = Number(row.total ?? 0);
 	}
 	return counts;
-}
-
-function buildBeamAnnotations(db: Database, dbPath: string | undefined): BeamMemory["annotations"] {
-	const annotationStore = dbPath === undefined ? new AnnotationStore({ db }) : new AnnotationStore({ db, dbPath });
-	return {
-		add: (memoryId, kind, value, writeOptions) =>
-			annotationStore.add(memoryId, kind, value, writeOptions?.source, writeOptions?.confidence),
-		addMany: (memoryId, kind, values, writeOptions) =>
-			annotationStore.addMany(memoryId, kind, values, writeOptions?.source, writeOptions?.confidence),
-		queryByMemory: (memoryId, kind) => annotationStore.queryByMemory(memoryId, kind),
-		queryByKind: (kind, value) => annotationStore.queryByKind(kind, { value }),
-		getDistinctValues: kind => annotationStore.getDistinctValues(kind),
-	};
 }
 
 function buildEpisodicGraph(db: Database, dbPath: string | undefined): EpisodicGraph {
@@ -503,6 +512,16 @@ export class Mnemopi {
 				includeFacts: options.includeFacts,
 			}),
 		);
+	}
+
+	/**
+	 * Embeds a recall `query` with this instance's embedding settings, the vector
+	 * {@link recallEnhanced} derives when no `queryEmbedding` is passed; null when
+	 * embeddings are off or the provider failed. Callers that bound the wait pass the
+	 * result (or `null` for keyword-only recall) as `queryEmbedding`.
+	 */
+	embedQuery(query: string, signal?: AbortSignal): Promise<Vector | null> {
+		return this.#withRuntimeOptions("mnemopi.recall", () => embedQuery(query, signal));
 	}
 
 	getContext(limit = 10): unknown[] {

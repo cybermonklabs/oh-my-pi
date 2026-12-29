@@ -10,6 +10,9 @@ const context: Context = {
 	messages: [{ role: "user", content: "Say hi", timestamp: Date.now() }],
 };
 
+/** GitLab Duo refuses a call without an access token; the stubbed fetch answers whatever token it is given. */
+const GITLAB_PLACEHOLDER = "gitlab-test";
+
 const RATE_LIMIT_BODY = JSON.stringify({
 	error: {
 		type: "rate_limit_error",
@@ -18,13 +21,13 @@ const RATE_LIMIT_BODY = JSON.stringify({
 	},
 });
 
-function rateLimitedFetch(): { calls: { count: number }; fetch: FetchImpl } {
+function rateLimitedFetch(retryAfter = "2"): { calls: { count: number }; fetch: FetchImpl } {
 	const calls = { count: 0 };
 	const fetch: FetchImpl = async () => {
 		calls.count += 1;
 		return new Response(RATE_LIMIT_BODY, {
 			status: 429,
-			headers: { "content-type": "application/json", "retry-after": "2" },
+			headers: { "content-type": "application/json", "retry-after": retryAfter },
 		});
 	};
 	return { calls, fetch };
@@ -75,6 +78,18 @@ describe.each<{ api: Api; provider: string; baseUrl: string }>([
 		expect(extractProviderRetryHint(provider, result.errorMessage)).toBe(2_000);
 	});
 
+	it("returns a 429 that asks for a longer wait than maxRetryDelayMs without that wait", async () => {
+		const waits = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const { fetch } = rateLimitedFetch();
+
+		const result = await streamSimple(model, context, { apiKey: "sk-test", fetch, maxRetryDelayMs: 1_999 }).result();
+
+		// Azure replays the failed attempt once, after half a second.
+		expect(waits.mock.calls.map(([ms]) => ms)).toEqual(api === "azure-openai-responses" ? [500] : []);
+		expect(result.errorStatus).toBe(429);
+		expect(extractProviderRetryHint(provider, result.errorMessage)).toBe(2_000);
+	});
+
 	it("keeps resending a 429 for a caller that does not set retryRateLimits", async () => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const { calls, fetch } = rateLimitedFetch();
@@ -119,6 +134,42 @@ describe.each(["openai", "anthropic"] as const)("kimi-code %s-format rate limit"
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(429);
 	});
+
+	it("returns a 429 that asks for a longer wait than maxRetryDelayMs without that wait", async () => {
+		const waits = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const { calls, fetch } = rateLimitedFetch();
+
+		const result = await streamSimple(model, context, {
+			apiKey: "sk-test",
+			fetch,
+			kimiApiFormat: format,
+			maxRetryDelayMs: 1_999,
+		}).result();
+
+		expect(calls.count).toBe(1);
+		expect(waits).not.toHaveBeenCalled();
+		expect(result.errorStatus).toBe(429);
+	});
+
+	// The default of `retry.maxDelayMs`, and a limit that is switched off: the client's own minute stays.
+	it.each([300_000, -1])(
+		"leaves a wait of over a minute to the caller when maxRetryDelayMs is %d",
+		async maxRetryDelayMs => {
+			const waits = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			const { calls, fetch } = rateLimitedFetch("62");
+
+			const result = await streamSimple(model, context, {
+				apiKey: "sk-test",
+				fetch,
+				kimiApiFormat: format,
+				maxRetryDelayMs,
+			}).result();
+
+			expect(calls.count).toBe(1);
+			expect(waits).not.toHaveBeenCalled();
+			expect(result.errorStatus).toBe(429);
+		},
+	);
 });
 
 // A rate limit the Responses stream reports after a 200 is retried inside the attempt, not by the transport.
@@ -230,7 +281,7 @@ describe("gitlab-duo rate limit", () => {
 			};
 
 			const result = await streamSimple(model, context, {
-				apiKey: "gitlab-test",
+				apiKey: GITLAB_PLACEHOLDER,
 				fetch,
 				retryRateLimits: false,
 				providerRetryWait: async () => {},

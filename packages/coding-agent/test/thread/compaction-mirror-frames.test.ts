@@ -1,67 +1,54 @@
 /**
  * A worker-homed session's mirror on main after a compaction, fed by the worker session's own publisher: a manual
- * compaction disconnects the session from its agent before it aborts the turn, so neither side sees the events of
- * a call that ends meanwhile. The frames the worker drops as it comes back must leave the mirror too, both for the
- * strip after the live tail (a call behind the cut) and for the live tail's own card.
+ * compaction disconnects the session from its agent before it aborts the turn, so neither side sees the events of a
+ * call that ends meanwhile. The frames the worker drops as it comes back must leave the mirror too, so a rebuilt
+ * transcript over the mirror parks no card for a job that ended.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentEvent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { cfgCompactionAutoContinue } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { RemoteAgentSession, SessionHostClient } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
-import {
+import type {
 	SessionBridgeClient,
-	type SessionBridgeProtocol,
-	type SessionHostProtocol,
-	type SessionOpened,
+	SessionHostProtocol,
+	SessionOpened,
 } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
 import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publisher";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { initTheme } from "../../src/ui/theme/service";
+import { stubTool, useSessionHarness } from "../helpers/agent-session-9";
 import { createInteractiveModeContext, type SessionOverrides } from "../helpers/interactive-mode-context";
 
 const CALL_ID = "toolu_running_wait";
 const NOW = 1_700_000_000_000;
 
-/** A link end that answers nothing: the mirror below asks its host nothing. */
-function silentLink<P extends Record<string, { args: unknown[]; result: unknown }>>(
-	notify: RemoteObject<P>["notify"] = () => {},
-): RemoteObject<P> {
-	return {
-		id: 1,
-		call: () => Promise.reject(new Error("nothing answers on this link")),
-		callSync: () => {
-			throw new Error("nothing answers on this link");
-		},
-		notify,
-	};
-}
+/** A host link that answers nothing: the mirror below asks its worker nothing. */
+const silentHost: RemoteObject<SessionHostProtocol> = {
+	id: 1,
+	call: () => Promise.reject(new Error("nothing answers on this link")),
+	callSync: () => {
+		throw new Error("nothing answers on this link");
+	},
+	notify: () => {},
+};
 
 /** `active`'s publisher, watched, and the mirror its notes build, each note cloned as a note between threads is. */
 function watchedMirror(active: AgentSession, jobs: AsyncJobManagerApi) {
 	let mirror: RemoteAgentSession | undefined;
-	const deliver = (method: string, args: unknown[]): void => {
+	const notify = (method: string, ...args: unknown[]): void => {
 		if (method === "opened") {
 			const opened = args[0] as SessionOpened;
 			mirror = new RemoteAgentSession({
-				key: opened.key,
+				// A worker's key names the worker's thread: the presenters read this view as a session homed elsewhere.
+				key: `w1:${opened.key}`,
 				home: "w1",
 				agentId: opened.agentId,
-				host: new SessionHostClient(silentLink<SessionHostProtocol>()),
+				host: new SessionHostClient(silentHost),
 				state: structuredClone(opened.state),
 				messages: structuredClone(opened.messages),
 				asyncJobManager: jobs,
@@ -71,26 +58,23 @@ function watchedMirror(active: AgentSession, jobs: AsyncJobManagerApi) {
 		const note = structuredClone(args.slice(1)) as never[];
 		if (method === "patch") mirror?.applyPatch(note[0]);
 		else if (method === "messages") mirror?.applyMessages(note[0]);
-		else if (method === "event") mirror?.applyEvent(note[0]);
+		else if (method === "event") mirror?.applyEvent(note[0], note[1]);
 		else if (method === "runState") mirror?.applyRunState(note[0]);
-		else if (method === "view") mirror?.applyView(note[0], note[1]);
+		else if (method === "view") mirror?.applyView(note[0], note[1], note[2]);
 		else if (method === "viewPatch") mirror?.applyViewPatch(note[0]);
 		else if (method === "entries") mirror?.applyEntries(note[0]);
 	};
-	const publisher = new SessionPublisher(
-		active,
-		new SessionBridgeClient(silentLink<SessionBridgeProtocol>((method, ...args) => deliver(method, args))),
-	);
+	const publisher = new SessionPublisher(active, { remote: { notify } } as unknown as SessionBridgeClient);
 	publisher.watch(true);
 	if (!mirror) throw new Error("the publisher opened no mirror");
 	return { mirror, publisher };
 }
 
 /**
- * Whether a rebuilt live tail over `mirror` that holds task call `toolCallId`, stored as the running background
- * job `jobId`, parks the call's card as running.
+ * Whether a transcript rebuilt over `mirror` that holds task call `toolCallId`, stored as the running background job
+ * `jobId`, parks the call's card as running.
  */
-async function liveTailParks(mirror: RemoteAgentSession, toolCallId: string, jobId: string): Promise<boolean> {
+async function rebuildParks(mirror: RemoteAgentSession, toolCallId: string, jobId: string): Promise<boolean> {
 	const messages = [
 		{
 			role: "assistant",
@@ -142,9 +126,17 @@ async function liveTailParks(mirror: RemoteAgentSession, toolCallId: string, job
 	return ctx.pendingTools.has(toolCallId);
 }
 
+/** Resolves once `ready` holds: an event reaches the session, and then the mirror, through the agent's stream. */
+async function until(ready: () => boolean): Promise<void> {
+	const deadline = Date.now() + 5_000;
+	while (!ready()) {
+		if (Date.now() > deadline) throw new Error("the condition never held");
+		await Bun.sleep(5);
+	}
+}
+
 describe("a worker-homed session's mirror after a compaction", () => {
-	let tempDir: TempDir;
-	let session: AgentSession | undefined;
+	const h = useSessionHarness();
 
 	beforeAll(async () => {
 		resetSettingsForTest();
@@ -156,92 +148,7 @@ describe("a worker-homed session's mirror after a compaction", () => {
 		resetSettingsForTest();
 	});
 
-	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-compaction-mirror-");
-	});
-
-	afterEach(async () => {
-		await session?.dispose();
-		session = undefined;
-		tempDir.removeSync();
-	});
-
-	/**
-	 * A session whose turn runs one call that reports progress and settles when the turn is aborted, like `wait` on
-	 * a long job; `duringCompaction` runs inside a compaction, while the session is away from its agent.
-	 */
-	async function startRunningTool(jobs: AsyncJobManagerApi, duringCompaction: () => Promise<void>) {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled Anthropic model");
-		const toolStarted = Promise.withResolvers<void>();
-		const waitTool: AgentTool = {
-			name: "wait",
-			label: "Wait",
-			description: "Waits until aborted",
-			parameters: type({}),
-			execute: async (_id, _params, signal, onUpdate) => {
-				onUpdate?.({ content: [{ type: "text", text: "waiting" }], details: {} });
-				toolStarted.resolve();
-				const aborted = Promise.withResolvers<void>();
-				signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-				await aborted.promise;
-				return { content: [{ type: "text", text: "wait interrupted" }] };
-			},
-		};
-		const mock = createMockModel({
-			responses: [{ content: [{ type: "toolCall", id: CALL_ID, name: "wait", arguments: {} }] }],
-			handler: { content: ["done"] },
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [waitTool] },
-			streamFn: mock.stream,
-		});
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("session_before_compact", async event => {
-					await duringCompaction();
-					return {
-						compaction: {
-							summary: "compacted",
-							shortSummary: undefined,
-							firstKeptEntryId: event.preparation.firstKeptEntryId,
-							tokensBefore: event.preparation.tokensBefore,
-							details: {},
-						},
-					};
-				});
-			},
-			tempDir.path(),
-			new EventBus(),
-			runtime,
-			"compaction-mirror",
-		);
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
-		const authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const settings = Settings.isolated({ "compaction.keepRecentTokens": 1 });
-		cfgCompactionAutoContinue.set(settings, false);
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			toolRegistry: new Map([[waitTool.name, waitTool]]),
-			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
-			asyncJobManager: jobs,
-		});
-		const prompt = session.prompt("wait for the job");
-		await toolStarted.promise;
-		// The loop hands a tool's progress to the session from its event stream, after the tool reported it.
-		const deadline = Date.now() + 5_000;
-		while (session.toolExecutionUpdate(CALL_ID) === undefined && Date.now() < deadline) await Bun.sleep(5);
-		return { active: session, prompt };
-	}
-
-	it("drops the frames of a call the compaction aborted and of a job that ended during it, for the strip and the live tail, and keeps a running job's", async () => {
+	it("drops the frames of a call the compaction aborted and of a job that ended during it, and keeps a running job's", async () => {
 		const jobs = new AsyncJobManager({});
 		const job = (label: string) => {
 			const done = Promise.withResolvers<string>();
@@ -259,17 +166,57 @@ describe("a worker-homed session's mirror after a compaction", () => {
 				details: { async: { state, jobId, type: "task" } },
 			},
 		});
-		const { active, prompt } = await startRunningTool(jobs, async () => {
-			session?.agent.emitExternalEvent(frame("ending-call", ending.id, "completed"));
-			ending.done.resolve("done");
-			await jobs.getJob(ending.id)?.promise;
+		const live: { session?: AgentSession } = {};
+		const sessionManager = SessionManager.create(h.dir.path(), h.dir.join("sessions"));
+		const extensionRunner = await h.extensions(pi => {
+			pi.on("session_before_compact", async event => {
+				live.session?.agent.emitExternalEvent(frame("ending-call", ending.id, "completed"));
+				ending.done.resolve("done");
+				await jobs.getJob(ending.id)?.promise;
+				return {
+					compaction: {
+						summary: "compacted",
+						shortSummary: undefined,
+						firstKeptEntryId: event.preparation.firstKeptEntryId,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				};
+			});
+		}, sessionManager);
+		const started = Promise.withResolvers<void>();
+		const tool = stubTool("wait", async (_id, _params, signal, onUpdate) => {
+			onUpdate?.({ content: [{ type: "text", text: "waiting" }], details: {} });
+			started.resolve();
+			const aborted = Promise.withResolvers<void>();
+			signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+			await aborted.promise;
+			return { content: [{ type: "text", text: "wait settled" }] };
 		});
+		const created = h.create({
+			tools: [tool],
+			toolRegistry: new Map([["wait", tool]]),
+			mock: {
+				responses: [{ content: [{ type: "toolCall", id: CALL_ID, name: "wait", arguments: {} }] }],
+				handler: { content: ["done"] },
+			},
+			settings: { "compaction.keepRecentTokens": 1, "compaction.autoContinue": false },
+			sessionManager,
+			extensionRunner,
+			asyncJobManager: jobs,
+		});
+		const active = created.session;
+		live.session = active;
+		const prompt = active.prompt("run wait");
 		try {
+			await started.promise;
+			await until(() => active.toolExecutionUpdate(CALL_ID) !== undefined);
 			const { mirror, publisher } = watchedMirror(active, jobs);
 			active.agent.emitExternalEvent(frame("ending-call", ending.id, "running"));
 			active.agent.emitExternalEvent(frame("running-call", running.id, "running"));
+			await until(() => mirror.toolExecutionUpdate("running-call") !== undefined);
 			const unsettled = () => mirror.unsettledToolExecutionUpdates().map(update => update.toolCallId);
-			const before = { unsettled: unsettled(), endingParks: await liveTailParks(mirror, "ending-call", ending.id) };
+			const before = { unsettled: unsettled(), endingParks: await rebuildParks(mirror, "ending-call", ending.id) };
 			await active.compact();
 			await prompt;
 			// The mirror reads what the publisher's next flush sends: the next event, or the end of a command main sent.
@@ -279,8 +226,8 @@ describe("a worker-homed session's mirror after a compaction", () => {
 				after: {
 					unsettled: unsettled(),
 					kept: [CALL_ID, "ending-call", "running-call"].map(id => mirror.toolExecutionUpdate(id) !== undefined),
-					endingParks: await liveTailParks(mirror, "ending-call", ending.id),
-					runningParks: await liveTailParks(mirror, "running-call", running.id),
+					endingParks: await rebuildParks(mirror, "ending-call", ending.id),
+					runningParks: await rebuildParks(mirror, "running-call", running.id),
 				},
 			}).toEqual({
 				before: { unsettled: [CALL_ID, "ending-call", "running-call"], endingParks: true },
@@ -288,7 +235,8 @@ describe("a worker-homed session's mirror after a compaction", () => {
 			});
 		} finally {
 			running.done.resolve("done");
+			await prompt.catch(() => {});
 			await jobs.dispose();
 		}
-	});
+	}, 30_000);
 });

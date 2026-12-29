@@ -167,7 +167,6 @@ function liveInputs(pid: number): Pick<AsyncJobRegisterOptions, "process" | "wid
 		widgetInputs: { sources: () => [], brief: () => ({ kind: "bash", command: "job --run" }) },
 	};
 }
-
 describe("runtime thread services: async jobs", () => {
 	it("runs a worker-registered job in the worker, visible on main, delivering to a worker sink", async () => {
 		const manager = newManager();
@@ -175,7 +174,7 @@ describe("runtime thread services: async jobs", () => {
 		await probe("sink", manager, "Worker");
 
 		const id = await jobId(probe, manager, "Worker");
-		expect(id).toBe("bg_1");
+		expect(id).toBe("fixture-job");
 		const job = manager.getJob(id);
 		expect(job?.status).toBe("running");
 		expect(job?.ownerId).toBe("Worker");
@@ -382,19 +381,19 @@ describe("runtime thread services: async jobs", () => {
 		});
 	}, 30_000);
 
-	it("clears a reused job id's leftover state on the worker", async () => {
-		// If this regresses, a job registered under an id main reuses shows, on the worker (where
-		// `proc://<id>` reads it), the process and output of the earlier job that had that id.
+	it("keeps a later allocated row free of stale inputs and clears a named row's old registration on the worker", async () => {
+		// Job IDs use slugs rather than recycling bg_N. Later allocations and explicit named-id reuse
+		// must both have only their own process and output in proc:// reads.
 		const manager = newManager();
 		const probe = await startWorker();
 
-		// A released foreground job gives its auto id back to the next job.
+		// A later auto allocation must not inherit the released foreground row's inputs.
 		const released = await heldContextJob(probe, manager, { foreground: true, inputs: true });
 		await probe("appendHeld", released, "the earlier job's output\n");
 		await settle(probe, manager, released);
 		await probe("releaseForeground", manager, released);
 		const reusedAuto = await jobId(probe, manager, "Worker");
-		expect(reusedAuto).toBe(released);
+		expect(reusedAuto).toBe("fixture-job");
 
 		// An evicted background job's id, named again.
 		const named = await heldContextJob(probe, manager, { id: "named", inputs: true });
@@ -538,16 +537,19 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 	}, 30_000);
 
 	it("allocates artifact ids on main so two workers never collide", async () => {
-		const artifacts = new ArtifactManager(path.join(tmp, "artifacts"));
+		const sessionDir = path.join(tmp, "session");
+		const artifacts = new ArtifactManager(path.join(sessionDir, "local"), sessionDir);
 		const [first, second] = await Promise.all([startWorker(), startWorker()]);
 		const [a, b] = await Promise.all([first("allocate", artifacts, 40), second("allocate", artifacts, 40)]);
 		if (!Array.isArray(a) || !Array.isArray(b)) throw new Error("allocate returned no ids");
 		const all = new Set<unknown>([...a, ...b]);
 		expect(all.size).toBe(80);
-		expect(artifacts.allocateId()).toBe(80);
+		// One id source on main: its next id follows every id the workers got.
+		const next = (await artifacts.allocatePath()).id;
+		expect(Number(next)).toBeGreaterThan(Math.max(...[...all].map(Number)));
 
 		const saved = await first("save", artifacts, "worker content");
-		expect(saved).toMatchObject({ dir: artifacts.dir });
+		expect(saved).toMatchObject({ dir: artifacts.dir, sessionDir });
 		const id = typeof saved === "object" && saved !== null ? Reflect.get(saved, "id") : undefined;
 		if (typeof id !== "string") throw new Error("save returned no id");
 		const file = await artifacts.getPath(id);

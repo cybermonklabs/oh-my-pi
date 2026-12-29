@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One shard of the pi-shell set: each of its test binaries (the lib's, obash's and every
+# One shard of the omp-shell set: each of its test binaries (the lib's, obash's and every
 # tests/*.rs one) in a libtest process of its own, straight from the build's archive, as the
 # runner's user or as root, --test-threads=4, with the hang bound SC_BIN_BOUND (seconds) per
 # binary, and each test under the bound the tree's .config/nextest.toml gives it
@@ -31,20 +31,23 @@ mkdir -p "$home"
 # The tests' environment: nothing of the runner's but what is named here. PI_VFS_TEST_KERNEL is
 # the kernel the tests run on, named from where they run, never from uname: sami-checks.yml runs
 # this script on a GitHub-hosted ubuntu VM, in no container, so its own Linux kernel runs them
-# (gvisor-run.sh, this script's twin under runsc, names gvisor). pi-shell's FIFO read-open test
-# compares pi-vfs's gVisor probe with it, and without it checks nothing (sc.py: a self-skip).
+# (gvisor-run.sh, this script's twin under runsc, names gvisor). omp-shell's FIFO read-open test
+# compares omp-vfs's gVisor probe with it, and without it checks nothing (sc.py: a self-skip).
+# CARGO_BIN_EXE_obash is the archive's obash (build.sh's dev profile, target/debug): cargo and
+# nextest give it to an omp-shell test when it runs, and tests/obash_support/executable.rs reads it
+# then, not when the test was built.
 envv=(HOME="$home" USER="$who" LOGNAME="$who" TMPDIR="$tmp" PATH="$SC_TEST_PATH" RUST_BACKTRACE=1
 	RSYNC_REFERENCE_REQUIRED=1 PI_TEST_STICKY_FIFO="$SC_STICKY_FIFO" PI_VFS_TEST_KERNEL=linux
-	CARGO_PKG_NAME=pi-shell CARGO_MANIFEST_DIR="$SC_TREE/crates/pi-shell")
+	CARGO_PKG_NAME=omp-shell CARGO_MANIFEST_DIR="$SC_TREE/crates/shell" CARGO_BIN_EXE_obash="$CARGO_TARGET_DIR/debug/obash")
 run() { # <log> <libtest args...>: $bin as this shard's user, in the tests' environment
 	local out=$1
 	shift
 	local cmd=(timeout --verbose -k 10 "$SC_BIN_BOUND" python3 "$bound" --nextest-config "$SC_TREE/.config/nextest.toml"
-		--package pi-shell -- "$bin" -Z unstable-options --format json --report-time --show-output "$@")
+		--package omp-shell -- "$bin" -Z unstable-options --format json --report-time --show-output "$@")
 	if [ "$who" = root ]; then
-		(cd "$SC_TREE/crates/pi-shell" && sudo env -i "${envv[@]}" "${cmd[@]}") > "$out" 2>&1 < /dev/null
+		(cd "$SC_TREE/crates/shell" && sudo env -i "${envv[@]}" "${cmd[@]}") > "$out" 2>&1 < /dev/null
 	else
-		(cd "$SC_TREE/crates/pi-shell" && env -i "${envv[@]}" "${cmd[@]}") > "$out" 2>&1 < /dev/null
+		(cd "$SC_TREE/crates/shell" && env -i "${envv[@]}" "${cmd[@]}") > "$out" 2>&1 < /dev/null
 	fi
 }
 threads=(--test-threads=4)
@@ -68,16 +71,17 @@ while IFS=$'\t' read -r ident bin; do
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rlog=$SC/res/logs/$safe.retry$try.log
 		run "$rlog" "${threads[@]}"
+		rrc=$?
 		left=()
 		for t in "${flaky[@]}"; do
-			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who")
+			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who" --exit "$rrc")
 			echo "RETRY $ident $who $t: try $try of 2 (the whole binary): $got"
 			[ "$got" = pass ] || left+=("$t")
 		done
 		flaky=(${left[@]+"${left[@]}"})
 	done
 	# The one-process lib row is the runner's run of the lib binary in this shard: the same command.
-	if [ "$ident" = pi-shell ] && [ "$who" = runner ]; then
+	if [ "$ident" = omp-shell ] && [ "$who" = runner ]; then
 		python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" lib4 "$ident" "$who" > "$SC/res/lib4.json"
 	fi
 done < "$SC/shard.tsv"

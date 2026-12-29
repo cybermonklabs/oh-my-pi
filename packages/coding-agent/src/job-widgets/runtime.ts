@@ -14,7 +14,7 @@ import type {
 	JobWidgetState,
 	JobWidgetTrend,
 	JobWidgetView,
-} from "@oh-my-pi/pi-tui/tools/job-widget";
+} from "../tools/details/job-widget";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import { formatWidgetNumber, formatWidgetTrend } from "./format";
@@ -158,22 +158,22 @@ function detached(text: string): string {
 	return Buffer.from(text, "utf16le").toString("utf16le");
 }
 
-/** A pipe's source id (`pipe:3`, or a child job's `bg_2:pipe:3`). */
-const PIPE_SOURCE = /(?:^|:)pipe:/;
+/** A pipe's or redirected file's source id (`pipe:3` or `file:…`, or a child job's `bg_2:pipe:3`). */
+const STREAM_SOURCE = /(?:^|:)(?:pipe|file):/;
 
 /**
- * Whether `candidate`'s last line wins over `best`'s as the fallback stage: a pipe over the job's own
- * output, then the more recently active, then the later-made source (every source one refresh reads
- * shares its time), whether `best` is still offered or retired.
+ * Whether `candidate`'s last line wins over `best`'s as the fallback stage: a pipe or redirected file over
+ * the job's own output, then the more recently active, then the later-made source (every source one
+ * refresh reads shares its time), whether `best` is still offered or retired.
  */
 function lastLineWins(
 	candidate: Pick<SourceStats, "id" | "lastActiveAt" | "order">,
 	best: Pick<SourceStats, "id" | "lastActiveAt" | "order"> | undefined,
 ): boolean {
 	if (!best) return true;
-	const isPipe = PIPE_SOURCE.test(candidate.id);
-	const bestIsPipe = PIPE_SOURCE.test(best.id);
-	if (isPipe !== bestIsPipe) return isPipe;
+	const isStream = STREAM_SOURCE.test(candidate.id);
+	const bestIsStream = STREAM_SOURCE.test(best.id);
+	if (isStream !== bestIsStream) return isStream;
 	if (candidate.lastActiveAt !== best.lastActiveAt) return candidate.lastActiveAt > best.lastActiveAt;
 	return candidate.order > best.order;
 }
@@ -786,7 +786,10 @@ export class JobWidgetRuntime {
 		return text ? truncate(text, MAX_STAGE_CHARS) : undefined;
 	}
 
-	/** Last non-empty line of the most recently active source, a pipe preferred over the job's own output. */
+	/**
+	 * Last non-empty line of the most recently active source, a pipe or redirected file preferred over the job's
+	 * own output.
+	 */
 	#lastLine(): string | undefined {
 		let best: Pick<SourceStats, "id" | "lastLine" | "lastActiveAt" | "order"> | undefined = this.#goneLast;
 		for (const stats of this.#stats.values()) {

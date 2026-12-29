@@ -68,10 +68,15 @@ case "${TEST_TARGET:-}" in
 	;;
 esac
 here="$(cd "$(dirname "$0")" && pwd)"
-# //crates/pi-builtins:pi-builtins_test is cargo's package pi-builtins, which
-# the config's overrides name.
+# The first-party crate directories omit the Cargo package's omp- prefix.
+# Vendored crates keep their directory's package name.
 package="${TEST_TARGET:-}"
 package="${package#//}"
 package="${package%%:*}"
+case "$package" in
+crates/vendor/*) package="${package##*/}" ;;
+crates/*) package="omp-${package##*/}" ;;
+*) package="${package##*/}" ;;
+esac
 exec python3 "$here/libtest-bound.py" --nextest-config "$here/../../.config/nextest.toml" \
-	--package "${package##*/}" -- "$@"
+	--package "$package" -- "$@"

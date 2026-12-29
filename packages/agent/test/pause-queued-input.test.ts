@@ -171,7 +171,7 @@ describe("queued input drained before a paused turn", () => {
 		]);
 	});
 
-	it("returns steering drained after a tool batch and still records the interrupted work turn", async () => {
+	it.each(["boundary", "preparation"] as const)("records interrupted tool work after a pause at %s", async pauseAt => {
 		const steering = createUserMessage("queued task");
 		// The tool steers the agent that owns it, so it reaches the agent through
 		// a holder the constructor call fills in.
@@ -183,11 +183,17 @@ describe("queued input drained before a paused turn", () => {
 			],
 		});
 		const tool = makeTool(() => {
-			agentPauseGate.pause();
+			if (pauseAt === "boundary") agentPauseGate.pause();
 			owner.agent?.steer(steering);
 		});
 		const agent = new Agent({ initialState: { model: mock.model, tools: [tool] }, streamFn: mock.stream });
 		owner.agent = agent;
+		if (pauseAt === "preparation") {
+			let preparations = 0;
+			agent.setBeforeModelCall(async () => {
+				if (++preparations === 2) agentPauseGate.pause();
+			});
+		}
 
 		const parked = parks.next();
 		const run = agent.prompt("initial request");
@@ -312,6 +318,15 @@ describe("queued input drained before a paused turn", () => {
 		expect(agent.peekSteeringQueue()).toEqual([steering]);
 		expect(agent.state.messages.map(message => message.role)).toEqual(["user", "assistant"]);
 		expect(mock.calls).toHaveLength(1);
+
+		agentPauseGate.resume();
+		await agent.continue();
+		expect(agent.peekSteeringQueue()).toEqual([]);
+		expect(lastUserText(mock.calls[1]!.context.messages)).toBe("queued task");
+		expect(agent.state.messages.slice(2)).toMatchObject([
+			{ role: "user", content: "queued task" },
+			{ role: "assistant", stopReason: "stop" },
+		]);
 	});
 
 	it("returns drained steering when the run aborts during model-call preparation", async () => {
@@ -341,6 +356,15 @@ describe("queued input drained before a paused turn", () => {
 		expect(agent.peekSteeringQueue()).toEqual([steering]);
 		expect(agent.state.messages.map(message => message.role)).toEqual(["user", "assistant"]);
 		expect(mock.calls).toHaveLength(1);
+
+		agentPauseGate.resume();
+		await agent.continue();
+		expect(agent.peekSteeringQueue()).toEqual([]);
+		expect(lastUserText(mock.calls[1]!.context.messages)).toBe("queued task");
+		expect(agent.state.messages.slice(2)).toMatchObject([
+			{ role: "user", content: "queued task" },
+			{ role: "assistant", stopReason: "stop" },
+		]);
 	});
 
 	it("returns input a continuation took when the run aborts during its first dequeue", async () => {

@@ -1,64 +1,74 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Agent, type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "../../src/async/job-manager";
+import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { InternalUrlRouter } from "../../src/internal-urls";
+import { transformAssistantReplayText } from "../../src/secrets/message-transform";
+import { SecretObfuscator } from "../../src/secrets/obfuscator";
+import type { SessionEntry } from "../../src/session/session-entries";
+import { sessionMessagePersistenceKey } from "../../src/session/turn-persistence";
+import type { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { IrcBus } from "../../src/irc/bus";
 import { handleRpcSteerSubagent } from "../../src/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "../../src/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
-import { deobfuscateAssistantContent } from "../../src/secrets/message-transform";
-import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import { AgentSession } from "../../src/session/agent-session";
-import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
+import type { AiuTotals } from "../../src/session/aiu-billing";
 import type { AgentSessionDisposeOptions } from "../../src/session/agent-session-types";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
-import type { SessionEntry } from "../../src/session/session-entries";
 import { SessionManager } from "../../src/session/session-manager";
-import { sessionMessagePersistenceKey } from "../../src/session/turn-persistence";
-import { type SubagentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
-import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import { cfgTaskAgentModelOverrides } from "../../src/task/settings";
+import { collectIrcPeerRoster } from "../../src/task/subagent-session-options";
+import {
+	type AgentDefinition,
+	type SubagentLifecyclePayload,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+} from "../../src/task/types";
+import { rpcSync } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
+import { WriteTool } from "../../src/tools/write";
 import { EventBus } from "../../src/utils/event-bus";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
-import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { mirrorOf, waitFor } from "../helpers/t-coding-agen-34";
 import { runEach } from "../helpers/cleanup";
 
-/** The timeout of each case's teardown: far past what its cleanups take. */
-const TEARDOWN_TIMEOUT_MS = 30_000;
-
-/** What each case acquired, released newest first by `afterEach`, each on its own. */
 const cleanups: Array<() => unknown> = [];
-
-beforeEach(() => {
-	AgentRegistry.resetGlobalForTests();
+const resetGlobals = (): void => {
 	AgentLifecycleManager.resetGlobalForTests();
+	AgentRegistry.resetGlobalForTests();
 	IrcBus.resetGlobalForTests();
-});
+};
+beforeEach(resetGlobals);
+afterEach(() => runEach([...cleanups.splice(0).reverse(), resetGlobals]), 30_000);
 
-afterEach(
-	() =>
-		runEach([
-			...cleanups.splice(0).reverse(),
-			() => AgentLifecycleManager.resetGlobalForTests(),
-			() => AgentRegistry.resetGlobalForTests(),
-			() => IrcBus.resetGlobalForTests(),
-		]),
-	TEARDOWN_TIMEOUT_MS,
-);
+/** Each watch is registered for cleanup as soon as it starts. */
+function watch(remote: RemoteAgentSession): () => void {
+	let unsubscribe: (() => void) | undefined = remote.subscribe(() => {});
+	const stop = (): void => {
+		const current = unsubscribe;
+		unsubscribe = undefined;
+		current?.();
+	};
+	cleanups.push(stop);
+	return stop;
+}
 
-/** A bridge worker, terminated by the case's cleanups; its 20 s start cap is below each worker case's 60 s timeout. */
 async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsProbe }> {
 	const probe = Promise.withResolvers<AgentsProbe>();
 	const probeService: ThreadService = {
@@ -75,46 +85,13 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 	return { worker, probe: await probe.promise };
 }
 
-/**
- * Poll a condition fed by another thread (mirror patches, worker-side state).
- * There is no in-process clock to fake across a real worker; this waits on the
- * condition itself, never a guessed duration.
- */
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!(await check())) {
-		if (Date.now() > deadline) throw new Error("condition not met in time");
-		await Bun.sleep(10);
-	}
-}
-
 function liveRef(id: string): AgentRef {
 	const ref = AgentRegistry.global().get(id);
 	if (!ref) throw new Error(`no ref ${id}`);
 	return ref;
 }
 
-function mirrorOf(session: AgentSessionHandle | null | undefined): RemoteAgentSession {
-	if (!(session instanceof RemoteAgentSession)) throw new Error("expected a worker session mirror");
-	return session;
-}
-
-/**
- * Watch `remote` as a focused view does, until the returned stop or the case's end: the stop is registered with the
- * case's cleanups as the watch starts. Stopping twice stops once.
- */
-function watch(remote: RemoteAgentSession): () => void {
-	let unsubscribe: (() => void) | undefined = remote.subscribe(() => {});
-	const stop = (): void => {
-		const current = unsubscribe;
-		unsubscribe = undefined;
-		current?.();
-	};
-	cleanups.push(stop);
-	return stop;
-}
-
-async function mainSession(id: string): Promise<AgentSession> {
+async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
@@ -125,7 +102,6 @@ async function mainSession(id: string): Promise<AgentSession> {
 		streamFn: mock.stream,
 	});
 	const authStorage = await AuthStorage.create(":memory:");
-	// Cleanups run newest first: the session is disposed, then its auth store is closed, each on its own.
 	cleanups.push(() => authStorage.close());
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const session = new AgentSession({
@@ -133,12 +109,12 @@ async function mainSession(id: string): Promise<AgentSession> {
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
+		inheritedSessionAgents: sessionAgents,
 		agentId: id,
 	});
 	cleanups.push(() => session.dispose());
 	return session;
 }
-
 /** What main receives of `value` in one note: every note is its own structured clone. */
 function note<T>(value: T): T {
 	return structuredClone(value);
@@ -198,8 +174,7 @@ function messageEntryCount(remote: RemoteAgentSession): number {
 /** The text the `agent://` and `history://` readers serve for `id`, as a tool reads them. */
 async function readerTexts(id: string): Promise<{ agent: string; history: string }> {
 	const router = InternalUrlRouter.instance();
-	// The fork's resolved content is always text.
-	const text = async (url: string): Promise<string> => (await router.resolve(url)).content;
+	const text = async (url: string): Promise<string> => String((await router.resolve(url)).content);
 	return { agent: await text(`agent://${id}`), history: await text(`history://${id}`) };
 }
 
@@ -283,11 +258,59 @@ describe("agent bridging across subagent workers", () => {
 		expect(events).toContain("agent_end");
 	}, 60_000);
 
+	it("reports a worker session's tree credits and inherited extension roots on main as the session itself does, live", async () => {
+		const { probe } = await startWorker();
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-spend-"));
+		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+		let roots: EffectiveExtensionRoots = {
+			explicit: ["/ext/a.ts"],
+			mode: "merge",
+			configured: [],
+			configuredLevel: "user",
+		};
+		await probe.open("W1", { sessionDir: dir, extensionRoots: rpcSync(() => roots) });
+		const remote = mirrorOf(liveRef("W1").session);
+		const sessionFile = remote.sessionFile;
+		if (!sessionFile) throw new Error("expected a persisted worker session");
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		const registry = AgentRegistry.global();
+		const child = (id: string, nano: number, unknownCalls: number, file = path.join(artifacts, `${id}.jsonl`)) =>
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: "W1",
+				session: null,
+				sessionFile: file,
+				status: "parked",
+				history: { directCost: 1, directAiu: { nano, unknownCalls } },
+			});
+		child("C1", 1000, 0);
+		child("C2", 2000, 1);
+		// Another root's agent: never part of W1's tree.
+		child("X1", 9999, 9, path.join(dir, "elsewhere", "X1.jsonl"));
+
+		// Main reads right after each change, with no worker flush in between.
+		const agree = async (aiu: AiuTotals): Promise<void> => {
+			expect(remote.getSessionStats().aiu).toEqual(aiu);
+			const local = await probe.localSpend("W1");
+			expect(local.aiu).toEqual(aiu);
+			expect(remote.effectiveExtensionRoots).toEqual(local.extensionRoots);
+		};
+		await agree({ nano: 3000, unknownCalls: 1 });
+
+		registry.unregister("C1");
+		registry.setHistory("C2", { directCost: 2, directAiu: { nano: 5000, unknownCalls: 2 } });
+		child("C3", 700, 0);
+		roots = { explicit: [], mode: "explicit-only", configured: ["/cfg"], configuredLevel: "project" };
+		await agree({ nano: 5700, unknownCalls: 2 });
+		expect(remote.effectiveExtensionRoots).toEqual(roots);
+	});
+
 	it("republishes the message mirror after a history rewrite that keeps both endpoints", async () => {
 		const { probe } = await startWorker();
 		await probe.open("W1", {});
 		const remote = mirrorOf(liveRef("W1").session);
-		// Watched, so the entries reach main too.
 		watch(remote);
 		await probe.prompt("W1", "first");
 		await probe.prompt("W1", "second");
@@ -312,7 +335,6 @@ describe("agent bridging across subagent workers", () => {
 			copies: shared.filter(state => state === "copy").length,
 		}).toEqual({ first: "shared", pruned: "no equal entry", second: "shared", third: "shared", copies: 0 });
 	}, 60_000);
-
 	it("shares one object between a mirrored toolResult entry's message and the mirror's message, and keeps a restored-secret message separate", async () => {
 		// If this regresses, main holds each message of a watched worker subagent twice, once in its message list
 		// and once in its entry list, though the two are equal; or it shows the restored secret in the message list.
@@ -332,14 +354,17 @@ describe("agent bridging across subagent workers", () => {
 		const second = toolResult("call-2", "second output", base + 1);
 		remote.applyEntries({ kind: "append", entries: [messageEntry("e2", "e1", note(second))] });
 		remote.applyMessages({ kind: "append", messages: [note(second)] });
-		// The entry of an assistant message shows its secret restored for display; the message keeps the placeholder.
+		// An assistant entry persisted as a display variant with its secret restored; the message keeps the placeholder.
 		const secret = "sk-agents-bridge-secret-0042";
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
 		const masked: AssistantMessage = {
 			...createAssistantMessage(`the key is ${obfuscator.obfuscate(secret)}`),
 			timestamp: base + 2,
 		};
-		const shown: AssistantMessage = { ...masked, content: deobfuscateAssistantContent(obfuscator, masked.content) };
+		const shown: AssistantMessage = {
+			...masked,
+			content: transformAssistantReplayText(masked.content, text => obfuscator.deobfuscate(text)),
+		};
 		remote.applyMessages({ kind: "append", messages: [note(masked)] });
 		remote.applyEntries({ kind: "append", entries: [messageEntry("e3", "e2", note(shown))] });
 
@@ -411,12 +436,15 @@ describe("agent bridging across subagent workers", () => {
 		const partial: AssistantMessage = { ...final, content: [{ type: "text", text: "Hel" }] };
 
 		// While it streams, the reply is only the mirror's stream message (the forwarded events).
-		remote.applyEvent({ type: "message_start", message: note(partial) });
-		remote.applyEvent({
-			type: "message_update",
-			message: note(partial),
-			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Hel", partial: note(partial) },
-		});
+		remote.applyEvent({ type: "message_start", message: note(partial) }, undefined);
+		remote.applyEvent(
+			{
+				type: "message_update",
+				message: note(partial),
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Hel", partial: note(partial) },
+			},
+			undefined,
+		);
 		const streamed = remote.agent.state.streamMessage;
 		expect(textOf(streamed)).toBe("Hel");
 		// Then its final message, as the publisher sends it: the `messages` note and the `entries` note, ahead of
@@ -439,7 +467,7 @@ describe("agent bridging across subagent workers", () => {
 			messageText: "Hello",
 			finalShared: true,
 		});
-		remote.applyEvent({ type: "message_end", message: note(final) });
+		remote.applyEvent({ type: "message_end", message: note(final) }, undefined);
 		expect(remote.agent.state.streamMessage).toBeNull();
 	}, 60_000);
 
@@ -461,6 +489,39 @@ describe("agent bridging across subagent workers", () => {
 		expect(registry.get("W1")?.status).toBe("running");
 		expect(await probe.manages()).toBe(true);
 	}, 60_000);
+
+	it("keeps late worker activity out of a same-id replacement's peer roster entry", async () => {
+		const { probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		const runs: Promise<boolean>[] = [];
+		const openRun = async () => {
+			const key = await probe.open("W1", { gated: true, monitored: true });
+			const ref = liveRef("W1");
+			const remote = mirrorOf(ref.session);
+			runs.push(remote.prompt("Inspect the task"));
+			await waitFor(() => ref.status === "running" && remote.isStreaming);
+			return key;
+		};
+		const activity = () => collectIrcPeerRoster(registry, "Main").peers.find(peer => peer.id === "W1")?.activity;
+		try {
+			const old = await openRun();
+			await probe.toolCall(old, "grep");
+			expect(activity()).toBe("running grep");
+			const current = await openRun();
+			await probe.toolCall(current, "read");
+			expect(activity()).toBe("running read");
+			const lastActivity = liveRef("W1").lastActivity;
+
+			// Tool start flushes progress at once (no 150ms coalescing), so the worker sends
+			// the tool's heartbeat and then the probe reply on the same port.
+			await probe.toolCall(old, "bash");
+			expect(activity()).toBe("running read");
+			expect(liveRef("W1").lastActivity).toBe(lastActivity);
+		} finally {
+			await probe.openGate();
+			await Promise.all(runs);
+		}
+	});
 
 	it("lets a worker read a main-homed session through one canonical peer handle", async () => {
 		const { probe } = await startWorker();
@@ -495,6 +556,70 @@ describe("agent bridging across subagent workers", () => {
 		expect((await probe.peerSeen()).runStates).toEqual(["running", "idle"]);
 	}, 60_000);
 
+	it("switches a worker-homed child to a granted model and applies viable effort on its next request", async () => {
+		const [{ probe }, parent] = await Promise.all([
+			startWorker(),
+			mainSession("Parent", [
+				{
+					name: "m1",
+					model: ["anthropic/claude-sonnet-4-6"],
+					thinkingLevel: ThinkingLevel.Medium,
+					description: "User-tagged model",
+					systemPrompt: "",
+					source: "bundled",
+				},
+			]),
+		]);
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Parent", displayName: "Parent", kind: "main", session: parent });
+		await probe.open("Parent.Child", { parentId: "Parent", parentSessionKey: parent.instanceKey });
+		const remote = mirrorOf(liveRef("Parent.Child").session);
+		registry.register({
+			id: "Foreign",
+			displayName: "Foreign",
+			kind: "sub",
+			parentId: "Parent",
+			parentSessionKey: "old-parent",
+			session: remote,
+		});
+
+		let spawns = "task";
+		cfgTaskAgentModelOverrides.override(parent.settings, { task: "anthropic/claude-sonnet-4-5" });
+		const write = new WriteTool({
+			cwd: parent.sessionManager.getCwd(),
+			hasUI: false,
+			settings: parent.settings,
+			getSessionFile: () => parent.sessionFile ?? null,
+			getSessionSpawns: () => spawns,
+			getSessionAgents: () => parent.getSessionAgents(),
+			getAgentId: () => "Parent",
+			getAgentSession: () => parent,
+			agentRegistry: registry,
+		});
+		const set = (path: string, content: string) => write.execute("control", { path: `agent://${path}`, content });
+
+		await expect(set("Parent.Child/model", "m1:max")).rejects.toThrow("Allowed: task");
+		await expect(set("Foreign/effort", "high")).rejects.toThrow("only yourself or a direct child");
+		expect(remote.model?.id).toBe("claude-sonnet-4-5");
+
+		spawns = "task,m1";
+		const model = await set("Parent.Child/model", "m1:max");
+		expect(model.content[0]).toMatchObject({
+			text: expect.stringContaining("anthropic/claude-sonnet-4-6 (effort: high)"),
+		});
+		const effort = await set("Parent.Child/effort", "minimal");
+		expect(effort.content[0]).toMatchObject({
+			text: expect.stringContaining("anthropic/claude-sonnet-4-6 (effort: low)"),
+		});
+		expect(await probe.prompt("Parent.Child", "Check the settings for this turn")).toEqual({
+			model: "claude-sonnet-4-6",
+			effort: ThinkingLevel.Low,
+		});
+		await set("Parent.Child/model", "task:off");
+		expect(remote.model?.id).toBe("claude-sonnet-4-5");
+		expect(remote.thinkingLevel).toBe(ThinkingLevel.Off);
+	}, 20_000);
+
 	it("delivers an IRC message from main into a worker-homed session", async () => {
 		const { probe } = await startWorker();
 		await probe.open("W1", {});
@@ -514,27 +639,29 @@ describe("agent bridging across subagent workers", () => {
 		await recipient.open("W1", {});
 		const manager = new AsyncJobManager({});
 		cleanups.push(() => manager.dispose());
-		const notices: string[] = [];
-		manager.registerDeliverySink("Sender", jobId => {
-			notices.push(jobId);
+		const notices: Array<{ jobId: string; text: string }> = [];
+		manager.registerDeliverySink("Sender", (jobId, text) => {
+			notices.push({ jobId, text });
 		});
 		const sent = await sender.writePeer(manager, "Sender", "W1", "queued across threads");
 		const failed = await sender.writePeer(manager, "Sender", "Missing", "private payload");
-		if (!sent || !failed) throw new Error("Expected both peer sends to return a queued job");
+		if (!sent || !failed) throw new Error("Both writes must return job IDs");
 		await manager.waitForAll();
 		await manager.drainDeliveries();
 		expect(manager.getJob(sent)?.status).toBe("completed");
 		expect(manager.getJob(failed)?.status).toBe("failed");
-		await waitFor(async () => (await recipient.localCustomTypes("W1")).includes("irc:incoming"));
+		await recipient.settled("W1");
 		expect((await recipient.localCustomTypes("W1")).filter(type => type === "irc:incoming")).toHaveLength(1);
-		expect(notices).toEqual([failed]);
-	}, 60_000);
+		expect(notices.map(notice => notice.jobId)).toEqual([failed]);
+		expect(notices[0]?.text).not.toContain("private payload");
+	}, 30_000);
 
-	it("keeps a second question unanswered after a worker's older queued reply arrives", async () => {
-		const { probe } = await startWorker();
-		await probe.open("Responder", {});
+	it("a worker's reply queued before the second question leaves the second question unanswered", async () => {
+		const { probe: responder } = await startWorker();
+		await responder.open("Responder", {});
+		const registry = AgentRegistry.global();
 		const received: string[] = [];
-		AgentRegistry.global().register({
+		registry.register({
 			id: "Asker",
 			displayName: "Asker",
 			kind: "main",
@@ -548,48 +675,75 @@ describe("agent bridging across subagent workers", () => {
 		const manager = new AsyncJobManager({});
 		cleanups.push(() => manager.dispose());
 		const bus = IrcBus.global();
-		const send = bus.send.bind(bus);
+		const sendNow = bus.send.bind(bus);
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		expect((await send({ from: "Asker", to: "Responder", body: "first question" })).outcome).not.toBe("failed");
-		const hold = vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+		const ask = (body: string) => bus.send({ from: "Asker", to: "Responder", body });
+		expect((await ask("first question")).outcome).not.toBe("failed");
+		const spy = vi.spyOn(bus, "send").mockImplementation(async (...args) => {
 			if (args[0].from === "Responder" && args[0].to === "Asker") {
 				entered.resolve();
 				await release.promise;
 			}
-			return send(...args);
+			return sendNow(...args);
 		});
 		try {
-			const id = await probe.writePeer(manager, "Responder", "Asker", "first answer");
-			expect(id).toBeDefined();
+			const reply = await responder.writePeer(manager, "Responder", "Asker", "first answer");
+			expect(reply).toBeDefined();
 			await entered.promise;
 			expect(bus.unansweredSends("Asker", 0)).toMatchObject([{ to: "Responder", pendingReply: true }]);
-			expect((await send({ from: "Asker", to: "Responder", body: "second question" })).outcome).not.toBe("failed");
+			expect((await ask("second question")).outcome).not.toBe("failed");
 			expect(bus.unansweredSends("Asker", 0)[0]?.pendingReply).toBeUndefined();
 			release.resolve();
 			await manager.waitForAll();
-			expect(manager.getJob(id!)?.status).toBe("completed");
+			expect(manager.getJob(reply!)?.status).toBe("completed");
 			expect(received).toEqual(["first answer"]);
-			expect(bus.unansweredSends("Asker", 0)).toMatchObject([{ to: "Responder", sentAt: expect.any(Number) }]);
+			expect(bus.unansweredSends("Asker", 0)).toMatchObject([{ to: "Responder", ask: "second question" }]);
 		} finally {
 			release.resolve();
 			await manager.waitForAll();
-			hold.mockRestore();
+			spy.mockRestore();
 		}
-	}, 60_000);
+	}, 30_000);
 
-	it("reports an accepted send to the live parent when its originating worker disconnects", async () => {
+	it("gives a worker the pending replies to its agent, and drops a reply listener that fails there", async () => {
+		const { probe } = await startWorker();
+		await probe.open("Asker", {});
+		const bus = IrcBus.global();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		const replies = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		try {
+			for (const reply of replies) bus.trackQueuedSend("Responder", ["Asker"], reply.promise);
+			expect(await probe.listenForReplies("Responder", "Asker")).toBe(2);
+			replies[0]?.resolve();
+			// A round trip lets the failed call of the listener come back to main.
+			await probe.threadId();
+			await probe.threadId();
+			replies[1]?.resolve();
+			expect(await probe.repliesSettled()).toBe(1);
+			expect(unhandled).toEqual([]);
+		} finally {
+			for (const reply of replies) reply.resolve();
+			process.off("unhandledRejection", onUnhandled);
+		}
+	}, 30_000);
+
+	it("reports an accepted send to its live parent when the originating worker link closes", async () => {
 		const { worker, probe } = await startWorker();
 		const registry = AgentRegistry.global();
 		registry.register({ id: "Main", displayName: "Main", kind: "main", session: null });
-		const received: string[] = [];
+		const delivered: string[] = [];
 		registry.register({
 			id: "Recipient",
 			displayName: "Recipient",
 			kind: "sub",
 			session: {
 				deliverIrcMessage: async (message: { body: string }) => {
-					received.push(message.body);
+					delivered.push(message.body);
 					return "injected";
 				},
 			} as unknown as AgentSession,
@@ -603,22 +757,17 @@ describe("agent bridging across subagent workers", () => {
 		});
 		await probe.registerPeerNoticeSink(manager, "Sender");
 		const bus = IrcBus.global();
-		const send = bus.send.bind(bus);
+		const sendNow = bus.send.bind(bus);
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const attempted = Promise.withResolvers<void>();
 		const spy = vi.spyOn(bus, "send").mockImplementation(async (...args) => {
 			entered.resolve();
 			await release.promise;
-			try {
-				return await send(...args);
-			} finally {
-				attempted.resolve();
-			}
+			return sendNow(...args);
 		});
 		try {
-			const id = await probe.writePeer(manager, "Sender", "Recipient", "held before hand-off");
-			if (!id) throw new Error("Expected the peer send to return a queued job");
+			const id = await probe.writePeer(manager, "Sender", "Recipient", "held before admission");
+			if (!id) throw new Error("The write must return a job ID before the worker closes");
 			await entered.promise;
 			worker.terminate("origin disconnected during a queued send");
 			await worker.ended;
@@ -626,14 +775,12 @@ describe("agent bridging across subagent workers", () => {
 			await manager.drainDeliveries();
 			expect(manager.getJob(id)?.status).toBe("failed");
 			expect(notices).toEqual([id]);
-			release.resolve();
-			await attempted.promise;
-			expect(received).toEqual([]);
+			expect(delivered).toEqual([]);
 		} finally {
 			release.resolve();
 			spy.mockRestore();
 		}
-	}, 60_000);
+	}, 30_000);
 
 	it("tells IRC delivered on a worker a message from a descendant past an ended parent", async () => {
 		// If this regresses, a worker reads refs without their recorded ancestry: a keep-alive subagent under a

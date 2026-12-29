@@ -23,16 +23,24 @@ import {
 	parseRetryFallbackChainEntry,
 	type RetryFallbackSelector,
 } from "../session/retry-fallback-chains";
+import type { PersistedSessionInit } from "../session/session-entries";
 import { maskStoredData } from "../session/session-entry-mask";
 import { sessionFactsReducer } from "../session/open-facts";
-import { extractSessionInit, type PersistedSessionInit, SessionManager } from "../session/session-manager";
+import { extractSessionInit, SessionManager } from "../session/session-manager";
 import type { SessionStorage } from "../session/session-storage";
 import type { PerCallModelGrants } from "./model-approval";
-import { type SpawnSpecSettings, spawnSpecSettings, type SubagentSpawnSpec } from "./spawn-spec";
+import {
+	captureSpawnSpecRuntimeValues,
+	restoreSpawnSpecRuntimeValues,
+	type RuntimeSubagentSpawnSpec,
+	type SpawnSpecRuntimeValues,
+	type SubagentSpawnSpec,
+} from "./spawn-spec";
 import {
 	buildSubagentSession,
+	createDispatchModelGuard,
+	type DispatchModelGuardInputs,
 	type ExplicitBuildModel,
-	perCallDispatchAssertion,
 	type SubagentBuildInput,
 	type SubagentLiveInputs,
 } from "./subagent-session-options";
@@ -42,11 +50,6 @@ import { captureSubagentSettings, layerWrites, type SubagentSettingsWrites } fro
 export interface SubagentReviveInputs {
 	/** The reopened transcript's latest session_init; null where it holds none. */
 	heldInit: PersistedSessionInit | null;
-	/**
-	 * The held base prompt chosen under the settings the build restores for the revived subagent: a cold revive's
-	 * (`revivedSystemPrompt`). Absent, `heldInit`'s prompt.
-	 */
-	heldSystemPrompt?: (settings: Settings) => string[];
 	expectedAgentRef: AgentRef;
 	/** A warm revive's cache. */
 	cache?: WarmReviveCache;
@@ -101,33 +104,39 @@ export interface WarmReviveCache {
 /**
  * What a parked kept-alive subagent keeps in memory for its warm revive, revived by the module-level
  * {@link reviveWarmSubagent}: references to objects the live process holds (its live inputs, the store its
- * transcript lives in), its {@link WarmReviveCache} and the digest of the spawn spec its transcript stores. It keeps
- * no copy of the spec, no function, no `Map` and no session file: the revive reads the spec back from the latest
- * `session_init` of the file its registry record names, which the lifecycle hands it.
+ * transcript lives in), its cache and the digest of the spawn spec its transcript stores. It keeps no copy of
+ * a plain-JSON spec and no session file: the revive reads the spec from the latest `session_init` of the file its
+ * registry record names. Only the spec's exceptional `processLocal` values stay in `runtime`.
  */
 export interface WarmReviveState {
 	/** Store the transcript lives in; the revive reopens it there. */
 	readonly storage: SessionStorage;
 	/**
 	 * The spawner's live inputs a revive takes as they are, one frozen object that every parked child of one parent
-	 * taking the same inputs shares ({@link sharedLiveInputsOf}). It holds no per-call worker's approval, which each
-	 * revive builds from {@link perCallGrants}, no account pools, which a revive reads from the live settings, and none
-	 * of the inputs made for this subagent alone ({@link liveOwn}).
+	 * taking the same inputs shares ({@link sharedLiveInputsOf}). It holds no dispatch guard, which each revive builds
+	 * from {@link perCallGrants} and {@link allowedProvider}, no account pools, which a revive reads from the live
+	 * settings, and none of the inputs made for this subagent alone ({@link liveOwn}).
 	 */
-	readonly live: Readonly<
-		Omit<SubagentLiveInputs, "assertDispatchModel" | "seance" | "oauthAccountPools" | "telemetry">
-	>;
+	readonly live: Readonly<Omit<SubagentLiveInputs, "assertDispatchModel" | "oauthAccountPools" | "telemetry">>;
 	/** The live inputs made for this subagent alone: its telemetry, which names it. Absent where it has none. */
 	readonly liveOwn?: Pick<SubagentLiveInputs, "telemetry">;
 	/** A per-call worker's grants. */
 	readonly perCallGrants?: PerCallModelGrants;
+	/** `models.offline`: the provider every dispatch must use; absent when the spawn ran online. */
+	readonly allowedProvider?: string | null;
 	readonly cache: WarmReviveCache;
 	/**
 	 * {@link spawnSpecDigest} of the spawn spec as the transcript stores it. A transcript whose latest spec has
 	 * another digest holds another spec: none (a transcript an older build wrote), an edited one, or another
-	 * subagent's (a seance consult's or a fork's transcript copies its source's), and the revive goes cold.
+	 * subagent's (a fork's transcript copies its source's), and the revive goes cold.
 	 */
 	readonly specDigest: number;
+	/**
+	 * The values of the spec the spawn built that JSON cannot store (`captureSpawnSpecRuntimeValues`): the spec's
+	 * `processLocal` fields, put back over the spec the revive reads back. Absent for a spec of plain JSON, the
+	 * common case.
+	 */
+	readonly runtime?: SpawnSpecRuntimeValues;
 }
 
 /** Seed of {@link spawnSpecDigest}, drawn once per thread: a spec edited to match a digest would need it. */
@@ -199,33 +208,38 @@ function sharedLiveInputsOf(live: WarmReviveState["live"]): WarmReviveState["liv
 }
 
 /**
- * The {@link WarmReviveState} of a kept-alive subagent whose spawn has just written `spec` to the transcript
- * `sessionManager` holds: its digest is taken of the spec as the store holds it, which masks it as other free
- * content when `secrets.maskSessionStore` is on. Its shared live inputs keep no `undefined` field.
+ * The {@link WarmReviveState} of a kept-alive subagent whose spawn built `spec` and has just written `stored`, its
+ * transcript projection (`persistedSpawnSpec`), to the transcript `sessionManager` holds: its digest is taken of the
+ * spec as the store holds it, which masks it as other free content when `secrets.maskSessionStore` is on. Its shared
+ * live inputs keep no `undefined` field; the dispatch guard's inputs are kept as plain data and the guard is built
+ * again at each revive.
  */
 export function warmReviveState(
-	spec: SubagentSpawnSpec,
+	spec: RuntimeSubagentSpawnSpec,
+	stored: SubagentSpawnSpec,
 	sessionManager: SessionManager,
 	storage: SessionStorage,
 	live: SubagentLiveInputs,
-	perCallGrants: PerCallModelGrants | undefined,
+	dispatch: Pick<DispatchModelGuardInputs, "allowedProvider" | "perCallModelGrants">,
 	cache: WarmReviveCache,
 ): WarmReviveState {
 	const {
 		assertDispatchModel: _perBuild,
-		seance: _notWarm,
 		// A revive reads the account pools from the live settings (`subagentBaseOptions`).
 		oauthAccountPools: _readLive,
 		telemetry,
 		...shared
 	} = live;
+	const runtime = captureSpawnSpecRuntimeValues(spec);
 	return {
 		storage,
 		live: sharedLiveInputsOf(shared),
 		...(telemetry ? { liveOwn: { telemetry } } : {}),
-		...(perCallGrants ? { perCallGrants } : {}),
+		...(dispatch.perCallModelGrants ? { perCallGrants: dispatch.perCallModelGrants } : {}),
+		...(dispatch.allowedProvider !== undefined ? { allowedProvider: dispatch.allowedProvider } : {}),
 		cache,
-		specDigest: spawnSpecDigest(maskStoredData(spec, sessionManager.storeMask())),
+		specDigest: spawnSpecDigest(maskStoredData(stored, sessionManager.storeMask())),
+		...(runtime ? { runtime } : {}),
 	};
 }
 
@@ -243,12 +257,12 @@ function equalRegistryModel(registry: ModelRegistry, model: Model | undefined): 
 export function trackWarmReviveCache(
 	session: AgentSession,
 	cache: WarmReviveCache,
-	stored: SpawnSpecSettings,
+	stored: RuntimeSubagentSpawnSpec["settings"],
 	registry: ModelRegistry,
 ): void {
 	session.addDisposer(() => {
-		// As JSON gives the layers back, as the spec stores them.
-		const { layers } = spawnSpecSettings(captureSubagentSettings(session.settings));
+		// Preserve live runtime values, including credentials and values JSON cannot store.
+		const { layers } = captureSubagentSettings(session.settings);
 		const global = layerWrites(stored.layers.global, layers.global);
 		const overrides = layerWrites(stored.layers.overrides, layers.overrides);
 		cache.settingsWrites =
@@ -398,9 +412,8 @@ export class RevivedModels {
  * revive) or the one a cold revive prepared from the spawn spec. A session-local switch since the spawn (a
  * prewalk handoff) owns the model and effort: the revive starts on the switched model where the registry
  * knows it, else on the held one, and the transcript restores the effort. The spawn's prewalk stays
- * configured; the coordinator sees it was spent. A per-call worker never switches models, and a seance
- * fork's selections belong to its source run, never to the consult. `discoveryRan`: an earlier step of the
- * same revive already ran the registry's discovery.
+ * configured; the coordinator sees it was spent. A per-call worker never switches models.
+ * `discoveryRan`: an earlier step of the same revive already ran the registry's discovery.
  */
 export async function switchedOrHeldModel(
 	build: Pick<SubagentBuildInput, "spec" | "live" | "sessionManager">,
@@ -408,7 +421,7 @@ export async function switchedOrHeldModel(
 	discoveryRan = false,
 ): Promise<ExplicitBuildModel> {
 	const { spec, live, sessionManager } = build;
-	const switched = spec.perCallModel || live.seance ? undefined : sessionManager.getSessionLocalModelChange()?.model;
+	const switched = spec.perCallModel ? undefined : sessionManager.getSessionLocalModelChange()?.model;
 	if (switched === undefined) return held;
 	const model = await new RevivedModels(live.modelRegistry, live.settingsParent, discoveryRan).resolve(switched);
 	return { kind: "model", model: model ?? held.model, thinkingLevel: undefined };
@@ -446,16 +459,21 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 	if (sessionFile === null) {
 		throw new Error(`Cannot revive subagent "${id}": its registry record names no session file.`);
 	}
-	const { storage, live, liveOwn, perCallGrants, cache } = state;
+	const { storage, live, liveOwn, perCallGrants, allowedProvider, cache } = state;
 	const reopened = await reopenParkedSubagent(id, sessionFile, storage);
 	const newestInit = reopened.readReducer(sessionFactsReducer).sessionInit;
 	const heldInit = newestInit ? extractSessionInit([newestInit]) : null;
-	const spec = heldInit?.spawnSpec;
+	const stored = heldInit?.spawnSpec;
+	// The spec as the spawn built it: the values JSON cannot store come back from the state.
+	const spec =
+		stored && spawnSpecDigest(stored) === state.specDigest
+			? restoreSpawnSpecRuntimeValues(stored, state.runtime)
+			: undefined;
 	const model = spec ? warmModel(cache.model, spec.model, live.modelRegistry) : undefined;
 	const prewalkTarget = spec?.prewalk
 		? warmModel(cache.prewalkTarget, spec.prewalk.target, live.modelRegistry)
 		: undefined;
-	if (!spec || spawnSpecDigest(spec) !== state.specDigest || (spec.model !== null && !model)) {
+	if (!spec || (spec.model !== null && !model)) {
 		await reopened.close();
 		throw new WarmReviveInputsMissingError(
 			`Cannot warm-revive subagent "${id}": session file "${sessionFile}" holds no spawn spec its park wrote.`,
@@ -467,16 +485,21 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 	if (cache.pendingCacheCandidate !== undefined) {
 		reopened.setTaskSiblingCandidate(cache.pendingCacheCandidate);
 	}
-	// The revived agent's spawns join the main session's tree its record names.
-	const rootSessionId = expectedAgentRef.history?.rootSessionId;
-	const buildLive: SubagentLiveInputs = perCallGrants
-		? {
-				...live,
-				...liveOwn,
-				assertDispatchModel: perCallDispatchAssertion(perCallGrants, live.modelRegistry, spec.thinkingLevelCeiling),
-				rootSessionId,
-			}
-		: { ...live, ...liveOwn, rootSessionId };
+	const buildLive: SubagentLiveInputs =
+		perCallGrants || allowedProvider !== undefined
+			? {
+					...live,
+					...liveOwn,
+					assertDispatchModel: createDispatchModelGuard({
+						allowedProvider,
+						perCallModelGrants: perCallGrants,
+						modelRegistry: live.modelRegistry,
+						effortCeiling: spec.thinkingLevelCeiling,
+					}),
+				}
+			: liveOwn
+				? { ...live, ...liveOwn }
+				: live;
 	const held: ExplicitBuildModel = { kind: "model", model, thinkingLevel: spec.thinkingLevel ?? undefined };
 	let buildModel: ExplicitBuildModel;
 	try {
@@ -485,8 +508,11 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 		await reopened.close();
 		throw error;
 	}
+	// The revived agent's spawns join the main session's tree its registry record names, as a cold revive's do: a
+	// roster scan can record a root on the ref after the spawn stored its own.
+	const rootSessionId = expectedAgentRef.history?.rootSessionId;
 	return buildSubagentSession({
-		spec,
+		spec: { ...spec, identity: { ...spec.identity, rootSessionId } },
 		live: buildLive,
 		sessionManager: reopened,
 		storage,

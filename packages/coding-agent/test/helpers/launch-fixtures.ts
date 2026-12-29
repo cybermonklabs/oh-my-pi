@@ -245,9 +245,6 @@ export async function openStorageLeg(
 	}
 }
 
-/** `server/tool` of the tool beta's lazy loader adds while a call to it runs. */
-export const BETA_LOADED = `beta/${LOADED_TOOL}`;
-
 /** `server/tool` of the tools among `tools` that a server added while a call to it ran ({@link LOADED_TOOL}). */
 export function loadedTools(tools: readonly { mcpServerName?: string; mcpToolName?: string }[]): string[] {
 	return tools
@@ -265,15 +262,12 @@ export async function callLoader(manager: MCPManager, server: string, scope?: st
 }
 
 /**
- * The MCP view `scope` names on `manager`, where only the owning session's view sees {@link BETA_LOADED}: whether it
- * is open, the tools a server added that it sees, and its grants. Opening a view that is open changes nothing; one
- * that is not opens from the owning session's view, sees beta's tool, and is closed again. An open view's grants are
- * read by closing it and opening it again with them, as a park and its revive do.
+ * Read whether `scope` was open, its loaded tools and its grants. Close a probe view opened here; otherwise restore
+ * the original view with its grants, as a park and its revive do.
  */
 export function mcpViewOf(manager: MCPManager, scope: string) {
-	manager.openToolScope(scope);
+	const open = !manager.openToolScope(scope);
 	const tools = loadedTools(manager.getTools(scope));
-	const open = !tools.includes(BETA_LOADED);
 	const grants = manager.closeToolScope(scope);
 	if (open) {
 		manager.openToolScope(scope, null);

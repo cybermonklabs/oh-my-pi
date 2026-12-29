@@ -1,11 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, ptree, TempDir } from "@oh-my-pi/pi-utils";
 import {
-	endpoint,
+	type EndpointBehavior,
+	endpoint as startEndpoint,
+	type EndpointSetup,
 	send,
 	sse,
 	textEvents,
@@ -16,17 +18,26 @@ import { RpcClient } from "../src/modes/rpc/rpc-client";
 import type { RpcPromptResultFrame } from "../src/modes/rpc/rpc-types";
 import type { AgentSessionEvent } from "../src/session/agent-session";
 
+const cleanup: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+	for (const stop of cleanup.splice(0).reverse()) await stop();
+});
+function endpoint(behavior?: EndpointBehavior, setup?: EndpointSetup) {
+	const fixture = startEndpoint(behavior, setup);
+	cleanup.push(() => fixture.server.stop(true));
+	return fixture;
+}
+
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
-// The one bound on a case is the runner's per-test timeout. A deadline of the test's own on a
-// turn would measure the machine: after `ready`, a prompt waits for the child's own start-up
-// to finish before its turn runs, and both take seconds of CPU on a cold child.
+// The runner's per-test timeout bounds each case; per-turn deadlines would measure startup CPU.
 const testTimeout = 60_000;
 
 /** Launch the real source CLI, never RpcClient's ambient-env-merging default spawn. */
 async function withCli(
-	baseUrl: string,
+	remote: { server: { url: URL } },
 	run: (host: {
 		client: RpcClient;
+		prompt: (text: string) => Promise<AgentEvent[]>;
 		project: string;
 		effect: string;
 		events: AgentEvent[];
@@ -46,7 +57,7 @@ async function withCli(
 		JSON.stringify({
 			providers: {
 				openai: {
-					baseUrl,
+					baseUrl: `${remote.server.url.origin}/v1`,
 					api: "openai-responses",
 					auth: "none",
 					models: [
@@ -73,10 +84,7 @@ async function withCli(
 			retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1000, modelFallback: false },
 			providers: {
 				openaiResponsesWebsockets: options.websockets === "default" ? undefined : (options.websockets ?? true),
-				// The stream watchdogs are off (0) unless a case is about them: a 1 s first-event
-				// budget is also the WebSocket connect timeout, and a child that a loaded machine
-				// stalls past it falls back to SSE before the socket frame the case waits for, so
-				// the machine's speed, not the transport, would decide the case.
+				// Watchdogs are enabled only by the cases that test them, not during a cold CLI start.
 				streamFirstEventTimeoutSeconds: options.first ?? 0,
 				streamIdleTimeoutSeconds: options.idle ?? 0,
 				cacheWarming: "off",
@@ -100,6 +108,8 @@ async function withCli(
 		SHELL: "/bin/sh",
 		NO_COLOR: "1",
 		TERM: "dumb",
+		// Test runtime: keeps the child off the OS keychain.
+		PI_TEST_RUNTIME: "1",
 		...(process.env.PI_NATIVES_DIR ? { PI_NATIVES_DIR: process.env.PI_NATIVES_DIR } : {}),
 	};
 	const client = new RpcClient({
@@ -115,13 +125,16 @@ async function withCli(
 	const detachSessionEvents = client.onSessionEvent(event => sessionEvents.push(event));
 	try {
 		await client.start();
-		// A fresh home has no model cache, so the child's start-up refresh rewrites every provider's
-		// catalog in the background. On a slow machine that keeps the child's event loop busy for
-		// seconds, and a WebSocket handshake started meanwhile fails ("socket hang up"), so the turn
-		// falls back to SSE. get_available_models answers only once that refresh has finished: wait
-		// for it rather than race it.
+		// Wait for the startup model refresh before a WebSocket handshake competes with it.
 		await client.getAvailableModels();
-		await run({ client, project, effect: path.join(project, "effect"), events, sessionEvents });
+		await run({
+			client,
+			prompt: text => promptToResult(client, text),
+			project,
+			effect: path.join(project, "effect"),
+			events,
+			sessionEvents,
+		});
 	} finally {
 		detachEvents();
 		detachSessionEvents();
@@ -130,24 +143,30 @@ async function withCli(
 }
 
 /**
- * Subscribe before triggering the action. Resolves on the first matching event of the turn and
- * fails as soon as the turn ends without one, so no clock decides whether it arrived.
+ * Subscribe before the action; fail when the turn ends without the expected event, not on a clock.
+ * A loop that pauses only until a background job's result resumes it has not ended the turn.
  */
 function waitForEvent(client: RpcClient, matches: (event: AgentEvent) => boolean): Promise<AgentEvent> {
 	const { promise, resolve, reject } = Promise.withResolvers<AgentEvent>();
 	const unsubscribe = client.onEvent(event => {
 		if (matches(event)) resolve(event);
-		else if (event.type === "agent_end")
+		else if (event.type === "agent_end" && !awaitsBackgroundWork(event))
 			reject(new Error("Missing expected real CLI event: the turn ended without it"));
 	});
 	return promise.finally(unsubscribe);
 }
 
-/**
- * `RpcClient.promptAndWait` without its deadline: resolves with the agent events streamed until
- * the prompt's own `prompt_result`, and rejects on a failed one. promptAndWait needs a timeout, and
- * any timeout here would let the machine's speed fail a turn the loopback server answers at once.
- */
+/** The wire's non-terminal `agent_end` for a run that only outside work, such as a background job, can resume. */
+function awaitsBackgroundWork(event: AgentEvent): boolean {
+	return (
+		"isTerminal" in event &&
+		event.isTerminal === false &&
+		"awaitingAsyncWork" in event &&
+		event.awaitingAsyncWork === true
+	);
+}
+
+/** Wait for this prompt's own result without adding a second deadline to the test runner's. */
 async function promptToResult(client: RpcClient, message: string): Promise<AgentEvent[]> {
 	const events: AgentEvent[] = [];
 	const results = new Map<string, RpcPromptResultFrame>();
@@ -206,6 +225,46 @@ function hasTextDelta(event: AgentEvent, text: string): boolean {
 	);
 }
 
+function responsesInputText(value: unknown): string | undefined {
+	if (typeof value === "string") return value;
+	if (!Array.isArray(value)) return undefined;
+	const blocks: unknown[] = value;
+	const text: string[] = [];
+	for (const block of blocks) {
+		if (!isRecord(block) || block.type !== "input_text" || typeof block.text !== "string") return undefined;
+		text.push(block.text);
+	}
+	return text.join("\n");
+}
+
+function hasCompletedBashOutput(text: string): boolean {
+	return (
+		/(?:^|\n)TOOL_ROUNDTRIP(?:\n|$)/.test(text) &&
+		!/\[(?:backgrounded as |exit code |timed out\b|aborted\]|cancelled\]|missing exit status\]|output incomplete:)/.test(
+			text,
+		)
+	);
+}
+
+/** The successful output of the promoted job's completion notice in `input`, if the request carries one. */
+function promotedCompletion(input: unknown[], jobId: string): string | undefined {
+	let completed: string | undefined;
+	for (const item of input) {
+		if (!isRecord(item) || item.role !== "user" || (item.type !== undefined && item.type !== "message")) continue;
+		const text = responsesInputText(item.content);
+		if (text === undefined) continue;
+		// The completion header quotes the command, which also contains the output marker.
+		const completion =
+			/^<system-notice>\nBackground job ([^\s]+)(?: \([^\n]*\))? has completed\.\nResume your work using the result below\.\n([\s\S]*?)\n<\/system-notice>\s*$/.exec(
+				text,
+			);
+		if (!completion || completion[1] !== jobId || !hasCompletedBashOutput(completion[2])) continue;
+		if (completed !== undefined) throw new Error("Duplicate promoted bash completion");
+		completed = completion[2];
+	}
+	return completed;
+}
+
 describe("real CLI Responses WebSocket recovery", () => {
 	test.each([
 		{ name: "default-off setting", websockets: "default" as const, modelPreference: true },
@@ -215,26 +274,22 @@ describe("real CLI Responses WebSocket recovery", () => {
 		"keeps $name on HTTP through the real CLI",
 		async options => {
 			const fixture = endpoint();
-			try {
-				await withCli(
-					`${fixture.server.url.origin}/v1`,
-					async ({ client }) => {
-						await promptToResult(client, "USE_CONFIGURED_TRANSPORT");
-						expect(assistantText(await client.getMessages())).toBe("HTTP");
-						expect(fixture.httpRequests).toHaveLength(1);
-						expect(fixture.upgrades).toHaveLength(0);
-					},
-					options,
-				);
-			} finally {
-				await fixture.server.stop(true);
-			}
+			await withCli(
+				fixture,
+				async ({ client, prompt }) => {
+					await prompt("USE_CONFIGURED_TRANSPORT");
+					expect(assistantText(await client.getMessages())).toBe("HTTP");
+					expect(fixture.httpRequests).toHaveLength(1);
+					expect(fixture.upgrades).toHaveLength(0);
+				},
+				options,
+			);
 		},
 		testTimeout,
 	);
 
 	test(
-		"round-trips text, actual bash and another user turn using socket-local incremental history",
+		"keeps incremental tool history on a live socket and replays it after a successful close",
 		async () => {
 			let project = "";
 			const fixture = endpoint((socket, _body, index) => {
@@ -242,63 +297,46 @@ describe("real CLI Responses WebSocket recovery", () => {
 				else
 					send(
 						socket,
-						textEvents(index === 1 ? "HELLO" : index === 3 ? "TOOL_ACCEPTED" : "NEXT_ACCEPTED", `resp_${index}`),
+						textEvents(
+							index === 1 ? "HELLO" : index === 3 ? "TOOL_ACCEPTED" : `ANSWER_${index}`,
+							`resp_${index}`,
+						),
 					);
 			});
-			try {
-				await withCli(`${fixture.server.url.origin}/v1`, async host => {
-					project = host.project;
-					await promptToResult(host.client, "FIRST_USER");
-					const events = await promptToResult(host.client, "RUN_BASH");
-					await promptToResult(host.client, "NEXT_USER");
-					expect(await Bun.file(host.effect).text()).toBe("x");
-					expect(events.filter(event => event.type === "tool_execution_end")).toMatchObject([
-						{ toolName: "bash", isError: false },
-					]);
-					const messages = await host.client.getMessages();
-					expect(assistantText(messages)).toBe("HELLOTOOL_ACCEPTEDNEXT_ACCEPTED");
-					expect(messages.filter(message => message.role === "toolResult")).toHaveLength(1);
-					expect(JSON.stringify(fixture.requests[2].body.input)).toContain("TOOL_ROUNDTRIP");
-					expect(fixture.requests.map(request => request.connection)).toEqual([1, 1, 1, 1]);
-					expect(fixture.requests.map(request => request.body.previous_response_id)).toEqual([
-						undefined,
-						"resp_1",
-						"resp_tool",
-						"resp_3",
-					]);
-					expect(JSON.stringify(fixture.requests[1].body.input)).not.toContain("FIRST_USER");
-					expect(JSON.stringify(fixture.requests[3].body.input)).not.toContain("RUN_BASH");
-					expect(fixture.httpRequests).toHaveLength(0);
-				});
-			} finally {
-				await fixture.server.stop(true);
-			}
-		},
-		testTimeout,
-	);
-
-	test(
-		"replaces a successfully completed socket with full history and no old anchor",
-		async () => {
-			const fixture = endpoint((socket, _body, index) =>
-				send(socket, textEvents(`ANSWER_${index}`, `resp_${index}`)),
-			);
-			try {
-				await withCli(`${fixture.server.url.origin}/v1`, async ({ client }) => {
-					await promptToResult(client, "REMEMBER_FIRST");
-					fixture.sockets.get(1)?.close(1000, "successful terminal socket replacement");
-					await fixture.waitForClosed(1);
-					await promptToResult(client, "SECOND_USER");
-					expect(fixture.requests.map(request => request.connection)).toEqual([1, 2]);
-					expect(fixture.requests[1].body.previous_response_id).toBeUndefined();
-					expect(JSON.stringify(fixture.requests[1].body.input)).toContain("REMEMBER_FIRST");
-					expect(JSON.stringify(fixture.requests[1].body.input)).toContain("ANSWER_1");
-					expect(assistantText(await client.getMessages())).toBe("ANSWER_1ANSWER_2");
-					expect(fixture.httpRequests).toHaveLength(0);
-				});
-			} finally {
-				await fixture.server.stop(true);
-			}
+			await withCli(fixture, async host => {
+				const { prompt } = host;
+				project = host.project;
+				await prompt("FIRST_USER");
+				const events = await prompt("RUN_BASH");
+				await prompt("NEXT_USER");
+				expect(await Bun.file(host.effect).text()).toBe("x");
+				expect(events.filter(event => event.type === "tool_execution_end")).toMatchObject([
+					{ toolName: "bash", isError: false },
+				]);
+				const messages = await host.client.getMessages();
+				expect(assistantText(messages)).toBe("HELLOTOOL_ACCEPTEDANSWER_4");
+				expect(messages.filter(message => message.role === "toolResult")).toHaveLength(1);
+				expect(JSON.stringify(fixture.requests[2].body.input)).toContain("TOOL_ROUNDTRIP");
+				expect(fixture.requests.map(request => request.connection)).toEqual([1, 1, 1, 1]);
+				expect(fixture.requests.map(request => request.body.previous_response_id)).toEqual([
+					undefined,
+					"resp_1",
+					"resp_tool",
+					"resp_3",
+				]);
+				expect(JSON.stringify(fixture.requests[1].body.input)).not.toContain("FIRST_USER");
+				expect(JSON.stringify(fixture.requests[3].body.input)).not.toContain("RUN_BASH");
+				fixture.sockets.get(1)?.close(1000, "completed socket replacement");
+				await fixture.waitForClosed(1);
+				await prompt("AFTER_CLOSE");
+				const replacement = fixture.requests[4];
+				expect(replacement.connection).toBe(2);
+				expect(replacement.body.previous_response_id).toBeUndefined();
+				const replay = JSON.stringify(replacement.body.input);
+				for (const marker of ["FIRST_USER", "HELLO", "TOOL_ROUNDTRIP"]) expect(replay).toContain(marker);
+				expect(assistantText(await host.client.getMessages())).toBe("HELLOTOOL_ACCEPTEDANSWER_4ANSWER_5");
+				expect(fixture.httpRequests).toHaveLength(0);
+			});
 		},
 		testTimeout,
 	);
@@ -308,8 +346,6 @@ describe("real CLI Responses WebSocket recovery", () => {
 		async () => {
 			let rejectUpgrade = true;
 			let project = "";
-			let events: AgentEvent[] = [];
-			let sessionEvents: AgentSessionEvent[] = [];
 			const fixture = endpoint(undefined, {
 				rejectUpgrade: () => (rejectUpgrade ? new Response("Use SSE", { status: 426 }) : undefined),
 				httpResponse: (_body, index) => {
@@ -326,62 +362,37 @@ describe("real CLI Responses WebSocket recovery", () => {
 					return sse(textEvents(index === 3 ? "SSE_TOOL_ACCEPTED" : "SSE_STICKY", `resp_http_${index}`));
 				},
 			});
-			try {
-				await withCli(`${fixture.server.url.origin}/v1`, async host => {
-					project = host.project;
-					events = host.events;
-					sessionEvents = host.sessionEvents;
-					await promptToResult(host.client, "FALLBACK_TOOL");
-					expect(fixture.requests).toHaveLength(0);
-					expect(fixture.upgrades).toHaveLength(1);
-					expect(fixture.httpRequests).toHaveLength(3);
-					expect(fixture.httpRequests[0]).toEqual(fixture.httpRequests[1]);
-					expect(fixture.httpRequests[0].previous_response_id).toBeUndefined();
-					expect(fixture.httpRequests[0].stream).toBe(true);
-					expect(JSON.stringify(fixture.httpRequests[0].tools)).toContain("bash");
-					expect(JSON.stringify(fixture.httpRequests[2].input)).toContain("TOOL_ROUNDTRIP");
-					expect(await Bun.file(host.effect).text()).toBe("x");
-					const completed = assistantMessages(await host.client.getMessages()).filter(
-						message => message.stopReason !== "error",
-					);
-					expect(completed.map(message => message.usage.totalTokens)).toEqual([8, 8]);
-					expect(assistantText(completed)).toBe("SSE_TOOL_ACCEPTED");
-					rejectUpgrade = false;
-					await promptToResult(host.client, "STILL_SSE");
-					expect(fixture.upgrades).toHaveLength(1);
-					expect(fixture.httpRequests).toHaveLength(4);
-					expect(assistantText(await host.client.getMessages())).toBe("SSE_TOOL_ACCEPTEDSSE_STICKY");
-					expect(await host.client.newSession()).toEqual({ cancelled: false });
-					await promptToResult(host.client, "NEW_SESSION_WS");
-					expect(fixture.requests).toHaveLength(1);
-					expect(fixture.upgrades).toHaveLength(2);
-					expect(fixture.requests[0].body.previous_response_id).toBeUndefined();
-					expect(JSON.stringify(fixture.requests[0].body.input)).not.toContain("FALLBACK_TOOL");
-					expect(assistantText(await host.client.getMessages())).toBe("WS");
-				});
-			} catch (error) {
-				await Bun.write(
-					"/tmp/omp-responses-cli-426-failure.json",
-					JSON.stringify(
-						{
-							error: String(error),
-							upgrades: fixture.upgrades.map(upgrade => ({
-								path: upgrade.path,
-								headers: Object.fromEntries(upgrade.headers),
-							})),
-							requests: fixture.requests,
-							httpRequests: fixture.httpRequests,
-							events,
-							sessionEvents,
-						},
-						null,
-						2,
-					),
+			await withCli(fixture, async host => {
+				const { prompt } = host;
+				project = host.project;
+				await prompt("FALLBACK_TOOL");
+				expect(fixture.requests).toHaveLength(0);
+				expect(fixture.upgrades).toHaveLength(1);
+				expect(fixture.httpRequests).toHaveLength(3);
+				expect(fixture.httpRequests[0]).toEqual(fixture.httpRequests[1]);
+				expect(fixture.httpRequests[0].previous_response_id).toBeUndefined();
+				expect(fixture.httpRequests[0].stream).toBe(true);
+				expect(JSON.stringify(fixture.httpRequests[0].tools)).toContain("bash");
+				expect(JSON.stringify(fixture.httpRequests[2].input)).toContain("TOOL_ROUNDTRIP");
+				expect(await Bun.file(host.effect).text()).toBe("x");
+				const completed = assistantMessages(await host.client.getMessages()).filter(
+					message => message.stopReason !== "error",
 				);
-				throw error;
-			} finally {
-				await fixture.server.stop(true);
-			}
+				expect(completed.map(message => message.usage.totalTokens)).toEqual([8, 8]);
+				expect(assistantText(completed)).toBe("SSE_TOOL_ACCEPTED");
+				rejectUpgrade = false;
+				await prompt("STILL_SSE");
+				expect(fixture.upgrades).toHaveLength(1);
+				expect(fixture.httpRequests).toHaveLength(4);
+				expect(assistantText(await host.client.getMessages())).toBe("SSE_TOOL_ACCEPTEDSSE_STICKY");
+				expect(await host.client.newSession()).toEqual({ cancelled: false });
+				await prompt("NEW_SESSION_WS");
+				expect(fixture.requests).toHaveLength(1);
+				expect(fixture.upgrades).toHaveLength(2);
+				expect(fixture.requests[0].body.previous_response_id).toBeUndefined();
+				expect(JSON.stringify(fixture.requests[0].body.input)).not.toContain("FALLBACK_TOOL");
+				expect(assistantText(await host.client.getMessages())).toBe("WS");
+			});
 		},
 		testTimeout,
 	);
@@ -391,159 +402,176 @@ describe("real CLI Responses WebSocket recovery", () => {
 		async () => {
 			const fixture = endpoint(socket => send(socket, textEvents("OUTAGE_PARTIAL", "resp_outage").slice(0, 4)));
 			const port = fixture.server.port;
-			let restored: { server: { stop(closeActiveConnections?: boolean): Promise<void> | void } } | undefined;
-			try {
-				await withCli(`${fixture.server.url.origin}/v1`, async ({ client, sessionEvents }) => {
-					const partial = waitForEvent(client, event => hasTextDelta(event, "OUTAGE_PARTIAL"));
-					const result = promptToResult(client, "OUTAGE_USER").then(
-						() => ({ error: undefined }),
-						(error: unknown) => ({ error }),
-					);
-					await partial;
-					expect(fixture.requests).toHaveLength(1);
-					await fixture.server.stop(true);
-					// Bounded: the prompt ends in its own failed `prompt_result`, which is the only way
-					// promptToResult rejects, rather than running on with no server.
-					const failed = await result;
-					expect(failed.error).toBeInstanceOf(Error);
-					expect(sessionEvents.filter(event => event.type === "auto_retry_start").length).toBeLessThanOrEqual(1);
-					expect(assistantText(await client.getMessages())).toContain("OUTAGE_PARTIAL");
-					const replacement = endpoint(undefined, { port });
-					restored = replacement;
-					await promptToResult(client, "RESTORED_SAME_SESSION");
-					expect(replacement.upgrades).toHaveLength(0);
-					expect(replacement.httpRequests).toHaveLength(1);
-					expect(assistantText(await client.getMessages())).toContain("HTTP");
-					await client.newSession();
-					await promptToResult(client, "RESTORED_NEW_SESSION");
-					expect(replacement.requests).toHaveLength(1);
-					expect(replacement.httpRequests).toHaveLength(1);
-					expect(assistantText(await client.getMessages())).toBe("WS");
-				});
-			} finally {
-				await restored?.server.stop(true);
+
+			await withCli(fixture, async ({ client, prompt, sessionEvents }) => {
+				const partial = waitForEvent(client, event => hasTextDelta(event, "OUTAGE_PARTIAL"));
+				const result = prompt("OUTAGE_USER").then(
+					() => ({ error: undefined }),
+					(error: unknown) => ({ error }),
+				);
+				await partial;
+				expect(fixture.requests).toHaveLength(1);
 				await fixture.server.stop(true);
-			}
+				const failed = await result;
+				expect(failed.error).toBeInstanceOf(Error);
+				expect(String(failed.error)).not.toContain("Timeout waiting for prompt_result");
+				expect(sessionEvents.filter(event => event.type === "auto_retry_start").length).toBeLessThanOrEqual(1);
+				expect(assistantText(await client.getMessages())).toContain("OUTAGE_PARTIAL");
+				const replacement = endpoint(undefined, { port });
+
+				await prompt("RESTORED_SAME_SESSION");
+				expect(replacement.upgrades).toHaveLength(0);
+				expect(replacement.httpRequests).toHaveLength(1);
+				expect(assistantText(await client.getMessages())).toContain("HTTP");
+				await client.newSession();
+				await prompt("RESTORED_NEW_SESSION");
+				expect(replacement.requests).toHaveLength(1);
+				expect(replacement.httpRequests).toHaveLength(1);
+				expect(assistantText(await client.getMessages())).toBe("WS");
+			});
 		},
 		testTimeout,
 	);
 
-	test(
-		"retains text already delivered over RPC and TurnRecovery sends a new SSE continuation, not a replay",
-		async () => {
-			let socket: ResponsesSocket | undefined;
-			const fixture = endpoint(
-				ws => {
-					socket = ws;
-					send(ws, textEvents("VISIBLE_PREFIX ", "resp_partial").slice(0, 4));
-				},
-				{ httpResponse: () => sse(textEvents("CONTINUED_SUFFIX", "resp_continued")) },
-			);
-			try {
-				await withCli(`${fixture.server.url.origin}/v1`, async ({ client, events }) => {
-					const partial = waitForEvent(client, event => hasTextDelta(event, "VISIBLE_PREFIX"));
-					const result = promptToResult(client, "CONTINUE_USER");
-					await partial;
-					expect(fixture.httpRequests).toHaveLength(0);
-					socket?.terminate();
-					await result;
-					expect(fixture.requests).toHaveLength(1);
-					expect(fixture.httpRequests).toHaveLength(1);
-					const continuation = JSON.stringify(fixture.httpRequests[0].input);
-					expect(continuation).toContain("VISIBLE_PREFIX");
-					expect(continuation).toContain("Continue exactly where it stopped");
-					expect(fixture.httpRequests[0].previous_response_id).toBeUndefined();
-					const messages = await client.getMessages();
-					expect(assistantText(messages)).toBe("VISIBLE_PREFIX CONTINUED_SUFFIX");
-					expect(
-						assistantMessages(messages).some(
-							message =>
-								message.stopReason === "error" &&
-								message.content.some(block => block.type === "text" && block.text === "VISIBLE_PREFIX "),
-						),
-					).toBe(true);
-					expect(events.filter(event => hasTextDelta(event, "VISIBLE_PREFIX"))).toHaveLength(1);
-				});
-			} finally {
-				await fixture.server.stop(true);
-			}
-		},
-		testTimeout,
-	);
-
-	test(
-		"keeps an executed bash result when the next response disconnects without executing the call twice",
-		async () => {
+	test.each(["visible text", "after bash", "unfinished tool"] as const)(
+		"recovers from a websocket disconnect (%s) without repeating work",
+		async phase => {
+			const toolRan = phase === "after bash";
+			const incomplete = phase === "unfinished tool";
 			let project = "";
 			let socket: ResponsesSocket | undefined;
+			let promotedJobId: string | undefined;
+			let runningOutput: string | undefined;
+			let waiting = false;
+			let completedRequest: { connection: number; body: Record<string, unknown> } | undefined;
+			let completedOutput: string | undefined;
+			const protocolFailure = Promise.withResolvers<never>();
 			const fixture = endpoint(
-				(ws, _body, index) => {
-					if (index === 1) send(ws, bashEvents(project));
-					else {
-						socket = ws;
-						send(ws, textEvents("AFTER_TOOL_PARTIAL ", "resp_after_tool").slice(0, 4));
+				(ws, body, index) => {
+					if (toolRan) {
+						try {
+							if (completedRequest) throw new Error("Unexpected WebSocket request after bash completion");
+							if (index === 1) {
+								send(ws, bashEvents(project));
+								return;
+							}
+							if (!Array.isArray(body.input)) throw new Error("Missing bash continuation input");
+							const input: unknown[] = body.input;
+							if (!waiting) {
+								const outputs = input
+									.filter(isRecord)
+									.filter(item => item.type === "function_call_output" && item.call_id === "call_append_once");
+								if (index !== 2 || outputs.length !== 1)
+									throw new Error("Expected one call_append_once output on the first bash continuation");
+								const output = responsesInputText(outputs[0].output);
+								if (output === undefined) throw new Error("Malformed call_append_once output");
+								const running =
+									/(?:^|\n)\[backgrounded as ([^\s,\]]+)(?: \([^\n]*\))?, (?:no deadline|deadline \d+(?:\.\d+)?s total); result arrives as follow-up; never poll\](?:\n|$)/.exec(
+										output,
+									);
+								if (running) {
+									promotedJobId = running[1];
+									runningOutput = output;
+									// A job that ends right after promotion can deliver its completion in this same request.
+									completedOutput = promotedCompletion(input, promotedJobId);
+									if (completedOutput === undefined) {
+										waiting = true;
+										send(ws, textEvents("WAITING_FOR_JOB ", "resp_waiting"));
+										return;
+									}
+								} else {
+									if (!hasCompletedBashOutput(output)) throw new Error("Bash did not complete successfully");
+									completedOutput = output;
+								}
+							} else {
+								if (index !== 3 || promotedJobId === undefined)
+									throw new Error("Unexpected promoted bash continuation");
+								completedOutput = promotedCompletion(input, promotedJobId);
+								if (completedOutput === undefined)
+									throw new Error(`Missing successful completion for background bash job ${promotedJobId}`);
+							}
+							completedRequest = fixture.requests[index - 1];
+						} catch (error) {
+							protocolFailure.reject(error);
+							return;
+						}
 					}
+					socket = ws;
+					send(
+						ws,
+						incomplete
+							? toolEvents("bash", '{"command":"printf x >> effect', "resp_half", "call_half").slice(0, 3)
+							: textEvents("VISIBLE_PREFIX ", "resp_partial").slice(0, 4),
+					);
 				},
-				{ httpResponse: () => sse(textEvents("TOOL_RECOVERED", "resp_tool_recovered")) },
+				{ httpResponse: () => sse(textEvents("SSE_RECOVERY", "resp_continued")) },
 			);
-			try {
-				await withCli(`${fixture.server.url.origin}/v1`, async host => {
-					project = host.project;
-					const executed = waitForEvent(
-						host.client,
-						event => event.type === "tool_execution_end" && event.toolName === "bash",
-					);
-					const partial = waitForEvent(host.client, event => hasTextDelta(event, "AFTER_TOOL_PARTIAL"));
-					const result = promptToResult(host.client, "EXECUTE_ONCE");
-					expect(await executed).toMatchObject({ isError: false });
-					await partial;
+			await withCli(fixture, async host => {
+				project = host.project;
+				const { client, prompt, events } = host;
+				const partial = Promise.race([
+					waitForEvent(client, event =>
+						incomplete
+							? event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_delta"
+							: hasTextDelta(event, "VISIBLE_PREFIX"),
+					),
+					protocolFailure.promise,
+				]);
+				const result = prompt("CONTINUE_USER").then(
+					() => ({ error: undefined }),
+					(error: unknown) => ({ error }),
+				);
+				await partial;
+				expect(fixture.httpRequests).toHaveLength(0);
+				if (toolRan) {
 					expect(await Bun.file(host.effect).text()).toBe("x");
-					expect(JSON.stringify(fixture.requests[1].body.input)).toContain("TOOL_ROUNDTRIP");
-					socket?.terminate();
-					await result;
-					expect(fixture.requests).toHaveLength(2);
-					expect(fixture.httpRequests).toHaveLength(1);
-					expect(JSON.stringify(fixture.httpRequests[0].input)).toContain("TOOL_ROUNDTRIP");
+					expect(completedRequest).toBeDefined();
+					expect(JSON.stringify(completedRequest!.body.input)).toContain("TOOL_ROUNDTRIP");
+					expect(completedOutput).toMatch(/(?:^|\n)TOOL_ROUNDTRIP(?:\n|$)/);
+					expect(completedRequest).toBe(fixture.requests[waiting ? 2 : 1]);
+					if (promotedJobId !== undefined) expect(runningOutput).toContain(`[backgrounded as ${promotedJobId}`);
+				}
+				socket?.terminate();
+				expect((await Promise.race([result, protocolFailure.promise])).error).toBeUndefined();
+				const settled = Promise.withResolvers<void>();
+				const offSettled = client.onSessionSettled(settled.resolve);
+				try {
+					if (!(await client.getState()).isSettled) await Promise.race([settled.promise, protocolFailure.promise]);
+				} finally {
+					offSettled();
+				}
+				expect(fixture.requests).toHaveLength(toolRan ? (waiting ? 3 : 2) : 1);
+				expect(fixture.httpRequests).toHaveLength(1);
+				const [recovery] = fixture.httpRequests;
+				expect(recovery.previous_response_id).toBeUndefined();
+				const replay = JSON.stringify(recovery.input);
+				const messages = await client.getMessages();
+				expect(events.filter(event => event.type === "tool_execution_start")).toHaveLength(toolRan ? 1 : 0);
+				expect(messages.filter(message => message.role === "toolResult")).toHaveLength(toolRan ? 1 : 0);
+				if (toolRan) {
 					expect(await Bun.file(host.effect).text()).toBe("x");
-					expect(host.events.filter(event => event.type === "tool_execution_start")).toHaveLength(1);
-					const messages = await host.client.getMessages();
-					expect(messages.filter(message => message.role === "toolResult")).toHaveLength(1);
-					expect(assistantText(messages)).toBe("AFTER_TOOL_PARTIAL TOOL_RECOVERED");
-				});
-			} finally {
-				await fixture.server.stop(true);
-			}
-		},
-		testTimeout,
-	);
-
-	test(
-		"never executes incomplete tool arguments and recovers the network failure over SSE",
-		async () => {
-			let socket: ResponsesSocket | undefined;
-			const fixture = endpoint(ws => {
-				socket = ws;
-				send(ws, toolEvents("bash", '{"command":"printf x >> effect', "resp_half_tool", "call_half").slice(0, 3));
+					expect(events.find(event => event.type === "tool_execution_end")).toMatchObject({
+						toolName: "bash",
+						isError: false,
+					});
+					expect(replay).toContain("TOOL_ROUNDTRIP");
+				} else expect(await Bun.file(host.effect).exists()).toBe(false);
+				if (!incomplete) {
+					expect(replay).toContain("VISIBLE_PREFIX");
+					expect(replay).toContain("Continue exactly where it stopped");
+					expect(
+						assistantMessages(messages).find(message => message.stopReason === "error")?.content,
+					).toContainEqual(expect.objectContaining({ type: "text", text: "VISIBLE_PREFIX " }));
+					expect(events.filter(event => hasTextDelta(event, "VISIBLE_PREFIX"))).toHaveLength(1);
+				}
+				expect(assistantText(messages)).toBe(
+					incomplete
+						? "SSE_RECOVERY"
+						: waiting
+							? "WAITING_FOR_JOB VISIBLE_PREFIX SSE_RECOVERY"
+							: "VISIBLE_PREFIX SSE_RECOVERY",
+				);
 			});
-			try {
-				await withCli(`${fixture.server.url.origin}/v1`, async host => {
-					const args = waitForEvent(
-						host.client,
-						event => event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_delta",
-					);
-					const result = promptToResult(host.client, "HALF_TOOL_USER");
-					await args;
-					socket?.terminate();
-					await result;
-					expect(await Bun.file(host.effect).exists()).toBe(false);
-					expect(host.events.filter(event => event.type === "tool_execution_start")).toHaveLength(0);
-					expect(fixture.requests).toHaveLength(1);
-					expect(fixture.httpRequests).toHaveLength(1);
-					expect(assistantText(await host.client.getMessages())).toBe("HTTP");
-				});
-			} finally {
-				await fixture.server.stop(true);
-			}
 		},
 		testTimeout,
 	);
@@ -558,42 +586,36 @@ describe("real CLI Responses WebSocket recovery", () => {
 					send(ws, textEvents("CANCEL_PREFIX", "resp_cancel").slice(0, 4));
 				} else send(ws, textEvents("AFTER_CANCEL_WS", "resp_after_cancel"));
 			});
-			try {
-				await withCli(`${fixture.server.url.origin}/v1`, async ({ client, sessionEvents }) => {
-					const partial = waitForEvent(client, event => hasTextDelta(event, "CANCEL_PREFIX"));
-					const result = promptToResult(client, "CANCEL_USER").then(
-						() => undefined,
-						(error: unknown) => error,
-					);
-					await partial;
-					await client.abort();
-					await result;
-					// As waitForSettled, without its deadline: subscribed before asking, so a settle
-					// between the two cannot be missed.
-					const settled = Promise.withResolvers<void>();
-					const offSettled = client.onSessionSettled(settled.resolve);
-					try {
-						if (!(await client.getState()).isSettled) await settled.promise;
-					} finally {
-						offSettled();
-					}
-					if (socket) send(socket, textEvents("LATE_SHOULD_NOT_APPEAR", "resp_late"));
-					await client.getState();
-					expect(fixture.httpRequests).toHaveLength(0);
-					expect(fixture.requests).toHaveLength(1);
-					expect(sessionEvents.filter(event => event.type === "auto_retry_start")).toHaveLength(0);
-					const cancelled = assistantMessages(await client.getMessages());
-					expect(cancelled.some(message => message.stopReason === "aborted")).toBe(true);
-					expect(assistantText(cancelled)).not.toContain("LATE_SHOULD_NOT_APPEAR");
-					await promptToResult(client, "AFTER_CANCEL_USER");
-					expect(fixture.requests).toHaveLength(2);
-					expect(fixture.requests[1].body.previous_response_id).toBeUndefined();
-					expect(fixture.httpRequests).toHaveLength(0);
-					expect(assistantText(await client.getMessages())).toContain("AFTER_CANCEL_WS");
-				});
-			} finally {
-				await fixture.server.stop(true);
-			}
+			await withCli(fixture, async ({ client, prompt, sessionEvents }) => {
+				const partial = waitForEvent(client, event => hasTextDelta(event, "CANCEL_PREFIX"));
+				const result = prompt("CANCEL_USER").then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				await partial;
+				await client.abort();
+				await result;
+				const settled = Promise.withResolvers<void>();
+				const offSettled = client.onSessionSettled(settled.resolve);
+				try {
+					if (!(await client.getState()).isSettled) await settled.promise;
+				} finally {
+					offSettled();
+				}
+				if (socket) send(socket, textEvents("LATE_SHOULD_NOT_APPEAR", "resp_late"));
+				await client.getState();
+				expect(fixture.httpRequests).toHaveLength(0);
+				expect(fixture.requests).toHaveLength(1);
+				expect(sessionEvents.filter(event => event.type === "auto_retry_start")).toHaveLength(0);
+				const cancelled = assistantMessages(await client.getMessages());
+				expect(cancelled.some(message => message.stopReason === "aborted")).toBe(true);
+				expect(assistantText(cancelled)).not.toContain("LATE_SHOULD_NOT_APPEAR");
+				await prompt("AFTER_CANCEL_USER");
+				expect(fixture.requests).toHaveLength(2);
+				expect(fixture.requests[1].body.previous_response_id).toBeUndefined();
+				expect(fixture.httpRequests).toHaveLength(0);
+				expect(assistantText(await client.getMessages())).toContain("AFTER_CANCEL_WS");
+			});
 		},
 		testTimeout,
 	);
@@ -605,52 +627,45 @@ describe("real CLI Responses WebSocket recovery", () => {
 				const fixture = endpoint(socket => {
 					if (phase === "idle") send(socket, textEvents("TIMEOUT_PARTIAL ", "resp_timeout").slice(0, 4));
 				});
-				try {
-					await withCli(
-						`${fixture.server.url.origin}/v1`,
-						async ({ client, events, sessionEvents }) => {
-							await promptToResult(client, "TIMEOUT_USER");
-							expect(fixture.requests).toHaveLength(1);
-							expect(fixture.httpRequests).toHaveLength(1);
-							const failed = events.filter(
+				await withCli(
+					fixture,
+					async ({ client, prompt, events, sessionEvents }) => {
+						await prompt("TIMEOUT_USER");
+						expect(fixture.requests).toHaveLength(1);
+						expect(fixture.httpRequests).toHaveLength(1);
+						const failed = events.filter(
+							event =>
+								event.type === "message_end" &&
+								event.message.role === "assistant" &&
+								event.message.stopReason === "error",
+						);
+						expect(failed).toHaveLength(1);
+						expect(JSON.stringify(failed)).toMatch(/timeout|timed out/i);
+						expect(
+							events.some(
 								event =>
 									event.type === "message_end" &&
 									event.message.role === "assistant" &&
-									event.message.stopReason === "error",
+									event.message.stopReason === "aborted",
+							),
+						).toBe(false);
+						expect(assistantText(await client.getMessages())).toBe(
+							phase === "idle" ? "TIMEOUT_PARTIAL HTTP" : "HTTP",
+						);
+						if (phase === "idle") {
+							expect(JSON.stringify(fixture.httpRequests[0].input)).toContain(
+								"Continue exactly where it stopped",
 							);
-							expect(failed).toHaveLength(1);
-							expect(JSON.stringify(failed)).toMatch(/timeout|timed out/i);
-							expect(
-								events.some(
-									event =>
-										event.type === "message_end" &&
-										event.message.role === "assistant" &&
-										event.message.stopReason === "aborted",
-								),
-							).toBe(false);
-							expect(assistantText(await client.getMessages())).toBe(
-								phase === "idle" ? "TIMEOUT_PARTIAL HTTP" : "HTTP",
-							);
-							if (phase === "idle") {
-								expect(JSON.stringify(fixture.httpRequests[0].input)).toContain(
-									"Continue exactly where it stopped",
-								);
-							} else {
-								expect(sessionEvents.some(event => event.type === "auto_retry_start")).toBe(true);
-							}
-							await promptToResult(client, "STICKY_AFTER_TIMEOUT");
-							expect(fixture.requests).toHaveLength(1);
-							expect(fixture.httpRequests).toHaveLength(2);
-						},
-						// Only the budget under test is on. The first-event budget is also the WebSocket
-						// connect timeout, so the idle case turns it off: a loaded machine cannot spend it
-						// on the handshake or before the partial arrives. The first-event case cannot turn
-						// it off, so a handshake slower than 1 s still falls back to SSE before the request.
-						{ first: phase === "idle" ? 0 : 1, idle: phase === "idle" ? 0.2 : 0 },
-					);
-				} finally {
-					await fixture.server.stop(true);
-				}
+						} else {
+							expect(sessionEvents.some(event => event.type === "auto_retry_start")).toBe(true);
+						}
+						await prompt("STICKY_AFTER_TIMEOUT");
+						expect(fixture.requests).toHaveLength(1);
+						expect(fixture.httpRequests).toHaveLength(2);
+					},
+					// Only the watchdog under test is on; the first-event budget also bounds the handshake.
+					{ first: phase === "idle" ? 0 : 1, idle: phase === "idle" ? 0.2 : 0 },
+				);
 			},
 			testTimeout,
 		);

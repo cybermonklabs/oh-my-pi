@@ -2,7 +2,8 @@
  * Worker-side {@link AsyncJobManagerApi} over the root's main-thread manager.
  *
  * Every query and command runs on main: synchronous methods through
- * `callSync`, async ones through `call`. Job rows come back as
+ * `callSync` (`releaseForegroundJob`, which returns nothing, as an ordered
+ * notification), async ones through `call`. Job rows come back as
  * {@link RemoteAsyncJob}s built from {@link AsyncJobWire} projections, with
  * local equivalents of the live fields:
  *
@@ -16,19 +17,14 @@
  * A job registered here keeps its body in this thread: main calls the `run`
  * function across the link and aborts it through the run context's signal.
  * Its `process` / `widgetInputs` stay here too; main reads them through a
- * {@link WireJobFeed} whose pulls and final push this module answers. The
- * exported `run` runs its body once and keeps none of it afterwards, and the
- * feed lets go of the inputs after its final push; only the manager keeps
- * them, for as long as {@link LOCAL_INPUTS_RETENTION_MS} says, and attaches
- * them only to a row of the registration they came with (its
- * `registrationId`): a later job main gives the same id gets none of them.
+ * {@link WireJobFeed} whose pulls and final push this module answers. The run body is one-shot and the feed drops
+ * its inputs after that push. Local inputs remain readable only for their registration, until main discards
+ * a released foreground row or the settled background inputs expire.
  */
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { JobWidgetView } from "../../tools/details/job-widget";
 import type {
 	AsyncJob,
-	AsyncJobBackgroundOptions,
 	AsyncJobDeliverySink,
-	AsyncJobDeliveryState,
 	AsyncJobDetails,
 	AsyncJobFilter,
 	AsyncJobManagerApi,
@@ -41,7 +37,7 @@ import type {
 	AsyncJobType,
 } from "../../async/job-manager";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
-import type { RemoteObject } from "../rpc";
+import { type RemoteObject, remoteClass } from "../rpc";
 import {
 	type AsyncJobManagerProtocol,
 	type AsyncJobWire,
@@ -59,13 +55,9 @@ import { ignoreSettle, localUnsubscribe } from "./support";
 /**
  * How long a settled job's live `process` / `widgetInputs` stay readable here
  * (e.g. `proc://<id>/streams` after the job ended). Longer than main's default
- * row retention, so the row is gone first. A released foreground job's inputs
- * go when main discards its row (at the later of its release and its settle),
- * as main tells this worker; a job main promoted first keeps them.
+ * row retention, so the row is gone first.
  */
 const LOCAL_INPUTS_RETENTION_MS = 10 * 60 * 1000;
-
-type Remote = RemoteObject<AsyncJobManagerProtocol>;
 
 /** Live inputs of a job registered from this worker. */
 interface LocalInputs {
@@ -73,10 +65,9 @@ interface LocalInputs {
 	readonly widgetInputs?: JobWidgetInputs;
 }
 
-/** A job registered from this worker with live inputs, and which of main's rows they belong to. */
+/** Live inputs belong to an exact registration, never just a display id. */
 interface LocalJob {
 	readonly inputs: LocalInputs;
-	/** Main's {@link AsyncJobWire.registrationId} of the row this worker registered. */
 	readonly registrationId: number;
 }
 
@@ -137,7 +128,7 @@ class WorkerJobFeed {
 		};
 	}
 
-	/** Let go of the inputs once main has the final delta; a later pull reads none. */
+	/** The final push transferred the output to main; later pulls retain no inputs. */
 	close(): void {
 		this.#inputs = {};
 		this.#offsets.clear();
@@ -216,10 +207,14 @@ export class RemoteAsyncJob implements AsyncJob {
 }
 
 /** Worker-side {@link JobWidgetRegistry} over the root's main-thread widgets. */
-class RemoteJobWidgets implements JobWidgetRegistry {
-	readonly #remote: Remote;
+class RemoteJobWidgets
+	extends remoteClass<AsyncJobManagerProtocol>()({ forget: ["notify", "widgetForget"] })
+	implements JobWidgetRegistry
+{
+	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
 
-	constructor(remote: Remote) {
+	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
+		super(remote);
 		this.#remote = remote;
 	}
 
@@ -239,18 +234,11 @@ class RemoteJobWidgets implements JobWidgetRegistry {
 		return localUnsubscribe(this.#remote.callSync("widgetSubscribe", listener));
 	}
 
-	forget(jobId: string): void {
-		this.#remote.notify("widgetForget", jobId);
-	}
-
 	/** The root session owns the widgets; a worker never disposes them. */
 	dispose(): void {}
 }
 
-/**
- * A worker job body's run context over main's. Module-level, so a body that keeps its context
- * keeps no scope of `register` or of the exported run.
- */
+/** Kept run contexts must not capture a registration's body or feed. */
 function localRunContext(ctx: WireRunContext): AsyncJobRunContext {
 	return {
 		jobId: ctx.jobId,
@@ -261,12 +249,38 @@ function localRunContext(ctx: WireRunContext): AsyncJobRunContext {
 }
 
 /** Worker-side root job manager; see the module doc. */
-export class RemoteAsyncJobManager implements AsyncJobManagerApi {
-	readonly #remote: Remote;
+export class RemoteAsyncJobManager
+	extends remoteClass<AsyncJobManagerProtocol>()({
+		atCapacity: "get",
+		publishFailed: "callSync",
+		backgroundJob: "callSync",
+		/** A notification: nothing to wait for, and every later call reaches main after it. */
+		releaseForegroundJob: "notify",
+		getDeliveryState: "callSync",
+		hasPendingDeliveries: "callSync",
+		watchJobs: "callSync",
+		unwatchJobs: "callSync",
+		acknowledgeDeliveries: "callSync",
+		consumeJobResults: "callSync",
+		isJobResultConsumed: "callSync",
+		transferJobs: "callSync",
+		evictCompletedJobs: "callSync",
+		getEvictedJob: "callSync",
+		getEvictedJobs: "callSync",
+		waitForAll: "call",
+		waitForOwnerJobs: "call",
+		drainDeliveries: "call",
+		isDeliverySuppressed: "callSync",
+		isDeliveryPending: "callSync",
+		isDeliverySuperseded: "callSync",
+		/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
+		setRetainedArtifactsCleanup: "notify",
+	})
+	implements AsyncJobManagerApi
+{
+	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
 	readonly #local = new Map<string, LocalJob>();
-	/** Retention timers of settled jobs' local inputs, by id; each captures only its id. */
 	readonly #expiry = new Map<string, NodeJS.Timeout>();
-	/** Main discarded the row of a released foreground job: its inputs go, if they are still that registration's. */
 	readonly #discarded = (jobId: string, registrationId: number): void => {
 		if (this.#local.get(jobId)?.registrationId === registrationId) this.#dropLocal(jobId);
 	};
@@ -274,7 +288,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 	readonly #controllers = new Map<string, AbortController>();
 	#widgets: RemoteJobWidgets | null | undefined;
 
-	constructor(remote: Remote) {
+	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
+		super(remote);
 		this.#remote = remote;
 	}
 
@@ -285,12 +300,12 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#widgets ?? undefined;
 	}
 
-	get atCapacity(): boolean {
-		return this.#remote.callSync("atCapacity");
-	}
-
 	onJobSettled(listener: () => void): () => void {
 		return localUnsubscribe(this.#remote.callSync("onJobSettled", listener));
+	}
+
+	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void {
+		return localUnsubscribe(this.#remote.callSync("onJobsChanged", listener, ids));
 	}
 
 	onDeliverySettled(listener: () => void): () => void {
@@ -303,11 +318,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 				? { process: options.process, widgetInputs: options.widgetInputs }
 				: undefined;
 		const feed = inputs ? new WorkerJobFeed(inputs) : undefined;
-		// One-shot: main runs each body once, and the exported `wired` keeps none of it afterwards.
-		let pending: { readonly run: AsyncJobRun; readonly feed: WorkerJobFeed | undefined } | undefined = {
-			run,
-			feed,
-		};
+		let pending: { readonly run: AsyncJobRun; readonly feed: WorkerJobFeed | undefined } | undefined = { run, feed };
 		const wired: WireJobRun = async ctx => {
 			const body = pending;
 			pending = undefined;
@@ -316,7 +327,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 				return await body.run(localRunContext(ctx));
 			} finally {
 				if (body.feed) {
-					// Sent ahead of the result, so main's final widget read sees the job's last output.
+					// Ordered before the result, so main's last widget read sees all output.
 					if (ctx.pushFeed) ignoreSettle(ctx.pushFeed(body.feed.delta()));
 					body.feed.close();
 					this.#settleLocal(ctx.jobId);
@@ -325,6 +336,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		};
 		const wireOptions: WireRegisterOptions = {
 			id: options?.id,
+			slug: options?.slug,
 			ownerId: options?.ownerId,
 			messageFailureOwners: options?.messageFailureOwners,
 			agentId: options?.agentId,
@@ -336,7 +348,6 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 			onDiscard: inputs ? this.#discarded : undefined,
 		};
 		const { id, registrationId } = this.#remote.callSync("register", type, label, wired, wireOptions);
-		// A reused id (a released foreground job's, an evicted job's) drops what the earlier job left here.
 		this.#dropLocal(id);
 		if (inputs) this.#local.set(id, { inputs, registrationId });
 		return id;
@@ -349,7 +360,6 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		options: { id?: string; ownerId?: string; agentId?: string },
 	): string {
 		const id = this.#remote.callSync("publishCompleted", type, label, result, options);
-		// A reused id drops what the earlier job left here; a published row has no live inputs.
 		this.#dropLocal(id);
 		return id;
 	}
@@ -379,56 +389,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#rows(this.#remote.callSync("getAllJobs", filter));
 	}
 
-	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean {
-		return this.#remote.callSync("backgroundJob", jobId, options);
-	}
-
-	/**
-	 * A notification: nothing to wait for, and every later call reaches main after it. Main tells
-	 * this worker once it discards the row, and the job's local inputs go then.
-	 */
-	releaseForegroundJob(jobId: string): void {
-		this.#remote.notify("releaseForegroundJob", jobId);
-	}
-
-	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState {
-		return this.#remote.callSync("getDeliveryState", filter);
-	}
-
-	hasPendingDeliveries(filter?: AsyncJobFilter): boolean {
-		return this.#remote.callSync("hasPendingDeliveries", filter);
-	}
-
-	watchJobs(jobIds: string[]): number {
-		return this.#remote.callSync("watchJobs", jobIds);
-	}
-
-	unwatchJobs(jobIds: string[]): number {
-		return this.#remote.callSync("unwatchJobs", jobIds);
-	}
-
-	acknowledgeDeliveries(jobIds: string[]): number {
-		return this.#remote.callSync("acknowledgeDeliveries", jobIds);
-	}
-
-	consumeJobResults(jobIds: string[]): number {
-		return this.#remote.callSync("consumeJobResults", jobIds);
-	}
-
-	isJobResultConsumed(jobId: string): boolean {
-		return this.#remote.callSync("isJobResultConsumed", jobId);
-	}
-
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
 		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
-	}
-
-	evictCompletedJobs(filter?: AsyncJobFilter): number {
-		return this.#remote.callSync("evictCompletedJobs", filter);
-	}
-
-	waitForAll(): Promise<void> {
-		return this.#remote.call("waitForAll");
 	}
 
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void {
@@ -439,28 +401,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		);
 	}
 
-	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean> {
-		return this.#remote.call("waitForOwnerJobs", ownerId, options);
-	}
-
 	cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number, reason: unknown): Promise<AsyncJobReapResult> {
 		return this.#remote.call("cancelAndReapOwnerJobs", ownerId, deadlineAt, toWireReason(reason));
-	}
-
-	drainDeliveries(options?: { timeoutMs?: number; filter?: AsyncJobFilter }): Promise<boolean> {
-		return this.#remote.call("drainDeliveries", options);
-	}
-
-	isDeliverySuppressed(jobId: string): boolean {
-		return this.#remote.callSync("isDeliverySuppressed", jobId);
-	}
-
-	isDeliveryPending(jobId: string): boolean {
-		return this.#remote.callSync("isDeliveryPending", jobId);
-	}
-
-	isDeliverySuperseded(jobId: string): boolean {
-		return this.#remote.callSync("isDeliverySuperseded", jobId);
 	}
 
 	/** One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle or link loss. */
@@ -500,16 +442,9 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return controller;
 	}
 
-	/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
-	setRetainedArtifactsCleanup(jobId: string, cleanup: (() => Promise<void>) | undefined): void {
-		this.#remote.notify("setRetainedArtifactsCleanup", jobId, cleanup);
-	}
-
-	/** A row of `wire`, with this worker's live inputs only when it is the row their registration made. */
 	#row(wire: AsyncJobWire): RemoteAsyncJob {
 		let local = this.#local.get(wire.id);
 		if (local && local.registrationId !== wire.registrationId) {
-			// Main gave the id to a later job: the inputs belong to a row that is gone.
 			this.#dropLocal(wire.id);
 			local = undefined;
 		}
@@ -520,10 +455,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return wires.map(wire => this.#row(wire));
 	}
 
-	/**
-	 * The run of `jobId` settled here: its inputs stay readable for the retention time, unless main
-	 * discards its row first (see {@link #discarded}).
-	 */
+	/** Retain background inputs for stream readers; main's discard notification releases foreground inputs earlier. */
 	#settleLocal(jobId: string): void {
 		if (!this.#local.has(jobId)) return;
 		const timer = setTimeout(() => this.#dropLocal(jobId), LOCAL_INPUTS_RETENTION_MS);
@@ -531,7 +463,6 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		this.#expiry.set(jobId, timer);
 	}
 
-	/** Forget the local inputs of `jobId` and stop its retention timer. */
 	#dropLocal(jobId: string): void {
 		clearTimeout(this.#expiry.get(jobId));
 		this.#expiry.delete(jobId);

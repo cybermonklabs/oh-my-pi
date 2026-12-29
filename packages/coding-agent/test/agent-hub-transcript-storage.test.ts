@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { agentTranscriptSource, createAgentHubRuntime } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import type { AgentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-transcript-viewer";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
@@ -18,9 +19,11 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { type AgentTranscriptSource, AgentTranscriptViewer } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
+import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
+import { initTheme } from "../src/ui/theme/service";
+import { mountLayer } from "./helpers/layer-terminal";
 import { LEASE_BACKENDS, openLeaseDb, STILL } from "./session/sql-session-lease-fixture";
 
 const TS = "2026-11-02T00:00:00.000Z";
@@ -45,7 +48,7 @@ async function openStorage(kind: "file" | "sql"): Promise<{ storage: SessionStor
 beforeAll(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
-	await initTheme();
+	initTheme();
 });
 
 afterAll(() => {
@@ -91,45 +94,50 @@ describe("Agent Hub transcript viewer storage", () => {
 				sessionFile,
 				status: "parked",
 			});
-			// The viewer asks for a render whenever loaded rows change: that is the signal to read the body.
-			const renderWaiters: (() => void)[] = [];
 			vi.useFakeTimers();
-			const viewer = new AgentTranscriptViewer({
+			const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+			const settleReads = async () => {
+				for (let index = 0; index < reads.mock.results.length; index++) {
+					await Promise.resolve(reads.mock.results[index]!.value).catch(() => {});
+				}
+				await Promise.resolve();
+				await Promise.resolve();
+			};
+			const model = new AgentTranscriptViewerModel({
 				transcript: agentTranscriptSource,
 				agentId: AGENT_ID,
 				registry: agents,
-				ui: { requestRender: () => {}, requestComponentRender: () => {} } as never,
-				cwd: "/tmp",
+				terminalRows: () => 24,
 				expandKeys: ["ctrl+o"],
 				hubKeys: ["ctrl+s"],
-				requestRender: () => {
-					for (const resolve of renderWaiters.splice(0)) resolve();
-				},
 				onClose: () => {},
 				onHubClose: () => {},
 			});
-			cleanups.push(() => viewer.dispose());
+			const viewer = mountLayer(() => AgentTranscriptViewer({ model }), {
+				columns: 100,
+				rows: 24,
+				focusKind: "editor",
+			});
+			cleanups.push(() => {
+				viewer.dispose();
+				model.dispose();
+			});
 			const body = () =>
 				viewer
 					.render(100)
 					.map(line => Bun.stripANSI(line))
 					.join("\n");
-			const untilBodyShows = async (marker: string) => {
-				while (!body().includes(marker)) {
-					const { promise, resolve } = Promise.withResolvers<void>();
-					renderWaiters.push(resolve);
-					await promise;
-				}
-			};
 
-			await untilBodyShows("FIRSTVIEWMARKER");
+			await settleReads();
+			expect(body()).toContain("FIRSTVIEWMARKER");
 
 			const writer = storage.openWriter(sessionFile, { flags: "a" });
 			await writer.append(`${userLine("u2", "APPENDEDVIEWMARKER")}\n`);
 			await writer.close();
 			// One poll interval notices the growth.
 			vi.advanceTimersByTime(250);
-			await untilBodyShows("APPENDEDVIEWMARKER");
+			await settleReads();
+			expect(body()).toContain("APPENDEDVIEWMARKER");
 			// The tail appends the new entry; it does not replay what was already shown.
 			expect(body().match(/FIRSTVIEWMARKER/g)).toHaveLength(1);
 		});
@@ -148,18 +156,25 @@ describe("Agent Hub transcript viewer storage", () => {
 		const lines = [header];
 		for (let n = 0; n < LINES; n++) lines.push(userLine(`u${n}`, `WINDOWLINE${n}MARK ${"w".repeat(300)}`));
 		const content = Buffer.from(`${lines.join("\n")}\n`);
-		// Each read answers one window, as the source over a long stored transcript does.
+		// Each read answers one window (or the fewer bytes a capped read asks for), as the source over a
+		// long stored transcript does.
 		const readEnds: number[] = [];
-		let read = Promise.resolve("");
+		const reads: Promise<string>[] = [];
 		const source: AgentTranscriptSource = {
 			stat: () => ({ size: content.byteLength, mtimeMs: 1 }),
-			readFrom: (_file, offset) => {
-				const end = Math.min(content.byteLength, offset + WINDOW);
+			readFrom: (_file, offset, maxBytes) => {
+				const end = Math.min(content.byteLength, offset + Math.min(WINDOW, maxBytes ?? WINDOW));
 				readEnds.push(end);
-				read = Promise.resolve(content.subarray(offset, end).toString("utf-8"));
+				const read = Promise.resolve(content.subarray(offset, end).toString("utf-8"));
+				reads.push(read);
 				return read;
 			},
 			parseEntries: agentTranscriptSource.parseEntries,
+		};
+		// Every read the viewer started has been handled and its load has settled: a poll skips while one loads.
+		const settle = async () => {
+			for (let i = 0; i < reads.length; i++) await reads[i];
+			for (let tick = 0; tick < 10; tick++) await Promise.resolve();
 		};
 		const agents = new AgentRegistry();
 		agents.register({
@@ -172,26 +187,31 @@ describe("Agent Hub transcript viewer storage", () => {
 			status: "parked",
 		});
 		vi.useFakeTimers();
-		const viewer = new AgentTranscriptViewer({
+		const model = new AgentTranscriptViewerModel({
 			transcript: source,
 			agentId: AGENT_ID,
 			registry: agents,
-			ui: { requestRender: () => {}, requestComponentRender: () => {} } as never,
-			cwd: "/tmp",
+			terminalRows: () => 24,
 			expandKeys: ["ctrl+o"],
 			hubKeys: ["ctrl+s"],
-			requestRender: () => {},
 			onClose: () => {},
 			onHubClose: () => {},
 		});
-		cleanups.push(() => viewer.dispose());
-		// The viewer handles a read before a later wait on the same promise resumes.
-		await read;
+		const viewer = mountLayer(() => AgentTranscriptViewer({ model }), {
+			columns: 100,
+			rows: 24,
+			focusKind: "editor",
+		});
+		cleanups.push(() => {
+			viewer.dispose();
+			model.dispose();
+		});
+		await settle();
 		while (readEnds.length <= LINES) {
-			const reads = readEnds.length;
+			const before = readEnds.length;
 			vi.advanceTimersByTime(250);
-			if (readEnds.length === reads) break;
-			await read;
+			if (readEnds.length === before) break;
+			await settle();
 		}
 
 		// No poll idled while a window stopped short of the end: the reads reached it.
@@ -272,15 +292,16 @@ describe("Agent Hub transcript viewer storage", () => {
 				const reads: Promise<string>[] = [];
 				const source: AgentTranscriptSource = {
 					...transcript,
-					readFrom: (file, offset) => {
-						const read = transcript.readFrom(file, offset);
+					readFrom: (file, offset, maxBytes) => {
+						const read = transcript.readFrom(file, offset, maxBytes);
 						reads.push(read);
 						return read;
 					},
 				};
-				// Every read the viewer started has been handled: it handles a read before a later wait on it resumes.
+				// Every read the viewer started has been handled and its load has settled: a poll skips while one loads.
 				const settle = async () => {
 					for (let i = 0; i < reads.length; i++) await reads[i];
+					for (let tick = 0; tick < 10; tick++) await Promise.resolve();
 				};
 				const agents = new AgentRegistry();
 				agents.register({
@@ -293,20 +314,26 @@ describe("Agent Hub transcript viewer storage", () => {
 					status: "parked",
 				});
 				vi.useFakeTimers();
-				const viewer = new AgentTranscriptViewer({
+				// Tall enough to show every turn, so a render shows all the rows the viewer holds.
+				const model = new AgentTranscriptViewerModel({
 					transcript: source,
 					agentId: AGENT_ID,
 					registry: agents,
-					// Tall enough to show every turn, so a render shows all the rows the viewer holds.
-					ui: { requestRender: () => {}, requestComponentRender: () => {}, terminal: { rows: 10_000 } } as never,
-					cwd: "/tmp",
+					terminalRows: () => 10_000,
 					expandKeys: ["ctrl+o"],
 					hubKeys: ["ctrl+s"],
-					requestRender: () => {},
 					onClose: () => {},
 					onHubClose: () => {},
 				});
-				cleanups.push(() => viewer.dispose());
+				const viewer = mountLayer(() => AgentTranscriptViewer({ model }), {
+					columns: 100,
+					rows: 10_000,
+					focusKind: "editor",
+				});
+				cleanups.push(() => {
+					viewer.dispose();
+					model.dispose();
+				});
 				await settle();
 				const shown = (tag: string) => {
 					const rendered = viewer

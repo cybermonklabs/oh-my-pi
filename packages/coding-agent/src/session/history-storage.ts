@@ -2,18 +2,24 @@ import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+	AsyncDrain,
 	type BackgroundSqliteSteps,
 	checkpointWal,
 	createIndexesIfUnlocked,
 	getHistoryDbPath,
+	isSqliteCorruptionError,
 	logger,
 	openSqliteDatabaseSync,
 	postmortem,
 	readSalvageableRows,
+	type SqliteFileIdentity,
+	sqliteFileIdentity,
 	startBackgroundSqliteSteps,
 	writeIfUnlocked,
 } from "@oh-my-pi/pi-utils";
+import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { closeSessionIndex, salvageSessionIndex } from "./session-index";
+import { inWindow, type TimeWindow } from "./time-window";
 
 /** A unique prompt with provenance from its most recent submission. */
 export interface HistoryEntry {
@@ -37,6 +43,8 @@ export interface HistoryFilter {
 	cwd?: string;
 	/** Exact session id of the prompt's latest submission. */
 	sessionId?: string;
+	/** Window holding the prompt's latest submission. */
+	window?: TimeWindow;
 }
 
 type HistoryRow = {
@@ -48,6 +56,24 @@ type HistoryRow = {
 	use_count: number;
 };
 
+/** A submitted prompt awaiting the deferred write, with its provenance bound at submission. */
+interface QueuedPrompt {
+	prompt: string;
+	cwd: string | undefined;
+	sessionId: string | undefined;
+	/** Unix seconds at submission, written as `created_at` so the row keeps its submission time. */
+	createdAt: number;
+}
+
+/**
+ * Delay before submitted prompts are written. The write is a disk-bound
+ * transaction; deferring it past the submit keystroke lets the frame answering
+ * Enter paint first and coalesces prompts submitted in quick succession.
+ * {@link HistoryStorage.close} and the exit-only postmortem hook flush the
+ * queue, so only a hard kill inside this window loses a prompt.
+ */
+const HISTORY_FLUSH_DELAY_MS = 100;
+
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 /**
@@ -57,6 +83,16 @@ const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
  */
 function readableRowClause(table: string): string {
 	return `typeof(${table}prompt) = 'text' AND typeof(${table}created_at) = 'integer' AND typeof(${table}use_count) = 'integer'`;
+}
+
+/**
+ * Whether a queued `prompt` answers a query as {@link HistoryStorage.search}
+ * matches stored rows: every term as an FTS phrase prefix (`words`), or every
+ * term as a literal substring under LIKE's ASCII-only case folding.
+ */
+function promptMatchesTerms(prompt: string, terms: string[], words: WordQuery): boolean {
+	const likeText = prompt.replace(/[A-Z]+/g, run => run.toLowerCase());
+	return terms.every(term => likeText.includes(term)) || words.test(prompt);
 }
 
 // Escape LIKE wildcards so user input is treated as literal text.
@@ -117,6 +153,20 @@ const HISTORY_FILTER_INDEXES = [
 ] as const;
 
 /**
+ * Removes a deleted prompt from the trigram index, only when the index holds it: FTS5 keeps one
+ * `history_trigram_docsize` row per indexed row, and a row the background build has not reached yet has none. A
+ * `delete` of a row the index does not hold would corrupt it. The trigger does not read the build's range, since
+ * whichever process ends the build drops that table, and this trigger has to outlive it.
+ */
+const HISTORY_TRIGRAM_DELETE_DDL = `
+CREATE TRIGGER history_trigram_ad AFTER DELETE ON history
+WHEN EXISTS (SELECT 1 FROM history_trigram_docsize WHERE id = old.id)
+BEGIN
+	INSERT INTO history_trigram(history_trigram, rowid, prompt) VALUES ('delete', old.id, old.prompt);
+END;
+`;
+
+/**
  * Trigram full-text index of `history`, which finds the prompts that contain a substring search token. A store made
  * before it gets it empty, with `history_trigram_build` holding the id range a background build still has to index,
  * `(next_id, end_id]`; the insert trigger indexes every other new row, so each row is indexed exactly once. The build
@@ -132,6 +182,7 @@ WHEN new.id > (SELECT end_id FROM history_trigram_build) OR new.id <= (SELECT ne
 BEGIN
 	INSERT INTO history_trigram(rowid, prompt) VALUES (new.id, new.prompt);
 END;
+${HISTORY_TRIGRAM_DELETE_DDL}
 `;
 
 /** Run in the transaction that indexes the last row of the build's range. */
@@ -142,6 +193,31 @@ CREATE TRIGGER history_trigram_ai AFTER INSERT ON history BEGIN
 END;
 DROP TABLE history_trigram_build;
 `;
+
+/**
+ * Makes the trigram index, empty, with its build pending over every stored row, in place of whatever trigram objects
+ * the store holds. An index without `history_trigram_ad` is replaced, not repaired: a delete fires only the triggers
+ * the store has, so deletes made while it had no delete trigger left their prompts in it.
+ */
+const HISTORY_TRIGRAM_REMAKE_DDL = `
+DROP TRIGGER IF EXISTS history_trigram_ai;
+DROP TRIGGER IF EXISTS history_trigram_ad;
+DROP TABLE IF EXISTS history_trigram_build;
+DROP TABLE IF EXISTS history_trigram;
+${HISTORY_TRIGRAM_BUILD_DDL}
+`;
+
+/**
+ * Whether `db` holds a trigram index this store may read: one with `history_trigram_ad`, which every index this store
+ * makes gets in the transaction that makes it. Another writer can make the index without that trigger, and deletes may
+ * then have left prompts in it.
+ */
+function trigramIndexTrusted(db: Database): boolean {
+	return (
+		db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_trigram'").get() !== null &&
+		db.query("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='history_trigram_ad'").get() !== null
+	);
+}
 
 /** Bytes of prompt text one build step indexes at most (and at least one row), which keeps its write lock short. */
 const TRIGRAM_BUILD_STEP_BYTES = 64 * 1024;
@@ -179,6 +255,17 @@ const RECENT_WINDOW = 100;
 
 let cancelExitCleanup: (() => void) | undefined;
 
+/** An integrity-check failure as SQLITE_CORRUPT, which hands the store to quarantine and salvage. */
+function corruptStoreError(detail: string): Error {
+	return Object.assign(new Error(`database disk image is malformed (${detail})`), { code: "SQLITE_CORRUPT" });
+}
+
+/** Statements prepared on one connection; replaced together when the store is repaired. */
+interface HistoryStatements {
+	upsertRow: Statement;
+	sessionMatches: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
+}
+
 /** Stores searchable prompts with only their latest project and session metadata. */
 export class HistoryStorage {
 	#db: Database;
@@ -187,18 +274,42 @@ export class HistoryStorage {
 	#addListener?: () => void;
 	#errorListener?: (error: unknown) => void;
 	#writeFailureReported = false;
+	/** Prompts accepted by {@link add} and not yet written, oldest first: always the drain's pending batch. */
+	#queued: QueuedPrompt[] = [];
+	/** Coalesces submitted prompts into one deferred transaction off the submit keystroke. */
+	#drain = new AsyncDrain<QueuedPrompt>(HISTORY_FLUSH_DELAY_MS, { unref: true });
+	/** Negative stand-in ids handed out for queued prompts without a stored row, keyed by prompt. */
+	#provisionalIds = new Map<string, number>();
 
-	// Prepared statements
-	#upsertRowStmt: Statement;
-	// Ordered reads, prepared on first use and keyed by their SQL.
+	readonly #dbPath: string;
+	/** Whether `#db` and `#stmts` are open; false after a repair that could not reattach to any store. */
+	#connected = false;
+	/** The file `#db` was opened on; another process's quarantine replaces the file behind `#dbPath`. */
+	#identity: SqliteFileIdentity = undefined;
+
+	// Prepared statements, made by #attach for each connection
+	#stmts: HistoryStatements;
+	// Ordered reads, prepared on first use and keyed by their SQL; closed with the connection.
 	#readStmts = new Map<string, Statement>();
-	// Until the trigram index is built every substring token is matched by LIKE alone, as before the index.
+	// Until a trigram index this store may read is built, every substring term is matched by LIKE alone, as before the
+	// index; #attach sets it per connection.
 	#hasTrigram = false;
+	// The background build of the trigram index on the current connection; stopped with the connection.
 	#trigramBuild?: BackgroundSqliteSteps;
+	// Set while another process's write lock kept this connection from making or replacing the trigram index; each
+	// write of this store tries again.
+	#trigramRetry = false;
 
-	private constructor(db: Database) {
+	private constructor(db: Database, dbPath: string) {
+		this.#dbPath = dbPath;
 		this.#db = db;
+		this.#stmts = this.#attach();
+		this.#connected = true;
+	}
 
+	/** Initializes the schema on the current connection and prepares this store's statements on it. */
+	#attach(): HistoryStatements {
+		this.#identity = sqliteFileIdentity(this.#dbPath);
 		// One-shot statements go through the query cache, which close() finalizes; a
 		// stray prepare() would turn close() into a zombie that keeps the files open.
 		const hadFts = this.#hasTable("history_fts");
@@ -220,6 +331,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(prompt, content='histo
 CREATE TRIGGER IF NOT EXISTS history_ai AFTER INSERT ON history BEGIN
 	INSERT INTO history_fts(rowid, prompt) VALUES (new.id, new.prompt);
 END;
+CREATE TRIGGER IF NOT EXISTS history_ad AFTER DELETE ON history BEGIN
+	INSERT INTO history_fts(history_fts, rowid, prompt) VALUES ('delete', old.id, old.prompt);
+END;
 		`);
 
 		if (rebuilt || !hadFts) {
@@ -230,17 +344,25 @@ END;
 			}
 		}
 		this.#assertRecentWindowReadable();
-		this.#upsertRowStmt = this.#db.prepare(`
+		const sessionMatches = this.#db.prepare<{ id: number; session_id: string; created_at: number }, [string]>(`
+			SELECT h.id, h.session_id, h.created_at
+			FROM history_fts JOIN history h ON h.id = history_fts.rowid
+			WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")}
+				AND typeof(h.session_id) = 'text' AND h.session_id != ''
+			ORDER BY h.created_at DESC, h.id DESC
+		`);
+		const upsertRow = this.#db.prepare(`
 INSERT INTO history (prompt, created_at, cwd, session_id)
-VALUES (?, ${SQLITE_NOW_EPOCH}, ?, ?)
+VALUES (?, ?, ?, ?)
 ON CONFLICT(prompt) DO UPDATE SET
 	created_at = excluded.created_at,
 	cwd = excluded.cwd,
 	session_id = excluded.session_id,
 	use_count = history.use_count + 1
 		`);
-		// Last, so a constructor that throws on a corrupt store leaves no build timer behind on its handle.
+		// Last, so an open that throws on a corrupt store leaves no build timer behind on its handle.
 		this.#startTrigramIndex();
+		return { upsertRow, sessionMatches };
 	}
 
 	/**
@@ -255,32 +377,37 @@ ON CONFLICT(prompt) DO UPDATE SET
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 		// Windows cannot move history.db aside while the session index holds it open.
 		closeSessionIndex();
-		let backupPath = undefined as string | undefined;
-		const instance = openSqliteDatabaseSync(
-			dbPath,
-			db => {
-				const instance = new HistoryStorage(db);
-				// Exit-only: a keep-alive cleanup leaves the handle valid so the editor can
-				// keep submitting prompts; the real exit closes. Register before publishing
-				// so a real-exit-in-progress late registration cannot close this instance.
-				cancelExitCleanup = postmortem.register("history-storage", () => HistoryStorage.close(), {
-					exitOnly: true,
-				});
-				HistoryStorage.#instance = instance;
-				return instance;
-			},
-			{
-				recoverCorruption: true,
-				onCorruptionPreserved: preserved => {
-					backupPath = preserved;
-				},
-			},
-		);
+		const { result: instance, backupPath } = HistoryStorage.#openRecovering(dbPath, db => {
+			const instance = new HistoryStorage(db, dbPath);
+			// Exit-only: a keep-alive cleanup leaves the handle valid so the editor can
+			// keep submitting prompts; the real exit closes. Register before publishing
+			// so a real-exit-in-progress late registration cannot close this instance.
+			cancelExitCleanup = postmortem.register("history-storage", () => HistoryStorage.close(), {
+				exitOnly: true,
+			});
+			HistoryStorage.#instance = instance;
+			return instance;
+		});
 		if (backupPath) instance.#salvage(backupPath);
 		return instance;
 	}
 
-	/** Checkpoints and closes the process-wide database, and permits reopening it. */
+	/**
+	 * Opens `dbPath` through the open-time recovery: a damaged store is quarantined and `init` runs
+	 * on its replacement. Returns what `init` returned and the quarantined copy, if one was made.
+	 */
+	static #openRecovering<T>(dbPath: string, init: (db: Database) => T): { result: T; backupPath?: string } {
+		let backupPath: string | undefined;
+		const result = openSqliteDatabaseSync(dbPath, init, {
+			recoverCorruption: true,
+			onCorruptionPreserved: preserved => {
+				backupPath = preserved;
+			},
+		});
+		return { result, backupPath };
+	}
+
+	/** Writes queued prompts, checkpoints and closes the process-wide database, and permits reopening it. */
 	static close(): void {
 		const instance = HistoryStorage.#instance;
 		HistoryStorage.#instance = undefined;
@@ -290,20 +417,131 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	#close(): void {
-		this.#trigramBuild?.stop();
+		// The drain handler runs synchronously, so queued prompts are committed
+		// before the checkpoint and before their statement is finalized, including
+		// in process.on("exit").
+		void this.#drain.flush();
+		if (!this.#connected) return;
 		checkpointWal(this.#db);
+		this.#closeConnection();
+	}
+
+	/** Finalizes the prepared statements and closes the connection, if one is open. */
+	#closeConnection(): void {
+		if (!this.#connected) return;
+		this.#connected = false;
+		this.#trigramBuild?.stop();
+		this.#trigramBuild = undefined;
 		for (const stmt of this.#readStmts.values()) stmt.finalize();
 		this.#readStmts.clear();
-		this.#upsertRowStmt.finalize();
+		this.#stmts.upsertRow.finalize();
+		this.#stmts.sessionMatches.finalize();
 		this.#db.close();
 	}
 
-	#insertBatch(rows: Array<Pick<HistoryEntry, "prompt" | "cwd" | "sessionId">>): void {
-		this.#db.transaction((rows: Array<Pick<HistoryEntry, "prompt" | "cwd" | "sessionId">>) => {
+	#insertBatch(rows: QueuedPrompt[]): void {
+		this.#db.transaction((rows: QueuedPrompt[]) => {
 			for (const row of rows) {
-				this.#upsertRowStmt.run(row.prompt, row.cwd ?? null, row.sessionId ?? null);
+				this.#stmts.upsertRow.run(row.prompt, row.createdAt, row.cwd ?? null, row.sessionId ?? null);
 			}
 		})(rows);
+	}
+
+	/** Writes one drained batch in a single transaction; failures are logged and reported once per outage. */
+	#write(rows: QueuedPrompt[]): void {
+		this.#queued = [];
+		// Another process quarantined the store and recreated it at the same path (POSIX keeps this
+		// handle on the moved-aside file): writing there would lose the batch.
+		if (this.#connected) {
+			const identity = sqliteFileIdentity(this.#dbPath);
+			if (identity !== undefined && this.#identity !== undefined && identity !== this.#identity) {
+				this.#closeConnection();
+				this.#reopenUnrepaired();
+			}
+		}
+		// A store left without a connection by a failed repair is repaired again, like a damaged one.
+		let error = this.#connected ? this.#tryInsertBatch(rows) : undefined;
+		if (!this.#connected || isSqliteCorruptionError(error))
+			error = this.#reopenRepaired() ?? this.#tryInsertBatch(rows);
+		if (error !== undefined) {
+			logger.error("HistoryStorage add failed", { error: String(error) });
+			if (!this.#writeFailureReported) {
+				this.#writeFailureReported = true;
+				this.#errorListener?.(error);
+			}
+			return;
+		}
+		this.#writeFailureReported = false;
+		if (this.#trigramRetry) this.#startTrigramIndex();
+		this.#addListener?.();
+	}
+
+	/** The error writing `rows` failed with, or undefined once they are stored. */
+	#tryInsertBatch(rows: QueuedPrompt[]): unknown {
+		try {
+			this.#insertBatch(rows);
+			return undefined;
+		} catch (error) {
+			return error;
+		}
+	}
+
+	/**
+	 * A write found the store damaged where opening it does not look, such as the
+	 * full-text index. Reopens it through the open-time recovery, made to run an
+	 * integrity check first: a damaged store is quarantined and its readable rows
+	 * are copied into the replacement. Returns the error when the store could not be
+	 * repaired; the instance then reopens the store as it is, so recall keeps working.
+	 */
+	#reopenRepaired(): unknown {
+		// Closed first: Windows cannot move history.db aside while this handle holds it.
+		this.#closeConnection();
+		// Windows cannot move history.db aside while the session index holds it open.
+		closeSessionIndex();
+		let backupPath: string | undefined;
+		try {
+			({ backupPath } = HistoryStorage.#openRecovering(this.#dbPath, db => {
+				const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
+				if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
+				// quick_check passes some full-text index damage (a lost averages record) that fails every
+				// insert; the indexes are derived from `history`, so rebuild them. The rebuilt trigram index
+				// holds every row, so a background build still pending on it is over. One this store may not
+				// read is replaced instead, as an open replaces it.
+				db.transaction(() => {
+					if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())
+						db.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
+					if (trigramIndexTrusted(db)) {
+						db.run("INSERT INTO history_trigram(history_trigram) VALUES('rebuild')");
+						if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_trigram_build'").get())
+							db.run(HISTORY_TRIGRAM_BUILT_DDL);
+					} else if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_trigram'").get()) {
+						db.run(HISTORY_TRIGRAM_REMAKE_DDL);
+					}
+				}).immediate();
+				this.#db = db;
+				this.#stmts = this.#attach();
+				this.#connected = true;
+			}));
+		} catch (error) {
+			logger.error("HistoryStorage could not reopen the damaged store", { error: String(error) });
+			this.#reopenUnrepaired();
+			return error;
+		}
+		if (backupPath) this.#salvage(backupPath);
+		return undefined;
+	}
+
+	/** Reattaches to the store left in place by a failed repair, as {@link open} would. */
+	#reopenUnrepaired(): void {
+		try {
+			openSqliteDatabaseSync(this.#dbPath, db => {
+				this.#db = db;
+				this.#stmts = this.#attach();
+				this.#connected = true;
+			});
+		} catch (error) {
+			logger.error("HistoryStorage could not reopen the store", { error: String(error) });
+		}
 	}
 
 	/**
@@ -315,7 +553,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		this.#sessionResolver = resolver;
 	}
 
-	/** Register a callback run after each successful {@link add}, once the row is durable. */
+	/** Register a callback run after each successful write of queued prompts, once their rows are durable. */
 	setAddListener(listener: () => void): void {
 		this.#addListener = listener;
 	}
@@ -328,28 +566,56 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/**
 	 * Stores a prompt, replaces its provenance with the latest submission, and
 	 * bumps its use count on resubmission.
-	 * The write is synchronous: prompt submission is human-paced, not a hot
-	 * path. On success the row is durable the moment `add()` returns and cannot
-	 * be lost to an exit racing a deferred flush. Failures are logged, not thrown;
-	 * the error listener is notified once per outage until a write succeeds.
+	 * Recall and search see the prompt as soon as `add()` returns, but the write
+	 * is queued so the submit keystroke never waits on disk: queued prompts are
+	 * written in one transaction {@link HISTORY_FLUSH_DELAY_MS} later, or at once
+	 * by {@link flush}, {@link delete}, {@link HistoryStorage.close}, and the
+	 * exit-only postmortem hook. Resolves once the write is done. Failures are
+	 * logged, not thrown; the error listener is notified once per outage until a
+	 * write succeeds.
 	 */
 	add(prompt: string, cwd?: string, sessionId?: string): Promise<void> {
 		const trimmed = normalizePrompt(prompt);
 		if (!trimmed) return Promise.resolve();
 		const session = sessionId ?? this.#sessionResolver?.();
-		try {
-			this.#insertBatch([{ prompt: trimmed, cwd: cwd ?? undefined, sessionId: session || undefined }]);
-		} catch (error) {
-			logger.error("HistoryStorage add failed", { error: String(error) });
-			if (!this.#writeFailureReported) {
-				this.#writeFailureReported = true;
-				this.#errorListener?.(error);
-			}
-			return Promise.resolve();
+		const row: QueuedPrompt = {
+			prompt: trimmed,
+			cwd,
+			sessionId: session || undefined,
+			createdAt: Math.floor(Date.now() / 1000),
+		};
+		this.#queued.push(row);
+		return this.#drain.push(row, rows => this.#write(rows));
+	}
+
+	/** Writes every queued prompt now; resolves once they are persisted or their failure is reported. */
+	flush(): Promise<void> {
+		return this.#drain.flush();
+	}
+
+	/**
+	 * Deletes a stored prompt and its search index entry. Queued prompts are
+	 * written first, so a queued resubmission cannot re-insert the prompt, and a
+	 * provisional id from {@link getRecent} or {@link search} deletes the row its
+	 * queued write created.
+	 */
+	delete(id: number): void {
+		void this.#drain.flush();
+		// A failed repair leaves no store to delete from; the next write repairs it again.
+		if (!this.#connected) {
+			logger.warn("HistoryStorage delete skipped: the store is not open", { id });
+			return;
 		}
-		this.#writeFailureReported = false;
-		this.#addListener?.();
-		return Promise.resolve();
+		if (id >= 0) {
+			this.#db.query("DELETE FROM history WHERE id = ?").run(id);
+		} else {
+			for (const [prompt, provisional] of this.#provisionalIds) {
+				if (provisional !== id) continue;
+				this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
+				break;
+			}
+		}
+		if (this.#trigramRetry) this.#startTrigramIndex();
 	}
 
 	/** Returns unique prompts ordered by their most recent submission. */
@@ -358,50 +624,48 @@ ON CONFLICT(prompt) DO UPDATE SET
 		if (safeLimit === 0) return [];
 
 		try {
-			const rows = this.#readRows({ filter, limit: safeLimit });
-			return rows.map(row => this.#toEntry(row));
+			const queued = this.#queuedEntries();
+			// Each queued prompt can displace its own stored row, so read that many more.
+			const rows = this.#readRows({ filter, limit: safeLimit + queued.length });
+			return this.#withQueued(queued, rows, filter, safeLimit);
 		} catch (error) {
 			logger.error("HistoryStorage getRecent failed", { error: String(error) });
 			return [];
 		}
 	}
 
-	/** Finds unique prompts matching every query token, newest first. */
+	/** Finds unique prompts matching every whitespace-delimited query term, newest first. */
 	search(query: string, limit: number, filter: HistoryFilter = {}): HistoryEntry[] {
 		const safeLimit = this.#normalizeLimit(limit);
 		if (safeLimit === 0) return [];
 
-		const tokens = this.#tokenize(query);
-		if (tokens.length === 0) return [];
+		const terms = this.#terms(query);
+		// Both drop the terms without a letter or digit.
+		const words = wordQuery(query);
+		if (terms.length === 0 || !words) return [];
+		const queued = this.#queuedEntries().filter(entry => promptMatchesTerms(entry.prompt, terms, words));
+		// Each matching queued prompt can displace its own stored row, so read that many more.
+		const fetchLimit = safeLimit + queued.length;
 
-		// 1. FTS5 prefix match (token AND, prefix-wildcard per token).
-		//    Handles punctuation by tokenizing query the same way unicode61 tokenizer
-		//    indexed the stored text, so "git-commit" -> "git"* "commit"*.
-		const ftsQuery = tokens.map(tok => `${ftsPhrase(tok)}*`).join(" ");
-		let ftsRows: HistoryRow[] = [];
-		try {
-			ftsRows = this.#readRows({ match: { index: "history_fts", query: ftsQuery }, filter, limit: safeLimit });
-		} catch (error) {
-			// Malformed FTS expression - fall through to substring path.
-			logger.debug("HistoryStorage FTS query failed, using substring only", { error: String(error) });
-		}
+		// 1. FTS5 prefix match (term AND); a malformed expression leaves only the substring path.
+		const ftsRows = this.#ftsRows(words, fetchLimit, filter);
 
-		// 2. Substring match (token-AND, ASCII case-insensitive). Catches infix
-		//    matches FTS5's prefix-only wildcard cannot reach (e.g. "mit" ->
-		//    "commit"). Bounded by safeLimit, ordered by recency - no full-table
-		//    load into JS. When step 1 filled the limit, a match older than its
-		//    oldest row cannot reach the result, so only rows at least as new
-		//    are read; the merge below orders the ties.
+		// 2. Substring match (term-AND, each term literal, ASCII case-insensitive).
+		//    Catches infix matches FTS5's prefix-only wildcard cannot reach (e.g.
+		//    "mit" -> "commit"). Bounded by fetchLimit, ordered by recency - no
+		//    full-table load into JS. When step 1 filled the limit, a match older
+		//    than its oldest row cannot reach the result, so only rows at least as
+		//    new are read; the merge below orders the ties.
 		let subRows: HistoryRow[] = [];
 		try {
-			const since = ftsRows.length === safeLimit ? ftsRows[safeLimit - 1].created_at : undefined;
-			subRows = this.#searchSubstring(tokens, { filter, since, limit: safeLimit });
+			const since = ftsRows.length === fetchLimit ? ftsRows[fetchLimit - 1].created_at : undefined;
+			subRows = this.#searchSubstring(terms, { filter, since, limit: fetchLimit });
 		} catch (error) {
 			logger.error("HistoryStorage substring search failed", { error: String(error) });
 		}
 
 		if (ftsRows.length === 0) {
-			return subRows.map(row => this.#toEntry(row));
+			return this.#withQueued(queued, subRows, filter, safeLimit);
 		}
 
 		const rowsById = new Map<number, HistoryRow>();
@@ -412,27 +676,185 @@ ON CONFLICT(prompt) DO UPDATE SET
 			if (!rowsById.has(row.id)) rowsById.set(row.id, row);
 		}
 
-		return [...rowsById.values()]
-			.sort((a, b) => b.created_at - a.created_at || b.id - a.id)
-			.slice(0, safeLimit)
-			.map(row => this.#toEntry(row));
+		const rows = [...rowsById.values()].sort((a, b) => b.created_at - a.created_at || b.id - a.id);
+		return this.#withQueued(queued, rows, filter, safeLimit);
 	}
 
 	/**
-	 * IDs of the sessions whose stored prompts match `query`, ordered by prompt
-	 * recency and de-duplicated. Used to augment session ranking in the resume
-	 * picker with prompts that the 4KB session-list prefix never sees.
+	 * Finds unique prompts holding every query term as words ({@link WordQuery}),
+	 * newest first. Unlike {@link search} it never matches inside a word ("mit"
+	 * misses "commit"), so the full-text index answers it alone instead of a
+	 * scan over every stored prompt.
 	 */
-	matchingSessionIds(query: string, limit = 500): string[] {
-		const seen = new Set<string>();
-		const ids: string[] = [];
-		for (const entry of this.search(query, limit)) {
-			const id = entry.sessionId;
-			if (!id || seen.has(id)) continue;
-			seen.add(id);
-			ids.push(id);
+	searchWords(words: WordQuery, limit: number, filter: HistoryFilter = {}): HistoryEntry[] {
+		const safeLimit = this.#normalizeLimit(limit);
+		if (safeLimit === 0) return [];
+		const queued = this.#queuedEntries().filter(entry => words.test(entry.prompt));
+		// Each matching queued prompt can displace its own stored row, so read that many more.
+		const rows = this.#ftsRows(words, safeLimit + queued.length, filter);
+		return this.#withQueued(queued, rows, filter, safeLimit);
+	}
+
+	/** Stored rows matching `words` in the full-text index, newest first; a failed query yields none. */
+	#ftsRows(words: WordQuery, limit: number, filter: HistoryFilter): HistoryRow[] {
+		try {
+			return this.#readRows({ match: { index: "history_fts", query: words.match }, filter, limit });
+		} catch (error) {
+			logger.debug("HistoryStorage FTS query failed", { error: String(error) });
+			return [];
 		}
-		return ids;
+	}
+
+	/**
+	 * Queued prompts as recall lists them once written: one entry per prompt,
+	 * newest submission first, with its latest provenance and its stored use
+	 * count plus the queued submissions. A prompt without a stored row gets a
+	 * negative provisional id that {@link delete} accepts.
+	 */
+	#queuedEntries(): HistoryEntry[] {
+		const entries = new Map<string, HistoryEntry>();
+		for (let index = this.#queued.length - 1; index >= 0; index--) {
+			const row = this.#queued[index];
+			const entry = entries.get(row.prompt);
+			if (entry) {
+				entry.useCount++;
+				continue;
+			}
+			const stored = this.#storedRow(row.prompt);
+			entries.set(row.prompt, {
+				id: stored?.id ?? this.#provisionalId(row.prompt),
+				prompt: row.prompt,
+				created_at: row.createdAt,
+				cwd: row.cwd,
+				sessionId: row.sessionId,
+				useCount: (stored?.use_count ?? 0) + 1,
+			});
+		}
+		return [...entries.values()];
+	}
+
+	/** Id and use count of the readable stored row for `prompt`, which the queued upsert will update in place. */
+	#storedRow(prompt: string): { id: number; use_count: number } | null {
+		try {
+			return this.#db
+				.query<{ id: number; use_count: number }, [string]>(
+					"SELECT id, use_count FROM history WHERE prompt = ?1 AND typeof(use_count) = 'integer'",
+				)
+				.get(prompt);
+		} catch (error) {
+			logger.debug("HistoryStorage stored-row lookup failed", { error: String(error) });
+			return null;
+		}
+	}
+
+	#provisionalId(prompt: string): number {
+		let id = this.#provisionalIds.get(prompt);
+		if (id === undefined) {
+			id = -(this.#provisionalIds.size + 1);
+			this.#provisionalIds.set(prompt, id);
+		}
+		return id;
+	}
+
+	/**
+	 * Stored `rows` (newest first) with the `queued` entries merged in as their
+	 * write will leave them: a queued prompt replaces its stored row, which drops
+	 * out even when the queued provenance no longer matches `filter`.
+	 */
+	#withQueued(queued: HistoryEntry[], rows: HistoryRow[], filter: HistoryFilter, limit: number): HistoryEntry[] {
+		if (queued.length === 0) return rows.slice(0, limit).map(row => this.#toEntry(row));
+		const queuedPrompts = new Set<string>();
+		const entries: HistoryEntry[] = [];
+		for (const entry of queued) {
+			queuedPrompts.add(entry.prompt);
+			// The JS form of the #readRows filter: an omitted field matches every prompt.
+			if (
+				(filter.cwd === undefined || entry.cwd === filter.cwd) &&
+				(filter.sessionId === undefined || entry.sessionId === filter.sessionId) &&
+				inWindow(entry.created_at * 1000, filter.window)
+			) {
+				entries.push(entry);
+			}
+		}
+		for (const row of rows) {
+			if (!queuedPrompts.has(row.prompt)) entries.push(this.#toEntry(row));
+		}
+		// Stable sort: within one second, queued submissions stay ahead of stored rows.
+		return entries.sort((a, b) => b.created_at - a.created_at).slice(0, limit);
+	}
+
+	/**
+	 * The newest distinct sessions with a prompt holding every query term as words.
+	 * Uses the FTS5 prefix index (never {@link search}'s infix scan), optionally
+	 * limited to `sessionIds` so folder-scoped pickers never read prompts from
+	 * other projects, then fetches only the winning rows by primary key.
+	 */
+	matchingSessionExcerpts(query: string, limit = 500, sessionIds?: ReadonlySet<string>): Map<string, string> {
+		const excerpts = new Map<string, string>();
+		const safeLimit = this.#normalizeLimit(limit);
+		if (!safeLimit || sessionIds?.size === 0) return excerpts;
+		const words = wordQuery(query);
+		if (!words) return excerpts;
+
+		const queued = this.#queued.length
+			? this.#queuedEntries()
+					.filter(
+						entry =>
+							(!sessionIds || (entry.sessionId !== undefined && sessionIds.has(entry.sessionId))) &&
+							words.test(entry.prompt),
+					)
+					.sort((a, b) => b.created_at - a.created_at)
+			: [];
+		const overridden = queued.length ? new Set(queued.map(entry => entry.id)) : undefined;
+		// A queued passage or the rowid of the newest matching stored prompt, in rank order.
+		const winners = new Map<string, number | string>();
+		const stored: number[] = [];
+		let next = 0;
+		// Equal timestamps favor pending submissions, in reverse submission order.
+		const takeQueuedSince = (since: number) => {
+			while (next < queued.length && queued[next].created_at >= since && winners.size < safeLimit) {
+				const { sessionId, prompt } = queued[next++];
+				if (sessionId && !winners.has(sessionId)) winners.set(sessionId, matchingExcerpt(prompt, words));
+			}
+		};
+		try {
+			for (const row of this.#stmts.sessionMatches.iterate(words.match)) {
+				takeQueuedSince(row.created_at);
+				if (
+					winners.size < safeLimit &&
+					(!sessionIds || sessionIds.has(row.session_id)) &&
+					!overridden?.has(row.id) &&
+					!winners.has(row.session_id)
+				) {
+					winners.set(row.session_id, row.id);
+					stored.push(row.id);
+				}
+				if (winners.size === safeLimit) break;
+			}
+		} catch (error) {
+			logger.debug("HistoryStorage matching session lookup failed", { error: String(error) });
+		}
+		takeQueuedSince(-Infinity);
+		const snippets = new Map<number, string>();
+		if (stored.length) {
+			try {
+				// Look up winning rows by primary key; FTS5 `snippet()` with a subquery
+				// `rowid IN (...)` cannot seek and rescans/retokenizes every FTS match.
+				const stmt = this.#db.query<{ id: number; prompt: string }, [string]>(
+					"SELECT id, prompt FROM history WHERE id IN (SELECT value FROM json_each(?1))",
+				);
+				for (const row of stmt.iterate(JSON.stringify(stored))) {
+					snippets.set(row.id, matchingExcerpt(row.prompt, words));
+				}
+			} catch (error) {
+				logger.debug("HistoryStorage matching passage lookup failed", { error: String(error) });
+			}
+		}
+		for (const [sessionId, winner] of winners) {
+			const text = typeof winner === "string" ? winner : snippets.get(winner);
+			if (text !== undefined) excerpts.set(sessionId, text);
+		}
+		return excerpts;
 	}
 
 	#historySchemaHasColumn(column: string): boolean {
@@ -451,20 +873,24 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	/**
-	 * Makes the trigram index of a store that lacks it, empty, with the build range of the rows already stored, and
-	 * starts or resumes the build in the background. It is made without waiting for the write lock: while another
-	 * process holds it the open goes on with the LIKE reads and a later open makes it. The transaction checks again for
-	 * the index, so a store another process opened first is not set up twice. A SQLite without the trigram tokenizer
-	 * keeps the LIKE reads.
+	 * Makes the trigram index of a store that lacks one, or replaces one this store may not read
+	 * ({@link trigramIndexTrusted}), empty, with the build range of the rows already stored, and starts or resumes the
+	 * build in the background. It does so without waiting for the write lock: while another process holds it the open
+	 * goes on with the LIKE reads, and each later write of this store tries again. The transaction checks again, so a
+	 * store another process set up first is not set up twice. A SQLite without the trigram tokenizer keeps the LIKE
+	 * reads.
 	 */
 	#startTrigramIndex(): void {
+		this.#hasTrigram = false;
+		this.#trigramRetry = false;
 		try {
 			if (
-				!this.#hasTable("history_trigram") &&
+				!trigramIndexTrusted(this.#db) &&
 				!writeIfUnlocked(this.#db, () => {
-					if (!this.#hasTable("history_trigram")) this.#db.run(HISTORY_TRIGRAM_BUILD_DDL);
+					if (!trigramIndexTrusted(this.#db)) this.#db.run(HISTORY_TRIGRAM_REMAKE_DDL);
 				})
 			) {
+				this.#trigramRetry = true;
 				return;
 			}
 		} catch (error) {
@@ -487,7 +913,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	#trigramBuilt(): boolean {
-		return this.#hasTable("history_trigram") && !this.#hasTable("history_trigram_build");
+		return trigramIndexTrusted(this.#db) && !this.#hasTable("history_trigram_build");
 	}
 
 	/**
@@ -613,13 +1039,11 @@ ON CONFLICT(prompt) DO UPDATE SET
 		if (window.foreign_rows === 0) return;
 		const check = this.#db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
 		if (check.quick_check === "ok") return;
-		throw Object.assign(new Error(`database disk image is malformed (${check.quick_check})`), {
-			code: "SQLITE_CORRUPT",
-		});
+		throw corruptStoreError(check.quick_check);
 	}
 
 	/**
-	 * Copies every prompt, session title, and recap the quarantined store at
+	 * Copies every prompt, session title, recap, and prediction the quarantined store at
 	 * `backupPath` can still decode into this replacement. Runs once per
 	 * quarantine; a peer that wrote to the replacement first keeps its rows, and
 	 * a prompt both hold merges like a resubmission. Best-effort: the backup
@@ -693,45 +1117,46 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	/**
-	 * Split on non-alphanumeric runs, mirroring FTS5's `unicode61` tokenizer so
-	 * query tokens align with how stored prompts were indexed. Lowercases for
-	 * stable substring matching.
+	 * Whitespace-delimited query terms, lowercased for stable substring matching.
+	 * A term without a letter or digit matches nothing and is dropped.
 	 */
-	#tokenize(query: string): string[] {
+	#terms(query: string): string[] {
 		return query
 			.toLowerCase()
-			.split(/[^\p{L}\p{N}]+/u)
-			.filter(tok => tok.length > 0);
+			.split(/\s+/u)
+			.filter(term => /[\p{L}\p{N}]/u.test(term));
 	}
 
 	/**
-	 * Rows holding every token as a substring, ASCII case folded as `LIKE`
+	 * Rows holding every term as a substring, ASCII case folded as `LIKE`
 	 * folds. Once the trigram index is built, it finds the rows holding every
-	 * trigram of each token of 3 or more characters; it folds case by Unicode
-	 * rules and keeps no positions, so `LIKE` still tests every token on the rows
-	 * it finds. With no such token, or while the index is being built, `LIKE`
-	 * alone decides. Another process may have finished the build since this one
-	 * looked, so an unbuilt index is looked at again.
+	 * trigram of each term of 3 or more characters; it folds case by Unicode
+	 * rules and keeps no positions, so `LIKE` still tests every term on the rows
+	 * it finds. With no such term, or while the index is being built, `LIKE`
+	 * alone decides. Another process may have finished the build, or replaced an
+	 * index this store may not read, since this one looked, so an index not in
+	 * use is looked at again.
 	 */
-	#searchSubstring(tokens: string[], read: Pick<HistoryRead, "filter" | "since" | "limit">): HistoryRow[] {
+	#searchSubstring(terms: string[], read: Pick<HistoryRead, "filter" | "since" | "limit">): HistoryRow[] {
 		if (!this.#hasTrigram) this.#hasTrigram = this.#trigramBuilt();
-		const indexed = this.#hasTrigram ? tokens.filter(tok => [...tok].length >= TRIGRAM_MIN_TOKEN_CHARS) : [];
+		const indexed = this.#hasTrigram ? terms.filter(term => [...term].length >= TRIGRAM_MIN_TOKEN_CHARS) : [];
 		return this.#readRows({
 			match:
 				indexed.length > 0 ? { index: "history_trigram", query: indexed.map(trigramQuery).join(" ") } : undefined,
-			likePatterns: tokens.map(tok => `%${escapeLikePattern(tok)}%`),
+			likePatterns: terms.map(term => `%${escapeLikePattern(term)}%`),
 			...read,
 		});
 	}
 
 	/**
-	 * One ordered read of readable rows, newest first. A filter is plain
-	 * equalities, served by the `(cwd, created_at)` or `(session_id,
-	 * created_at)` index, which also gives the order; a full-text match is then
-	 * a set its rows must belong to (`+` keeps the planner on that index). With
-	 * no filter the full-text index drives the read and the matches are sorted;
-	 * with neither, the read walks the `created_at` index, which SQLite would
-	 * trade for a scan and a sort at a small limit.
+	 * One ordered read of readable rows, newest first. A project or session
+	 * filter is a plain equality, served by the `(cwd, created_at)` or
+	 * `(session_id, created_at)` index, which also gives the order and bounds
+	 * a time window; a full-text match is then a set its rows must belong to
+	 * (`+` keeps the planner on that index). With neither filter the full-text
+	 * index drives the read and the matches are sorted; with no match either,
+	 * the read walks the `created_at` index, which SQLite would trade for a
+	 * scan and a sort at a small limit.
 	 */
 	#readRows(read: HistoryRead): HistoryRow[] {
 		const where = [readableRowClause("h.")];
@@ -760,6 +1185,16 @@ ON CONFLICT(prompt) DO UPDATE SET
 		for (const pattern of read.likePatterns ?? []) {
 			where.push("h.prompt LIKE ? ESCAPE '\\' COLLATE NOCASE");
 			params.push(pattern);
+		}
+		// Window bounds are Unix milliseconds; `created_at` holds seconds.
+		const { since: windowStart, until: windowEnd } = read.filter.window ?? {};
+		if (windowStart !== undefined) {
+			where.push("h.created_at >= ?");
+			params.push(windowStart / 1000);
+		}
+		if (windowEnd !== undefined) {
+			where.push("h.created_at < ?");
+			params.push(windowEnd / 1000);
 		}
 		if (read.since !== undefined) {
 			where.push("h.created_at >= ?");

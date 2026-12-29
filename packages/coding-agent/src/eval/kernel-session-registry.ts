@@ -1,13 +1,16 @@
 import * as path from "node:path";
 
 import { logger } from "@oh-my-pi/pi-utils";
+import { formatTimeoutNotice } from "../tools/details/bash";
 import {
 	attachSessionOwner,
 	type CancelledErrorClass,
+	type DisposeByOwnerOptions,
 	getRemainingTimeoutMs,
 	isCancellationError,
 	isTimedOutCancellation,
 	type SessionOwners,
+	settleSessionReset,
 	waitForPromiseWithCancellation,
 } from "./executor-base";
 import { SupersededKernelReaper } from "./superseded-reclaim";
@@ -48,6 +51,7 @@ export interface KernelSession<TKernel extends RegistryKernel> extends SessionOw
 }
 
 interface StartingKernelSession<TSession> extends SessionOwners {
+	sessionId: string;
 	promise: Promise<TSession>;
 }
 
@@ -69,7 +73,8 @@ interface KernelSessionRegistryDescriptor<
 > {
 	languageLabel: string;
 	cancelledErrorClass: CancelledErrorClass;
-	buildSessionKey: (sessionId: string, cwd: string, interpreter: string | undefined) => string;
+	/** Identity of a retained kernel: two calls share a kernel only when their keys match. */
+	buildSessionKey: (sessionId: string, cwd: string, options: TOptions) => string;
 	createSession: (session: KernelSession<TKernel>) => TSession;
 	startKernel: (cwd: string, options: TOptions) => Promise<TKernel>;
 	executeWithKernel: (kernel: TKernel, code: string, options: TOptions) => Promise<R>;
@@ -95,18 +100,14 @@ interface KernelSessionRegistryDescriptor<
 	validateKernel?: (session: TSession, kernel: TKernel) => boolean;
 }
 
-interface KernelSessionRegistry<
-	TKernel extends RegistryKernel,
-	TOptions extends KernelSessionRegistryOptions,
-	R,
-	TSession extends KernelSession<TKernel>,
-> {
+interface KernelSessionRegistry<TKernel extends RegistryKernel, TOptions extends KernelSessionRegistryOptions, R> {
 	borrowSession(cwd: string, options: TOptions): () => void;
 	disposeAll(): Promise<void>;
-	disposeByOwner(ownerId: string): Promise<void>;
+	disposeByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void>;
 	executeOnSession(code: string, cwd: string, options: TOptions): Promise<R>;
 	peekLiveKernel(cwd: string, options: TOptions): TKernel | undefined;
-	getPresentSession(cwd: string, options: TOptions): TSession | undefined;
+	/** Live kernels of every session `ownerId` holds. */
+	liveKernelsOwnedBy(ownerId: string): TKernel[];
 }
 
 export function normalizeKernelSessionCwd(cwd: string): string {
@@ -125,19 +126,9 @@ export function requireRemainingKernelTimeoutMs(
 	return remainingMs;
 }
 
-export function formatSessionTimeoutAnnotation(timeoutMs?: number): string {
-	if (timeoutMs === undefined) return "Command timed out";
-	const secs = Math.max(1, Math.round(timeoutMs / 1000));
-	return `Command timed out after ${secs} seconds`;
-}
-
 export function formatSessionKernelTimeoutAnnotation(timeoutMs: number | undefined, kernelKilled: boolean): string {
-	const secs = timeoutMs === undefined ? undefined : Math.max(1, Math.round(timeoutMs / 1000));
-	if (kernelKilled) {
-		return "eval cell timed out and the kernel was unresponsive to interrupt; the kernel has been killed and will be recreated on the next call.";
-	}
-	const duration = secs === undefined ? "the configured timeout" : `${secs}s`;
-	return `eval cell timed out after ${duration}; kernel interrupted but remains running. Reset the kernel via { reset: true } if state appears corrupted.`;
+	const timedOut = formatTimeoutNotice(timeoutMs);
+	return kernelKilled ? `${timedOut}; kernel killed, state gone` : `${timedOut}; kernel interrupted, state kept`;
 }
 
 export function createKernelSessionRegistry<
@@ -147,13 +138,25 @@ export function createKernelSessionRegistry<
 	TSession extends KernelSession<TKernel>,
 >(
 	descriptor: KernelSessionRegistryDescriptor<TKernel, TOptions, R, TSession>,
-): KernelSessionRegistry<TKernel, TOptions, R, TSession> {
+): KernelSessionRegistry<TKernel, TOptions, R> {
 	const sessions = new Map<string, TSession>();
 	const startingSessions = new Map<string, StartingKernelSession<TSession>>();
 	const resettingSessions = new Map<string, Promise<void>>();
 	const replacingSessionKernels = new Map<TSession, { kernel: TKernel; promise: Promise<TKernel> }>();
-	// Kernel each session record's latest started cell ran on; a different live kernel means the old one died.
-	const servedKernels = new WeakMap<TSession, TKernel>();
+	// Kernel each session key's latest started cell ran on; a different kernel means the old one's state is gone.
+	// Keyed by the session key string, not the session record, so a disposed and recreated record
+	// (owner release, session switch and back, disposeAll) still reports the loss. Only an explicit reset clears it.
+	const kernelIds = new WeakMap<TKernel, number>();
+	let nextKernelId = 1;
+	const servedKernelIds = new Map<string, number>();
+	function kernelIdOf(kernel: TKernel): number {
+		let id = kernelIds.get(kernel);
+		if (id === undefined) {
+			id = nextKernelId++;
+			kernelIds.set(kernel, id);
+		}
+		return id;
+	}
 	const reaper = new SupersededKernelReaper<TSession>();
 
 	const context: KernelSessionRegistryContext<TKernel, TOptions, TSession> = {
@@ -230,6 +233,7 @@ export function createKernelSessionRegistry<
 		startingSession = {
 			ownerIds: new Set(),
 			hasFallbackOwner: false,
+			sessionId,
 			promise: startup,
 		};
 		attachSessionOwner(startingSession, sessionId, options.kernelOwnerId);
@@ -349,37 +353,14 @@ export function createKernelSessionRegistry<
 	}
 
 	/**
-	 * Shut down the kernels this owner left behind under other session keys.
-	 *
-	 * A retained kernel is keyed by (eval session id, cwd, interpreter), so an
-	 * owner that changes directory, switches interpreter, or whose eval session
-	 * id gains its on-disk session file, acquires a *new* kernel and strands the
-	 * previous runner. Nothing ever reclaimed the stranded one: it kept its
-	 * whole heap — tens of gigabytes in the report this fixes — until the host
-	 * process exited, and a `reset` only ever restarted the key the caller asked
-	 * for, so the survivor outlived the restart it was supposed to die in.
-	 *
-	 * Three things make a session off limits, because killing a kernel someone
-	 * still wants costs more than the memory this reclaims:
-	 *
-	 * - another agent is registered against it;
-	 * - a caller holds it ({@link KernelSession.activeUses}): a cell between
-	 *   acquiring the session and writing its first frame, or a borrower such as
-	 *   a subagent that can call the kernel's tools;
-	 * - its runner still owes a frame, which covers a cell already running,
-	 *   including a backgrounded one.
-	 *
-	 * Without an explicit `kernelOwnerId` the registry cannot tell two callers
-	 * apart — {@link attachSessionOwner} records the first of them and ignores
-	 * the rest — so nothing is reclaimed rather than guessed.
-	 *
-	 * The shutdown runs in the background: it costs the acquiring cell nothing,
-	 * and `disposeAll` awaits whatever is still in flight.
+	 * Arm a grace period for older keys held only by this explicit owner.
+	 * Check holds and pending requests at expiry so work started during the
+	 * grace remains safe. Anonymous callers cannot be distinguished.
 	 */
 	function reclaimSupersededSessions(sessionKey: string, options: TOptions): void {
 		const ownerId = options.kernelOwnerId;
 		if (ownerId === undefined) return;
-		for (const [key, session] of Array.from(sessions.entries())) {
+		for (const [key, session] of sessions) {
 			if (key === sessionKey) continue;
 			// Armed on ownership alone. A session busy right now is still one its
 			// owner has walked away from, and the fire-time guard below is what
@@ -427,7 +408,7 @@ export function createKernelSessionRegistry<
 	 */
 	function borrowSession(cwd: string, options: TOptions): () => void {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
-		const session = sessions.get(descriptor.buildSessionKey(sessionId, cwd, options.interpreter));
+		const session = sessions.get(descriptor.buildSessionKey(sessionId, cwd, options));
 		if (!session) return () => {};
 		session.activeUses += 1;
 		let released = false;
@@ -444,6 +425,7 @@ export function createKernelSessionRegistry<
 		reaper.cancelAll();
 		const pending = [...startingSessions.values()].map(starting => starting.promise);
 		startingSessions.clear();
+		servedKernelIds.clear();
 		if (descriptor.clearResetsOnDisposeAll) resettingSessions.clear();
 		const all = [...sessions.entries()];
 		for (const [id, session] of all) {
@@ -474,20 +456,19 @@ export function createKernelSessionRegistry<
 				cwd: session.cwd,
 				reason,
 			});
-			// Intentional disposal: a later replacement is no surprise restart.
-			servedKernels.delete(session);
 			if (!sessions.has(id)) sessions.set(id, session);
 		}
 	}
 
-	async function disposeByOwner(ownerId: string): Promise<void> {
+	async function disposeByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void> {
+		const keepSessionId = options?.keepSessionId;
 		const toShutdown: TSession[] = [];
 		for (const session of sessions.values()) {
 			if (session.ownerIds.has(ownerId)) reaper.cancel(session);
 		}
 		const startingToShutdown: StartingKernelSession<TSession>[] = [];
 		for (const session of Array.from(sessions.values())) {
-			if (!session.ownerIds.has(ownerId)) continue;
+			if (!session.ownerIds.has(ownerId) || session.sessionId === keepSessionId) continue;
 			if (session.ownerIds.size === 1) {
 				toShutdown.push(session);
 				continue;
@@ -495,7 +476,9 @@ export function createKernelSessionRegistry<
 			session.ownerIds.delete(ownerId);
 		}
 		for (const [sessionKey, starting] of Array.from(startingSessions.entries())) {
-			if (sessions.has(sessionKey) || !starting.ownerIds.has(ownerId)) continue;
+			if (sessions.has(sessionKey) || !starting.ownerIds.has(ownerId) || starting.sessionId === keepSessionId) {
+				continue;
+			}
 			if (starting.ownerIds.size === 1) {
 				startingSessions.delete(sessionKey);
 				startingToShutdown.push(starting);
@@ -532,52 +515,42 @@ export function createKernelSessionRegistry<
 				cwd: session.cwd,
 				reason,
 			});
-			servedKernels.delete(session);
 			if (!sessions.has(session.sessionKey)) sessions.set(session.sessionKey, session);
 		}
 	}
 
 	function peekLiveKernel(cwd: string, options: TOptions): TKernel | undefined {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
-		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options.interpreter);
+		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
 		const kernel = sessions.get(sessionKey)?.kernel;
 		return kernel?.isAlive() ? kernel : undefined;
 	}
 
-	function getPresentSession(cwd: string, options: TOptions): TSession | undefined {
-		const sessionId = options.sessionId ?? `session:${cwd}`;
-		return sessions.get(descriptor.buildSessionKey(sessionId, cwd, options.interpreter));
+	function liveKernelsOwnedBy(ownerId: string): TKernel[] {
+		const kernels: TKernel[] = [];
+		for (const session of sessions.values()) {
+			if (session.ownerIds.has(ownerId) && session.kernel.isAlive()) kernels.push(session.kernel);
+		}
+		return kernels;
 	}
 
 	async function executeOnSession(code: string, cwd: string, options: TOptions): Promise<R> {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
-		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options.interpreter);
+		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
 		if (options.bridge && !options.bridgeSessionId) {
 			options.bridgeSessionId = sessionId;
 		}
-		if (options.reset) {
-			const inFlight = resettingSessions.get(sessionKey);
-			if (inFlight) await inFlight.catch(() => undefined);
-			else {
-				const resetPromise = resetSession(sessionKey);
-				resettingSessions.set(
-					sessionKey,
-					resetPromise.then(() => undefined),
-				);
-				try {
-					await resetPromise;
-				} finally {
-					resettingSessions.delete(sessionKey);
-				}
-			}
-		} else {
-			const inFlight = resettingSessions.get(sessionKey);
-			if (inFlight) await inFlight.catch(() => undefined);
-		}
-		// `acquireSession` returns the session already held for this call: a
-		// concurrent cell of the same owner at another key must not reclaim it
-		// between the kernel being acquired and the runner owing its first
-		// frame, which a kernel replacement stretches to seconds.
+		const resetting = settleSessionReset(
+			resettingSessions,
+			sessionKey,
+			options.reset
+				? () => {
+						servedKernelIds.delete(sessionKey);
+						return resetSession(sessionKey);
+					}
+				: undefined,
+		);
+		if (resetting) await resetting;
 		const session = await acquireSession(sessionKey, sessionId, cwd, options);
 		try {
 			reclaimSupersededSessions(sessionKey, options);
@@ -586,9 +559,10 @@ export function createKernelSessionRegistry<
 			if (!isCurrent(session, kernel)) throw new descriptor.cancelledErrorClass(false);
 			throwIfCallerCancelled(options);
 			const claimKernelRestartNotice = (): boolean => {
-				const previous = servedKernels.get(session);
-				servedKernels.set(session, kernel);
-				return previous !== undefined && previous !== kernel;
+				const id = kernelIdOf(kernel);
+				const previous = servedKernelIds.get(sessionKey);
+				servedKernelIds.set(sessionKey, id);
+				return previous !== undefined && previous !== id;
 			};
 			const runOptions = { ...options, cwd, claimKernelRestartNotice };
 			try {
@@ -613,5 +587,5 @@ export function createKernelSessionRegistry<
 		}
 	}
 
-	return { borrowSession, disposeAll, disposeByOwner, executeOnSession, peekLiveKernel, getPresentSession };
+	return { borrowSession, disposeAll, disposeByOwner, executeOnSession, liveKernelsOwnedBy, peekLiveKernel };
 }

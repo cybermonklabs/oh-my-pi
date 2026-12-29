@@ -12,6 +12,7 @@ import type { FileHandle } from "node:fs/promises";
 import * as os from "node:os";
 import { Process, type ProcessTerminateOptions } from "@oh-my-pi/pi-natives";
 import type { Spawn, Subprocess } from "bun";
+import { setToolNice, TOOL_NICE } from "./oom-score";
 import { TempDir } from "./temp";
 import { whichFresh } from "./which";
 
@@ -29,8 +30,9 @@ const SUBREAPER_KILL_POLL_MS = 5;
  * The launcher of a tool process (`exec`'s `toolOomScore`, {@link spawnToolProcess}): this build's runtime,
  * run as `-e` without a config file or a `.env` file, and with no environment but `BUN_BE_BUN` (the target's
  * environment could load code into it: `BUN_INSPECT_PRELOAD`, `BUN_OPTIONS`). It reads `{ file, argv, env }` as
- * JSON on its fd 3, sets its own OOM adjustment to 1000 and replaces itself with the file. The program keeps the
- * pid, inherits the adjustment, and starts with exactly that argv and environment, and with every signal the
+ * JSON on its fd 3, sets its own OOM adjustment to 1000 and its nice value to {@link TOOL_NICE} (`setPriority` sets the calling
+ * thread's, the main thread's, which makes the exec) and replaces itself with the file. The program keeps the
+ * pid, inherits both values, and starts with exactly that argv and environment, and with every signal the
  * runtime ignores at its default, as `Bun.spawn` starts it. On its fd 4 the launcher writes `R` just before the
  * exec, which closes that fd, and after a failed exec its error as JSON; it then exits 127.
  */
@@ -40,6 +42,10 @@ const { file, argv, env } = JSON.parse(fs.readFileSync(3, "utf8"));
 fs.closeSync(3);
 try {
 	fs.writeFileSync("/proc/self/oom_score_adj", "1000");
+} catch {}
+try {
+	const os = require("node:os");
+	if (os.getPriority() < ${TOOL_NICE}) os.setPriority(${TOOL_NICE});
 } catch {}
 // An exec keeps an ignored signal ignored and resets a handled one.
 process.on("SIGPIPE", () => {});
@@ -268,15 +274,16 @@ export interface ToolLaunchOptions {
 }
 
 /**
- * `Bun.spawn(cmd, options)` of a tool process: on Linux it runs with OOM adjustment 1000 from its first
- * instruction (its startup hooks included: Python's `sitecustomize`), which what it starts inherits, so the
- * kernel prefers to kill it over this process when it picks one to kill for lack of memory; this process keeps
- * its own value. The launcher ({@link TOOL_EXEC_SCRIPT}), this build's runtime, sets the value and execs the
- * program in its place: one runtime start per spawn, before this resolves. A program that cannot exec fails with
- * the error of that exec, and is never spawned again; nor is one whose launcher's report cannot be read, which
- * fails with that error once the launcher is ended. Where the launcher cannot start or ends before its exec (no
- * `/proc`), `cmd` is spawned itself, unless `launch.signal` or `options.signal` aborted. Elsewhere `Bun.spawn` as it
- * is.
+ * `Bun.spawn(cmd, options)` of a tool process: on Linux it runs with OOM adjustment 1000 and nice value {@link TOOL_NICE} from
+ * its first instruction (its startup hooks included: Python's `sitecustomize`), which what it starts inherits, so
+ * the kernel prefers to kill it over this process when it picks one to kill for lack of memory, and runs this
+ * process's threads first where its threads and theirs want the same CPU; this process keeps its own values. The
+ * launcher ({@link TOOL_EXEC_SCRIPT}), this build's runtime, sets the values and execs the program in its place:
+ * one runtime start per spawn, before this resolves. A program that cannot exec fails with the error of that
+ * exec, and is never spawned again; nor is one whose launcher's report cannot be read, which fails with that
+ * error once the launcher is ended. Where the launcher cannot start or ends before its exec (no `/proc`), `cmd` is
+ * spawned itself ({@link niceUnlaunched}), unless `launch.signal` or `options.signal` aborted. Elsewhere
+ * `Bun.spawn` as it is.
  */
 export async function spawnToolProcess<
 	const In extends Spawn.Writable = "ignore",
@@ -293,7 +300,7 @@ export async function spawnToolProcess<
 		launch.signal?.throwIfAborted();
 		// Aborted while the launcher started, which the abort may have refused: the program's spawn is aborted.
 		options.signal?.throwIfAborted();
-		return Bun.spawn<In, Out, Err>(cmd, options);
+		return niceUnlaunched(Bun.spawn<In, Out, Err>(cmd, options));
 	}
 	const report = await untilLaunched(launched.report, launch.signal);
 	if (report === "aborted") {
@@ -306,7 +313,18 @@ export async function spawnToolProcess<
 	launch.signal?.throwIfAborted();
 	// Ended before the exec by `options.signal`: the program's spawn was aborted.
 	if (options.signal?.aborted) return launched.proc;
-	return Bun.spawn<In, Out, Err>(cmd, options);
+	return niceUnlaunched(Bun.spawn<In, Out, Err>(cmd, options));
+}
+
+/**
+ * `proc`, a tool process spawned itself because its launcher cannot start or run here: on Linux its threads get
+ * the nice value of tool processes right after its exec ({@link setToolNice}), and this process's keep theirs.
+ * Nothing here sets it before the exec without lowering a thread of this process, which cannot raise it back:
+ * what the program starts in the moment before the call keeps this process's value.
+ */
+function niceUnlaunched<P extends { pid: number }>(proc: P): P {
+	setToolNice(proc.pid);
+	return proc;
 }
 
 /**
@@ -633,6 +651,7 @@ export class ChildProcess<In extends InMask = InMask> {
 		this.#exited.catch(() => {});
 		if (reason && !this.#exitReasonPending) {
 			this.#exitReasonPending = reason;
+			this.#exited.catch(() => {});
 			// The normalized exit promise may already have resolved from a dead
 			// group leader; wait() still needs to report the later deadline.
 			if (this.proc.exitCode !== null) this.#exitReason = reason;
@@ -683,8 +702,13 @@ export class ChildProcess<In extends InMask = InMask> {
 		if (this.proc.exitCode !== null && this.#windowsRootProcess && this.#openPipeReaders > 0) {
 			// The retained handle keeps the dead root PID reserved, making the
 			// Windows Toolhelp descendant walk identity-safe after root exit.
-			this.#windowsRootProcess.killTree();
-			this.#terminating = Promise.resolve();
+			const root = this.#windowsRootProcess;
+			this.#terminating = Promise.resolve().then(() => {
+				root.killTree();
+			});
+			// Keep fire-and-forget kill() safe; consumers of wait()/text()/bytes()
+			// receive the original cleanup error.
+			void this.#terminating.catch(() => {});
 			return;
 		}
 		if (!this.proc.killed) {
@@ -713,19 +737,24 @@ export class ChildProcess<In extends InMask = InMask> {
 		return this.#signalChild(gracefulMs);
 	}
 
-	/** SIGTERM the child (its group when it leads one), then SIGKILL if it outlives `gracefulMs`. */
+	/**
+	 * SIGTERM the child or its owned group, then SIGKILL any survivors after the
+	 * grace: the group even if its leader exited.
+	 */
 	async #signalChild(gracefulMs: number): Promise<void> {
+		const group = this.#terminateGroup && process.platform !== "win32";
 		const signal = (name: NodeJS.Signals) => {
 			try {
-				if (this.#terminateGroup && process.platform !== "win32") process.kill(-this.proc.pid, name);
+				if (group) process.kill(-this.proc.pid, name);
 				else this.proc.kill(name);
 			} catch {}
 		};
 		if (gracefulMs >= 0) {
 			signal("SIGTERM");
-			await Promise.race([this.proc.exited, Bun.sleep(gracefulMs)]);
+			if (group) await Bun.sleep(gracefulMs);
+			else await Promise.race([this.proc.exited, Bun.sleep(gracefulMs)]);
 		}
-		if (this.proc.exitCode === null && this.proc.signalCode === null) signal("SIGKILL");
+		if (group || (this.proc.exitCode === null && this.proc.signalCode === null)) signal("SIGKILL");
 	}
 
 	/**
@@ -815,10 +844,9 @@ export class ChildProcess<In extends InMask = InMask> {
 	async #throwIfAborted(): Promise<void> {
 		// A kill() issued before Bun reports the root's exit only records the
 		// reason as pending; output readers that do not wait for exit must still see it.
-		const exitReason = this.#exitReason ?? this.#exitReasonPending;
-		if (!exitReason?.aborted) return;
 		if (this.#terminating) await this.#terminating;
-		throw exitReason;
+		const exitReason = this.#exitReason ?? this.#exitReasonPending;
+		if (exitReason?.aborted) throw exitReason;
 	}
 
 	async text(): Promise<string> {
@@ -921,6 +949,7 @@ export class ChildProcess<In extends InMask = InMask> {
 	// ── Wait ─────────────────────────────────────────────────────────────
 
 	async wait(opts?: WaitOptions): Promise<ExecResult> {
+		this.#exited.catch(() => {});
 		const { allowNonZero = false, allowAbort = false, stderr: stderrMode = "buffer" } = opts ?? {};
 		const stderrChunks = this.#stderrChunks;
 		if (stderrMode === "full" && !stderrChunks) {
@@ -948,10 +977,9 @@ export class ChildProcess<In extends InMask = InMask> {
 			exitError = new NonZeroExitError(this.exitCode, this.#stderrTail);
 		}
 
-		// On abort/timeout, hold the result until the tree is actually gone: the
-		// native terminate() is graceful-first, and reporting before it finishes
-		// would leave timed-out descendants alive past the caller's budget.
-		if (exitError?.aborted && this.#terminating) await this.#terminating;
+		// A requested stop must finish before returning, even when the root
+		// exited cleanly first. Propagate cleanup errors as well as aborts.
+		if (this.#terminating) await this.#terminating;
 
 		const exitCode = this.exitCode ?? (exitError && !exitError.aborted ? exitError.exitCode : null);
 		const ok = exitCode === 0;
@@ -1071,8 +1099,8 @@ type ChildSpawnOptions<In extends InMask = InMask> = Omit<
 };
 
 /**
- * How {@link spawnInternal} runs `cmd`: the argv and the options of its `Bun.spawn`, and the {@link ChildProcess} it
- * makes of the subprocess, with the deadline and the abort of `opts` attached.
+ * The argv and Bun spawn options, and the managed process with the caller's abort and deadline attached.
+ * Shared by direct spawns and tool launchers, which become the target process in place.
  */
 function spawnPlan<In extends InMask = InMask>(
 	cmd: string[],
@@ -1091,6 +1119,8 @@ function spawnPlan<In extends InMask = InMask>(
 	// A subreaper leads its own group, so the stop's freeze and kill reach the
 	// command it is forking (see `subreaper`).
 	const leadsGroup = detached === true || useSubreaper;
+	// Bun.spawn's own default is the startup environment, which misses values
+	// omp loads from its `.env` files into `Bun.env` afterwards.
 	const commandEnv = rest.env ?? Bun.env;
 	const options = {
 		stdin: "ignore",
@@ -1106,7 +1136,7 @@ function spawnPlan<In extends InMask = InMask>(
 					[LINUX_SUBREAPER_COMMAND_ENV]: JSON.stringify(cmd),
 					[LINUX_SUBREAPER_BUN_BE_BUN_ENV]: commandEnv.BUN_BE_BUN,
 				}
-			: rest.env,
+			: commandEnv,
 	} as Spawn.SpawnOptions<In, "pipe", "pipe">;
 	return {
 		argv: useSubreaper ? [process.execPath, "-e", LINUX_SUBREAPER_SCRIPT] : cmd,
@@ -1138,10 +1168,12 @@ export function spawn<In extends InMask = InMask>(cmd: string[], opts?: ChildSpa
 export interface ExecOptions extends Omit<ChildSpawnOptions, "stderr" | "stdin">, WaitOptions {
 	input?: string | Buffer | Uint8Array;
 	/**
-	 * On Linux, run `cmd` as a tool process ({@link spawnToolProcess}): with OOM adjustment 1000 from its first
-	 * instruction, which what it starts inherits, so the kernel prefers to kill it over this process when it picks one
-	 * to kill for lack of memory; this process keeps its own value. One runtime start per call. A program that cannot
-	 * exec fails with the error of that exec. Ignored elsewhere.
+	 * On Linux, run `cmd` as a tool process ({@link spawnToolProcess}): with OOM adjustment 1000 and nice value {@link TOOL_NICE}
+	 * from its first instruction, which what it starts inherits, so the kernel prefers to kill it over this process
+	 * when it picks one to kill for lack of memory, and runs this process's threads first where its threads and
+	 * theirs want the same CPU; this process keeps its own values. One runtime start per call. A program that cannot
+	 * exec fails with the error of that exec. Where the launcher cannot start or run, `cmd` is spawned itself, and
+	 * its nice value is set right after its exec. Ignored elsewhere.
 	 */
 	toolOomScore?: boolean;
 }
@@ -1156,7 +1188,8 @@ export async function exec(cmd: string[], opts?: ExecOptions): Promise<ExecResul
 	const launched =
 		toolOomScore && process.platform === "linux" ? await spawnToolLauncher(plan.argv, plan.options) : null;
 	if (!launched) {
-		using child = plan.start(Bun.spawn(plan.argv, plan.options));
+		const proc = Bun.spawn(plan.argv, plan.options);
+		using child = plan.start(toolOomScore ? niceUnlaunched(proc) : proc);
 		return await child.wait(waitOptions);
 	}
 	// The launcher's deadline and abort are the program's: it becomes the program.
@@ -1167,7 +1200,7 @@ export async function exec(cmd: string[], opts?: ExecOptions): Promise<ExecResul
 	// Ended before the exec by this call's deadline or abort: the call ends with that.
 	if (settled === "ran" || launcher.exitReason?.aborted) return await launcher.wait(waitOptions);
 	// It cannot run here.
-	using child = plan.start(Bun.spawn(plan.argv, plan.options));
+	using child = plan.start(niceUnlaunched(Bun.spawn(plan.argv, plan.options)));
 	return await child.wait(waitOptions);
 }
 

@@ -22,17 +22,36 @@ import { readdirSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { fuzzyFilter } from "@oh-my-pi/pi-tui/fuzzy";
+import { resolveAgentModelPatterns } from "../config/model-resolver";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
+import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import {
+	ensurePersistedRoster,
+	indexedRosterCurrent,
 	lookOnceMore,
-	resolveRosterRoot,
 	type RosterLookupScope,
+	resolveRosterRoot,
 	sessionFileBelongsToRoot,
 	settledRosterRevision,
 } from "../registry/persisted-agents";
-import { enqueueSend, executeSend, isIrcEnabled } from "../irc/messaging";
+import { resolveLocalIrcRecipient } from "../irc/bus";
+import { enqueueSend, executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
+import { agentMesh } from "../irc/mesh";
+import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
+import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
+import { discoverAgents, getAgent } from "../task/discovery";
+import {
+	cfgTaskAgentModelOverrides,
+	cfgTaskCrossInstance,
+	cfgTaskDisabledAgents,
+	cfgTaskPeerMessaging,
+} from "../task/settings";
+import { spawnDenial } from "../task/spawn-policy";
+import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
+import { parseCliThinkingLevel } from "../thinking/levels";
+import type { ToolSession } from "../tools";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
@@ -50,6 +69,120 @@ import type {
 	UrlCompletion,
 	WriteContext,
 } from "./types";
+
+/**
+ * A `agent://<pid>[/<id>[/<json-path>]]` URL: an agent of the omp instance
+ * with that pid. This process's own pid reads as a local address.
+ */
+interface PidTarget {
+	address: PeerAddress;
+	/** JSON-path segments after the agent id. */
+	segments: string[];
+	local: boolean;
+}
+
+function pidTarget(url: InternalUrl): PidTarget | undefined {
+	const host = url.rawHost || url.hostname;
+	if (!/^\d+$/.test(host)) return undefined;
+	const [id, ...segments] = url.pathname.split("/").filter(Boolean).map(decodeSegment);
+	if (id && /[/\\\0]/.test(id)) throw new Error("Invalid agent ID in PID-qualified URL.");
+	const pid = Number(host);
+	return { address: { pid, ...(id ? { id } : {}) }, segments, local: pid === process.pid };
+}
+
+/**
+ * One roster entry per instance: `- agent://<pid> (<status>): <title>`, then
+ * what that instance advertises of its cwd, session and last activity.
+ */
+function peerLines(peers: MeshPeer[], now: number): string {
+	return peers
+		.map(peer => {
+			const head = `- agent://${peer.pid} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`;
+			const details: string[] = [];
+			if (peer.cwd) details.push(`cwd ${peer.cwd}`);
+			if (peer.sessionFile) details.push(`session ${peer.sessionFile}`);
+			else if (peer.sessionId) details.push(`session ${peer.sessionId} (not persisted)`);
+			if (peer.lastActivity !== undefined) {
+				details.push(`last activity ${formatDuration(Math.max(0, now - peer.lastActivity))} ago`);
+			}
+			return details.length > 0 ? `${head}\n  ${details.join(" · ")}` : head;
+		})
+		.join("\n");
+}
+
+/** {@link MeshPeer} as `agent://peers?json` lists it: a stable shape for external tools. */
+function peerJson(peer: MeshPeer) {
+	return {
+		pid: peer.pid,
+		project: peer.project,
+		cwd: peer.cwd ?? null,
+		sessionId: peer.sessionId ?? null,
+		sessionFile: peer.sessionFile,
+		status: peer.status,
+		lastActivity: peer.lastActivity ?? null,
+		title: peer.title ?? null,
+		agents: peer.agents,
+	};
+}
+
+/** {@link peerLines} under one heading per project, `own` first. */
+function peersByProject(peers: MeshPeer[], own: string | undefined, now: number): string {
+	const groups = [...Map.groupBy(peers, peer => peer.project)];
+	groups.sort(([a], [b]) => Number(b === own) - Number(a === own) || a.localeCompare(b));
+	return groups
+		.map(([project, group]) => `## ${project}${project === own ? " (this project)" : ""}\n${peerLines(group, now)}`)
+		.join("\n\n");
+}
+
+function crossInstanceEnabled(context?: ResolveContext): boolean {
+	const session = context?.session;
+	const settings = session?.settings ?? context?.settings;
+	if (settings === undefined || !cfgTaskCrossInstance.get(settings)) return false;
+	// A subagent with `task.peerMessaging` off gets no peer roster either: it coordinates only through its result.
+	return session === undefined || !isSubagentToolSession(session) || cfgTaskPeerMessaging.get(settings);
+}
+
+function decodeSegment(segment: string): string {
+	try {
+		return decodeURIComponent(segment);
+	} catch {
+		return segment;
+	}
+}
+
+/** What a progress view reads: a live session, else a transcript file. */
+interface ProgressSource {
+	id: string;
+	status: string;
+	session: AgentSessionHandle | null;
+	sessionFile: string | null;
+}
+
+/** How a progress view is framed. */
+interface ProgressOptions {
+	/** The URL asks for a JSON path, which only a published output has. */
+	extraction?: boolean;
+	/** The agent published an empty `<id>.md`. */
+	publishedEmpty?: boolean;
+	/** A main agent: it never publishes an output, so none is still to come. */
+	main?: boolean;
+	/** Storage holding the caller's transcript tree. */
+	storage?: SessionStorage;
+}
+
+/** Where {@link AgentProtocolHandler.resolve} looks up one output id. */
+interface OutputTarget {
+	outputId: string;
+	segments: string[];
+	/** The scan of the output dirs for `<id>.md`; `undefined` with no dir to scan. */
+	scan: OutputScan | undefined;
+	registry?: AgentRegistryApi;
+	storage?: SessionStorage;
+	/** Last status published by the peer that owns this subagent. */
+	remoteStatus?: string;
+	/** Transcript-backed progress source for a peer, including retained agents. */
+	remoteProgress?: () => Promise<ProgressSource | undefined>;
+}
 
 /** Upper bound on the ids a `Not found` error suggests. */
 const MAX_ID_SUGGESTIONS = 5;
@@ -136,7 +269,71 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
 	return undefined;
 }
 
-/** Whether `<id>`'s published output predates a turn the agent is streaming now. */
+/** Find the live caller or one of its own direct children; a reused id never grants ownership. */
+function controlTarget(
+	session: ToolSession,
+	registry: AgentRegistryApi,
+	senderId: string,
+	targetId: string,
+): AgentSessionHandle {
+	const caller = session.getAgentSession?.();
+	const sender = registry.get(senderId);
+	if (!caller || sender?.session !== caller || session.isDisposed?.()) {
+		throw new Error("Agent model controls require a live, registered tool session.");
+	}
+	const ref = targetId === senderId ? sender : registry.get(targetId);
+	if (!ref || ref.kind === "advisor" || !ref.session) {
+		throw new Error(`Agent ${targetId} does not have a live session.`);
+	}
+	if (ref.session === caller) return caller;
+	const callerFile = session.getSessionFile();
+	const targetFile = ref.sessionFile;
+	// Restored refs have no runtime spawner identity; their transcript must belong to this parent.
+	const inParentTranscript = callerFile && targetFile && sessionFileBelongsToRoot(targetFile, callerFile);
+	const owned =
+		ref.parentId === senderId &&
+		(ref.parentSessionKey === undefined
+			? inParentTranscript
+			: ref.parentSessionKey === caller.instanceKey && (!callerFile || !targetFile || inParentTranscript));
+	if (!owned) throw new Error("Agent model controls can change only yourself or a direct child you spawned.");
+	return ref.session;
+}
+
+async function resolveModelChange(session: ToolSession, selector: string): Promise<AgentKindModelChange> {
+	const { base: kind, level } = splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	await session.settings.reloadFromDisk();
+	const denial = spawnDenial(session, kind);
+	if (denial) throw new Error(denial);
+	if (cfgTaskDisabledAgents.get(session.settings).includes(kind)) {
+		throw new Error(`Agent kind "${kind}" is disabled in settings.`);
+	}
+	const { agents } = await discoverAgents(session.cwd, undefined, session.effectiveExtensionRoots?.());
+	const agent = getAgent(agents, kind) ?? session.getSessionAgents?.().find(candidate => candidate.name === kind);
+	if (!agent) {
+		throw new Error(`Unknown agent kind "${kind}". Use a permitted task agent kind, optionally with :effort.`);
+	}
+	const overrides = cfgTaskAgentModelOverrides.get(session.settings);
+	const patterns = resolveAgentModelPatterns({
+		settings: session.settings,
+		settingsOverride: Object.hasOwn(overrides, kind) ? overrides[kind] : undefined,
+		agentModel: agent.model,
+		activeModelPattern: session.getActiveModelString?.(),
+		fallbackModelPattern: session.getModelString?.(),
+	});
+	return { patterns, kind, thinkingLevel: level, defaultThinkingLevel: agent.thinkingLevel };
+}
+
+/** Largest output still read whole to tell a whitespace-only one from content. */
+const BLANK_PROBE_BYTES = 4096;
+
+/** Whether the published output at `file` has no content (empty or whitespace only). */
+async function isBlankFile(file: string): Promise<boolean> {
+	const blob = Bun.file(file);
+	if (blob.size > BLANK_PROBE_BYTES) return false;
+	return !(await blob.text()).trim();
+}
+
+/** Whether `<id>`'s published output predates the run the agent has open now. */
 function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 	const ref = registry.get(outputId);
 	return ref !== undefined && ref.kind !== "advisor" && registry.isRunning(ref);
@@ -159,21 +356,30 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	};
 
 	promptDoc(host: SchemeHost): string {
-		return prompt.render(agentPromptDoc, { subagent: host.subagent }).trim();
+		return prompt
+			.render(agentPromptDoc, {
+				subagent: host.subagent,
+				crossInstanceAgents: host.crossInstanceAgents,
+				messaging: host.agentMessaging !== false,
+			})
+			.trim();
 	}
 
 	/**
 	 * The `<id>.md` output file. JSON-path URLs (`/<json-path>`) render a value
 	 * rather than the file, so they locate to null, as do missing ids. So does an
-	 * output superseded by a running turn: a located file is read directly by
-	 * `read`, which would skip the previous-run banner {@link resolve} adds.
+	 * output superseded by a running turn, or an empty one: a located file is
+	 * read directly by `read`, which would skip what {@link resolve} adds (the
+	 * previous-run banner, the status of a run that published nothing).
 	 */
 	async locate(url: InternalUrl, context?: ResolveContext): Promise<string | null> {
 		const outputId = url.rawHost || url.hostname;
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
+		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
 		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
-		return (await this.#scanFor(context, outputId))?.foundPath ?? null;
+		const foundPath = (await this.#scanFor(context, outputId))?.foundPath;
+		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
 	}
 
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
@@ -181,19 +387,52 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!session) throw new Error("agent:// messaging requires a tool session");
 		const registry = session.agentRegistry;
 		const senderId = session.getAgentId?.();
-		if (
-			!registry ||
-			!senderId ||
-			session.enableIrc === false ||
-			!isIrcEnabled(session.settings, session.taskDepth ?? 0)
-		) {
+		if (!registry || !senderId || session.enableIrc === false) {
 			throw new Error("Peer messaging is unavailable in this session.");
 		}
-		const to = url.rawHost || url.hostname;
-		if (!to) throw new Error("agent:// URL requires a recipient: agent://<id>");
-		if (hasPathExtraction(url)) {
+		const pid = cfgTaskCrossInstance.get(session.settings) ? pidTarget(url) : undefined;
+		const named = pid
+			? pid.local
+				? (pid.address.id ?? MAIN_AGENT_ID)
+				: formatPeerAddress(pid.address)
+			: url.rawHost || url.hostname;
+		if (!named) throw new Error("agent:// URL requires a recipient: agent://<id>");
+		const segments = pid?.segments ?? url.pathname.split("/").filter(Boolean).map(decodeSegment);
+		const [field] = segments;
+		const remote = pid !== undefined && !pid.local;
+		if (segments.length === 1 && (field === "model" || field === "effort")) {
+			if (remote || named === "all" || named === "peers" || url.search) {
+				throw new Error("Agent model controls require a local agent id and no query parameters.");
+			}
+			if (session.getPlanModeState?.()?.enabled) {
+				throw new Error("Agent model controls are unavailable in plan mode.");
+			}
+			const to = resolveLocalIrcRecipient(registry, senderId, named);
+			const target = controlTarget(session, registry, senderId, to);
+			const value = content.trim();
+			if (!value) throw new Error(`agent:// writes to /${field} require a non-empty value.`);
+			let change: AgentModelChange;
+			if (field === "model") {
+				change = await resolveModelChange(session, value);
+				if (controlTarget(session, registry, senderId, to) !== target) {
+					throw new Error(`Agent ${to} changed sessions before the write could be applied.`);
+				}
+			} else {
+				const effort = parseCliThinkingLevel(value);
+				if (!effort) throw new Error(`Unknown effort "${value}". Use ${CLI_THINKING_LEVELS.join(", ")}.`);
+				change = { effort };
+			}
+			context?.signal?.throwIfAborted();
+			const { model, effort } = await target.applyAgentModelChange(change);
+			return { content: [{ type: "text", text: `${to}: ${model} (effort: ${effort ?? "default"}).` }] };
+		}
+		if (!isSessionIrcEnabled(session)) {
+			throw new Error("Peer messaging is unavailable in this session.");
+		}
+		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
+		const to = remote ? named : resolveLocalIrcRecipient(registry, senderId, named);
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
@@ -202,11 +441,13 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			senderId,
 			sessionFileHint: session.getSessionFile?.(),
 			storage: sessionTreeStorage(session),
+			resolveLocalNames: !remote,
 		};
-		const params = { to, message: content, progress };
-		const result = session.asyncJobManager
-			? enqueueSend(session.asyncJobManager, deps, params)
-			: await executeSend(deps, params);
+		const params = { to, message: content, progress, remote };
+		const manager = session.asyncJobManager;
+		const result = manager ? enqueueSend(manager, deps, params) : await executeSend(deps, params);
+		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
+		const message = result.details;
 		return {
 			content: [
 				{
@@ -214,7 +455,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 					text: result.content.find(item => item.type === "text")?.text ?? "Message delivery failed.",
 				},
 			],
-			details: { message: result.details },
+			details: { message: message && toLabel ? { ...message, toLabel } : message },
 			isError: result.isError,
 		};
 	}
@@ -225,44 +466,141 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) {
 			throw new Error("agent:// URL requires an output ID: agent://<id>");
 		}
-
-		const extraction = hasPathExtraction(url);
-
-		const scan = await this.#scanFor(context, outputId);
+		const crossInstance = crossInstanceEnabled(context);
+		if (crossInstance && outputId === "peers") return this.#resolvePeers(url);
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		const pid = crossInstance ? pidTarget(url) : undefined;
+		if (pid && !pid.local) return this.#resolvePeer(url, pid);
+		const targetId = pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId;
+		return this.#resolveOutput(url, {
+			outputId: targetId,
+			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
+			scan: await this.#scanFor(context, targetId),
+			registry,
+			storage: context?.storage,
+		});
+	}
+
+	/**
+	 * Roster of the other omp instances: this project's, or every project's with
+	 * `?all`. `?json` lists them as a JSON array of {@link peerJson} instead.
+	 */
+	#resolvePeers(url: InternalUrl): InternalResource {
+		const mesh = agentMesh();
+		const all = url.searchParams.has("all");
+		const peers = mesh?.peers({ allProjects: all }) ?? [];
+		if (url.searchParams.has("json")) {
+			const content = `${JSON.stringify(peers.map(peerJson), null, 2)}\n`;
+			return {
+				url: url.href,
+				content,
+				contentType: "application/json",
+				size: Buffer.byteLength(content, "utf-8"),
+				notes: [`This instance: ${process.pid}`],
+				shape: "value",
+			};
+		}
+		const allHint = "agent://peers?all lists every project's.";
+		let content: string;
+		if (peers.length === 0) {
+			content = all ? "No other omp instances.\n" : `No other omp instances in this project; ${allHint}\n`;
+		} else {
+			const now = Date.now();
+			const list = all ? peersByProject(peers, mesh?.project, now) : peerLines(peers, now);
+			content = `${list}\n\nRead agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent; agent://peers?json lists the same as JSON.${all ? "" : ` ${allHint}`}\n`;
+		}
+		return {
+			url: url.href,
+			content,
+			contentType: "text/markdown",
+			size: Buffer.byteLength(content, "utf-8"),
+			notes: [`This instance: ${process.pid}`],
+			shape: "document",
+		};
+	}
+
+	/** An agent of another omp instance, read from that instance's session files. */
+	async #resolvePeer(url: InternalUrl, target: PidTarget): Promise<InternalResource> {
+		const { pid, id } = target.address;
+		const peer = agentMesh()?.peer(pid);
+		if (!peer) throw new Error(`No live omp instance with pid ${pid}. List them with agent://peers?all`);
+		const sessionFile = peer.sessionFile;
+		if (!sessionFile) throw new Error(`Instance ${pid} has no session file; its agents cannot be read.`);
+		if (!id) {
+			if (target.segments.length > 0) throw new Error(`agent://${pid} is a main agent; it has no JSON output.`);
+			return this.#resolveProgress(
+				url,
+				{ id: String(pid), status: peer.status, session: null, sessionFile },
+				{ main: true },
+			);
+		}
+		const dir = sessionFile.slice(0, -".jsonl".length);
+		const agent = peer.agents.find(agent => agent.id === id);
+		const transcript =
+			agent && sessionFileBelongsToRoot(agent.sessionFile, sessionFile)
+				? agent.sessionFile
+				: path.join(dir, `${id}.jsonl`);
+		return this.#resolveOutput(url, {
+			outputId: id,
+			segments: target.segments,
+			scan: await this.#findOutput([dir], id),
+			remoteStatus: agent?.status,
+			remoteProgress: async () => {
+				const exists = await Bun.file(transcript).exists();
+				if (!exists && !agent) return undefined;
+				return {
+					id: formatPeerAddress(target.address),
+					status: agent?.status ?? "not registered",
+					session: null,
+					sessionFile: exists ? transcript : null,
+				};
+			},
+		});
+	}
+
+	async #resolveOutput(url: InternalUrl, target: OutputTarget): Promise<InternalResource> {
+		const { outputId, scan, registry } = target;
+		const extraction = target.segments.length > 0;
 		if (!scan?.foundPath) {
 			// No published output yet. A registered agent (running, idle after a
 			// non-terminal yield, or parked before publishing) is the same
 			// registry `write agent://<id>` delivers to: answer with its progress.
-			const ref = registry.get(outputId);
-			if (ref && ref.kind !== "advisor") {
-				return this.#resolveProgress(url, ref, extraction, context?.storage ?? defaultSessionStorage());
-			}
+			const ref = registry?.get(outputId);
+			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
+			if (progress)
+				return this.#resolveProgress(url, progress, {
+					extraction,
+					main: ref?.kind === "main",
+					storage: target.storage,
+				});
 			if (!scan) throw new Error("No session - agent outputs unavailable");
 			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
-			const registered = registry
-				.list()
-				.filter(candidate => candidate.kind !== "advisor")
-				.map(candidate => candidate.id);
+			const registered =
+				registry
+					?.list()
+					.filter(candidate => candidate.kind !== "advisor")
+					.map(candidate => candidate.id) ?? [];
 			throw notFoundError(outputId, [...scan.availableIds, ...registered]);
 		}
 
-		const pathSegments = extraction ? url.pathname.split("/").filter(Boolean) : [];
-		const decodedSegments = pathSegments.map(segment => {
-			try {
-				return decodeURIComponent(segment);
-			} catch {
-				return segment;
-			}
-		});
+		const decodedSegments = target.segments;
 
 		const rawContent = await Bun.file(scan.foundPath).text();
-		const notes: string[] = [];
-		let content = rawContent;
+		// A run that failed or was cancelled can publish an empty output; a blank
+		// read would pass for success, so show what the agent did instead.
+		if (!extraction && !rawContent.trim()) {
+			const ref = registry?.get(outputId);
+			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
+			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true, storage: target.storage });
+		}
+		const notes: string[] = target.remoteStatus === undefined ? [] : [`Status: ${target.remoteStatus}`];
+		let content = rawContent.trim()
+			? rawContent
+			: `${outputId} published an empty output. Transcript: history://${outputId}\n`;
 		// A published file belongs to a finished run. If the agent is streaming
 		// again (follow-up or IRC wake), the file is the previous run's result;
 		// unmarked, a reader takes it as the current state.
-		if (!extraction && isSuperseded(registry, outputId)) {
+		if (!extraction && (registry ? isSuperseded(registry, outputId) : target.remoteStatus === "running")) {
 			const publishedAt = (await fs.stat(scan.foundPath)).mtimeMs;
 			content = `${prompt.render(agentSupersededTemplate, {
 				id: outputId,
@@ -273,6 +611,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		let contentType: InternalResource["contentType"] = "text/markdown";
 
 		let extractedFrom = scan.foundPath;
+		const shape: InternalResource["shape"] = extraction ? "value" : "document";
+		let absent: true | undefined;
 		if (extraction) {
 			let jsonValue: unknown;
 			let parsed = false;
@@ -295,6 +635,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			}
 
 			const extracted = extractJsonPath(jsonValue, decodedSegments);
+			if (extracted === undefined) absent = true;
 			if (typeof extracted === "string") {
 				// A string field (e.g. a scout's markdown `report`) reads as prose,
 				// not as a JSON-escaped single line.
@@ -309,6 +650,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			}
 			notes.push(`Extracted: /${decodedSegments.join("/")}`);
 			if (parsed) notes.push(`Source: ${path.basename(extractedFrom!)}`);
+			if (absent) notes.push("JSON path not found");
 		}
 
 		return {
@@ -318,7 +660,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			size: Buffer.byteLength(content, "utf-8"),
 			sourcePath: extractedFrom,
 			notes,
-			shape: extraction ? "value" : "document",
+			shape,
+			...(absent ? { absent } : {}),
 		};
 	}
 
@@ -331,13 +674,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 */
 	async #resolveProgress(
 		url: InternalUrl,
-		ref: AgentRef,
-		extraction: boolean,
-		storage: SessionStorage,
+		ref: ProgressSource,
+		options: ProgressOptions = {},
 	): Promise<InternalResource> {
+		const { extraction, publishedEmpty = false, main = false, storage = defaultSessionStorage() } = options;
 		if (extraction) {
 			throw new Error(
-				`Output ${ref.id} is not published yet (status: ${ref.status}); read agent://${ref.id} for its progress.`,
+				main
+					? `${ref.id} is a main agent; it publishes no output. Read agent://${ref.id} for its progress.`
+					: `Output ${ref.id} is not published yet (status: ${ref.status}); read agent://${ref.id} for its progress.`,
 			);
 		}
 		let messages: readonly AgentMessage[] = [];
@@ -357,49 +702,62 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			sections,
 			lastText,
 			empty: sections.length === 0 && !lastText,
+			main,
+			publishedEmpty,
 		})}\n`;
 		return {
 			url: url.href,
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
-			notes: [`No published output; progress from ${source} (${ref.status})`],
+			notes: [`${publishedEmpty ? "Empty" : "No"} published output; progress from ${source} (${ref.status})`],
 			shape: "document",
 		};
 	}
 
 	/**
-	 * Prefer output in the caller's tree. A foreign ref can skip discovery
-	 * only if directory stamps or a fresh index still agree with the caller's
-	 * settled roster. When no local output is found, try other dirs.
-	 * A main ref's transcript sits in the sessions dir, not an output dir.
+	 * Scan for `<id>.md` ({@link #findOutput}), preferring the caller's tree,
+	 * or `undefined` with no dir to scan. A subagent's output sits beside its
+	 * transcript, so the dir of the target's own `sub` ref is searched too (a
+	 * nested agent's dir is otherwise listed only through its parent's ref,
+	 * which an ended parent loses until a re-scan restores it). A ref in the
+	 * caller's tree then proves its output was looked for, and a registered
+	 * agent with no output answers with its progress at once. A foreign ref
+	 * skips discovery only if directory stamps or a refreshed index still agree
+	 * with the caller's settled roster. Otherwise, as with no output and no
+	 * ref, the read waits for the roster re-scan that covers it and looks once
+	 * more ({@link lookOnceMore}), reading the ref again. When the caller's tree
+	 * has no output, the other dirs are tried. A main ref's transcript sits in
+	 * the sessions dir, never an output dir.
 	 */
 	async #scanFor(context: ResolveContext | undefined, id: string): Promise<OutputScan | undefined> {
-		const seanceDir = context?.session?.seanceSourceArtifactsDir;
-		if (seanceDir) return this.#findOutput([seanceDir], id);
-
 		const globalRegistry = AgentRegistry.global();
 		const registry = context?.agentRegistry ?? globalRegistry;
 		const storage = context?.storage ?? defaultSessionStorage();
 		const scope: RosterLookupScope = { sessionFile: context?.sessionFile, storage };
 		const rootSessionFile = scope.sessionFile
-			? await resolveRosterRoot(globalRegistry, scope.sessionFile, scope.storage)
+			? await resolveRosterRoot(globalRegistry, scope.sessionFile, storage)
 			: undefined;
 		const preferredDir = rootSessionFile?.slice(0, -".jsonl".length);
+		const prefix = preferredDir ? `${preferredDir}${path.sep}` : undefined;
 		let scan: OutputScan | undefined;
 		let fallbackDirs: string[] | undefined;
+		let firstLook = true;
 		await lookOnceMore(
 			globalRegistry,
 			async () => {
+				const checkForeign = firstLook;
+				firstLook = false;
 				const dirs = artifactsDirsFromRegistry({ preferredDir });
 				const ref = registry.get(id);
-				const ownDir = ref?.kind === "sub" && ref.sessionFile ? path.dirname(ref.sessionFile) : undefined;
-				if (ownDir && !dirs.includes(ownDir)) dirs.push(ownDir);
+				if (ref?.kind === "sub" && ref.sessionFile) {
+					const ownDir = path.dirname(ref.sessionFile);
+					if (!dirs.includes(ownDir)) dirs.push(ownDir);
+				}
 
 				let searchDirs = dirs;
 				fallbackDirs = undefined;
-				if (preferredDir) {
-					const prefix = `${preferredDir}${path.sep}`;
+				if (prefix) {
 					searchDirs = [];
 					for (const dir of dirs) {
 						const absoluteDir = path.resolve(dir);
@@ -418,10 +776,17 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				) {
 					return true;
 				}
-				if (rootSessionFile && ref?.sessionFile && ref.kind !== "advisor") {
-					if (settledRosterRevision(globalRegistry, rootSessionFile, storage) !== undefined) return true;
-					scope.verifyDirectories = true;
+				// A foreign ref is checked on the first look only: after the wait, the other dirs answer.
+				if (!checkForeign || !rootSessionFile || !ref?.sessionFile || ref.kind === "advisor") return undefined;
+				if (
+					settledRosterRevision(globalRegistry, rootSessionFile, storage) !== undefined ||
+					(storage.trackTranscriptIndex &&
+						(await indexedRosterCurrent(globalRegistry, rootSessionFile, storage)) !== undefined)
+				) {
+					return true;
 				}
+				// The check failed: wait for a roster of this store with unchanged directories.
+				scope.reuse = "verified";
 				return undefined;
 			},
 			scope,
@@ -466,7 +831,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const foundPath = byId.get(id);
 		if (!foundPath) return { anyDirExists, availableIds };
 		// Pair the sidecar with the SAME dir as the matched `<id>.md`: two
-		// coexisting roots can both hold `Worker`, and a sidecar from the other
+		// coexisting roots can both hold `Worker`, and a sidecar from another
 		// root would answer with a foreign agent's payload, while a stray
 		// `<id>.json` in an earlier dir must not hide the matched file's own.
 		const sidecar = path.join(path.dirname(foundPath), `${id}.json`);

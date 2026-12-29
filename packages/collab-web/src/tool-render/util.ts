@@ -2,7 +2,7 @@
  * Pure helpers shared by tool renderers. Host-agnostic; no DOM beyond
  * `globalThis` feature probes, no host package imports.
  */
-import { stringifyJsonIteratively } from "@oh-my-pi/pi-utils/json";
+import { parseJsonStringArray, stringifyJsonIteratively } from "@oh-my-pi/pi-utils/json";
 import { nestsDeeperThan } from "@oh-my-pi/pi-utils/nested-walk";
 import type { ToolResultImage, ToolResultLike } from "./types";
 
@@ -44,6 +44,23 @@ export function shortenPath(p: string): string {
 }
 
 /**
+ * A URL, kept verbatim, or a `/Users/<x>` / `/home/<x>` home directory that starts a path inside text
+ * (after whitespace, a quote, an opening bracket or a separator such as `:` or `=`).
+ */
+const EMBEDDED_HOME_RE =
+	/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'<>]+|(^|[\s"'`([{=,:<>&|])\/(?:Users|home)\/[^/\\\s"'`)\]},;:<>&|]+/g;
+
+/**
+ * {@link shortenPath} for every path embedded in display text, such as a diagnostic failure reason.
+ * The viewer cannot know the host's home directory, so any `/Users/<x>` / `/home/<x>` becomes `~`.
+ */
+export function shortenEmbeddedPaths(text: string): string {
+	return text.replace(EMBEDDED_HOME_RE, (match, boundary: string | undefined) =>
+		boundary === undefined ? match : `${boundary}~`,
+	);
+}
+
+/**
  * Search scope for display: the current `path` argument (else the legacy
  * `paths`), normalized from a single string, a JSON-encoded string array
  * (`'["a.ts","b.ts"]'`), or an actual array into a flat `string[]`. Mirrors the
@@ -51,20 +68,7 @@ export function shortenPath(p: string): string {
  */
 export function scopePaths(args: Record<string, unknown>): string[] {
 	const raw = args.path ?? args.paths;
-	if (typeof raw === "string") {
-		const trimmed = raw.trim();
-		if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-			try {
-				const parsed: unknown = JSON.parse(trimmed);
-				if (Array.isArray(parsed) && parsed.every((p): p is string => typeof p === "string")) {
-					return parsed;
-				}
-			} catch {
-				// Not valid JSON — treat the whole string as one path.
-			}
-		}
-		return [raw];
-	}
+	if (typeof raw === "string") return parseJsonStringArray(raw) ?? [raw];
 	if (Array.isArray(raw)) return raw.filter((p): p is string => typeof p === "string");
 	return [];
 }
@@ -175,11 +179,7 @@ export function detailsRecord(result: ToolResultLike | undefined): Record<string
 	return result && isRecord(result.details) ? result.details : null;
 }
 
-/**
- * Levels past which a card shows a tool call's arguments on one line, cut (`stringifyJsonIteratively` with a
- * `limit`): indented, their text grows with the square of the depth, and a browser's `JSON.stringify` runs out of
- * stack long before the depth a session entry holds (as deep as `JSON.parse` reads).
- */
+/** Deeper arguments render as bounded one-line JSON rather than quadratically growing indented JSON. */
 export const DEEP_ARGS_LEVELS = 1_000;
 
 /** Compact one-line JSON digest of arbitrary args (generic summary fallback). */

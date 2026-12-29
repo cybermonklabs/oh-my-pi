@@ -1,10 +1,4 @@
-/**
- * Contracts for the `entry_patch` records a session's passes append (an elide pass's placeholders, a
- * retry saga's marker, a compaction's corrected `tokensAfter`): every stats reader reads an entry with
- * the fields a later record sets, exactly as it reads the session with those fields written inline (the
- * control), and no reader lists a record as an entry.
- */
-
+/** Stats readers must read entry_patch fields as if they were written inline, and never expose records as entries. */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
@@ -25,14 +19,12 @@ import { SpotlightSessionBuilder } from "./helpers/spotlight-session";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("@pi-stats-entry-patches-");
-
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
 const T = Date.parse("2026-11-20T10:00:00Z");
 const iso = (ms: number) => new Date(ms).toISOString();
-
 const PROMPT = `Summarize this log:\n${"a line of a long pasted log\n".repeat(80)}(end of log)`;
 const PROMPT_ELIDED = "Summarize this log:\n[shaken ~500 tokens — recover: artifact://7 (region 1)]";
 const REPLY = `Here is the file:\n\`\`\`\n${"export const a = 1;\n".repeat(200)}\`\`\``;
@@ -54,12 +46,10 @@ const USAGE = {
 	totalTokens: 1200,
 	cost: { input: 0.005, output: 0.005, cacheRead: 0, cacheWrite: 0, total: 0.01 },
 };
-
-/** How a session holds the fields its passes set: in `entry_patch` records after the entries, or written inline. */
 type Form = "patched" | "inline";
 const FORMS: readonly Form[] = ["patched", "inline"];
 
-/** Entry ids of one form's session; each form has its own, since stats counts an entry a fork copied once. */
+/** Distinct ids keep the two controls from being counted as fork copies. */
 function ids(form: Form) {
 	return {
 		user: `user-${form}`,
@@ -72,7 +62,6 @@ function ids(form: Form) {
 		done: `done-${form}`,
 	};
 }
-
 function replyContent(form: Form, text: string): Record<string, unknown>[] {
 	return [
 		{ type: "text", text },
@@ -80,12 +69,7 @@ function replyContent(form: Form, text: string): Record<string, unknown>[] {
 	];
 }
 
-/**
- * A session's lines: a user prompt, a reply with a tool call, its result, a compaction, then the final
- * reply. Patched, an elide pass's record and a retry saga's record follow the compaction, and the final
- * reply names the last record as parent; inline, those fields are on the entries and the final reply
- * names the compaction.
- */
+/** Patched sessions append records after the compaction; inline sessions write their fields on the targets. */
 function sessionLines(form: Form): string[] {
 	const id = ids(form);
 	const inline = form === "inline";
@@ -198,23 +182,18 @@ function sessionLines(form: Form): string[] {
 	});
 	return entries.map(entry => JSON.stringify(entry));
 }
-
 function sessionPath(name: string): string {
 	return path.join(getSessionsDir(), "--repo--", `${name}.jsonl`);
 }
-
 async function writeSession(form: Form): Promise<string> {
 	const file = sessionPath(form);
 	await Bun.write(file, `${sessionLines(form).join("\n")}\n`);
 	return file;
 }
-
-/** `value` with the form in its ids replaced, so the two forms compare equal when they read the same. */
+/** Normalize fixture identities without changing the fields under test. */
 function sameIds<T>(value: T, form: Form): T {
 	return JSON.parse(JSON.stringify(value).replaceAll(`-${form}`, "-x"));
 }
-
-/** Route the dashboard client's requests to the server's API handler. */
 function serveApi(): void {
 	const api = Object.assign(
 		async (input: string | URL | Request, init?: RequestInit) =>
@@ -222,6 +201,17 @@ function serveApi(): void {
 		{ preconnect: globalThis.fetch.preconnect },
 	);
 	vi.spyOn(globalThis, "fetch").mockImplementation(api);
+}
+
+const DUPLICATE_ID_FIXTURE = path.join(
+	import.meta.dir,
+	"../../../crates/natives/fixtures/entry-patch-duplicate-id.json",
+);
+const jsonl = (entries: readonly object[]) => `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
+async function storedUserChars(file: string): Promise<number | undefined> {
+	const db = await initDb();
+	return db.query<{ chars: number }, [string]>("SELECT chars FROM user_messages WHERE session_file = ?").get(file)
+		?.chars;
 }
 
 describe("a session whose passes appended entry_patch records reads as with those fields inline", () => {
@@ -262,7 +252,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		await Bun.write(file, `${lines.slice(0, firstRecord).join("\n")}\n`);
 		await syncAllSessions({ workers: 1 });
 		expect(await stored(file)).toEqual({ userChars: PROMPT.length, resultChars: OUTPUT.length });
-
 		await fs.appendFile(file, `${lines.slice(firstRecord).join("\n")}\n`);
 		await syncAllSessions({ workers: 1 });
 		const inline = await writeSession("inline");
@@ -271,8 +260,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		expect(await stored(inline)).toEqual({ userChars: PROMPT_ELIDED.length, resultChars: OUTPUT_ELIDED.length });
 	});
 
-	// A record in the tail names entries before the cursor: the read derives every row again, so it reads
-	// the bytes before the cursor too, after it read the tail.
 	it("a read from a cursor past the entries a tail record names returns the rows and offset of a read of the whole transcript", async () => {
 		const lines = sessionLines("patched");
 		const firstRecord = lines.findIndex(line => line.includes('"entry_patch"'));
@@ -289,13 +276,15 @@ describe("a session whose passes appended entry_patch records reads as with thos
 					stats: parsed.stats,
 					userStats: parsed.userStats,
 					userLinks: parsed.userLinks,
+					messageErrors: parsed.messageErrors,
 					toolCalls: parsed.toolCalls,
 					toolResults: parsed.toolResults,
+					toolApprovals: parsed.toolApprovals,
+					snapcompactCompactions: parsed.snapcompactCompactions,
 					spotlight: parsed.spotlight,
 				},
 				form,
 			);
-
 		const tail = await parseSessionFile(file, parserState.offset, parserState);
 		expect({ reset: tail.reset, rows: rows(tail, "patched"), newOffset: tail.newOffset }).toEqual({
 			reset: true,
@@ -304,8 +293,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		});
 	});
 
-	// The live watcher syncs only the files it saw change, and such a sync leaves reconciliation to the
-	// next full sync: the read that meets the record must itself hold every row it replaces.
 	it("a targeted sync that meets a record after it stored its target's rows stores the rows of the transcript with the fields inline", async () => {
 		const lines = sessionLines("patched");
 		const firstRecord = lines.findIndex(line => line.includes('"entry_patch"'));
@@ -315,7 +302,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		await Bun.write(inline, `${sessionLines("inline").join("\n")}\n`);
 		await syncAllSessions({ workers: 1 });
 		await fs.appendFile(file, `${lines.slice(firstRecord).join("\n")}\n`);
-
 		await syncAllSessions({ files: [file], workers: 1 });
 		const db = await initDb();
 		const stored = async (sessionFile: string, form: Form) =>
@@ -340,14 +326,9 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		}).toEqual({ patched: await stored(inline, "inline"), reconciliation: null });
 	});
 
-	// A database an older build filled holds rows derived from an entry before a record set its fields.
-	// The first open derives the rows of each file modified since records were first written again, once:
-	// an older file, which holds no record, keeps its cursor and its rows, and a later open derives
-	// nothing again.
 	it("a database that stored rows before its records applied derives them again once, for the files modified since records were written", async () => {
 		const file = await writeSession("patched");
 		const old = await writeSession("inline");
-		// Before the first build that wrote a record: no file this old holds one.
 		const beforeRecords = new Date("2026-11-01T00:00:00Z");
 		await fs.utimes(old, beforeRecords, beforeRecords);
 		await syncAllSessions({ workers: 1 });
@@ -361,18 +342,13 @@ describe("a session whose passes appended entry_patch records reads as with thos
 					.get(sessionFile)?.chars;
 			return { patched: charsOf(file), old: charsOf(old) };
 		};
-
 		let db = await initDb();
-		// As an older build left them: the patched file's row derived from the original prompt, past the
-		// record; the older file's row a value no derive gives, which a derive of it would replace.
 		setChars(db, file, PROMPT.length);
 		setChars(db, old, -7);
 		db.prepare("DELETE FROM meta WHERE key = 'entry_patch_v1'").run();
 		closeDb();
 		await syncAllSessions({ workers: 1 });
 		expect(await stored()).toEqual({ patched: PROMPT_ELIDED.length, old: -7 });
-
-		// A later open: a value no derive gives stays in each row.
 		db = await initDb();
 		setChars(db, file, -7);
 		closeDb();
@@ -383,9 +359,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		});
 	});
 
-	// When entries share an id, a record sets its fields on the last of them only, as `applyEntryPatches`
-	// decides for the other readers of the file (the session loader, the trace, the Python tools). Setting
-	// them on each would count the earlier entry as the record left only the later one.
 	it("a record sets its fields on the last of the entries that share its target's id, in one read or two", async () => {
 		const prompt = (timestamp: number) => ({
 			type: "message",
@@ -413,35 +386,16 @@ describe("a session whose passes appended entry_patch records reads as with thos
 			["dup-user", PROMPT_ELIDED.length],
 		];
 		const file = sessionPath("duplicate-id");
-
 		await Bun.write(file, `${lines.join("\n")}\n`);
 		expect(userChars(await parseSessionFile(file))).toEqual(expected);
-		// The span drawer finds the first entry with the id, which no record sets a field on.
 		const first = await getSessionEntry(file, "dup-user");
 		expect(first && "message" in first ? first.message : null).toMatchObject({ content: PROMPT });
-
-		// The record in a later read: the read derives the whole session again, as one read does.
 		await Bun.write(file, `${lines.slice(0, 3).join("\n")}\n`);
 		const head = await parseSessionFile(file);
 		await fs.appendFile(file, `${lines[3]}\n`);
 		const tail = await parseSessionFile(file, head.newOffset, head.parserState);
 		expect({ reset: tail.reset, users: userChars(tail) }).toEqual({ reset: true, users: expected });
 	});
-
-	// The duplicate-id fixture every reader of a session file reads (the windowed readers of
-	// `@oh-my-pi/pi-utils/entry-patches`, the Python sync): the record between the two entries sets its fields on
-	// the later.
-	const DUPLICATE_ID_FIXTURE = path.join(
-		import.meta.dir,
-		"../../../crates/pi-natives/fixtures/entry-patch-duplicate-id.json",
-	);
-	const jsonl = (entries: readonly object[]) => `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
-	/** The `chars` of the `user_messages` row stored for `file`; the table keeps one row per entry id. */
-	const storedUserChars = async (file: string): Promise<number | undefined> => {
-		const db = await initDb();
-		return db.query<{ chars: number }, [string]>("SELECT chars FROM user_messages WHERE session_file = ?").get(file)
-			?.chars;
-	};
 
 	it("reads the duplicate-id fixture every reader reads with the record's fields on the later entry", async () => {
 		const { lines, reads }: { lines: object[]; reads: string[] } = await Bun.file(DUPLICATE_ID_FIXTURE).json();
@@ -451,9 +405,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		expect(parsed.userStats.map(row => [row.entryId, row.chars])).toEqual(reads.map(text => ["u1", text.length]));
 	});
 
-	// The same fixture with the sync boundary between the record and the later entry. The first sync stores the earlier
-	// entry with the record's fields, as the last entry with the id so far; once the later entry arrives the record
-	// sets its fields on that one, so the second sync must store the earlier entry as written, as a whole-file sync does.
 	it("a sync that reads a later entry with a patched id stores the entry an earlier sync patched as written", async () => {
 		const { lines, reads }: { lines: object[]; reads: string[] } = await Bun.file(DUPLICATE_ID_FIXTURE).json();
 		const file = sessionPath("duplicate-id-split");
@@ -463,21 +414,15 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		await fs.appendFile(file, jsonl(lines.slice(3)));
 		await syncAllSessions({ files: [file], workers: 1 });
 		const whole = await parseSessionFile(file);
-		expect({
-			afterFirst,
-			stored: await storedUserChars(file),
-			whole: whole.userStats.map(row => row.chars),
-		}).toEqual({
-			afterFirst: reads[1]?.length,
-			// The table keeps one row per entry id, the first entry's.
-			stored: reads[0]?.length,
-			whole: reads.map(text => text.length),
-		});
+		expect({ afterFirst, stored: await storedUserChars(file), whole: whole.userStats.map(row => row.chars) }).toEqual(
+			{
+				afterFirst: reads[1]?.length,
+				stored: reads[0]?.length,
+				whole: reads.map(text => text.length),
+			},
+		);
 	}, 30_000);
 
-	// A record may precede its target (entries another writer appended, a copy written out of order). A sync that
-	// reads the record before its target must keep it: the next sync reads only the appended target, and would
-	// store the content the record replaced, where a read of the whole file stores the record's.
 	it("a sync that reads a record before its target keeps it, so the sync that reads the target stores the record's fields", async () => {
 		const file = sessionPath("early-record");
 		const head = jsonl([
@@ -498,22 +443,18 @@ describe("a session whose passes appended entry_patch records reads as with thos
 			timestamp: iso(T + 2000),
 			message: { role: "user", content: PROMPT, timestamp: T + 2000 },
 		};
-		// The first sync reads through the record; the second reads only the appended target.
 		await Bun.write(file, head);
 		await syncAllSessions({ workers: 1 });
 		await fs.appendFile(file, jsonl([target]));
 		await syncAllSessions({ files: [file], workers: 1 });
 		const whole = await parseSessionFile(file);
-		expect({
-			stored: await storedUserChars(file),
-			whole: whole.userStats.map(row => row.chars),
-		}).toEqual({ stored: PROMPT_ELIDED.length, whole: [PROMPT_ELIDED.length] });
+		expect({ stored: await storedUserChars(file), whole: whole.userStats.map(row => row.chars) }).toEqual({
+			stored: PROMPT_ELIDED.length,
+			whole: [PROMPT_ELIDED.length],
+		});
 	}, 30_000);
 
-	// A reply appended after a record names the record as parent: the prompt it answers is the entry the
-	// record follows. Without mapping the parent through the records, the prompt's row gets no model.
 	it("links a prompt to the model of a reply appended after a record, read in one sync or two, as with the record's fields inline", async () => {
-		/** A prompt, then (patched) a record that shortens it, then the reply, whose parent is the record. */
 		const lines = (sync: string, form: Form): string[] => {
 			const id = (name: string) => `${sync}-${name}-${form}`;
 			const inline = form === "inline";
@@ -527,7 +468,7 @@ describe("a session whose passes appended entry_patch records reads as with thos
 					message: { role: "user", content: inline ? PROMPT_ELIDED : PROMPT, timestamp: T + 1000 },
 				},
 			];
-			if (!inline) {
+			if (!inline)
 				entries.push({
 					type: "custom",
 					customType: "entry_patch",
@@ -536,7 +477,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 					timestamp: iso(T + 1500),
 					data: { patches: [{ entryId: id("user"), message: { content: PROMPT_ELIDED } }] },
 				});
-			}
 			entries.push({
 				type: "message",
 				id: id("reply"),
@@ -562,14 +502,11 @@ describe("a session whose passes appended entry_patch records reads as with thos
 				const all = lines(sync, form);
 				const file = sessionPath(`link-${sync}-${form}`);
 				files.set(`${sync}-${form}`, file);
-				// Read in two syncs, the reply arrives after the sync that read the record.
 				await Bun.write(file, `${(sync === "one" ? all : all.slice(0, -1)).join("\n")}\n`);
 			}
 		}
 		await syncAllSessions({ workers: 1 });
-		for (const form of FORMS) {
-			await fs.appendFile(files.get(`two-${form}`) ?? "", `${lines("two", form).at(-1)}\n`);
-		}
+		for (const form of FORMS) await fs.appendFile(files.get(`two-${form}`) ?? "", `${lines("two", form).at(-1)}\n`);
 		await syncAllSessions({ workers: 1 });
 		const db = await initDb();
 		const prompts = (key: string, form: Form) =>
@@ -589,8 +526,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 				inline: prompts(`${sync}-inline`, "inline"),
 			})),
 		).toEqual(["one", "two"].map(sync => ({ sync, patched: linked(sync), inline: linked(sync) })));
-
-		// A read from an offset with no cursor state finds the record's parent in the bytes before it.
 		const head = lines("two", "patched").slice(0, -1);
 		const offsetOnly = await parseSessionFile(
 			files.get("two-patched") ?? "",
@@ -599,16 +534,11 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		expect(offsetOnly.userLinks.map(link => link.entryId)).toEqual(["two-user-patched"]);
 	});
 
-	// A database built by an earlier release holds cursors without the reply state (`pendingReplies`). Without
-	// rebuilding it, a reply appended after a record in a later sync leaves the prompt's model null. The parse
-	// rebuilds that state from the transcript prefix; files the reply does not touch keep their rows, and a later
-	// open derives nothing again.
 	it("links a later reply through a record for a cursor written before the reply state, re-deriving no other file", async () => {
 		const patched = sessionPath("m1-cursor-patched");
 		const old = await writeSession("inline");
 		const beforeRecords = new Date("2026-11-01T00:00:00Z");
 		await fs.utimes(old, beforeRecords, beforeRecords);
-
 		const promptAndRecord = [
 			{ type: "session", version: 3, id: "m1-session", timestamp: iso(T), cwd: "/repo" },
 			{
@@ -644,10 +574,8 @@ describe("a session whose passes appended entry_patch records reads as with thos
 				usage: USAGE,
 			},
 		};
-		await Bun.write(patched, `${promptAndRecord.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+		await Bun.write(patched, jsonl(promptAndRecord));
 		await syncAllSessions({ workers: 1 });
-
-		// Simulate a database built by an earlier release: the saved cursor carries no reply state.
 		let db = await initDb();
 		const cursorRow = db
 			.query<{ parser_state: string }, [string]>("SELECT parser_state FROM file_offsets WHERE session_file = ?")
@@ -661,14 +589,10 @@ describe("a session whose passes appended entry_patch records reads as with thos
 			JSON.stringify(m1State),
 			patched,
 		);
-		// Sentinel on the pre-cutoff file: a re-derive of `old` would overwrite it.
 		db.prepare("UPDATE user_messages SET chars = -7 WHERE session_file = ?").run(old);
 		closeDb();
-
-		// Append the reply whose parent is the record, then sync.
-		await fs.appendFile(patched, `${JSON.stringify(reply)}\n`);
+		await fs.appendFile(patched, jsonl([reply]));
 		await syncAllSessions({ workers: 1 });
-
 		db = await initDb();
 		const promptRow = db
 			.query<{ entry_id: string; model: string | null; provider: string | null; chars: number }, [string]>(
@@ -687,8 +611,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 			},
 			oldChars: -7,
 		});
-
-		// A later open does not re-derive again.
 		db.prepare("UPDATE user_messages SET chars = -9 WHERE session_file = ?").run(patched);
 		closeDb();
 		const later = await syncAllSessions({ workers: 1 });
@@ -722,7 +644,6 @@ describe("a session whose passes appended entry_patch records reads as with thos
 				},
 			});
 			const writeArgs = (file: string) => ({ path: file, content: "x" });
-			// A write of src/a.ts stops the read of it; the record (any assistant content may be patched) names src/b.ts.
 			const [write] = b.request({
 				calls: [{ name: "write", args: writeArgs(form === "inline" ? "src/b.ts" : "src/a.ts") }],
 			});
@@ -737,29 +658,32 @@ describe("a session whose passes appended entry_patch records reads as with thos
 						entry.message.content.some((block: { id?: string }) => block.id === write),
 				);
 				if (!reply) throw new Error("Expected the reply that made the write");
-				prefix += `${JSON.stringify({
-					type: "custom",
-					customType: "entry_patch",
-					id: `record-${form}`,
-					parentId: reply.id,
-					timestamp: iso(T + 60_000),
-					data: {
-						patches: [
-							{
-								entryId: reply.id,
-								message: {
-									content: [{ type: "toolCall", id: write, name: "write", arguments: writeArgs("src/b.ts") }],
+				prefix += jsonl([
+					{
+						type: "custom",
+						customType: "entry_patch",
+						id: `record-${form}`,
+						parentId: reply.id,
+						timestamp: iso(T + 60_000),
+						data: {
+							patches: [
+								{
+									entryId: reply.id,
+									message: {
+										content: [
+											{ type: "toolCall", id: write, name: "write", arguments: writeArgs("src/b.ts") },
+										],
+									},
 								},
-							},
-						],
+							],
+						},
 					},
-				})}\n`;
+				]);
 			}
 			const [reread] = b.request({ calls: [{ name: "read", args: { path: "src/a.ts:150-160" } }] });
 			b.result(reread, { text: "150\tline" });
 			const file = sessionPath(`prefix-${form}`);
 			await Bun.write(file, prefix + b.text().slice(before.length));
-
 			const parsed = await parseSessionFile(file, Buffer.byteLength(prefix));
 			expect({ form, needs: parsed.spotlight.needs.map(row => [row.toolCallId, row.reread]) }).toEqual({
 				form,
@@ -792,16 +716,12 @@ describe("a session whose passes appended entry_patch records reads as with thos
 		expect(patched.spans.filter(span => span.kind === "turn").map(span => span.label)).toEqual([
 			PROMPT_ELIDED.replace(/\s+/g, " "),
 		]);
-		// The final reply is on the active branch: its parent, the last record, leads on to the compaction.
 		expect(patched.spans.filter(span => span.kind === "model").map(span => span.detail)).toEqual([
 			REPLY_ELIDED.replace(/\s+/g, " "),
 			"Done.",
 		]);
 	});
 
-	// The dashboard sends back the trace's ETag; a match answers 304, and the browser keeps the body it
-	// cached. Builds before the records applied tagged their traces with version 5: a body they cached,
-	// which shows the fields as first written, must be sent again for the same transcript.
 	it("sends a trace cached by a build that read past the records again, not as unchanged", async () => {
 		const file = await writeSession("patched");
 		const url = `http://127.0.0.1/api/session/trace?file=${encodeURIComponent(file)}`;
@@ -813,12 +733,13 @@ describe("a session whose passes appended entry_patch records reads as with thos
 			await response.arrayBuffer();
 			return response.status;
 		};
-		// The same transcript under the version of those builds.
 		const olderBuilds = etag.replace(/^"\d+:/, '"5:');
-		expect({ current: await statusFor(etag), olderBuilds: await statusFor(olderBuilds) }).toEqual({
-			current: 304,
-			olderBuilds: 200,
-		});
+		const previousComposedBuilds = etag.replace(/^"\d+:/, '"6:');
+		expect({
+			current: await statusFor(etag),
+			olderBuilds: await statusFor(olderBuilds),
+			previousComposedBuilds: await statusFor(previousComposedBuilds),
+		}).toEqual({ current: 304, olderBuilds: 200, previousComposedBuilds: 200 });
 	});
 
 	it("the span drawer reads an entry with the fields the records set, and no record", async () => {
@@ -856,5 +777,41 @@ describe("a session whose passes appended entry_patch records reads as with thos
 			expect(sameIds(read, form)).toMatchObject({ form, server: expected, client: expected });
 		}
 		expect(await getSessionEntry(files.get("patched") ?? "", ids("patched").elide)).toBeNull();
+	});
+
+	it("keeps snapcompact token corrections when a record precedes its target or arrives in a later sync", async () => {
+		for (const order of ["record-first", "record-last"]) {
+			const file = sessionPath(order);
+			const compaction = {
+				type: "compaction",
+				id: `compact-${order}`,
+				parentId: null,
+				timestamp: iso(T),
+				method: "snapcompact",
+				summary: "summarized",
+				firstKeptEntryId: "kept",
+				tokensBefore: 100_000,
+				tokensAfter: 80_000,
+			};
+			const record = {
+				type: "custom",
+				customType: "entry_patch",
+				id: `record-${order}`,
+				parentId: null,
+				timestamp: iso(T + 1000),
+				data: { patches: [{ entryId: compaction.id, entry: { tokensAfter: 20_000 } }] },
+			};
+			const entries = order === "record-first" ? [record, compaction] : [compaction, record];
+			await Bun.write(file, jsonl(entries.slice(0, 1)));
+			await syncAllSessions({ files: [file], workers: 1 });
+			await fs.appendFile(file, jsonl(entries.slice(1)));
+			await syncAllSessions({ files: [file], workers: 1 });
+			const db = await initDb();
+			expect(
+				db
+					.query("SELECT tokens_before, tokens_after FROM snapcompact_compactions WHERE session_file = ?")
+					.all(file),
+			).toEqual([{ tokens_before: 100_000, tokens_after: 20_000 }]);
+		}
 	});
 });

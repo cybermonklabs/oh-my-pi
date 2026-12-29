@@ -137,7 +137,7 @@ describe("full-history reader answers through the real resumed SDK", () => {
 								? manager.getEntries().filter(entry => entry.type === "compaction").length
 								: facts.compactions,
 							userTurns: full
-								? countUserTurns(manager)
+								? countUserTurns(manager.getEntries())
 								: manager.readReducer(memoryTranscriptReducer, {}).userTurns,
 							foldedCards: manager.readReducer(cards),
 							newestTimeOnPath: times.get("after-cut"),

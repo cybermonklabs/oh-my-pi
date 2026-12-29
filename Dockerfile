@@ -22,7 +22,7 @@
 #     FROM ${PI_BASE} AS pi-base
 ###############################################################################
 
-ARG BUN_VERSION=1.4.4
+ARG BUN_VERSION=1.4.5
 
 ############################
 # 1) natives-builder — Rust + Bun → pi_natives.linux-<arch>.node (local cargo)
@@ -84,19 +84,9 @@ COPY . /pi/
 # Hash the exact input trees in the build context before generated files change.
 # Extra untracked inputs change the key and safely result in a cache miss. The
 # paths and their order are robomp's `CACHE_KEY_PATHS` (python/robomp/src/natives_cache.py).
-RUN set -eux; \
-    git init --bare /tmp/native-key.git; \
-    export GIT_DIR=/tmp/native-key.git GIT_WORK_TREE=/pi; \
-    git add -f -- crates Cargo.lock Cargo.toml rust-toolchain.toml .cargo packages/natives \
-      ':(exclude)**/node_modules/**' ':(exclude)packages/natives/native/.build/**'; \
-    tree="$(git write-tree)"; \
-    mkdir -p /out/natives-seed; \
-    printf '%s\n' "$tree:crates" "$tree:Cargo.lock" "$tree:Cargo.toml" \
-      "$tree:rust-toolchain.toml" "$tree:.cargo" "$tree:packages/natives" \
-      | git cat-file --batch-check > /out/natives-seed/trees.txt; \
-    rm -rf /tmp/native-key.git
+RUN bash scripts/native-seed-key.sh /pi /out/natives-seed/trees.txt
 
-# Layer 4 — compile pi-natives to a Linux N-API addon. Persistent caches keep
+# Layer 4 — compile omp-natives to a Linux N-API addon. Persistent caches keep
 # repeat builds incremental: cargo's package index + git-deps (CARGO_HOME is
 # /usr/local/cargo in the rust image, not ~/.cargo) + the workspace target dir.
 # The seed keeps the build's sources record (`<addon>.sources.json`) and, with
@@ -177,7 +167,7 @@ RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
     && rm -rf /usr/local/rustup-bootstrap \
     && /usr/local/cargo/bin/rustup --version
 
-# pi-natives addon: pi's loader probes /opt/bun/bin as a fallback path.
+# omp-natives addon: pi's loader probes /opt/bun/bin as a fallback path.
 COPY --from=natives-builder /out/pi_natives.linux-*.node /opt/bun/bin/
 COPY --from=natives-builder /out/natives-seed/ /opt/pi-natives-seed/
 
@@ -231,9 +221,11 @@ RUN bun install --frozen-lockfile --ignore-scripts
 # hoisted node_modules that `bun install` just produced.
 COPY . /pi/
 
-# Generate the hosted viewer metadata that `--ignore-scripts` skipped above.
-# The root prepare script normally handles it on a vanilla install.
-RUN bun --cwd=packages/coding-agent run gen:export-viewer
+# Generate the hosted viewer metadata and the embedded relay extension that
+# `--ignore-scripts` skipped above. The root prepare script normally handles
+# them on a vanilla install.
+RUN bun --cwd=packages/coding-agent run gen:export-viewer && \
+    bun --cwd=packages/browser-relay run gen:embedded
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/omp"]
 CMD ["--help"]

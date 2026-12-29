@@ -1,0 +1,9 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+CPUUNKNOWN: no device
+(pass) reads the device [74.38ms]
+
+ 1 pass
+ 0 fail
+Ran 1 test across 1 file. [113.00ms]

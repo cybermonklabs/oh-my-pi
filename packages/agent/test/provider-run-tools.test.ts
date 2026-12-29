@@ -4,6 +4,9 @@ import { Agent, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-cor
 import { type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { clearDialectPerTest } from "./helpers/uagent2";
+
+clearDialectPerTest();
 
 const webSearch: AgentTool = {
 	name: "web_search",

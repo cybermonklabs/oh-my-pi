@@ -364,6 +364,7 @@ export function createFakeRedis(): FakeRedis {
 		"-- OMP_APPEND": (keys, [line, path, mtimeMs, token]) => {
 			const [fileKey, metaKey, generationKey, titleKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 4);
+			// As the script, before its first write: a hash of another type it reads fails it with nothing changed.
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
 			const missing = !strings.has(fileKey);
 			if (index) {
@@ -498,6 +499,11 @@ export function createFakeRedis(): FakeRedis {
 			const digest = generation === UNVERSIONED ? new Bun.CryptoHasher("sha1").update(window).digest("hex") : "";
 			return [size, generation, window.length, digest, window.toString("utf-8"), from - start, title, mtime];
 		},
+		/**
+		 * 1 when the title hash holds for `path` the title metadata the first window read (`titled` "1" and `title`)
+		 * or none (`titled` "0"), and the key holds, from byte `first` on, each window given as its byte length and
+		 * SHA-1; else 0.
+		 */
 		"-- OMP_CHECK_WINDOWS": ([fileKey, titleKey], [path, titled, title, first, ...windows]) => {
 			const bytes = bytesOf(fileKey);
 			if (!bytes) return 0;

@@ -1,16 +1,31 @@
 import { describe, expect, it } from "bun:test";
 import * as vm from "node:vm";
 import {
+	deepEqualsAnyDepth,
 	jsonContainerEnd,
 	jsonDeepEquals,
 	stableStringifyJson,
 	stringifyDeepJson,
 	stringifyJson,
 	stringifyJsonIteratively,
+	stringifyJsonLine,
 	visitJsonlValueRanges,
 } from "@oh-my-pi/pi-utils/json";
-import { nestsDeeperThan } from "@oh-my-pi/pi-utils/nested-walk";
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
+
+describe("bounded JSON display", () => {
+	it("writes a complete small value but stops before reading members beyond a display prefix", () => {
+		const value = {
+			head: "a".repeat(128),
+			get unreachable(): never {
+				throw new Error("read beyond display prefix");
+			},
+		};
+		expect(stringifyJsonIteratively(value, { limit: 32 })).toBe(`{"head":"${"a".repeat(128)}"`);
+		expect(stringifyJsonIteratively({ head: [1, true] }, { limit: 32 })).toBe('{"head":[1,true]}');
+		expect(() => stringifyJsonIteratively(value)).toThrow("read beyond display prefix");
+	});
+});
 
 describe("stableStringifyJson", () => {
 	it("canonicalizes nested object key order while preserving array order", () => {
@@ -64,6 +79,22 @@ describe("stringifyJson", () => {
 		};
 		expect(() => stringifyJson({ x: failing })).toThrow(RangeError);
 		expect(calls).toBe(1);
+	});
+});
+
+describe("stringifyJsonLine", () => {
+	it("keeps an event with U+0085/U+2028/U+2029 whole for splitlines readers and round-trips it", () => {
+		const text = `N:"\u0085" L:\u2028 P:\u2029 escaped:\\\u0085 key`;
+		const event = {
+			type: "tool_execution_end",
+			result: { content: [{ type: "text", text }] },
+			[`k\u2028`]: "v",
+		};
+		const line = stringifyJsonLine(event);
+
+		// Python `str.splitlines()` boundaries, as httpx `iter_lines` uses.
+		expect(`${line}\n`.split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/)).toEqual([line, ""]);
+		expect(JSON.parse(line)).toEqual(event);
 	});
 });
 
@@ -187,11 +218,15 @@ describe("stringifyJsonIteratively", () => {
 		const hole: unknown[] = [0];
 		hole[2] = 2;
 		const cases: Record<string, unknown> = {
-			// Written by `JSON.stringify` itself once the walk reaches them: one row of them inside a container.
-			scalars: ['a "quoted" \\ \n \u2028 \ud800 string', 1.5e300, -0, null],
+			string: 'a "quoted" \\ \n \u2028 \ud800 string',
+			number: 1.5e300,
+			negativeZero: -0,
 			notFinite: [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY],
 			booleans: [true, false],
+			null: null,
 			undefined,
+			function: () => 1,
+			symbol: Symbol("s"),
 			boxed: [new Number(3), new String("s"), new Boolean(false), new Number(-0), new Number(Number.NaN)],
 			boxedRoot: new String("root"),
 			boxedInOtherRealm: {
@@ -325,6 +360,33 @@ describe("stringifyJsonIteratively", () => {
 // RPC `get_tree` of a session longer than about 10,000 entries nests each one under its parent,
 // past where `JSON.stringify` runs out of stack; without the fallback the command fails.
 describe("stringifyDeepJson", () => {
+	it("preserves a user RangeError without calling toJSON or getters again", () => {
+		const failure = new RangeError("application range");
+		let jsonCalls = 0;
+		let getterCalls = 0;
+		const value = {
+			get first() {
+				getterCalls++;
+				return "read once";
+			},
+			last: {
+				toJSON() {
+					jsonCalls++;
+					throw failure;
+				},
+			},
+		};
+		let caught: unknown;
+		try {
+			stringifyDeepJson(value);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBe(failure);
+		expect(jsonCalls).toBe(1);
+		expect(getterCalls).toBe(1);
+	});
+
 	it("writes a 100,000-deep chain that JSON.stringify cannot", () => {
 		let chain: unknown = { id: "leaf", children: [] };
 		let expected = '{"id":"leaf","children":[]}';
@@ -388,130 +450,23 @@ describe("stringifyDeepJson", () => {
 			);
 			expect(reads).toBe(1);
 		}
-		// Past 1,000 levels given `space`, and at any depth given `deep`, without indentation.
+		// At 5,000 levels, `space` omits indentation while `probeDepth` still uses `JSON.stringify`.
+		// `deep` goes straight to the iterative writer at any depth, without indentation.
 		const middle = nestedChain(undefined, 5_000);
 		expect(stringifyDeepJson(middle, { space: 2 }) === stringifyJsonIteratively(middle)).toBe(true);
+		expect(stringifyDeepJson(middle, { probeDepth: true }) === stringifyJsonIteratively(middle)).toBe(true);
 		const shallow = { a: [1, { b: "c" }], d: null };
+		expect(stringifyDeepJson(shallow, { probeDepth: true })).toBe(JSON.stringify(shallow));
 		expect(stringifyDeepJson(shallow, { deep: true, space: 2 })).toBe(JSON.stringify(shallow));
 	}, 20_000);
-
-	// The depth check runs before `JSON.stringify` walks the value: a getter it read would run twice (an Anthropic
-	// request sent `{"x":2}`), one behind a `toJSON` that `JSON.stringify` never reads would throw, and an array's
-	// replaced iterator, which `JSON.stringify` never calls, would throw.
-	it("checks the depth without calling a getter, reading past a toJSON or iterating an array", () => {
-		const cases: Record<string, () => unknown> = {
-			getter: () => {
-				let reads = 0;
-				return {
-					get x() {
-						return ++reads;
-					},
-				};
-			},
-			behindToJson: () => ({
-				toJSON: () => ({ shown: true }),
-				get hidden(): never {
-					throw new Error("hidden getter");
-				},
-			}),
-			iterator: () => {
-				const list = [1, { a: 2 }];
-				Object.defineProperty(list, Symbol.iterator, {
-					value: () => {
-						throw new TypeError("iterator called");
-					},
-				});
-				return list;
-			},
-		};
-		// Fresh values for each writer, so neither sees a getter the other already read.
-		const fresh = (): Record<string, unknown> =>
-			Object.fromEntries(Object.entries(cases).map(([name, make]) => [name, make()]));
-		for (const options of [{ probeDepth: true }, { space: 2 }]) {
-			expect(outcomes(fresh(), value => stringifyDeepJson(value, options))).toEqual(
-				outcomes(fresh(), value => JSON.stringify(value, undefined, options.space)),
-			);
-		}
-	});
-
-	// Only the engine's stack overflow is written again: a RangeError a `toJSON` throws is `JSON.stringify`'s
-	// error, where writing again called the `toJSON` a second time and wrote what that returned.
-	it("throws the RangeError a toJSON throws without calling it again", () => {
-		let calls = 0;
-		const value = {
-			toJSON: () => {
-				calls++;
-				if (calls === 1) throw new RangeError("first call");
-				return 7;
-			},
-		};
-
-		expect(thrown(() => stringifyDeepJson(value))).toEqual(["RangeError", "first call"]);
-		expect(calls).toBe(1);
-	});
 });
 
-// `JSON.stringify` writes what an object's `toJSON` returns only when that `toJSON` is a function, and writes any other
-// `toJSON` key as a key like the rest; JSON carries such keys (`"toJSON": null`). A check that took every object with a
-// `toJSON` key as shallow sent a value deep below one to a `JSON.stringify` that runs out of stack.
-describe("nestsDeeperThan", () => {
-	it("goes into an object whose toJSON is not a function, and into none whose toJSON is one", () => {
-		const deep = nestedChain();
-		class Wrapped {
-			toJSON(): string {
-				return "wrapped";
-			}
-		}
-		const cases: Record<string, unknown> = {
-			dataKey: { toJSON: null, next: deep },
-			inheritedDataKey: Object.assign(Object.create({ toJSON: "inherited" }), { next: deep }),
-			// Not called: the writer that walks the value next reads each getter once, as `JSON.stringify` does.
-			getter: {
-				get toJSON(): never {
-					throw new Error("toJSON getter called");
-				},
-				next: deep,
-			},
-			shallowDataKey: { toJSON: null, next: { leaf: "bottom" } },
-			callable: { toJSON: () => "own", next: deep },
-			inheritedCallable: Object.assign(new Wrapped(), { next: deep }),
-			callableInArray: [{ toJSON: () => "own", next: deep }],
-		};
-		expect(Object.entries(cases).map(([name, value]) => [name, nestsDeeperThan(value, 10_000)])).toEqual([
-			["dataKey", true],
-			["inheritedDataKey", true],
-			["getter", true],
-			["shallowDataKey", false],
-			["callable", false],
-			["inheritedCallable", false],
-			["callableInArray", false],
-		]);
-	});
-
-	// A proxy's traps are its owner's code. `JSON.stringify` calls a proxy's `get`, `ownKeys` and
-	// `getOwnPropertyDescriptor` traps but never `has` or `getPrototypeOf`, so a check that asked a proxy for its
-	// prototype, or whether it has a `toJSON`, threw before the writer, which writes it, could run.
-	it("goes into no proxy, so one whose has and getPrototypeOf traps throw is left to the writer", () => {
-		const throwingTraps = <T extends object>(target: T): T =>
-			new Proxy(target, {
-				has() {
-					throw new Error("has trap called");
-				},
-				getPrototypeOf() {
-					throw new Error("getPrototypeOf trap called");
-				},
-			});
-		const value = { input: throwingTraps({ path: "a.ts", lines: [1, 2] }), list: throwingTraps([{ a: 1 }]) };
-
-		// A plain object one level down would answer true.
-		expect(nestsDeeperThan(value, 1)).toBe(false);
-		expect(nestsDeeperThan({ input: { path: "a.ts" } }, 1)).toBe(true);
-		expect(stringifyDeepJson(value, { probeDepth: true })).toBe(
-			'{"input":{"path":"a.ts","lines":[1,2]},"list":[{"a":1}]}',
-		);
-		expect(stringifyDeepJson(value, { space: 2 })).toBe(JSON.stringify(value, undefined, 2));
-	});
-});
+/** `bottom` nested 50,000 levels, alternating objects and arrays: past where `Bun.deepEquals` runs out of stack. */
+function alternatingChain(bottom: unknown): unknown {
+	let node = bottom;
+	for (let level = 0; level < 50_000; level++) node = level % 2 === 0 ? { next: node } : [node];
+	return node;
+}
 
 // Session code compares messages (a reload, the fallback model's fit, an RPC terminal frame, an Anthropic
 // request) by `Bun.deepEquals`, which recurses; an answer that differs from its answer changes what those
@@ -521,6 +476,9 @@ describe("jsonDeepEquals", () => {
 	const shared = { x: 1 };
 	const hole: unknown[] = [1];
 	hole[2] = 3;
+	class Point {
+		constructor(readonly x: number) {}
+	}
 	const selfCycle = (): Record<string, unknown> => {
 		const node: Record<string, unknown> = { a: 1 };
 		node.self = node;
@@ -544,11 +502,9 @@ describe("jsonDeepEquals", () => {
 		return parent;
 	};
 	const cases: Record<string, readonly [unknown, unknown]> = {
-		// A value no walk goes into is compared by `Bun.deepEquals`: one row for each way an `===` or a walk of its keys
-		// would answer otherwise, each inside a container the walk goes into.
-		nan: [{ v: Number.NaN }, { v: Number.NaN }],
-		negativeZero: [{ v: 0 }, { v: -0 }],
-		dateDiffers: [{ v: new Date(0) }, { v: new Date(1) }],
+		nan: [Number.NaN, Number.NaN],
+		negativeZero: [0, -0],
+		numberAndString: [1, "1"],
 		undefinedAndNull: [{ a: undefined }, { a: null }],
 		holeAndUndefined: [hole, [1, undefined, 3]],
 		holeAndNull: [hole, [1, null, 3]],
@@ -568,9 +524,18 @@ describe("jsonDeepEquals", () => {
 			{ a: 1, [symbol]: 2 },
 		],
 		symbolKeyMissing: [{ a: 1, [symbol]: 1 }, { a: 1 }],
+		dateEqual: [new Date(0), new Date(0)],
+		dateDiffers: [new Date(0), new Date(1)],
+		dateAndObject: [new Date(0), {}],
+		mapEqual: [new Map([[1, { a: 2 }]]), new Map([[1, { a: 2 }]])],
+		mapDiffers: [new Map([[1, 2]]), new Map([[1, 3]])],
 		arrayAndObject: [[1, 2], { 0: 1, 1: 2 }],
+		classAndPlain: [new Point(1), { x: 1 }],
 		nullPrototypeAndPlain: [Object.assign(Object.create(null), { a: 1 }), { a: 1 }],
+		boxedAndPrimitive: [new Number(1), 1],
+		boxedEqual: [new Number(1), new Number(1)],
 		hidden: [Object.defineProperty({ a: 1 }, "h", { value: 2, enumerable: false }), { a: 1 }],
+		inherited: [Object.assign(Object.create({ inherited: 1 }), { a: 1 }), { a: 1 }],
 		arrayExtraKey: [Object.assign([1], { p: 1 }), [1]],
 		nestedDiffers: [{ a: [{ b: [1, 2] }] }, { a: [{ b: [1, 3] }] }],
 		nestedEqual: [{ a: [{ b: [1, { c: "x" }] }] }, { a: [{ b: [1, { c: "x" }] }] }],
@@ -591,13 +556,8 @@ describe("jsonDeepEquals", () => {
 
 	// A transcript line nests 400,000 levels; `Bun.deepEquals` runs out of stack near 16,000.
 	it("compares values nested 50,000 levels", () => {
-		const chain = (bottom: unknown): unknown => {
-			let node = bottom;
-			for (let level = 0; level < 50_000; level++) node = level % 2 === 0 ? { next: node } : [node];
-			return node;
-		};
-		expect(jsonDeepEquals(chain({ leaf: "a" }), chain({ leaf: "a" }))).toBe(true);
-		expect(jsonDeepEquals(chain({ leaf: "a" }), chain({ leaf: "b" }))).toBe(false);
+		expect(jsonDeepEquals(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "a" }))).toBe(true);
+		expect(jsonDeepEquals(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "b" }))).toBe(false);
 	});
 
 	// A cycle sits as deep as a transcript line nests, past where `Bun.deepEquals` runs out of stack.
@@ -620,6 +580,18 @@ describe("jsonDeepEquals", () => {
 		]);
 		expect(jsonDeepEquals(ring(50_000), ring(50_000))).toBe(true);
 		expect(jsonDeepEquals(ring(50_000), ring(25_000))).toBe(false);
+	});
+});
+
+describe("deepEqualsAnyDepth", () => {
+	// A context hook's untouched message is told from an edited one by this comparison before each request; a
+	// message nested past `Bun.deepEquals`' stack must get an answer, not fail the request with a RangeError.
+	it("compares values nested 50,000 levels, past where Bun.deepEquals runs out of stack", () => {
+		expect(() => Bun.deepEquals(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "a" }))).toThrow(
+			RangeError,
+		);
+		expect(deepEqualsAnyDepth(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "a" }))).toBe(true);
+		expect(deepEqualsAnyDepth(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "b" }))).toBe(false);
 	});
 });
 

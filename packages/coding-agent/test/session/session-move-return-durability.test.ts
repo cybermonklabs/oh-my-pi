@@ -43,7 +43,9 @@ async function moveFixture(scope: AsyncDisposableStack, kind: string, url: strin
 		raw = async file => (await b.get(`${prefix}file:${file}`)) ?? undefined;
 	} else {
 		const db = scope.use(
-			await openLeaseDb(kind === "postgres C" ? "postgres" : (kind as "sqlite" | "postgres" | "mysql"), url),
+			await openLeaseDb(kind === "postgres C" ? "postgres" : (kind as "sqlite" | "postgres" | "mysql"), url, {
+				durable: true,
+			}),
 		);
 		storage = await db.open({ claims: true, lease: STILL });
 		other = await db.open({ claims: true, lease: STILL });

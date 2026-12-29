@@ -20,14 +20,13 @@ import {
 	type StopRoute,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-tui/chat/messages";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { flush } from "@oh-my-pi/pi-utils/logger";
 import { activateTodoTool, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -274,6 +273,12 @@ function requestContains(f: Fixture, index: number, text: string): boolean {
 	return JSON.stringify(call.context.messages).includes(text);
 }
 
+function runEndTypes(f: Fixture): Array<"agent_pause" | "agent_end"> {
+	return f.sessionEvents
+		.filter(event => event.type === "agent_pause" || event.type === "agent_end")
+		.map(event => event.type);
+}
+
 function expectedPass(text: string, answer: Answer): Observation[] {
 	return answer === "block" ? [stop(text), { kind: "second handler", text }] : [stop(text)];
 }
@@ -342,7 +347,7 @@ async function startSpeculation(
 	await prompt(f, seedPrompt);
 	const signal = await reached(started, "the speculative handoff");
 	expect(signal.aborted).toBe(false);
-	expect(f.session.isGeneratingHandoff).toBe(true);
+	expect(f.session.compactionSpeculation).toBe("running");
 	expect(f.session.isCompacting).toBe(false);
 	expect(f.events.filter(event => event.kind !== "second handler")).toEqual([stop(SEED), end(SEED)]);
 	f.events.length = 0;
@@ -354,7 +359,7 @@ async function runningSpeculation(family: Family, answer: Answer, tokens = BAND)
 	await startSpeculation(f, held.started.promise);
 	await prompt(f);
 	expect(held.spy).toHaveBeenCalledTimes(1);
-	expect(f.session.isGeneratingHandoff).toBe(true);
+	expect(f.session.compactionSpeculation).toBe("running");
 	expect((await held.started.promise).aborted).toBe(false);
 	verify(f, answer, "allowed", 2);
 }
@@ -380,16 +385,72 @@ async function withManualHandoff(answer: Answer): Promise<void> {
 	const held = holdHandoff();
 	const turn = f.session.prompt("Answer this request.");
 	await reached(entered.promise, "the target request");
-	const handoff = f.session.handoff();
+	const handoff = f.session.compact(undefined, { mode: "handoff" });
 	try {
 		await reached(held.started.promise, "the manual handoff");
 		release.resolve();
 		await turn;
 		await idle(f);
-		expect(f.session.isGeneratingHandoff).toBe(true);
+		expect(f.session.isBackgroundCompacting).toBe(true);
 	} finally {
 		held.finish.resolve(SUMMARY);
 		await Promise.all([handoff, turn]);
+	}
+	await verifyRefused(f, answer, 2);
+}
+
+async function withBlockingCompaction(answer: Answer): Promise<void> {
+	const entered = Promise.withResolvers<void>();
+	const release = gate<void>(undefined);
+	const f = await setup(
+		[
+			reply(SEED),
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return reply(TARGET);
+			},
+			reply(NEXT),
+		],
+		answer,
+		{
+			family: "anthropic-messages",
+			settings: { "compaction.methodOrder": ["soft"], "compaction.asyncEnabled": false },
+		},
+	);
+	let maintenance: SessionMaintenance | undefined;
+	const check = SessionMaintenance.prototype.checkCompaction;
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(function (
+		this: SessionMaintenance,
+		...args
+	) {
+		maintenance = this;
+		return check.apply(this, args);
+	});
+	await prompt(f, "Earlier context to summarize. ".repeat(100));
+	if (!maintenance) throw new Error("Expected the session's maintenance instance");
+	f.events.length = 0;
+	const compact = holdSoftCompaction();
+	const debug = vi.spyOn(logger, "debug");
+	const turn = f.session.prompt("Answer this request.");
+	let work: Promise<unknown> | undefined;
+	try {
+		await reached(entered.promise, "the target request");
+		work = maintenance.runAutoCompaction("threshold", false, { autoContinue: false });
+		await reached(compact.started.promise, "blocking compaction before the target stop");
+		expect(f.session.isCompacting).toBe(true);
+		expect(f.session.isBackgroundCompacting).toBe(false);
+		release.resolve();
+		await turn;
+		await idle(f);
+		expect(debug.mock.calls).toContainEqual([
+			"agent_end maintenance routing",
+			expect.objectContaining({ route: "skip-post-turn-maintenance" }),
+		]);
+	} finally {
+		release.resolve();
+		compact.finish.resolve();
+		await Promise.all([turn, work]);
 	}
 	await verifyRefused(f, answer, 2);
 }
@@ -621,12 +682,15 @@ const routes: Record<StopRoute, Case> = {
 			});
 			cleanups.push(removeGate);
 			// Only the dequeued input owes a model call. The interrupt can return it before streaming starts.
-			await f.session.steer("Interrupt before the stream.", undefined, { holdUntilNextRun: true });
-			const turn = f.session.agent.continue();
-			await reached(entered.promise, "pre-stream context preparation");
-			const aborted = f.session.abort({ reason: USER_INTERRUPT_LABEL });
-			release.resolve();
-			await Promise.all([aborted, turn]);
+			await f.session.withQueueDrainPaused(async () => {
+				await f.session.steer("Interrupt before the stream.");
+				const turn = f.session.agent.continue();
+				await reached(entered.promise, "pre-stream context preparation");
+				const aborted = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				release.resolve();
+				await Promise.all([aborted, turn]);
+				f.session.clearQueue();
+			});
 			await idle(f);
 			expect(f.mock.calls).toHaveLength(0);
 			expect(endedMessages).toEqual([]);
@@ -635,9 +699,9 @@ const routes: Record<StopRoute, Case> = {
 		},
 	},
 	"skip-post-turn-maintenance": {
-		name: "manual handoff refuses continuation but notifies",
+		name: "blocking compaction skips post-turn maintenance but not stop notification",
 		continuation: "refused",
-		drive: withManualHandoff,
+		drive: withBlockingCompaction,
 	},
 	"skip-superseded-speculative-maintenance": {
 		name: "superseded length stop refuses continuation but notifies",
@@ -680,7 +744,7 @@ const routes: Record<StopRoute, Case> = {
 				answer,
 			);
 			await prompt(f);
-			expect(f.session.getLastAssistantMessage()).toMatchObject({
+			expect(structuredClone(f.session.getLastAssistantMessage())).toMatchObject({
 				stopReason: "error",
 				content: expect.arrayContaining([expect.objectContaining({ type: "toolCall" })]),
 			});
@@ -775,7 +839,8 @@ for (const suppressDelivery of [false, true]) {
 		if (suppressDelivery) jobs.acknowledgeDeliveries([held.id]);
 		held.finish();
 		await held.job.promise;
-		await f.session.settleAsyncWork();
+		expect(await jobs.drainDeliveries({ filter: { ownerId: "Main" } })).toBe(true);
+		await f.session.waitForRunEnd();
 		await idle(f);
 
 		if (suppressDelivery) {
@@ -788,6 +853,40 @@ for (const suppressDelivery of [false, true]) {
 		}
 	});
 }
+
+it("diagnoses an ended async wait separately while a background handoff refuses feedback", async () => {
+	const jobs = new AsyncJobManager({});
+	cleanups.push(() => jobs.dispose().then(() => undefined));
+	const f = await setup([reply(SEED), reply(TARGET)], "continue", {
+		family: "anthropic-messages",
+		jobs,
+	});
+	await prompt(f, "Earlier context to summarize. ".repeat(100));
+	f.events.length = 0;
+	f.sessionEvents.length = 0;
+	const job = holdOwnedJob(jobs);
+	await prompt(f);
+	expect(f.events).toEqual([end(TARGET, true, true)]);
+	const held = holdHandoff();
+	const handoff = f.session.compact(undefined, { mode: "handoff" });
+	const debug = vi.spyOn(logger, "debug");
+	try {
+		await reached(held.started.promise, "the background handoff during the async wait");
+		expect(f.session.isBackgroundCompacting).toBe(true);
+		jobs.acknowledgeDeliveries([job.id]);
+		job.finish();
+		await job.job.promise;
+		await reached(f.session.waitForRunEnd(), "the waiting run's terminal end");
+		await idle(f);
+		expect(debug.mock.calls).toContainEqual(["session_stop continuation refused", { route: "async-wait-ended" }]);
+		expect(f.events).toEqual([end(TARGET, true, true), stop(TARGET), end(TARGET)]);
+		expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
+		expect(f.mock.calls).toHaveLength(2);
+	} finally {
+		held.finish.resolve(SUMMARY);
+		await handoff;
+	}
+});
 
 function holdSoftCompaction() {
 	const started = Promise.withResolvers<void>();
@@ -832,6 +931,7 @@ async function withTodoContinuation(
 	f.session.setTodoPhases([{ name: "Review", tasks: [{ content: "Finish the review", status: "pending" }] }]);
 	const handoff = mode === "compaction" ? undefined : holdHandoff();
 	const compact = mode === "compaction" ? holdSoftCompaction() : undefined;
+	const debug = vi.spyOn(logger, "debug");
 	let maintenance: SessionMaintenance | undefined;
 	if (compact) {
 		const check = SessionMaintenance.prototype.checkCompaction;
@@ -845,40 +945,49 @@ async function withTodoContinuation(
 	}
 	let work: Promise<unknown> | undefined;
 	const checkTodo = TodoTracker.prototype.checkCompletion;
-	vi.spyOn(TodoTracker.prototype, "checkCompletion").mockImplementationOnce(
-		async function (this: TodoTracker, message) {
-			if (compact && maintenance) {
-				work = maintenance.runAutoCompaction("threshold", false, { autoContinue: false });
-				await reached(compact.started.promise, "compaction during the todo check");
-			} else if (mode === "manual handoff") {
-				work = f.session.handoff();
-				await reached(handoff!.started.promise, "manual handoff during the todo check");
-			} else {
-				await reached(handoff!.started.promise, "speculation before the todo continuation");
-			}
-			return checkTodo.call(this, message);
-		},
-	);
-	f.arm(speculative ? todoReply : target);
+	vi.spyOn(TodoTracker.prototype, "checkCompletion").mockImplementationOnce(async function (
+		this: TodoTracker,
+		message,
+	) {
+		if (compact && maintenance) {
+			work = maintenance.runAutoCompaction("threshold", false, { autoContinue: false });
+			await reached(compact.started.promise, "compaction during the todo check");
+		} else if (mode === "manual handoff") {
+			work = f.session.compact(undefined, { mode: "handoff" });
+			await reached(handoff!.started.promise, "manual handoff during the todo check");
+		} else {
+			await reached(handoff!.started.promise, "speculation before the todo continuation");
+		}
+		return checkTodo.call(this, message);
+	});
+	if (mode === "manual handoff") f.arm(NEXT);
+	else f.arm(speculative ? todoReply : target);
 	try {
 		await prompt(f);
 		expect(f.sessionEvents.filter(event => event.type === "todo_reminder")).toHaveLength(1);
 		if (speculative) {
 			expect(handoff!.spy).toHaveBeenCalledTimes(1);
-			expect(f.session.isGeneratingHandoff).toBe(true);
+			expect(f.session.compactionSpeculation).toBe("running");
 			// The todo reminder owns the first continuation, before any stop hook can run.
 			verify(f, answer, "allowed", 3, todoReply, [end(target, true)]);
 			return;
 		}
-		expect(f.session.isCompacting).toBe(true);
+		if (mode === "manual handoff") expect(f.session.isBackgroundCompacting).toBe(true);
+		else expect(f.session.isCompacting).toBe(true);
 	} finally {
 		compact?.finish.resolve();
 		handoff?.finish.resolve(SUMMARY);
 		await work;
 	}
-	// The third scripted reply belongs to the new user request, not the dropped reminder.
 	await idle(f);
-	await verifyRefused(f, answer, 2, target, [end(target, true)]);
+	if (mode === "manual handoff") {
+		// Background handoff lets the todo turn run, but its stop feedback must not start another turn.
+		await verifyRefused(f, answer, 3, NEXT, [end(target, true)]);
+	} else {
+		// Blocking compaction dropped the todo turn; the next scripted reply belongs to the next user prompt.
+		await verifyRefused(f, answer, 2, target, [end(target, true)]);
+		expect(debug.mock.calls).toContainEqual(["session_stop continuation refused", { route: "continuation-dropped" }]);
+	}
 }
 
 const dropped: Case[] = [
@@ -888,7 +997,7 @@ const dropped: Case[] = [
 		drive: answer => withTodoContinuation(answer, "compaction"),
 	},
 	{
-		name: "todo continuation dropped during manual handoff notifies",
+		name: "todo turn during background handoff notifies but refuses stop feedback",
 		continuation: "refused",
 		drive: answer => withTodoContinuation(answer, "manual handoff"),
 	},
@@ -910,6 +1019,28 @@ function register(row: Case, control = false): void {
 
 for (const [route, row] of Object.entries(routes))
 	register(row, route === "normal" || route === "no-assistant-message");
+
+register({
+	name: "background handoff refuses stop feedback but notifies",
+	continuation: "refused",
+	drive: withManualHandoff,
+});
+
+it("keeps a normal stop's block decision short-circuiting before its hidden continuation", async () => {
+	const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "block");
+	await prompt(f);
+	expect(f.events).toEqual([
+		stop(TARGET),
+		end(TARGET, true),
+		stop(FOLLOW_UP),
+		{ kind: "second handler", text: FOLLOW_UP },
+		end(FOLLOW_UP),
+	]);
+	expect(f.mock.calls).toHaveLength(2);
+	expect(requestContains(f, 1, HIDDEN)).toBe(true);
+	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
+});
+
 register({
 	name: "stop before the first model request refuses continuation but notifies",
 	continuation: "refused",
@@ -986,6 +1117,11 @@ register(
 				end(FOLLOW_UP),
 			]);
 			expect(f.mock.calls).toHaveLength(3);
+			expect(f.sessionEvents.filter(event => event.type === "agent_pause")).toEqual([
+				expect.objectContaining({ yielded: false, awaiting: false }),
+			]);
+			expect(f.sessionEvents.filter(event => event.type === "agent_end")).toHaveLength(1);
+			expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
 		},
 	},
 	true,
@@ -1243,9 +1379,13 @@ it("refuses a superseded normal stop's continuation when the newer run starts wi
 });
 
 it("drops deferred stop feedback when a new prompt is admitted during the hook", async () => {
+	mockHealthyUsage();
 	const jobs = new AsyncJobManager({});
 	cleanups.push(() => jobs.dispose().then(() => undefined));
-	const f = await setup([reply(TARGET), reply(NEXT), reply(FOLLOW_UP)], "continue", { jobs });
+	const f = await setup([reply(TARGET), reply(NEXT), reply(FOLLOW_UP)], "continue", {
+		jobs,
+		settings: FAIL_CLOSED_USAGE_SETTINGS,
+	});
 	const held = holdOwnedJob(jobs);
 	await prompt(f);
 	expect(f.events).toEqual([end(TARGET, true, true)]);
@@ -1253,24 +1393,28 @@ it("drops deferred stop feedback when a new prompt is admitted during the hook",
 	const hookEntered = Promise.withResolvers<void>();
 	const hookRelease = gate<void>(undefined);
 	const emit = ExtensionRunner.prototype.emitSessionStop;
-	const stopHook = vi
-		.spyOn(ExtensionRunner.prototype, "emitSessionStop")
-		.mockImplementationOnce(async function (this: ExtensionRunner, event, options) {
-			hookEntered.resolve();
-			await hookRelease.promise;
-			return emit.call(this, event, options);
-		});
+	const stopHook = vi.spyOn(ExtensionRunner.prototype, "emitSessionStop").mockImplementationOnce(async function (
+		this: ExtensionRunner,
+		event,
+		options,
+	) {
+		hookEntered.resolve();
+		await hookRelease.promise;
+		return emit.call(this, event, options);
+	});
 	const preflightEntered = Promise.withResolvers<void>();
 	const preflightRelease = gate<void>(undefined);
 	// The prompt's usage check runs after the prompt is admitted and before its run's first model request.
 	const applyFallback = TurnRecovery.prototype.maybeApplyUsageAwareFallback;
-	vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(
-		async function (this: TurnRecovery, signal, confirmer) {
-			preflightEntered.resolve();
-			await preflightRelease.promise;
-			return applyFallback.call(this, signal, confirmer);
-		},
-	);
+	vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async function (
+		this: TurnRecovery,
+		signal,
+		confirmer,
+	) {
+		preflightEntered.resolve();
+		await preflightRelease.promise;
+		return applyFallback.call(this, signal, confirmer);
+	});
 
 	jobs.acknowledgeDeliveries([held.id]);
 	held.finish();
@@ -1290,6 +1434,127 @@ it("drops deferred stop feedback when a new prompt is admitted during the hook",
 	await idle(f);
 	expect(f.mock.calls.some((_, index) => requestContains(f, index, HIDDEN))).toBe(false);
 	expect(requestContains(f, 1, newPrompt)).toBe(true);
+});
+
+it("keeps a newer core loop's established continuation budget when an older hook finishes", async () => {
+	const activeAtStop: boolean[] = [];
+	let continueChain = true;
+	const f = await setup(
+		[reply(TARGET), reply(FOLLOW_UP), ...Array.from({ length: 10 }, () => reply(NEXT))],
+		"continue",
+		{
+			onStop: event => {
+				activeAtStop.push(event.stop_hook_active);
+				if (continueChain) f.arm(assistantText(event.last_assistant_message));
+			},
+		},
+	);
+	const hookEntered = Promise.withResolvers<void>();
+	const hookRelease = gate<void>(undefined);
+	const emit = ExtensionRunner.prototype.emitSessionStop;
+	vi.spyOn(ExtensionRunner.prototype, "emitSessionStop").mockImplementation(async function (
+		this: ExtensionRunner,
+		event,
+		options,
+	) {
+		const result = await emit.call(this, event, options);
+		if (assistantText(event.last_assistant_message) === FOLLOW_UP) {
+			hookEntered.resolve();
+			await hookRelease.promise;
+		}
+		return result;
+	});
+	const first = f.session.agent.prompt("Start a continuation chain.");
+	let newer: Promise<void> | undefined;
+	try {
+		await reached(hookEntered.promise, "the continued loop's stop hook");
+		await f.session.agent.waitForIdle();
+		// The first hidden turn already spent one continuation before this core loop takes ownership.
+		newer = f.session.agent.prompt("Take over the existing chain without admitting a prompt.");
+		await reached(newer, "the newer core loop's end");
+	} finally {
+		hookRelease.resolve();
+		await Promise.all([first, newer]);
+	}
+	await idle(f);
+
+	expect(activeAtStop.slice(0, 3)).toEqual([false, true, true]);
+	expect(f.mock.calls).toHaveLength(10);
+	expect(passCount(f)).toBe(10);
+	continueChain = false;
+	await prompt(f, "Start a separate request after the cap.");
+	expect(activeAtStop.at(-1)).toBe(false);
+	expect(f.mock.calls).toHaveLength(11);
+});
+
+it("keeps an already-established newer continuation count when an overtaken stop notifies", async () => {
+	const activeAtStop: Array<{ text: string; active: boolean }> = [];
+	const olderCheckEntered = Promise.withResolvers<void>();
+	const olderCheckRelease = gate<void>(undefined);
+	const newerReplyEntered = Promise.withResolvers<void>();
+	const newerReplyRelease = gate<void>(undefined);
+	const olderStopFinished = Promise.withResolvers<void>();
+	const f = await setup(
+		[
+			reply(TARGET),
+			reply(NEXT),
+			async () => {
+				newerReplyEntered.resolve();
+				await newerReplyRelease.promise;
+				return reply(FOLLOW_UP);
+			},
+			...Array.from({ length: 8 }, () => reply(NEXT)),
+		],
+		"continue",
+		{
+			onStop: event => {
+				const text = assistantText(event.last_assistant_message);
+				activeAtStop.push({ text, active: event.stop_hook_active });
+				if (text !== TARGET) f.arm(text);
+			},
+		},
+	);
+	const check = SessionMaintenance.prototype.checkCompaction;
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementation(async function (
+		this: SessionMaintenance,
+		message,
+		...args
+	) {
+		if (assistantText(message) === TARGET) {
+			olderCheckEntered.resolve();
+			await olderCheckRelease.promise;
+		}
+		return check.call(this, message, ...args);
+	});
+	vi.spyOn(logger, "debug").mockImplementation((message, fields) => {
+		if (message === "session_stop continuation refused" && fields?.route === "normal") {
+			olderStopFinished.resolve();
+		}
+	});
+	const older = f.session.agent.prompt("Hold this loop's post-turn maintenance.");
+	let newer: Promise<boolean> | undefined;
+	try {
+		await reached(olderCheckEntered.promise, "the older loop's maintenance");
+		await reached(older, "the older core loop's end");
+		newer = f.session.prompt("Establish a newer continuation chain.");
+		await reached(newerReplyEntered.promise, "the newer chain's first hidden model request");
+		olderCheckRelease.resolve();
+		await reached(olderStopFinished.promise, "the overtaken stop's refused feedback");
+	} finally {
+		olderCheckRelease.resolve();
+		newerReplyRelease.resolve();
+		await Promise.all([older, newer]);
+	}
+	await idle(f);
+
+	expect(activeAtStop.slice(0, 3)).toEqual([
+		{ text: NEXT, active: false },
+		{ text: TARGET, active: false },
+		{ text: FOLLOW_UP, active: true },
+	]);
+	expect(f.mock.calls).toHaveLength(10);
+	expect(passCount(f)).toBe(10);
+	expect(f.session.isRunActive).toBe(false);
 });
 
 it("clears active stop feedback when abort interrupts a blocked settle before cleanup finishes", async () => {
@@ -1359,10 +1624,32 @@ it("publishes the terminal end when usage preflight refuses a hidden stop contin
 	expect(f.mock.calls).toHaveLength(1);
 	expect(passCount(f)).toBe(1);
 	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), end(TARGET)]);
-	expect(f.sessionEvents.filter(event => event.type === "agent_end").map(event => event.isTerminal)).toEqual([
-		false,
-		true,
-	]);
+	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
+});
+
+it("starts a fresh eight-turn stop continuation budget after a hidden turn is refused before dispatch", async () => {
+	const usage = mockHealthyUsage();
+	const activeAtStop: boolean[] = [];
+	let continueChain = false;
+	const f = await setup([reply(TARGET), ...Array.from({ length: 9 }, () => reply(NEXT))], "continue", {
+		settings: FAIL_CLOSED_USAGE_SETTINGS,
+		onStop: event => {
+			activeAtStop.push(event.stop_hook_active);
+			const text = assistantText(event.last_assistant_message);
+			if (text === TARGET) usage.mockResolvedValueOnce({ state: "depleted", accounts: [] });
+			else if (continueChain) f.arm(text);
+		},
+	});
+	await prompt(f);
+	expect(f.mock.calls).toHaveLength(1);
+	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
+
+	continueChain = true;
+	await prompt(f, "Start a fresh continuation chain.");
+	expect(activeAtStop.slice(0, 3)).toEqual([false, false, true]);
+	expect(passCount(f)).toBe(10);
+	expect(f.mock.calls).toHaveLength(10);
+	expect(f.session.isRunActive).toBe(false);
 });
 
 it.each([
@@ -1401,10 +1688,7 @@ it.each([
 	await prompt(f, "Start the first request.");
 	expect(f.mock.calls).toHaveLength(1);
 	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), end(TARGET)]);
-	expect(f.sessionEvents.filter(event => event.type === "agent_end").map(event => event.isTerminal)).toEqual([
-		false,
-		true,
-	]);
+	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
 
 	const nextPrompt = "Answer the next user request.";
 	await prompt(f, nextPrompt);
@@ -1434,6 +1718,7 @@ it("publishes the terminal end when the cost cap refuses a hidden stop continuat
 	expect(f.mock.calls).toHaveLength(1);
 	expect(passCount(f)).toBe(1);
 	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), end(TARGET)]);
+	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
 });
 
 it("passes the compacted history when the compaction's own continuation is dropped before its run", async () => {
@@ -1471,7 +1756,8 @@ it("passes the compacted history when the compaction's own continuation is dropp
 
 	expect(f.mock.calls).toHaveLength(2);
 	expect(f.events).toEqual([end(TARGET, true), stop(TARGET), end(TARGET)]);
-	expect(f.sessionEvents.findLast(event => event.type === "agent_end")).toMatchObject({ isTerminal: true });
+	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
+	expect(f.session.isRunActive).toBe(false);
 	const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
 	expect(messagesAtStop).toHaveLength(1);
 	expect(messagesAtStop[0]).toContainEqual(summary);
@@ -1513,7 +1799,8 @@ it("publishes the terminal end when the cost cap refuses the compaction's own co
 	).toBe(true);
 	expect(f.mock.calls).toHaveLength(2);
 	expect(f.events).toEqual([end(TARGET, true), stop(TARGET), end(TARGET)]);
-	expect(f.sessionEvents.findLast(event => event.type === "agent_end")).toMatchObject({ isTerminal: true });
+	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
+	expect(f.session.isRunActive).toBe(false);
 });
 
 it("publishes only the new run's terminal end when a user prompt overtakes the hidden continuation", async () => {
@@ -1546,10 +1833,7 @@ it("publishes only the new run's terminal end when a user prompt overtakes the h
 	expect(requestContains(f, 1, "Answer the next user request.")).toBe(true);
 	expect(passCount(f)).toBe(2);
 	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), stop(NEXT), end(NEXT)]);
-	expect(f.sessionEvents.filter(event => event.type === "agent_end").map(event => event.isTerminal)).toEqual([
-		false,
-		true,
-	]);
+	expect(runEndTypes(f)).toEqual(["agent_pause", "agent_end"]);
 });
 
 it("user interrupt during the reply runs no stop handler", async () => {
@@ -1646,10 +1930,10 @@ function captureSpeculationCompletion(): () => Promise<void> | undefined {
 		maintenance = this;
 		return start.apply(this, args);
 	});
-	return () => maintenance?.speculationCompletion;
+	return () => maintenance?.speculationCompletion();
 }
 
-it("cancelled speculation does not clear the threshold handoff flag", async () => {
+it("cancelled speculation does not clear the threshold compaction's admission barrier", async () => {
 	const f = await setup([reply(SEED, BAND), reply(TARGET)], "observe", { family: "anthropic-messages" });
 	const first = Promise.withResolvers<AbortSignal>();
 	const second = Promise.withResolvers<AbortSignal>();
@@ -1678,10 +1962,10 @@ it("cancelled speculation does not clear the threshold handoff flag", async () =
 		expect(f.mock.calls).toHaveLength(1);
 		expect(speculationSignal.aborted).toBe(true);
 		expect(thresholdSignal.aborted).toBe(false);
-		expect(f.session.isGeneratingHandoff).toBe(true);
+		expect(f.session.isCompacting).toBe(true);
 		speculative.resolve(SUMMARY);
 		await finishedSpeculation;
-		expect(f.session.isGeneratingHandoff).toBe(true);
+		expect(f.session.isCompacting).toBe(true);
 		expect(thresholdSignal.aborted).toBe(false);
 	} finally {
 		speculative.resolve(SUMMARY);
@@ -1689,7 +1973,45 @@ it("cancelled speculation does not clear the threshold handoff flag", async () =
 		await turn;
 	}
 	await idle(f);
-	expect(f.session.isGeneratingHandoff).toBe(false);
+	expect(f.session.isCompacting).toBe(false);
+});
+
+it("does not resume old speculative maintenance after a new core loop starts without a prompt", async () => {
+	const f = await setup(
+		[reply(SEED, BAND), { ...reply(TARGET, BAND), stopReason: "length" }, reply(NEXT)],
+		"continue",
+		{ family: "openai-responses" },
+	);
+	const held = holdHandoff();
+	await startSpeculation(f, held.started.promise);
+	const check = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
+	const debug = vi.spyOn(logger, "debug");
+	const turn = f.session.agent.prompt("End at the context limit.");
+	let newer: Promise<void> | undefined;
+	try {
+		await reached(turn, "the core length stop");
+		await scheduler.yield();
+		expect(passCount(f)).toBe(0);
+		newer = f.session.agent.prompt("Start another core loop without a session prompt.");
+		await reached(newer, "the newer core loop's end");
+	} finally {
+		held.finish.resolve(SUMMARY);
+		await Promise.all([turn, newer]);
+	}
+	await idle(f);
+
+	expect(check.mock.calls.some(([message]) => assistantText(message) === TARGET)).toBe(false);
+	expect(debug.mock.calls).toContainEqual([
+		"agent_end maintenance routing",
+		expect.objectContaining({ route: "skip-superseded-speculative-maintenance" }),
+	]);
+	expect(debug.mock.calls).not.toContainEqual([
+		"agent_end maintenance routing",
+		expect.objectContaining({ route: "resume-post-turn-maintenance" }),
+	]);
+	expect(f.events).toEqual([stop(TARGET), end(TARGET), stop(NEXT), end(NEXT)]);
+	expect(f.mock.calls).toHaveLength(3);
+	expect(f.mock.calls.some((_, index) => requestContains(f, index, HIDDEN))).toBe(false);
 });
 
 it("speculative states: no speculation at stop notifies normally", async () => {
@@ -1709,7 +2031,7 @@ it("speculative states: armed handoff at stop notifies normally", async () => {
 	if (!speculation) throw new Error("Expected the speculation to be running");
 	held.finish.resolve(SUMMARY);
 	await speculation;
-	expect(f.session.isGeneratingHandoff).toBe(false);
+	expect(f.session.compactionSpeculation).toBe("armed");
 	expect(speculationCompletion()).toBe(speculation);
 	await prompt(f);
 	expect(held.spy).toHaveBeenCalledTimes(1);
@@ -1731,7 +2053,7 @@ it("speculative states: retryable error retries before any stop notification", a
 	await startSpeculation(f, held.started.promise);
 	await prompt(f);
 	expect(held.spy).toHaveBeenCalledTimes(1);
-	expect(f.session.isGeneratingHandoff).toBe(true);
+	expect(f.session.compactionSpeculation).toBe("running");
 	expect(passCount(f)).toBe(1);
 	expect(f.mock.calls).toHaveLength(3);
 	expect(f.events.map(event => event.kind)).toEqual(["end", "stop", "end"]);
@@ -1742,15 +2064,66 @@ it("speculative states: retryable error retries before any stop notification", a
 it("speculative states: grace-band stop notifies without starting a threshold handoff", () =>
 	runningSpeculation("openai-responses", "observe", GRACE_BAND));
 
-it.each<{ name: string; content: AssistantMessage["content"] }>([
+it.each<{ name: string; content: AssistantMessage["content"]; keptInContext: boolean }>([
 	{
 		name: "unsigned thinking-only",
 		content: [{ type: "thinking", thinking: "Unfinished reasoning." }],
+		keptInContext: false,
 	},
 	{
 		name: "signed thinking-only",
 		content: [{ type: "thinking", thinking: "Unfinished reasoning.", thinkingSignature: "sig" }],
+		keptInContext: true,
 	},
+])("recovers $name stops while speculative handoff is still running", async ({ content, keptInContext }) => {
+	const f = await setup([reply(SEED, BAND)], "observe", {
+		family: "anthropic-messages",
+		settings: { "features.unexpectedStopDetection": "mechanical" },
+	});
+	const held = holdHandoff();
+	await startSpeculation(f, held.started.promise, "Earlier context to summarize. ".repeat(100));
+	const seed = f.session.getLastAssistantMessage();
+	if (!seed) throw new Error("Expected the earlier assistant reply");
+	// Inject provider-native blocks the mock stream cannot encode.
+	const message: AssistantMessage = { ...seed, content, timestamp: seed.timestamp + 1 };
+	const continueSpy = vi.spyOn(f.session.agent, "continue").mockResolvedValue();
+	// message_end appends the turn to live context once, as the agent loop does.
+	f.session.agent.emitExternalEvent({ type: "message_end", message });
+	await scheduler.yield();
+	f.session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+	await idle(f);
+
+	expect(held.spy).toHaveBeenCalledTimes(1);
+	expect(f.session.compactionSpeculation).toBe("running");
+
+	expect(continueSpy).toHaveBeenCalledTimes(1);
+	// The mocked continuation starts no turn, so the deferred stop hook runs before the run ends.
+	expect(f.events).toEqual([end("", true), stop(""), end("")]);
+	// Empty-stop recovery drops an unsigned stop; unexpected-stop recovery keeps a signed one.
+	expect(
+		f.session.agent.state.messages.some(
+			candidate => candidate.role === "assistant" && candidate.timestamp === message.timestamp,
+		),
+	).toBe(keptInContext);
+	if (!keptInContext) {
+		expect(f.session.sessionManager.getBranch()).not.toContainEqual(
+			expect.objectContaining({ type: "message", message }),
+		);
+	}
+	// message_end persisted both stops; only empty-stop recovery discards the entry.
+	expect(
+		f.session.sessionManager
+			.getBranch()
+			.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.timestamp === message.timestamp,
+			),
+	).toBe(keptInContext);
+});
+
+it.each<{ name: string; content: AssistantMessage["content"] }>([
 	{
 		name: "signed thinking with completed server-tool output",
 		content: [

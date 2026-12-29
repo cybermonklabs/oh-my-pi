@@ -15,6 +15,7 @@ import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue, useAgentDir } from "../helpers/settings-test-state";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const A = "01a1f800-0000-7000-8000-0000000000a1";
 const B = "02b2e900-0000-7000-8000-0000000000c3";
@@ -63,7 +64,7 @@ describe("scoped index: picker and gc on a store that loaded nothing", () => {
 	it("lists the folder and every project, and gc keeps the blob a session outside the role's directory names", async () => {
 		const db = home.join("sessions.db");
 		const open = async (): Promise<SqlSessionStorage> => {
-			const client = new SQL(`sqlite://${db}`);
+			const client = openTestSqlClient(`sqlite://${db}`);
 			clients.push(client);
 			return SqlSessionStorage.create({ client });
 		};

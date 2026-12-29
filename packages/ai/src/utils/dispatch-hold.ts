@@ -1,4 +1,4 @@
-import { logger } from "@oh-my-pi/pi-utils";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as AIError from "../error";
 import type { DispatchHold, Model } from "../types";
 import { raceWithSignal } from "./abort";
@@ -32,6 +32,47 @@ import { raceWithSignal } from "./abort";
  */
 export async function holdBeforeDispatch(hold: DispatchHold | undefined, signal?: AbortSignal | null): Promise<void> {
 	if (hold) await dispatchWhenOpen(hold, signal, () => {});
+}
+
+/**
+ * Tell each hold of one request that the request goes out ({@link DispatchHold.onDispatch}). Call it in the same
+ * synchronous step as the wire operation in {@link dispatchWhenOpen}'s `send`, after every guard that step reads, so
+ * no request a hold, a guard or an abort stopped is reported, and never from a hold or probe. This observes local
+ * submission, not network acknowledgement. A hold whose callback throws is logged, and the others are still told.
+ * `sentAt` is `Date.now()` read before that operation and before this call ({@link DispatchHold.onDispatch}): what
+ * the operation and any post-send callback run happens after the request went out.
+ */
+export function notifyRequestDispatched(
+	hold: DispatchHold | readonly DispatchHold[] | undefined,
+	sentAt: number,
+): void {
+	if (!hold) return;
+	if (typeof hold === "function") {
+		notifyDispatchObserver(hold.onDispatch, sentAt);
+		return;
+	}
+	const count = hold.length;
+	for (let index = 0; index < count; index++) {
+		const observer = hold[index]!.onDispatch;
+		if (!observer) continue;
+		let duplicate = false;
+		for (let prior = 0; prior < index; prior++) {
+			if (hold[prior]!.onDispatch === observer) {
+				duplicate = true;
+				break;
+			}
+		}
+		if (!duplicate) notifyDispatchObserver(observer, sentAt);
+	}
+}
+
+function notifyDispatchObserver(observer: ((sentAt?: number) => void) | undefined, sentAt: number): void {
+	if (!observer) return;
+	try {
+		observer(sentAt);
+	} catch (error) {
+		logger.warn("Dispatch observer failed", { error: error instanceof Error ? error.message : String(error) });
+	}
 }
 
 /**
@@ -99,25 +140,6 @@ export async function dispatchWhenOpen<T>(
 		if (asked === holds.length && !holds.some(held => held.isClosed?.() === true)) {
 			throwIfAborted(signal);
 			return send();
-		}
-	}
-}
-
-/**
- * Tell each hold of one request that the request goes out ({@link DispatchHold.onDispatch}). Call it in the same
- * synchronous step as the wire operation in {@link dispatchWhenOpen}'s `send`, after every guard that step reads, so
- * no request a hold, a guard or an abort stopped is reported. A hold whose callback throws is logged, and the others
- * are still told.
- */
-export function reportDispatch(hold: DispatchHold | readonly DispatchHold[] | undefined): void {
-	const holds = hold === undefined ? NO_HOLDS : typeof hold === "function" ? [hold] : hold;
-	for (const held of holds) {
-		try {
-			held.onDispatch?.();
-		} catch (error) {
-			logger.warn("Dispatch hold's onDispatch threw after its request went out", {
-				error: error instanceof Error ? error.message : String(error),
-			});
 		}
 	}
 }

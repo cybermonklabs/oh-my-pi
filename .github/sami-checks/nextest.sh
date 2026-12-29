@@ -48,7 +48,7 @@ else
 	tmp=/mnt/sc/tmp-runner fold=/mnt/sc-fold/tmp-runner
 fi
 # PI_VFS_TEST_KERNEL: the kernel the tests run on, as set.sh names it, and for the same reason (a
-# GitHub-hosted ubuntu VM runs this script in no container); pi-vfs's FIFO read-open tests read it.
+# GitHub-hosted ubuntu VM runs this script in no container); omp-vfs's FIFO read-open tests read it.
 pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its exit code
 	sudo rm -f "${junits[@]}"
 	"${run[@]}" "${envv[@]}" TMPDIR="$1" PATH="$SC_TEST_PATH:$(dirname "$nx")" RUST_BACKTRACE=1 RSYNC_REFERENCE_REQUIRED=1 \
@@ -57,6 +57,7 @@ pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its
 	local rc=$? j
 	for j in "${junits[@]}"; do
 		if sudo test -f "$j"; then
+			# shellcheck disable=SC2024 # the log/output file is owned by the runner user
 			sudo cat "$j" > "$3"
 			break
 		fi
@@ -101,10 +102,11 @@ for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$SC/res/logs/$safe.retry$try.xml
 	unit "$rj" "$SC/res/logs/$safe.retry$try.log"
+	rrc=$?
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" \
-			"the unit again: nextest, ${part:+partition $part, }nextest's threads ($(nproc) CPUs), as $who")
+			"the unit again: nextest, ${part:+partition $part, }nextest's threads ($(nproc) CPUs), as $who" --exit "$rrc")
 		echo "RETRY $row $unit $who $t: try $try of 2 (the whole unit): $got"
 		[ "$got" = pass ] || left+=("$t")
 	done

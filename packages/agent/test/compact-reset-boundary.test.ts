@@ -1,138 +1,95 @@
 import { describe, expect, test } from "bun:test";
-import {
-	type CompactionEntry,
-	DEFAULT_COMPACTION_SETTINGS,
-	prepareCompaction,
-	type SessionEntry,
-} from "@oh-my-pi/pi-agent-core/compaction";
+import { DEFAULT_COMPACTION_SETTINGS, prepareCompaction, type SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import { createAssistantMessage, createUserMessage } from "./helpers";
 
 let seq = 0;
-function base(type: string) {
-	const id = `e${seq++}`;
-	return { id, parentId: null, timestamp: new Date().toISOString(), type };
-}
-function userEntry(text: string): SessionEntry {
-	return { ...base("message"), type: "message", message: createUserMessage(text) };
-}
-function assistantEntry(text: string): SessionEntry {
-	return {
-		...base("message"),
-		type: "message",
-		message: createAssistantMessage([{ type: "text", text }]),
-	};
-}
-function resetBoundary(): SessionEntry {
-	return { ...base("reset_boundary"), type: "reset_boundary" };
-}
-function compaction(summary: string, firstKeptEntryId: string): SessionEntry {
-	const entry: CompactionEntry = {
-		...base("compaction"),
-		type: "compaction",
-		summary,
-		firstKeptEntryId,
-		tokensBefore: 0,
-	};
-	return entry;
-}
+const base = () => ({ id: `e${seq++}`, parentId: null, timestamp: new Date().toISOString() });
+const user = (text: string): SessionEntry => ({ ...base(), type: "message", message: createUserMessage(text) });
+const assistant = (text: string): SessionEntry => ({
+	...base(),
+	type: "message",
+	message: createAssistantMessage([{ type: "text", text }]),
+});
+const turn = (text: string) => [user(text), assistant(`${text} answer`)];
+const resetBoundary = (): SessionEntry => ({ ...base(), type: "reset_boundary" });
+const compaction = (summary: string, firstKeptEntryId: string): SessionEntry => ({
+	...base(),
+	type: "compaction",
+	summary,
+	firstKeptEntryId,
+	tokensBefore: 0,
+});
 
-/** A native Anthropic compaction that kept no entry and summarized the history through `snapshotId`. */
-function nativeCompaction(summary: string, snapshotId: string): SessionEntry {
-	const entry: CompactionEntry = {
-		...base("compaction"),
-		type: "compaction",
-		summary,
-		firstKeptEntryId: "",
-		providerReplayThroughEntryId: snapshotId,
-		tokensBefore: 0,
-		preserveData: { anthropicCompaction: { provider: "anthropic", content: summary, signature: "sig" } },
+function prepare(entries: SessionEntry[]) {
+	const prep = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
+	if (!prep) throw new Error("expected a compaction preparation");
+	return {
+		previousSummary: prep.previousSummary,
+		summarized: JSON.stringify(prep.messagesToSummarize),
+		kept: JSON.stringify([...(prep.turnPrefixMessages ?? []), ...(prep.recentMessages ?? [])]),
 	};
-	return entry;
 }
 
 describe("prepareCompaction reset boundary", () => {
 	test("does not resurrect pre-clear turns into the summary", () => {
-		const entries: SessionEntry[] = [
-			userEntry("PRECLEAR user request"),
-			assistantEntry("PRECLEAR assistant answer"),
+		const prep = prepare([
+			...turn("PRECLEAR"),
 			resetBoundary(),
-			userEntry("POSTCLEAR first request"),
-			assistantEntry("POSTCLEAR first answer"),
-			userEntry("POSTCLEAR second request"),
-			assistantEntry("POSTCLEAR second answer"),
-		];
-		const prep = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
-		expect(prep).toBeDefined();
-		const summarized = JSON.stringify(prep?.messagesToSummarize ?? []);
-		const kept = JSON.stringify([...(prep?.turnPrefixMessages ?? []), ...(prep?.recentMessages ?? [])]);
-		expect(summarized).not.toContain("PRECLEAR");
-		expect(kept).not.toContain("PRECLEAR");
-		expect(summarized).toContain("POSTCLEAR first");
+			...turn("POSTCLEAR first"),
+			...turn("POSTCLEAR second"),
+		]);
+		expect(prep.summarized).not.toContain("PRECLEAR");
+		expect(prep.kept).not.toContain("PRECLEAR");
+		expect(prep.summarized).toContain("POSTCLEAR first");
 	});
 
 	test("a reset boundary after the last compaction drops that compaction's summary reuse", () => {
-		const entries: SessionEntry[] = [
-			userEntry("OLD user"),
-			assistantEntry("OLD assistant"),
+		const prep = prepare([
+			...turn("OLD"),
 			compaction("OLD SUMMARY", "kept-old"),
-			userEntry("MIDCLEAR user"),
-			assistantEntry("MIDCLEAR assistant"),
+			...turn("MIDCLEAR"),
 			resetBoundary(),
-			userEntry("POST first"),
-			assistantEntry("POST first answer"),
-			userEntry("POST second"),
-			assistantEntry("POST second answer"),
-		];
-		const prep = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
-		expect(prep).toBeDefined();
-		// The cleared compaction is not reused as previous context.
-		expect(prep?.previousSummary).toBeUndefined();
-		const summarized = JSON.stringify(prep?.messagesToSummarize ?? []);
-		expect(summarized).not.toContain("MIDCLEAR");
-		expect(summarized).not.toContain("OLD");
-		expect(summarized).toContain("POST first");
+			...turn("POST first"),
+			...turn("POST second"),
+		]);
+		expect(prep.previousSummary).toBeUndefined();
+		expect(prep.summarized).not.toContain("MIDCLEAR");
+		expect(prep.summarized).not.toContain("OLD");
+		expect(prep.summarized).toContain("POST first");
 	});
 
 	test("a reset boundary before the last compaction is superseded by it", () => {
-		const keptUser = userEntry("MID user");
-		const keptAssistant = assistantEntry("MID assistant");
-		const entries: SessionEntry[] = [
-			userEntry("PRE user"),
+		const [midUser, midAssistant] = turn("MID user");
+		const prep = prepare([
+			user("PRE user"),
 			resetBoundary(),
-			keptUser,
-			keptAssistant,
-			compaction("KEEP SUMMARY", keptUser.id),
-			userEntry("TAIL one"),
-			assistantEntry("TAIL one answer"),
-			userEntry("TAIL two"),
-			assistantEntry("TAIL two answer"),
-		];
-		const prep = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
-		expect(prep).toBeDefined();
-		// Compaction after the boundary wins: its summary is still reused.
-		expect(prep?.previousSummary).toBe("KEEP SUMMARY");
-		const summarized = JSON.stringify(prep?.messagesToSummarize ?? []);
-		expect(summarized).toContain("TAIL one");
-		expect(summarized).toContain("MID user");
-		expect(summarized).toContain("MID assistant");
-		expect(summarized).not.toContain("PRE user");
+			midUser,
+			midAssistant,
+			compaction("KEEP SUMMARY", midUser.id),
+			...turn("TAIL one"),
+			...turn("TAIL two"),
+		]);
+		expect(prep.previousSummary).toBe("KEEP SUMMARY");
+		expect(prep.summarized).toContain("TAIL one");
+		expect(prep.summarized).toContain("MID user answer");
+		expect(prep.summarized).not.toContain("PRE user");
 	});
 
 	// The context sends a compaction's retained tail from where that tail starts, before an older reset
 	// too, so the next compaction must cover the tail and the turns between the reset and the compaction.
 	test("a compaction whose kept tail starts before the reset still covers that tail", () => {
-		const keptBeforeReset = assistantEntry("PRE kept answer");
+		const keptBeforeReset = assistant("PRE kept answer");
 		const entries: SessionEntry[] = [
-			userEntry("PRE request"),
+			user("PRE request"),
 			keptBeforeReset,
 			resetBoundary(),
-			userEntry("LIVE request"),
-			assistantEntry("LIVE answer"),
+			user("LIVE request"),
+			assistant("LIVE answer"),
 			compaction("KEEP SUMMARY", keptBeforeReset.id),
-			userEntry("TAIL one"),
-			assistantEntry("TAIL one answer"),
-			userEntry("TAIL two"),
-			assistantEntry("TAIL two answer"),
+			user("TAIL one"),
+			assistant("TAIL one answer"),
+			user("TAIL two"),
+			assistant("TAIL two answer"),
 		];
 		const prep = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
 		expect(prep?.previousSummary).toBe("KEEP SUMMARY");
@@ -148,31 +105,32 @@ describe("prepareCompaction reset boundary", () => {
 		expect(covered).not.toContain("PRE request");
 	});
 
-	// The prompt sends every turn after the snapshot of a compaction that kept nothing, those before
-	// the reset included, so the next compaction must cover them.
-	test("a compaction that kept nothing and ran across the reset still covers the turns after its snapshot", () => {
-		const snapshot = userEntry("PRE snapshot request");
+	test("a native compaction across reset covers every turn after its snapshot", () => {
+		const snapshot = user("PRE snapshot request");
 		const entries: SessionEntry[] = [
 			snapshot,
-			assistantEntry("PRE answer after the snapshot"),
+			assistant("PRE answer after the snapshot"),
 			resetBoundary(),
-			userEntry("LIVE request"),
-			assistantEntry("LIVE answer"),
-			nativeCompaction("NATIVE SUMMARY", snapshot.id),
-			userEntry("TAIL one"),
-			assistantEntry("TAIL one answer"),
-			userEntry("TAIL two"),
-			assistantEntry("TAIL two answer"),
+			...turn("LIVE request"),
+			{
+				...base(),
+				type: "compaction",
+				summary: "NATIVE SUMMARY",
+				firstKeptEntryId: "",
+				providerReplayThroughEntryId: snapshot.id,
+				tokensBefore: 0,
+				preserveData: {
+					anthropicCompaction: { provider: "anthropic", content: "NATIVE SUMMARY", signature: "sig" },
+				},
+			},
+			...turn("TAIL one"),
+			...turn("TAIL two"),
 		];
-		const prep = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
-		expect(prep?.previousSummary).toBe("NATIVE SUMMARY");
-		const covered = JSON.stringify([
-			...(prep?.messagesToSummarize ?? []),
-			...(prep?.turnPrefixMessages ?? []),
-			...(prep?.recentMessages ?? []),
-		]);
+		const prep = prepare(entries);
+		expect(prep.previousSummary).toBe("NATIVE SUMMARY");
+		const covered = prep.summarized + prep.kept;
 		expect(covered).toContain("LIVE request");
-		expect(covered).toContain("LIVE answer");
+		expect(covered).toContain("LIVE request answer");
 		expect(covered).toContain("PRE answer after the snapshot");
 	});
 });

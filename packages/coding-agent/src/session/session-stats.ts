@@ -5,11 +5,14 @@ import {
 	isTranscriptUsageAnchor,
 	promptTokensOmitOutput,
 	type TranscriptUsageAnchor,
+	usageTailStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { isEstimateCacheable, registerMessageCacheInvalidator } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
 import {
+	historyRewriteAt,
 	isSurvivingAssistant,
-	latestHistoryRewriteAt,
+	type ReplayRequestState,
 	withCredentialRedaction,
 	withoutUnreplayedBlocks,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -18,18 +21,16 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
-import { cfgSecretsEnabled } from "../secrets/settings";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
 	estimateContextToolSchemaTokens,
 	type NonMessageTokenSource,
-} from "@oh-my-pi/pi-tui/status-line/context-usage";
+} from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
-import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { cfgSkillful } from "./settings";
 import { usageReducer } from "./session-usage";
 
 /** Non-message accounting recorded with a provider prompt. */
@@ -50,7 +51,7 @@ interface PendingContextSnapshot {
 	 * compaction (older epoch) so the latter never out-ranks this snapshot.
 	 */
 	epoch: number;
-	/** The image policy (`Tokenizer.imagePlaceholder`) `promptTokens` was counted under. */
+	/** Image policy under which this snapshot was counted. */
 	imagePlaceholder: string | undefined;
 }
 
@@ -61,55 +62,79 @@ export interface SessionStatsTrackerHost {
 	sessionManager: SessionManager;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;
-	sessionId(): string;
 }
 
-/**
- * A request whose replay of the anchor turn {@link SessionStatsTracker.getContextAnswer}
- * counts: another model's, or a retry that leaves a failed turn out.
- */
+/** The request whose replay of the provider anchor's answer is counted. */
 export interface ContextAnswerReader {
-	/** Counts what the request sends. */
 	tokenizer: Tokenizer;
-	/**
-	 * The request's model: its tool-name limits, API and thinking binding decide
-	 * which tool calls, native server-tool blocks, reasoning and turns its
-	 * replay keeps.
-	 */
 	model: Model | undefined;
-	/** A transcript message the request leaves out. */
 	excludedMessage?: AgentMessage;
 }
 
-/** The anchor turn's answer that the context figure adds to the provider's prompt. */
 export interface ContextAnswer {
-	/** The anchor turn, as the transcript holds it. */
 	message: AgentMessage;
-	/** The answer in the figure: as the active model's next request replays it. */
 	tokens: number;
-	/** The answer as the reader's request replays it: 0 when that request leaves the turn out or drops it. */
 	readerTokens: number;
 }
 
-/** A provider anchor and its position in the transcript. */
 type UsageAnchor = Pick<TranscriptUsageAnchor, "index" | "message">;
 
-function correctedPromptTokens(assistant: AssistantMessage): number {
-	const providerPromptTokens = assistant.contextSnapshot?.promptTokens ?? calculatePromptTokens(assistant.usage);
-	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
+/** Counts every in-place rewrite of a message (prune, shake, image strip) in any session. */
+let messageRewrites = 0;
+registerMessageCacheInvalidator(() => {
+	messageRewrites++;
+});
+
+/**
+ * What the context figure reads from every message of one transcript array, read once per message as the array
+ * grows: the agent appends to its array in place and replaces it otherwise. The scan keeps message positions,
+ * rewrite times, the first image and settled token counts; the in-place writes that change those go through
+ * `invalidateMessageCache` or the manager's `bodyRevision`, and a whole read of the session bumps its
+ * `loadRevision`, so a scan made before any of those, of another array, under another tokenizer, or of an array cut
+ * below its last scanned message is started again. Other in-place stamps, such as an anchor's `contextSnapshot`,
+ * are read live on each call. Each call still walks the branch from the cut (`getBranchFromCut`) back to the newest
+ * anchor or compaction, recounts the messages after the anchor and the unsettled ones. It holds the array and its
+ * messages only weakly, so a compaction still frees the context it replaced.
+ */
+interface TranscriptScan {
+	messages: WeakRef<readonly AgentMessage[]>;
+	tokenizer: Tokenizer;
+	rewrites: number;
+	bodyRevision: number;
+	loadRevision: number;
+	scanned: number;
+	last: WeakRef<AgentMessage> | undefined;
+	/** Each message's first index, as `indexOf` finds it. */
+	positions: WeakMap<AgentMessage, number>;
+	/** The first index of an assistant turn with each timestamp. */
+	assistantAt: Map<number, number>;
+	/** `rewriteAt[index]`: the newest history rewrite before `index`, as `latestHistoryRewriteAt` gives it. */
+	rewriteAt: (number | undefined)[];
+	/** The first index holding an image, or `Infinity`. */
+	firstImage: number;
+	/** Messages counted into {@link settledTokens} or {@link unsettled}, read only for a figure with no anchor. */
+	counted: number;
+	/** `countMessage` of the counted messages whose estimate the tokenizer keeps. */
+	settledTokens: number;
+	/** Indices of the counted messages whose estimate it does not keep, counted again on each read. */
+	unsettled: number[];
+	/** The last answer counted with this scan's tokenizer, and what it was counted under. */
+	answer: KeptAnswer | undefined;
 }
 
-/**
- * Key under which the host stamps an assistant reply with the image policy (`Tokenizer.imagePlaceholder`, or
- * `null` for images sent) its request was converted under. The policy can change while the request is in
- * flight, so the snapshot saved with the reply reads this instead of the live one.
- */
+interface KeptAnswer {
+	message: WeakRef<AgentMessage>;
+	model: Model | undefined;
+	latest: boolean;
+	credentialId: number | undefined;
+	historyRewrittenAt: number | undefined;
+	redact: boolean;
+	tokens: number;
+}
+
+/** The image policy captured at conversion time, stamped on the reply before it is persisted. */
 export const kRequestImagePlaceholder = Symbol("request-image-placeholder");
 
-/**
- * Whether `message` holds an image: in its content, a `!` run's terminal output, an `@file` mention or a
- * snapcompact archive.
- */
 function holdsImage(message: AgentMessage): boolean {
 	switch (message.role) {
 		case "user":
@@ -117,7 +142,7 @@ function holdsImage(message: AgentMessage): boolean {
 		case "custom":
 		case "hookMessage":
 		case "toolResult":
-			return typeof message.content !== "string" && message.content.some(block => block.type === "image");
+			return Array.isArray(message.content) && message.content.some(block => block.type === "image");
 		case "bashExecution":
 			return (message.images?.length ?? 0) > 0;
 		case "fileMention":
@@ -131,31 +156,31 @@ function holdsImage(message: AgentMessage): boolean {
 	}
 }
 
-/**
- * Whether the provider prompt `assistant` reports, its reply to `messages` before `anchorIndex`, charged each
- * image as `tokenizer` counts it: as the same text in its place, or as pixels. Its usage cannot anchor a count
- * under another image policy, such as after a switch to a model that cannot read images or a change to
- * `images.blockImages`. A snapshot saved before the policy was recorded may have charged pixels, so it anchors
- * no count that puts text in place of an image that prompt carried.
- */
-function sentImagesAsCounted(
-	assistant: AssistantMessage,
-	messages: readonly AgentMessage[],
-	anchorIndex: number,
-	tokenizer: Tokenizer,
-): boolean {
+/** Provider usage can anchor only the image policy it charged, or an image-free legacy prompt. */
+function sentImagesAsCounted(assistant: AssistantMessage, imageBefore: boolean, tokenizer: Tokenizer): boolean {
 	const recorded = assistant.contextSnapshot?.imagePlaceholder;
 	if (recorded !== undefined) return (recorded ?? undefined) === tokenizer.imagePlaceholder;
-	if (tokenizer.imagePlaceholder === undefined) return true;
-	for (let index = 0; index < anchorIndex; index++) {
-		if (holdsImage(messages[index])) return false;
-	}
-	return true;
+	return tokenizer.imagePlaceholder === undefined || !imageBefore;
 }
 
-/** A native server tool's result: the server inserted it, so its turn's `usage.output` does not count it. */
+/** The newest provider anchor on `branch` after its latest compaction, read back from the leaf. */
+function newestUsageAnchor(branch: readonly SessionEntry[]): AssistantMessage | undefined {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type === "compaction") return undefined;
+		if (entry.type === "message" && isTranscriptUsageAnchor(entry.message)) return entry.message;
+	}
+	return undefined;
+}
+
+/** Server-inserted result blocks are not generated output and are not covered by usage.output. */
 function isServerToolResult(block: AssistantMessage["content"][number]): boolean {
 	return block.type === "anthropicServerTool" && block.block.type !== "server_tool_use";
+}
+
+function correctedPromptTokens(assistant: AssistantMessage): number {
+	const providerPromptTokens = assistant.contextSnapshot?.promptTokens ?? calculatePromptTokens(assistant.usage);
+	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
 }
 
 /** Computes session totals and tracks the in-flight context estimate. */
@@ -164,6 +189,7 @@ export class SessionStatsTracker {
 	#pendingContextSnapshot: PendingContextSnapshot | undefined;
 	#contextUsageRevision = 0;
 	#compactionEpoch = 0;
+	#transcript: TranscriptScan | undefined;
 
 	constructor(host: SessionStatsTrackerHost) {
 		this.#host = host;
@@ -173,122 +199,186 @@ export class SessionStatsTracker {
 		return this.#host.agent.tokenizer;
 	}
 
-	/** Tool-schema tokens the active model carries in its prompt: the definitions the next request declares. */
-	#currentToolSchemaTokens(): number {
+	/** Tool-schema tokens of the definitions the next request declares. */
+	#currentToolSchemaTokens(tokenizer = this.#tokenizer): number {
 		const session = this.#host.session;
-		return estimateContextToolSchemaTokens(session.agent, this.#tokenizer, session.model, {
+		return estimateContextToolSchemaTokens(session.agent, tokenizer, session.model, {
 			sourceRevision: session.settings?.revision,
 		});
 	}
 
 	/**
-	 * The answer of provider anchor `anchor`, at `anchor.index` in the
-	 * transcript `messages`, as `reader`'s request replays it: nothing when the
-	 * request leaves the turn out (`reader.excludedMessage`) or its replay drops
-	 * the turn (`isSurvivingAssistant`: a turn cut off with neither text nor a
-	 * valid tool call), else the blocks the replay keeps
-	 * ({@link #replayedAnswer}), counted with `countLatestTurn` when no later
-	 * assistant turn survives (an Anthropic Messages replay keeps that turn's
-	 * signatures) and with `countMessage` otherwise. The count of what the model
-	 * generated is capped at `usage.output` when the provider reported an
-	 * output; a native server tool's result is the server's, which
-	 * `usage.output` does not count, so it is counted in full.
+	 * The generated answer is capped at reported output; replayed server-tool results are charged in full. A count
+	 * under the scan's tokenizer is kept on the scan and given again while the turn, the model, whether the turn is
+	 * the latest, the credential, the rewrite before the turn and the redaction policy stay the same.
 	 */
-	#answerTokens(anchor: UsageAnchor, messages: readonly AgentMessage[], reader: ContextAnswerReader): number {
+	#answerTokens(
+		anchor: UsageAnchor,
+		messages: readonly AgentMessage[],
+		reader: ContextAnswerReader,
+		scan: TranscriptScan,
+	): number {
 		const { tokenizer, model, excludedMessage } = reader;
-		// The next request sends the transcript's turn, which the branch entry may match only by timestamp.
 		const message = messages[anchor.index];
 		if (message === excludedMessage || message.role !== "assistant" || !isSurvivingAssistant(message, model)) {
 			return 0;
 		}
-		const latestTurnIndex = messages.findLastIndex(
-			candidate =>
-				candidate !== excludedMessage && candidate.role === "assistant" && isSurvivingAssistant(candidate, model),
-		);
+		const latest =
+			messages.findLastIndex(
+				candidate =>
+					candidate !== excludedMessage &&
+					candidate.role === "assistant" &&
+					isSurvivingAssistant(candidate, model),
+			) === anchor.index;
+		const request = this.#replayRequest(message, model, scan.rewriteAt[anchor.index]);
+		const settings = this.#host.session.settings;
+		const redact = settings ? isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)) : undefined;
+		const kept = tokenizer === scan.tokenizer ? scan.answer : undefined;
+		if (
+			kept?.message.deref() === message &&
+			kept.model === model &&
+			kept.latest === latest &&
+			kept.credentialId === request.credentialId &&
+			kept.historyRewrittenAt === request.historyRewrittenAt &&
+			kept.redact === redact
+		) {
+			return kept.tokens;
+		}
 		const count = (turn: AssistantMessage): number =>
-			latestTurnIndex === anchor.index ? tokenizer.countLatestTurn(turn) : tokenizer.countMessage(turn);
+			latest ? tokenizer.countLatestTurn(turn) : tokenizer.countMessage(turn);
 		const output = message.usage.output;
 		const capped = (tokens: number): number => (output > 0 ? Math.min(output, tokens) : tokens);
-		const replayed = this.#replayedAnswer(message, anchor.index, messages, model);
-		if (!replayed.content.some(isServerToolResult)) return capped(count(replayed));
-		const generated = replayed.content.filter(block => !isServerToolResult(block));
-		const results = replayed.content.filter(isServerToolResult);
-		return capped(count({ ...replayed, content: generated })) + count({ ...replayed, content: results });
+		const replay = () => withoutUnreplayedBlocks(message, model, request);
+		const replayed = redact === undefined ? replay() : withCredentialRedaction(redact, replay);
+		let tokens: number;
+		if (replayed.content.some(isServerToolResult)) {
+			const generated = replayed.content.filter(block => !isServerToolResult(block));
+			const results = replayed.content.filter(isServerToolResult);
+			tokens = capped(count({ ...replayed, content: generated })) + count({ ...replayed, content: results });
+		} else {
+			tokens = capped(count(replayed));
+		}
+		// Without settings the replay follows the process-wide redaction switch, which no kept input records; an
+		// unsettled turn may still change in place without a rewrite.
+		if (tokenizer === scan.tokenizer && redact !== undefined && isEstimateCacheable(message)) {
+			scan.answer = {
+				message: new WeakRef(message),
+				model,
+				latest,
+				credentialId: request.credentialId,
+				historyRewrittenAt: request.historyRewrittenAt,
+				redact,
+				tokens,
+			};
+		}
+		return tokens;
 	}
 
 	/**
-	 * Assistant turn `message`, at `index` in the transcript `messages`, as
-	 * `model`'s request replays it (`withoutUnreplayedBlocks`): redacted when
-	 * the session's `secrets.enabled` redacts its requests, and with the
-	 * session's active OAuth credential for `model`'s provider (when any) and
-	 * the newest history rewrite before the turn. Because the credential comes
-	 * from `oauth.accounts` and the rewrite from the transcript, the count
-	 * keeps reasoning the request drops when the session has not used or pinned
-	 * an OAuth account for the provider, when the active credential is a stored
-	 * API key or environment key, when the request rotates credentials at send
-	 * time, or when a rewrite is stamped only on the request's copy of a
-	 * message.
+	 * What `model`'s request replays assistant turn `message` under (`withoutUnreplayedBlocks`): the session's active
+	 * OAuth credential for `model`'s provider (when any) and `historyRewrittenAt`, the newest history rewrite before
+	 * the turn. Because the credential comes from `oauth.accounts` and the rewrite from the transcript, the count
+	 * keeps reasoning the request drops when the session has not used or pinned an OAuth account for the provider,
+	 * when the active credential is a stored API key or environment key, when the request rotates credentials at
+	 * send time, or when a rewrite is stamped only on the request's copy of a message.
 	 */
-	#replayedAnswer(
+	#replayRequest(
 		message: AssistantMessage,
-		index: number,
-		messages: readonly AgentMessage[],
 		model: Model | undefined,
-	): AssistantMessage {
+		historyRewrittenAt: number | undefined,
+	): ReplayRequestState {
 		const credentialId =
 			model && message.credentialId !== undefined
 				? this.#host.modelRegistry.authStorage.oauth
 						.accounts(model.provider, this.#host.agent.sessionId)
 						.find(account => account.active)?.credentialId
 				: undefined;
-		const request = {
-			credentialId,
-			historyRewrittenAt: latestHistoryRewriteAt(messages, index),
-		};
-		const replay = () => withoutUnreplayedBlocks(message, model, request);
-		const settings = this.#host.session.settings;
-		return settings ? withCredentialRedaction(cfgSecretsEnabled.get(settings), replay) : replay();
+		return { credentialId, historyRewrittenAt };
 	}
 
-	/**
-	 * The provider anchor the context figure starts from, with its position in
-	 * the transcript `activeMessages`: the newest anchor on the session branch
-	 * `branchEntries` since the latest compaction unless an in-flight snapshot
-	 * outranks it, else, for a session with an empty branch and no snapshot, the
-	 * newest anchor in the transcript. Either only when its prompt charged each
-	 * image as the session counts it now ({@link sentImagesAsCounted}).
-	 * `undefined` when the figure starts from the snapshot or from a local count.
-	 */
+	/** The scan of `messages`, the agent's transcript, read up to its end. */
+	#scanTranscript(messages: readonly AgentMessage[], tokenizer: Tokenizer): TranscriptScan {
+		const { bodyRevision, loadRevision } = this.#host.sessionManager;
+		let scan = this.#transcript;
+		if (
+			scan?.messages.deref() !== messages ||
+			scan.tokenizer !== tokenizer ||
+			scan.rewrites !== messageRewrites ||
+			scan.bodyRevision !== bodyRevision ||
+			scan.loadRevision !== loadRevision ||
+			messages.length < scan.scanned ||
+			(scan.scanned > 0 && messages[scan.scanned - 1] !== scan.last?.deref())
+		) {
+			scan = {
+				messages: new WeakRef(messages),
+				tokenizer,
+				rewrites: messageRewrites,
+				bodyRevision,
+				loadRevision,
+				scanned: 0,
+				last: undefined,
+				positions: new WeakMap(),
+				assistantAt: new Map(),
+				rewriteAt: [undefined],
+				firstImage: Number.POSITIVE_INFINITY,
+				counted: 0,
+				settledTokens: 0,
+				unsettled: [],
+				answer: undefined,
+			};
+			this.#transcript = scan;
+		}
+		if (scan.scanned === messages.length) return scan;
+		for (let index = scan.scanned; index < messages.length; index++) {
+			const message = messages[index];
+			if (!scan.positions.has(message)) scan.positions.set(message, index);
+			if (message.role === "assistant" && !scan.assistantAt.has(message.timestamp)) {
+				scan.assistantAt.set(message.timestamp, index);
+			}
+			const before = scan.rewriteAt[index];
+			const at = historyRewriteAt(message);
+			scan.rewriteAt.push(at !== undefined && (before === undefined || at > before) ? at : before);
+			if (scan.firstImage === Number.POSITIVE_INFINITY && holdsImage(message)) scan.firstImage = index;
+		}
+		scan.scanned = messages.length;
+		scan.last = new WeakRef(messages[messages.length - 1]);
+		return scan;
+	}
+
+	/** `countMessages` of the scanned transcript `messages`, counting again only what the tokenizer does not keep. */
+	#transcriptTokens(scan: TranscriptScan, messages: readonly AgentMessage[]): number {
+		for (; scan.counted < messages.length; scan.counted++) {
+			const message = messages[scan.counted];
+			if (isEstimateCacheable(message)) scan.settledTokens += scan.tokenizer.countMessage(message);
+			else scan.unsettled.push(scan.counted);
+		}
+		let tokens = scan.settledTokens;
+		for (const index of scan.unsettled) tokens += scan.tokenizer.countMessage(messages[index]);
+		return tokens;
+	}
+
+	/** Newest usable provider anchor under the active request's image policy and compaction epoch. */
 	#usageAnchor(
 		branchEntries: readonly SessionEntry[],
 		activeMessages: readonly AgentMessage[],
+		scan: TranscriptScan,
 	): UsageAnchor | undefined {
 		const pending = this.#pendingContextSnapshot;
 		const tokenizer = this.#tokenizer;
 		if (branchEntries.length === 0) {
 			if (pending) return undefined;
 			const live = findTranscriptUsageAnchor(activeMessages);
-			return live && sentImagesAsCounted(live.message, activeMessages, live.index, tokenizer) ? live : undefined;
+			return live && sentImagesAsCounted(live.message, scan.firstImage < live.index, tokenizer) ? live : undefined;
 		}
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-		for (let entryIndex = branchEntries.length - 1; entryIndex > compactionIndex; entryIndex--) {
-			const entry = branchEntries[entryIndex];
-			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			const message = entry.message;
-			let index = activeMessages.indexOf(message);
-			if (index === -1) {
-				index = activeMessages.findIndex(
-					candidate => candidate.role === "assistant" && candidate.timestamp === message.timestamp,
-				);
-			}
-			const epoch = message.contextSnapshot?.compactionEpoch ?? 0;
-			const outranksPending = !pending || (index >= pending.cutoffCount && epoch >= pending.epoch);
-			return index !== -1 && outranksPending && sentImagesAsCounted(message, activeMessages, index, tokenizer)
-				? { message, index }
-				: undefined;
-		}
-		return undefined;
+		const message = newestUsageAnchor(branchEntries);
+		if (!message) return undefined;
+		// The transcript's copy of a stored turn may match it only by timestamp.
+		const index = scan.positions.get(message) ?? scan.assistantAt.get(message.timestamp) ?? -1;
+		const epoch = message.contextSnapshot?.compactionEpoch ?? 0;
+		const outranksPending = !pending || (index >= pending.cutoffCount && epoch >= pending.epoch);
+		return index !== -1 && outranksPending && sentImagesAsCounted(message, scan.firstImage < index, tokenizer)
+			? { message, index }
+			: undefined;
 	}
 
 	/**
@@ -306,6 +396,7 @@ export class SessionStatsTracker {
 		tailFromIndex: number,
 		activeMessages: readonly AgentMessage[],
 		pendingTokens: number,
+		tokenizer: Tokenizer,
 	): number {
 		const nonMessageDelta =
 			anchor.toolSchemaTokens === undefined
@@ -320,7 +411,7 @@ export class SessionStatsTracker {
 					anchor.toolSchemaTokens;
 		return (
 			Math.max(0, base + nonMessageDelta) +
-			this.#tokenizer.countMessages(activeMessages.slice(tailFromIndex)) +
+			tokenizer.countMessages(activeMessages.slice(tailFromIndex)) +
 			pendingTokens
 		);
 	}
@@ -422,7 +513,7 @@ export class SessionStatsTracker {
 		for (const usage of this.#host.sessionManager.readReducer(usageReducer).activeModelUsage) addUsage(usage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
-			sessionId: this.#host.sessionId(),
+			sessionId: this.#host.sessionManager.getSessionId(),
 			userMessages,
 			assistantMessages,
 			toolCalls,
@@ -453,50 +544,35 @@ export class SessionStatsTracker {
 		};
 	}
 
-	/** Returns the current provider-context token breakdown. */
-	getContextBreakdown(options?: {
-		contextWindow?: number;
-		pendingMessages?: AgentMessage[];
-	}): ContextUsageBreakdown | undefined {
-		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
-		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
-		const settings = this.#host.session.settings;
-		const { skillsTokens, toolsTokens, systemContextTokens, systemPromptTokens } = computeNonMessageBreakdown(
-			this.#host.session,
-			this.#tokenizer,
-			settings?.revision,
-			settings ? cfgSkillful.get(settings) : undefined,
-		);
-		const categoryNonMessageTokens = skillsTokens + toolsTokens + systemContextTokens + systemPromptTokens;
-		const current = {
-			nonMessageTokens: computeNonMessageTokens(this.#host.session, this.#tokenizer, settings?.revision),
-			toolSchemaTokens: toolsTokens,
-		};
-		const pendingMessages = options?.pendingMessages ?? [];
-		const pendingTokens = this.#tokenizer.countMessages(pendingMessages);
+	/** Resolves active context token count against provider anchors, pending snapshots, and live tail. */
+	#computeUsedTokens(
+		tokenizer: Tokenizer,
+		current: Required<NonMessageSnapshot>,
+		pendingMessages?: AgentMessage[],
+	): { usedTokens: number; anchored: boolean } {
+		const pendingTokens =
+			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
 		const activeMessages = this.#host.agent.state.messages;
-		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchFromCut(), activeMessages);
+		const scan = this.#scanTranscript(activeMessages, tokenizer);
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchFromCut(), activeMessages, scan);
 		const pending = this.#pendingContextSnapshot;
 		let usedTokens: number;
 		let anchored = true;
 		if (anchor) {
-			// The prompt the provider reported, and the anchor turn's own answer, which the next request sends.
 			let base = correctedPromptTokens(anchor.message);
 			if (promptTokensOmitOutput(anchor.message.usage)) {
-				base += this.#answerTokens(anchor, activeMessages, {
-					tokenizer: this.#tokenizer,
-					model: this.#host.model(),
-				});
+				base += this.#answerTokens(anchor, activeMessages, { tokenizer, model: this.#host.model() }, scan);
 			}
 			usedTokens = this.#anchoredUsedTokens(
 				base,
 				anchor.message.contextSnapshot ?? current,
 				current,
-				anchor.index + 1,
+				usageTailStart(activeMessages, anchor.index),
 				activeMessages,
 				pendingTokens,
+				tokenizer,
 			);
-		} else if (pending && pending.imagePlaceholder === this.#tokenizer.imagePlaceholder) {
+		} else if (pending && pending.imagePlaceholder === tokenizer.imagePlaceholder) {
 			usedTokens = this.#anchoredUsedTokens(
 				pending.promptTokens,
 				pending,
@@ -504,11 +580,33 @@ export class SessionStatsTracker {
 				pending.cutoffCount,
 				activeMessages,
 				pendingTokens,
+				tokenizer,
 			);
 		} else {
 			anchored = false;
-			usedTokens = current.nonMessageTokens + this.#tokenizer.countMessages(activeMessages) + pendingTokens;
+			usedTokens = current.nonMessageTokens + this.#transcriptTokens(scan, activeMessages) + pendingTokens;
 		}
+		return { usedTokens, anchored };
+	}
+
+	/** Returns the current provider-context token breakdown. */
+	getContextBreakdown(options?: {
+		contextWindow?: number;
+		pendingMessages?: AgentMessage[];
+	}): ContextUsageBreakdown | undefined {
+		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
+		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
+		const tokenizer = this.#tokenizer;
+		const revision = this.#host.session.settings?.revision;
+		const { skillsTokens, instructionFilesTokens, toolsTokens, systemContextTokens, systemPromptTokens } =
+			computeNonMessageBreakdown(this.#host.session, tokenizer, revision);
+		const categoryNonMessageTokens =
+			skillsTokens + instructionFilesTokens + toolsTokens + systemContextTokens + systemPromptTokens;
+		const current = {
+			nonMessageTokens: computeNonMessageTokens(this.#host.session, tokenizer, revision),
+			toolSchemaTokens: toolsTokens,
+		};
+		const { usedTokens, anchored } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
 		return {
 			contextWindow,
 			anchored,
@@ -516,6 +614,7 @@ export class SessionStatsTracker {
 			systemPromptTokens,
 			systemToolsTokens: toolsTokens,
 			systemContextTokens,
+			instructionFilesTokens,
 			skillsTokens,
 			messagesTokens: Math.max(0, usedTokens - categoryNonMessageTokens),
 		};
@@ -523,30 +622,29 @@ export class SessionStatsTracker {
 
 	/** Returns current context tokens, capacity, and percentage. */
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
-		const breakdown = this.getContextBreakdown(options);
-		if (!breakdown) return undefined;
+		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
+		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
+		const tokenizer = this.#tokenizer;
+		const current = this.#currentNonMessageSnapshot(tokenizer);
+		const { usedTokens } = this.#computeUsedTokens(tokenizer, current);
 		return {
-			tokens: breakdown.usedTokens,
-			contextWindow: breakdown.contextWindow,
-			percent: breakdown.contextWindow > 0 ? (breakdown.usedTokens / breakdown.contextWindow) * 100 : 0,
+			tokens: usedTokens,
+			contextWindow,
+			percent: contextWindow > 0 ? (usedTokens / contextWindow) * 100 : 0,
 		};
 	}
 
-	/**
-	 * The anchor turn's answer that {@link getContextUsage} adds to the
-	 * provider's prompt, counted as the active model's next request replays it
-	 * and as `reader`'s request does; `undefined` when the figure adds none
-	 * (it starts from an in-flight snapshot or a local count, or its base
-	 * already holds the turn).
-	 */
+	/** Anchor answer included in the status figure, compared with another request's replay of it. */
 	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined {
 		const messages = this.#host.agent.state.messages;
-		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchFromCut(), messages);
+		const tokenizer = this.#tokenizer;
+		const scan = this.#scanTranscript(messages, tokenizer);
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchFromCut(), messages, scan);
 		if (!anchor || !promptTokensOmitOutput(anchor.message.usage)) return undefined;
 		return {
 			message: messages[anchor.index],
-			tokens: this.#answerTokens(anchor, messages, { tokenizer: this.#tokenizer, model: this.#host.model() }),
-			readerTokens: this.#answerTokens(anchor, messages, reader),
+			tokens: this.#answerTokens(anchor, messages, { tokenizer, model: this.#host.model() }, scan),
+			readerTokens: this.#answerTokens(anchor, messages, reader, scan),
 		};
 	}
 
@@ -574,14 +672,14 @@ export class SessionStatsTracker {
 		return this.#currentNonMessageSnapshot();
 	}
 
-	#currentNonMessageSnapshot(): Required<NonMessageSnapshot> {
+	#currentNonMessageSnapshot(tokenizer = this.#tokenizer): Required<NonMessageSnapshot> {
 		return {
 			nonMessageTokens: computeNonMessageTokens(
 				this.#host.session,
-				this.#tokenizer,
+				tokenizer,
 				this.#host.session.settings?.revision,
 			),
-			toolSchemaTokens: this.#currentToolSchemaTokens(),
+			toolSchemaTokens: this.#currentToolSchemaTokens(tokenizer),
 		};
 	}
 
@@ -597,26 +695,18 @@ export class SessionStatsTracker {
 	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
 		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
 
-		const branchEntries = this.#host.sessionManager.getBranchFromCut();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
-			const entry = branchEntries[index];
-			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			const assistant = entry.message;
-
-			if (!assistant.contextSnapshot) {
-				assistant.contextSnapshot = {
-					promptTokens: calculatePromptTokens(assistant.usage),
-					...this.#currentNonMessageSnapshot(),
-					compactionEpoch: this.#compactionEpoch,
-				};
-			}
-			const snapshot = assistant.contextSnapshot;
-			snapshot.historyRewriteTokensRemoved = (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved);
-			this.#contextUsageRevision++;
-			return;
+		const assistant = newestUsageAnchor(this.#host.sessionManager.getBranchFromCut());
+		if (!assistant) return;
+		if (!assistant.contextSnapshot) {
+			assistant.contextSnapshot = {
+				promptTokens: calculatePromptTokens(assistant.usage),
+				...this.#currentNonMessageSnapshot(),
+				compactionEpoch: this.#compactionEpoch,
+			};
 		}
+		const snapshot = assistant.contextSnapshot;
+		snapshot.historyRewriteTokensRemoved = (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved);
+		this.#contextUsageRevision++;
 	}
 
 	/** Sets or clears the in-flight context snapshot. */
@@ -638,14 +728,15 @@ export class SessionStatsTracker {
 	rebaseAfterCompaction(): void {
 		this.#compactionEpoch++;
 		if (!this.#pendingContextSnapshot) return;
+		const tokenizer = this.#tokenizer;
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.session,
-			this.#tokenizer,
+			tokenizer,
 			this.#host.session.settings?.revision,
 		);
 		const messages = this.#host.agent.state.messages;
 		this.setPendingSnapshot({
-			promptTokens: nonMessageTokens + this.#tokenizer.countMessages(messages),
+			promptTokens: nonMessageTokens + tokenizer.countMessages(messages),
 			nonMessageTokens,
 			cutoffCount: messages.length,
 		});

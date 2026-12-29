@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Census of the environment variable names the product source reads: every
- * `packages/<name>/src` file (TypeScript, JavaScript and Python), tests and
- * fixtures left out. `scripts/test-env-names.json` holds its result, the names
+ * `packages/<name>/src` file (TypeScript, JavaScript, Python and declarative KDL
+ * environment rules), tests and fixtures left out. `scripts/test-env-names.json` holds its result, the names
  * grouped by the file that reads each first, which `scripts/test-env.ts` removes
  * from every test process. Grouped, no line pairs a name such as `*_API_KEY` with
  * a value, which the public leak check reads as a credential.
@@ -12,8 +12,8 @@
  *
  * It finds a name only where the source spells it: `process.env.X`, `Bun.env.X`,
  * `$env.X`, `env.X` and their `["X"]` forms, `$flag("X")`, `$envpos("X")`,
- * `getEnv*("X")`, `"X" in env`, destructuring (`const { X } = env`), a setting's
- * `env: { name: "X" }` override, and Python's `os.environ` / `os.getenv`. A name in a `//` or `/* *\/` comment (a JSDoc
+ * `getEnv*("X")`, `$pickenv("X", "Y")`, `"X" in env`, destructuring (`const { X } = env`), a setting's
+ * `env: { name: "X" }` override, KDL `env "X"` / `*-env="X"`, and Python's `os.environ` / `os.getenv`. A name in a `//` or `/* *\/` comment (a JSDoc
  * example) is not a read and is left out. It cannot see a name built at run time
  * (`env[name]`, a prefix loop over `Object.keys(env)`), nor a read in Rust or
  * shell code; `scripts/test-env.ts` covers those with prefixes and a short list of
@@ -43,6 +43,10 @@ const pythonPatterns: RegExp[] = [
 	new RegExp(`os\\.getenv\\(\\s*["'](${NAME})["']`, "g"),
 	new RegExp(`(?:os\\.)?environ\\[\\s*["'](${NAME})["']\\s*\\]`, "g"),
 ];
+const pickEnvCalls = /\$pickenv\(([^)]*)\)/g;
+const quotedName = new RegExp(`["'](${NAME})["']`, "g");
+const kdlEnvNames = new RegExp(`\\benv\\s+((?:"${NAME}"[\\t ]*)+)`, "g");
+const kdlEnvAttribute = new RegExp(`\\b(?:[a-z-]+-)?env\\s*=\\s*"(${NAME})"`, "g");
 
 /**
  * `text` with its `//` and `/* *\/` comments removed, string and template literal contents
@@ -110,13 +114,24 @@ function census(): Record<string, string> {
 			const file = path.relative(repoRoot, full).split(path.sep).join("/");
 			const isScript = /\.(ts|tsx|js|mjs)$/.test(entry.name) && !/\.test\.|\.d\.ts$/.test(entry.name);
 			const isPython = entry.name.endsWith(".py") && !entry.name.startsWith("test_");
-			if (!isScript && !isPython) continue;
+			const isKdl = entry.name.endsWith(".kdl");
+			if (!isScript && !isPython && !isKdl) continue;
 			const source = fs.readFileSync(full, "utf8");
-			const text = isScript ? stripComments(source) : source;
+			const text = isPython ? source : stripComments(source);
+			if (isKdl) {
+				for (const match of text.matchAll(kdlEnvNames)) {
+					for (const name of match[1]!.matchAll(quotedName)) note(name[1]!, file);
+				}
+				for (const match of text.matchAll(kdlEnvAttribute)) note(match[1]!, file);
+				continue;
+			}
 			for (const pattern of isScript ? scriptPatterns : pythonPatterns) {
 				for (const match of text.matchAll(pattern)) note(match[1]!, file);
 			}
 			if (!isScript) continue;
+			for (const match of text.matchAll(pickEnvCalls)) {
+				for (const name of match[1]!.matchAll(quotedName)) note(name[1]!, file);
+			}
 			for (const match of text.matchAll(destructuring)) {
 				for (const key of match[1]!.matchAll(/(?:^|,)\s*([A-Z_][A-Z0-9_]*)\s*(?=[,:=]|$)/g)) note(key[1]!, file);
 			}

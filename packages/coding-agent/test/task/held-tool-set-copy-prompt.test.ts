@@ -71,13 +71,9 @@ function inventory(request: MessagesRequest | undefined): string[] {
 	const lines = textOf(request?.system).split("\n");
 	const start = lines.indexOf("# Tool Inventory");
 	if (start === -1) throw new Error("Expected the prompt's tool inventory");
-	const names: string[] = [];
-	for (const line of lines.slice(start + 1)) {
-		const name = /^- (?:.*: )?`([^`]+)`$/.exec(line)?.[1];
-		if (!name) break;
-		names.push(name);
-	}
-	return names;
+	const names = lines[start + 1];
+	if (!names) throw new Error("Expected the prompt's comma-separated tool names");
+	return names.split(", ");
 }
 
 function declared(request: MessagesRequest | undefined): string[] {
@@ -218,14 +214,14 @@ describe("a copy of a session that holds a change disabling a tool", () => {
 			showWarning: () => {},
 			showStatus: () => {},
 		} as unknown as InteractiveModeContext;
-		const parentRequests = gateway.requests.length;
 		setClock(2 * MINUTE_MS);
 		await new TanCommandController(context).start("Check the deploy host");
+		const cloneRequests = gateway.requests.length;
 		if (!runJob) throw new Error("Tan did not register its job");
 		await runJob();
 
 		const [first] = gateway.requests;
-		const clone = gateway.requests[parentRequests];
+		const clone = gateway.requests[cloneRequests];
 		if (!clone) throw new Error("Expected the clone's request");
 		// Preconditions: the session's first prompt lists and declares `grep`; the clone, under the gate, keeps `grep`
 		// declared from the stored tool definitions and removes it through a `tool_removal` control.
@@ -290,7 +286,7 @@ describe("a copy of a session that holds a change disabling a tool", () => {
 			sessionManager: {
 				getCwd: () => cwd,
 				getArtifactManager: () => undefined,
-				getSessionId: () => "root-session",
+				getSessionId: () => "live-session",
 			},
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		} as unknown as AgentSession;
@@ -303,7 +299,7 @@ describe("a copy of a session that holds a change disabling a tool", () => {
 			settings,
 			enableLsp: false,
 		})(ref);
-		if (!reviver) throw new Error("Expected a persisted reviver");
+		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 		const revived = localSession(await reviver(ref));
 		cleanups.push(() => revived.dispose());
 		const before = gateway.requests.length;

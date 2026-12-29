@@ -1,19 +1,27 @@
 # Secret Obfuscation
 
-Redacts sensitive values (API keys, tokens, passwords) in conversation messages sent to LLM providers. When enabled, configured secrets and built-in credential-shaped token patterns are replaced in supported message and replay text fields. Static system prompts, static tool definitions, and binary payloads are not redacted by this subsystem. Reversible placeholders are restored in model-authored tool arguments before execution and when local session context is rebuilt for display or resume.
+Redacts sensitive values (API keys, tokens, passwords) in conversation messages sent to LLM providers. With `on`, configured secrets and built-in credential-shaped token patterns are replaced in supported message and replay text fields. Static system prompts, static tool definitions, and binary payloads are not redacted by this subsystem. Reversible placeholders are restored only in model-authored tool arguments, before the tool executes.
 
-## Enabling
+## Modes
 
-Disabled by default. Toggle via `/settings` UI or directly in `config.yml`:
+`secrets.enabled` is `auto` by default. Change it in `/settings` (Providers → Privacy → Hide Secrets) or in `config.yml`:
 
 ```yaml
 secrets:
-   enabled: true
+   enabled: "on" # "auto" (default) | "on" | "off"
 ```
+
+| Value            | Behavior                                                                                                                                  |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `auto` (default) | Pasted text that looks like a secret becomes a lock placeholder in the draft, and `@s:` saved secrets reach the model as placeholders.    |
+| `on`             | Everything `auto` does, plus the startup scan described in [How it works](#how-it-works).                                                 |
+| `off`            | No paste detection, no `@s:` secrets, no redaction: pasted text reaches the model verbatim.                                              |
+
+Legacy boolean values still load: `true` maps to `on`, `false` to `off`.
 
 ## How it works
 
-1. On session startup, secrets are collected from:
+1. With `on`, secrets are collected on session startup from:
    - **Environment variables** whose names match common secret patterns (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, `PRIVATE`, `OAUTH`) with values at least 8 characters long. `GIT_CONFIG_KEY_<n>` and `SSH_ASKPASS` are left out: they hold git configuration key names and the path of a program, not secrets.
    - **`secrets.yml` files** (see below)
    - Built-in reversible regexes for common credential shapes that appear only in session content or tool results: GitHub, GitLab, OpenAI, and Anthropic tokens, AWS access keys, Google API keys, Slack tokens, npm tokens, Stripe secret and restricted keys and webhook secrets, Hugging Face tokens, SendGrid keys, JWTs, Bearer header tokens, and PEM private key blocks
@@ -21,7 +29,7 @@ secrets:
 
 2. Provider-visible text has matching values replaced with deterministic placeholders such as `$$3P8W5JH1TK2Q$$`, `$$3P8W5JH1TK2Q:L$$`, or `$$GITHUBTOKEN_3P8W5JH1TK2Q:L$$`.
 
-3. Live model-authored tool arguments are deep-walked and placeholders are restored before the tool executes. Session context restores placeholders for local display/resume and re-obfuscates it before provider replay. Replace-mode substitutions are one-way and are not restored.
+3. Live model-authored tool arguments are deep-walked and placeholders are restored before the tool executes. Nothing else restores them: text the model wrote keeps its placeholders when the session is displayed or resumed, and extension `context` hooks and `/context` see those placeholders, not the secrets. Replace-mode substitutions are one-way and are not restored.
 
 Two modes control what happens to each secret:
 
@@ -120,6 +128,8 @@ The 12-character hash base is an HMAC of the exact secret under a private per-in
 
 Regex entries always scan globally (the `g` flag is enforced automatically). The regex literal syntax `/pattern/flags` is supported as an alternative to separate `content` + `flags` fields. Escaped slashes within the pattern (`\\/`) are handled correctly.
 
+Entries run as `LinearRegExp` (`packages/utils/src/regex/linear-regexp.ts`): JavaScript syntax and matches, with a matcher designed to avoid catastrophic backtracking. It supports Unicode modes (`u` and `v`) and scoped modifiers such as `(?i:…)`. Unicode properties of strings such as `\p{RGI_Emoji}` use native matching only for the individual class, not the full expression. Patterns outside the engine’s supported shapes or size limits can still use the native engine.
+
 #### Replace mode with regex
 
 ```yaml
@@ -151,7 +161,7 @@ secrets:
    maskSessionStore: true
 ```
 
-The setting is off by default and does not depend on `secrets.enabled`. Each session reads it from its own settings at each write, so a change takes effect at the next write. The sessions of one process can differ: for example, two sessions of an ACP host in different projects each follow the settings of their own project. A writer that belongs to no session follows the settings that the process itself runs with, from every layer, the project config included. A seance consult (`/seance`, or the `seance` agent of the task tool) starts from a fork of its source session, which the agent writes before the consult's own session exists: the fork follows the setting and the agent directory of the session that started the consult, not those of the source session.
+The setting is off by default and does not depend on `secrets.enabled`. Each session reads it from its own settings at each write, so a change takes effect at the next write. The sessions of one process can differ: for example, two sessions of an ACP host in different projects each follow the settings of their own project. A writer that belongs to no session follows the settings that the process itself runs with, from every layer, the project config included. A caller that forks a session before creating its owner can pass that owner's setting and agent directory as `SessionManager.forkFrom`'s `storeMasking` option; otherwise the fork follows the process settings.
 
 When the setting is on, the agent replaces each value it holds with a marker that names where the value came from. A marker never holds the value.
 
@@ -163,7 +173,9 @@ When two sources hold the same value, an environment variable or a `_FILE` file 
 
 The agent masks any number of held values, of any size; it reads a `_FILE` file only up to 1 MiB, and a `secrets.yml` of any size. Where two held values, or a held value and a match of a regex entry, overlap or touch, one marker replaces all the text they cover: the marker of the one that starts first. So no part of either value stays in the stored text.
 
-The agent masks every session entry and the session header, the title slot and the title the store keeps beside it, the editor draft, the replica that a collab guest writes, and, under file storage, the title and the recaps that it records in `history.db`. It also masks the `/btw` history records, their title files and their notices files (`entry-<id>.notices`, the hidden instruction notices a topic's turns sent), in `btw-history/` under the artifacts directory of the session; the live topic in memory keeps the values, as the live record does. It masks the output files `<id>.md` and `<id>.json` of a subagent, in the artifacts directory of the parent session; `agent://<id>` serves these files.
+The agent masks every session entry and the session header, the title slot and the title the store keeps beside it, the editor draft, and the replica that a collab guest writes. It masks the titles indexed for file storage and the recaps journaled for every persistent storage backend in `history.db`. It also masks the `/btw` history records and their title files, in `btw-history/` under the artifacts directory of the session. It masks the output files `<id>.md` and `<id>.json` of a subagent, in the artifacts directory of the parent session; `agent://<id>` serves these files.
+
+The same mask covers each topic's `entry-<id>.notices` sidecar, which stores the hidden instruction notices sent with its questions. Live notices keep their values, like the live topic record.
 
 In an entry, the agent keeps a value as written only where the session format needs it byte for byte: ids and links, the working directories, provider, model, tool and agent identities, values of closed sets, timestamps, hashes, signatures and ciphertext, and image data. It keeps each of these only in its own place in the format, such as the `id` of a tool call or the `encrypted_content` of an OpenAI reasoning item. In an Anthropic compaction record, it also keeps the `opaque` object of each tool change as written, with everything inside it, because the signature of the record covers that object. It keeps each of these only in the shape that the format gives it there: text only as a string, a list of text only as an array, and an object, such as a message, a block or a provider replay record, only as a plain object. It masks the same field in any other shape as it masks any other text: for example a list where the format has text, one object where the format has a list of blocks, a `URL` object or a `bigint`. It masks everything else, whatever its key or its shape: a value under a name such as `id` or `encrypted_content`, or in an image-shaped object, is masked when it is inside tool call arguments, tool result details or custom data. One exception: there, the `data` of an image in a `content` list of blocks or an `images` list, when it is a blob reference (`blob:sha256:` and a 64-hex content hash), is kept as written, because that is where the agent stores the reference to the image and a load reads it back. An older entry whose body the [cold store](./session.md#older-entry-bodies-the-cold-store) keeps holds every image as such a reference, so when the agent writes that entry it also keeps a blob reference in the other places where it stores an image and a load reads it back: an `image_url`, the `result` of a generated image (`image_generation_call`), and the `data` of an image in a list inside a `content` or `images` list. The entry in memory holds the image itself there, so the session file gets the same line whether the entry's body is in memory or in the cold store.
 
@@ -179,7 +191,7 @@ The `/btw` records that this process wrote keep the values until the history is 
 
 - **Environment variables**: the same name rule as the obfuscator, with values of at least 8 characters.
 - **`_FILE` variables**: each environment variable whose name ends in `_FILE`, except `PI_SESSION_FILE`: under `file` storage it names the session transcript, not a credential. The agent follows symbolic links and reads only a regular file of at most 1 MiB. It skips a path that is not a regular file without opening it, so a FIFO cannot stop a write or take the data of a program that writes to it. It skips a file over 1 MiB, or one that grows while it reads it, with a warning. It trims the content and keeps it when it has at least 8 characters. It matches the content of a file as one value.
-- **`secrets.yml`**: the file in the session's own agent directory, the one the session was created with (normally `~/.omp/agent/secrets.yml`), and the project file of the session's own working directory (`<cwd>/.omp/secrets.yml`), through the same reader and parser as the obfuscator. The mask of each working directory holds only its own project file, plus the global one, so a session never masks with the entries of another project's file. As for a `_FILE`, the agent reads only a regular file, but of any size: it skips a path that is not a regular file without opening it, and a file that grows while it reads it; only the second is logged as a warning.
+- **`secrets.yml`**: the file in the session's own agent directory, the one the session was created with (normally `~/.omp/agent/secrets.yml`), and the project file (`<cwd>/.omp/secrets.yml`) of each working directory that the session has had in this process, through the same reader and parser as the obfuscator. So a value that the session stored masked stays masked when the session is written again in another project: after `/move`, after `/wt` into a new worktree, which lacks a file that Git ignores, and in a fork or a branch made there. What an earlier project names is then masked in the later one too, also where it is an ordinary word there. The file of a project that the session was never in is not used. The next process masks by the project it opens the session in: it loads the marker, never the value. As for a `_FILE`, the agent reads only a regular file, but of any size: it skips a path that is not a regular file without opening it, and a file that grows while it reads it; only the second is logged as a warning.
 
 The agent reads the sources at its first session write, and the project file of a working directory at the first write there. Then, at most once a minute, it reads the environment again and checks each `_FILE` file and each `secrets.yml` for a change. It adds new values and never removes a value, so the old value of a rotated token stays masked. A source that fails (a bad `secrets.yml`, a file it cannot read) is skipped and logged, and the agent reads a file that it could not read again at the next check. The log gives the kind and the name of each source the agent holds (`Session store masking sources`), never a value.
 
@@ -215,7 +227,7 @@ Masking finds a value where it appears exactly as the agent holds it. It also fi
 - object keys and numbers, so a value used as the id of a work pool item stays in the keys of the output schema that the agent builds from those ids
 - the working directory, and the ids and image data that the session format keeps in their own places
 - entries, and the `history.db` titles and recaps, written before the setting was on
-- the artifacts directory of a session, which a fork or a move takes to the new session as it is. A fork (`/fork`, a branch into a new session, `SessionManager.forkFrom`) and a move (`moveTo`, or the continuation of a session in a new file when it cannot keep writing its own) write every entry again through the mask of the session, but a fork or a continuation copies the artifacts directory as it is (`copySessionArtifacts`; a seance fork does not copy it), and `moveTo` moves it as it is. So its subagent transcripts and output files, editor draft and `/btw` history keep the text they were written with, masked only when the setting was on at that write, and its tool artifact files were never masked
+- the artifacts directory of a session, which a fork or a move takes to the new session as it is. A fork (`/fork`, a branch into a new session, `SessionManager.forkFrom`) and a move (`moveTo`, or the continuation of a session in a new file when it cannot keep writing its own) write every entry again through the mask of the session, but a fork or a continuation copies the artifacts directory as it is (`copySessionArtifacts`, unless the caller disables copying), and `moveTo` moves it as it is. So its subagent transcripts and output files, editor draft and `/btw` history keep the text they were written with, masked only when the setting was on at that write, and its tool artifact files were never masked
 - the copies of stored text that render, `session unpack`, archive restore, `gc strip`, the title backfill into `history.db` and the `history.db` repair make (an entry written while the setting was on is masked already)
 - every other local file outside the session store, which the agent writes as it is. For example:
    - artifact files with the full output of a command or a tool

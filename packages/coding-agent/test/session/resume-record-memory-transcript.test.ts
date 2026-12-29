@@ -368,8 +368,8 @@ describe("a resume record with Hindsight on", () => {
 			const documentId = appendDocumentId(full.getSessionId(), appendScope);
 			expect(findUnfinishedRecord(all, lastTurnScope)).toBeDefined();
 			const expected = {
-				userTurns: countUserTurns(full),
-				recallMessages: sliceLastTurnsByUserBoundary(extractMessages(full), HINDSIGHT_RECALL_TURNS),
+				userTurns: countUserTurns(all),
+				recallMessages: sliceLastTurnsByUserBoundary(extractMessages(all), HINDSIGHT_RECALL_TURNS),
 				retainWindow: nextRetainWindow(all, lastTurnScope, RETAIN),
 				forcedWindow: nextRetainWindow(all, lastTurnScope, { ...RETAIN, forced: true }),
 				unfinished: findUnfinishedRecord(all, lastTurnScope)?.data,
@@ -486,10 +486,10 @@ describe("a resume record with Mnemopi on", () => {
 		const full = await reopen(built.dir, sessionFileOf(built.session));
 		await full.loadHistory();
 		try {
-			const history = extractMessages(full);
+			const history = extractMessages(full.getEntries());
 			const latest = "the next prompt";
 			const expected = {
-				userTurns: countUserTurns(full),
+				userTurns: countUserTurns(full.getEntries()),
 				recallMessages: sliceLastTurnsByUserBoundary(history, MNEMOPI_RECALL_TURNS),
 				// `MnemopiSessionState`'s recall query: the latest prompt after the history's last turns.
 				query: composeRecallQuery(latest, [...history, { role: "user", content: latest }], MNEMOPI_RECALL_TURNS),

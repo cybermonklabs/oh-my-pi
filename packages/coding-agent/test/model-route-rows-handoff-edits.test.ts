@@ -162,9 +162,9 @@ it("branchFromBtw clears a genuinely parked batch and releases its claim once be
 	let rewriting = false;
 	let suppressed = false;
 	const skipped = Promise.withResolvers<void>();
-	const maintenance = Object.getOwnPropertyDescriptor(SessionMaintenance.prototype, "isRewritingHistory")!;
+	const maintenance = Object.getOwnPropertyDescriptor(SessionMaintenance.prototype, "isCompacting")!;
 	const advisors = Object.getOwnPropertyDescriptor(SessionAdvisors.prototype, "autoResumeSuppressed")!;
-	Object.defineProperty(SessionMaintenance.prototype, "isRewritingHistory", {
+	Object.defineProperty(SessionMaintenance.prototype, "isCompacting", {
 		...maintenance,
 		get() {
 			return rewriting || maintenance.get!.call(this);
@@ -177,7 +177,7 @@ it("branchFromBtw clears a genuinely parked batch and releases its claim once be
 		},
 	});
 	rows.onCleanup(() => {
-		Object.defineProperty(SessionMaintenance.prototype, "isRewritingHistory", maintenance);
+		Object.defineProperty(SessionMaintenance.prototype, "isCompacting", maintenance);
 		Object.defineProperty(SessionAdvisors.prototype, "autoResumeSuppressed", advisors);
 	});
 	vi.spyOn(logger, "debug").mockImplementation((message, context) => {

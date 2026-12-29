@@ -13,9 +13,9 @@ import { writeArtifact } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 
 const AGENT: AgentDefinition = {
 	name: "worker",

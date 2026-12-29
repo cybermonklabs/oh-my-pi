@@ -19,6 +19,8 @@ const PRIMARY = "gpt-5.5";
 const FALLBACK = "gpt-5.4";
 const SONNET = "claude-sonnet-4-5";
 const HAIKU = "claude-haiku-4-5";
+// The fixture upstream reads no key; each provider needs one to send.
+const placeholderKey = "fixture-key";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -161,7 +163,7 @@ function setup({
 	});
 	modelRegistry.registerProvider(openAiProvider, {
 		api: "openai-responses",
-		apiKey: "fixture-key",
+		apiKey: placeholderKey,
 		baseUrl: server.url.origin,
 		models: [spec(PRIMARY), spec(FALLBACK)],
 	});
@@ -369,9 +371,9 @@ describe("omp auth-gateway stdio image generation after the selected OpenAI mode
 
 	/**
 	 * A router over `gpt-image-1`, which the upstream rejects with `status`/`code`, and its Gemini fallback. The
-	 * stdio selector resolves only models of a selectable kind, and the OpenAI Images API serves kind `image`, so
-	 * GPT Image is reached as a Gemini-API proxy serves it: an OpenAI model, by its catalog identity, on the
-	 * gateway's image route.
+	 * stdio selector resolves the image route's models among models of kind `image`, and both are image models on
+	 * the Gemini API, so GPT Image is reached as a Gemini-API proxy serves it: an OpenAI model, by its catalog
+	 * identity, on the gateway's image route.
 	 */
 	function imageSetup(status: number, code: string) {
 		mockSchedulerWaitWithClock();
@@ -414,6 +416,7 @@ describe("omp auth-gateway stdio image generation after the selected OpenAI mode
 			cacheDbPath: root.join("models.db"),
 		});
 		const spec = (id: string) => ({
+			kind: "image" as const,
 			id,
 			name: id,
 			reasoning: false,
@@ -424,13 +427,13 @@ describe("omp auth-gateway stdio image generation after the selected OpenAI mode
 		});
 		modelRegistry.registerProvider(OPENAI, {
 			api: "google-generative-ai",
-			apiKey: "fixture-key",
+			apiKey: placeholderKey,
 			baseUrl: server.url.origin,
 			models: [spec(OPENAI_IMAGE)],
 		});
 		modelRegistry.registerProvider(GEMINI, {
 			api: "google-generative-ai",
-			apiKey: "fixture-key",
+			apiKey: placeholderKey,
 			baseUrl: server.url.origin,
 			models: [spec(GEMINI_IMAGE)],
 		});

@@ -1,6 +1,6 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for findings 6 and 10 of the sixth review of the member
- * (9aa51ddd, comment 95153588), each named after its finding (`round 6, finding N (...)`): the credential
+ * Model-route regression tests (round 6, findings 6 and 10), each named after its finding
+ * (`round 6, finding N (...)`): the credential
  * check of prompt setup, and cooldown records across threads and transcripts. Each row runs through a
  * production entry point and fails at 9aa51ddd for the reason its finding gives.
  */
@@ -38,7 +38,7 @@ const UPSTREAM_RESET: MockResponse = {
 const failSolOnce = (model: Model, attempt: number): MockResponse =>
 	routeOf(model) === SOL_ROUTE && attempt === 1 ? UPSTREAM_RESET : OK;
 
-describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials", () => {
+describe("model-route rows: review round 6, cooldowns and credentials", () => {
 	it("round 6, finding 6 (check the model whose credential actually failed): after Sol's outage Opus serves; once Sol's cooldown ended and Opus's key is gone, the next prompt goes to Sol instead of failing for Opus's key", async () => {
 		const { live, requests } = rows.session({
 			model: rows.sol,

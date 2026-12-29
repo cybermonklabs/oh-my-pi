@@ -9,12 +9,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { isAdvisorTranscriptName } from "../advisor/transcript-recorder";
+import { isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { getAgentTombstonePath } from "../registry/agent-tombstone";
 import { resolveSessionLeafId, type SessionEntry, type SessionHeader } from "./session-entries";
 import { loadEntriesFromFileStream, loadSessionFile, type SessionLoadResult } from "./session-loader";
 import { applyEntryPatches } from "./entry-patches";
 import { applyToolResultPrunes } from "./tool-result-prunes";
+import { awaitSessionArtifactsCopied } from "./artifact-copies";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 
 /** Persisted child transcript (subagent or opted-in advisor), keyed by slash-joined path. */
@@ -32,18 +33,35 @@ export interface SubSession {
 	malformedRecords: number;
 }
 
+/** A child transcript file next to a session, found without reading it. */
+export interface SubSessionFile {
+	/** Slash-joined id relative to the main session ("ToolAsk", "ToolAsk/Helper"). */
+	key: string;
+	/** Transcript stem, e.g. "ToolAsk" or "__advisor.reviewer". */
+	agentId: string;
+	/** Key of the parent sub-session, or null when spawned by the main session. */
+	parent: string | null;
+	file: string;
+	/** A tombstone sidecar sits next to the transcript: the subagent was explicitly killed. */
+	aborted: boolean;
+}
+
 /** Receives the key of a subagent transcript that exists but has no readable session header. */
 export type UnreadableSubSessionHandler = (key: string) => void;
 
-/** Read-only discovery scope and malformed-transcript reporting for child collectors. */
-export interface CollectSubSessionsOptions {
-	onUnreadable?: UnreadableSubSessionHandler;
+/** Which child transcripts {@link listSubSessionFiles} finds. */
+export interface SubSessionScope {
 	/** Include advisor transcripts for read-only exports, never task restoration. */
 	includeAdvisors?: boolean;
 	/** Include gc-compressed transcripts for read-only exports. */
 	includeCompressed?: boolean;
 	/** Storage holding the transcripts; defaults to {@link defaultSessionStorage}. */
 	storage?: SessionStorage;
+}
+
+/** Read-only discovery scope and malformed-transcript reporting for child collectors. */
+export interface CollectSubSessionsOptions extends SubSessionScope {
+	onUnreadable?: UnreadableSubSessionHandler;
 }
 
 /**
@@ -59,19 +77,78 @@ export async function collectSubSessions(
 	options: CollectSubSessionsOptions = {},
 ): Promise<Record<string, SubSession>> {
 	const result: Record<string, SubSession> = {};
-	const transcriptName =
-		options.includeCompressed && sessionFile.endsWith(".jsonl.gz") ? sessionFile.slice(0, -3) : sessionFile;
-	if (!transcriptName.endsWith(".jsonl")) return result;
 	const storage = options.storage ?? defaultSessionStorage();
-	const subdirectory = transcriptName.slice(0, -6);
-	// A key-indexed store lists only directories it loaded: the session's own subdirectory, with every level under it.
-	await storage.load?.({ dirs: [subdirectory] });
-	await visitSubSessionFiles(subdirectory, null, options, storage, async file => {
+	for (const file of await listSubSessionFiles(sessionFile, { ...options, storage })) {
 		const sub = await loadSubSession(file, storage, options.onUnreadable);
 		if (sub) result[file.key] = sub;
-		return sub !== null;
-	});
+	}
 	return result;
+}
+
+/** Load one discovered transcript and replay the entries' patches and prunes. */
+export async function loadSubSession(
+	found: SubSessionFile,
+	storage: SessionStorage,
+	onUnreadable?: UnreadableSubSessionHandler,
+): Promise<SubSession | undefined> {
+	const loaded = await loadCollectedSession(found.file, found.file.endsWith(".jsonl.gz"), storage);
+	if (!loaded) return undefined;
+	const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
+	// Report a corrupt or missing header so an export does not look complete while omitting the transcript.
+	if (invalidHeader) onUnreadable?.(found.key);
+	if (invalidHeader || fileEntries.length === 0) return undefined;
+	applyToolResultPrunes(fileEntries);
+	applyEntryPatches(fileEntries);
+	const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
+	const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	return {
+		agentId: found.agentId,
+		parent: found.parent,
+		header,
+		entries,
+		leafId: resolveSessionLeafId(entries),
+		aborted: found.aborted,
+		malformedRecords,
+	};
+}
+
+/**
+ * Child transcript files stored next to a session file, each before its own
+ * children, siblings by name. Reads directories only. Advisors and compressed
+ * transcripts are opt-in, as in {@link collectSubSessions}. A session this
+ * process just moved onto `sessionFile` is listed once its artifacts are copied
+ * in; past the wait it throws `SessionArtifactsPendingError` rather than list part.
+ */
+export async function listSubSessionFiles(sessionFile: string, scope: SubSessionScope = {}): Promise<SubSessionFile[]> {
+	const found: SubSessionFile[] = [];
+	const transcriptName =
+		scope.includeCompressed && sessionFile.endsWith(".jsonl.gz") ? sessionFile.slice(0, -3) : sessionFile;
+	if (!transcriptName.endsWith(".jsonl")) return found;
+	const storage = scope.storage ?? defaultSessionStorage();
+	await awaitSessionArtifactsCopied(transcriptName);
+	const subdirectory = transcriptName.slice(0, -6);
+	// A key-indexed store lists only directories it loaded: the session's own subdirectory, with every level under it,
+	// read again so the listing holds what other processes wrote there.
+	await storage.refresh?.({ dirs: [subdirectory] });
+	await awaitSessionArtifactsCopied(transcriptName);
+	await listSubSessionDir(subdirectory, null, found, scope, storage);
+	return found;
+}
+
+/**
+ * Whether a file name in the folder of a session or subagent names a child transcript that
+ * {@link listSubSessionFiles} reads under `scope`: a `.jsonl` name (or `.jsonl.gz` with
+ * `includeCompressed`) that holds no `.bak` and, unless `includeAdvisors`, is no advisor transcript.
+ */
+export function isSubSessionTranscriptName(name: string, scope: SubSessionScope = {}): boolean {
+	const compressed = name.endsWith(".jsonl.gz");
+	if (compressed && !scope.includeCompressed) return false;
+	const transcriptName = compressed ? name.slice(0, -3) : name;
+	return (
+		transcriptName.endsWith(".jsonl") &&
+		!name.includes(".bak") &&
+		(scope.includeAdvisors === true || !isAdvisorTranscriptName(transcriptName))
+	);
 }
 
 /** Decompress archives as the central session parser reads them: neither the archive nor its JSONL is held whole. */
@@ -90,6 +167,23 @@ async function loadCollectedSession(
 		// Match the plain loader when gc removes a transcript after discovery.
 		if (isEnoent(err)) return null;
 		throw err;
+	}
+}
+
+async function listSubSessionDir(
+	dir: string,
+	parentKey: string | null,
+	out: SubSessionFile[],
+	scope: SubSessionScope,
+	storage: SessionStorage,
+): Promise<void> {
+	const files =
+		storage instanceof FileSessionStorage ? await listDirectoryFiles(dir) : await listStoredFiles(dir, storage);
+	for (const { agentId, file, compressed, advisor, aborted, descend } of files) {
+		if ((compressed && !scope.includeCompressed) || (advisor && !scope.includeAdvisors)) continue;
+		const key = parentKey ? `${parentKey}/${agentId}` : agentId;
+		out.push({ key, agentId, parent: parentKey, file, aborted });
+		if (descend) await listSubSessionDir(path.join(dir, agentId), key, out, scope, storage);
 	}
 }
 
@@ -153,72 +247,6 @@ async function subSessionFiles(listed: ListedDirectory): Promise<StoredSubSessio
 			};
 		}),
 	);
-}
-
-/** A discovered transcript and its position in the subagent tree, before reading its contents. */
-export interface SubSessionFile {
-	key: string;
-	parent: string | null;
-	agentId: string;
-	file: string;
-	compressed: boolean;
-	aborted: boolean;
-}
-
-/** Discover live subagent paths without opening their transcripts. */
-export async function listSubSessionFiles(sessionFile: string, storage: SessionStorage): Promise<SubSessionFile[]> {
-	if (!sessionFile.endsWith(".jsonl")) return [];
-	const dir = sessionFile.slice(0, -6);
-	await storage.load?.({ dirs: [dir] });
-	const files: SubSessionFile[] = [];
-	await visitSubSessionFiles(dir, null, {}, storage, file => {
-		files.push(file);
-		return true;
-	});
-	return files;
-}
-
-/** Load one discovered transcript. `null` means a compressed file vanished; `undefined` means no usable entries. */
-export async function loadSubSession(
-	file: SubSessionFile,
-	storage: SessionStorage,
-	onUnreadable?: UnreadableSubSessionHandler,
-): Promise<SubSession | null | undefined> {
-	const loaded = await loadCollectedSession(file.file, file.compressed, storage);
-	if (!loaded) return null;
-	const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
-	if (invalidHeader) onUnreadable?.(file.key);
-	if (invalidHeader || fileEntries.length === 0) return undefined;
-	applyToolResultPrunes(fileEntries);
-	applyEntryPatches(fileEntries);
-	const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
-	const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
-	return {
-		agentId: file.agentId,
-		parent: file.parent,
-		header,
-		entries,
-		leafId: resolveSessionLeafId(entries),
-		aborted: file.aborted,
-		malformedRecords,
-	};
-}
-
-async function visitSubSessionFiles(
-	dir: string,
-	parentKey: string | null,
-	options: CollectSubSessionsOptions,
-	storage: SessionStorage,
-	visit: (file: SubSessionFile) => boolean | Promise<boolean>,
-): Promise<void> {
-	const files =
-		storage instanceof FileSessionStorage ? await listDirectoryFiles(dir) : await listStoredFiles(dir, storage);
-	for (const { agentId, file, compressed, advisor, aborted, descend } of files) {
-		if ((compressed && !options.includeCompressed) || (advisor && !options.includeAdvisors)) continue;
-		const key = parentKey ? `${parentKey}/${agentId}` : agentId;
-		const present = await visit({ key, parent: parentKey, agentId, file, compressed, aborted });
-		if (present && descend) await visitSubSessionFiles(path.join(dir, agentId), key, options, storage, visit);
-	}
 }
 
 /**

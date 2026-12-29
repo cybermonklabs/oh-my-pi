@@ -1,10 +1,10 @@
 import type { Context, Model, Tool } from "@oh-my-pi/pi-ai";
 import { stopsOutputAtContextWindow } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { stringifyJson } from "@oh-my-pi/pi-utils";
-import { findRequestUsageAnchor } from "./compaction/transcript-tokens";
+import { findRequestUsageAnchor, usageTailStart } from "./compaction/transcript-tokens";
 import type { Tokenizer } from "./tokenizer";
 
-/** Smallest output cap {@link fitOutputTokensToContextWindow} will request. */
+/** Smallest output cap {@link fitOutputTokensToContextWindow} lowers a larger request to. */
 export const MIN_FITTED_OUTPUT_TOKENS = 1024;
 
 /**
@@ -64,10 +64,11 @@ export const OUTPUT_FIT_HEADWAY_TOKENS = 64;
  * default there so each upstream self-caps, and a fitted value would turn into
  * an explicit cap that filters upstreams). Otherwise returns
  * the remaining room minus {@link OUTPUT_FIT_HEADWAY_TOKENS} (never below
- * {@link MIN_FITTED_OUTPUT_TOKENS}); a
+ * {@link MIN_FITTED_OUTPUT_TOKENS}, and never above the requested cap); a
  * prompt that fills the whole window still overflows and is left to the
  * caller's compaction. Near a full window the floor means a turn can stop on
- * `length` instead of failing with a 400.
+ * `length` instead of failing with a 400. A caller that asks for less than the
+ * floor (a compaction summary sized to the room it counted) keeps its cap.
  *
  * Lives here, not next to the default in pi-ai's `mapOptionsForApi`, because
  * pi-ai has no tokenizer; callers apply it in their `streamFn` (coding-agent
@@ -92,7 +93,7 @@ export function fitOutputTokensToContextWindow(
 
 	const room = contextWindow - countPromptTokens(context, tokenizer) - OUTPUT_FIT_HEADWAY_TOKENS;
 	if (room >= requested) return maxTokens;
-	return Math.max(MIN_FITTED_OUTPUT_TOKENS, room);
+	return Math.min(requested, Math.max(MIN_FITTED_OUTPUT_TOKENS, room));
 }
 
 /** OpenRouter hosts drop the catalog default cap unless the endpoint always needs one. */
@@ -136,20 +137,50 @@ function countPromptTokens(context: Context, tokenizer: Tokenizer): number {
 	if (!anchor) {
 		return withMargin(countContextTokens(context, tokenizer)) + messages.length * MESSAGE_FRAMING_TOKENS;
 	}
+	const tailStart = usageTailStart(messages, anchor.index);
 	let tail = 0;
-	for (let index = anchor.index + 1; index < messages.length; index++) {
+	for (let index = tailStart; index < messages.length; index++) {
 		tail += tokenizer.countMessage(messages[index]);
 	}
-	return anchor.tokens + withMargin(tail) + (messages.length - anchor.index - 1) * MESSAGE_FRAMING_TOKENS;
+	return anchor.tokens + withMargin(tail) + (messages.length - tailStart) * MESSAGE_FRAMING_TOKENS;
 }
 
 function countContextTokens(context: Context, tokenizer: Tokenizer): number {
+	return countFramingTokens(context, tokenizer) + tokenizer.countMessages(context.messages);
+}
+
+/** System prompt and tool schemas: the request prefix outside `messages`. */
+function countFramingTokens(context: Context, tokenizer: Tokenizer): number {
 	const { systemPrompt, tools, inactiveTools } = context;
 	return (
 		countFraming(systemPrompt, tokenizer, () => [...(systemPrompt ?? [])]) +
 		countFraming(tools, tokenizer, () => toolFragments(tools ?? [])) +
 		// Anthropic replays retired tool definitions, so they are prompt too.
-		countFraming(inactiveTools, tokenizer, () => toolFragments(inactiveTools ?? [])) +
-		tokenizer.countMessages(context.messages)
+		countFraming(inactiveTools, tokenizer, () => toolFragments(inactiveTools ?? []))
 	);
+}
+
+/**
+ * Local prompt count of `context` when it leaves `model` no room for the
+ * smallest output the transport requests, else `undefined` (also when the
+ * window is unknown). Counting stops at the first message past the window, so
+ * the count is a floor.
+ *
+ * Unlike {@link fitOutputTokensToContextWindow}, no usage anchor is trusted:
+ * history re-expanded behind a native compaction the model cannot replay
+ * carries reports describing the compacted prefix. Nor is a tokenizer margin
+ * added: a caller refuses on this verdict, so only a clear overrun counts, and
+ * a near-full request is still left to the provider.
+ */
+export function countContextOverrun(context: Context, model: Model, tokenizer: Tokenizer): number | undefined {
+	const contextWindow = model.contextWindow;
+	if (!contextWindow || contextWindow <= 0) return undefined;
+	const budget = contextWindow - OUTPUT_FIT_HEADWAY_TOKENS - MIN_FITTED_OUTPUT_TOKENS;
+	let tokens = countFramingTokens(context, tokenizer);
+	for (const message of context.messages) {
+		if (tokens > budget) break;
+		// Encrypted reasoning bytes overstate what the provider bills; a floor leaves them out.
+		tokens += tokenizer.countMessage(message, { excludeEncryptedReasoning: true });
+	}
+	return tokens > budget ? tokens : undefined;
 }

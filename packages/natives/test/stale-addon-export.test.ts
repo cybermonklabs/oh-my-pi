@@ -1,36 +1,22 @@
 /**
- * A workspace tree that pulls a release newer than its last
- * `bun run build:native` keeps loading the previous addon: the loader tolerates
- * the release mismatch by design, so every symbol added after that build is
- * absent. The contract pinned here is how that absence surfaces — a bare
- * `undefined` export turned into `<symbol> is not a function` inside whichever
- * tool used it first (every `write` call, after the read-projection guard
- * landed), with nothing naming the stale addon.
- *
- * `missingNativeExport` covers functions and `missingNativeClass` classes,
- * both on the stale path only: on a current addon an absent export is not
- * version drift, and callers use exactly that absence as a capability probe,
- * so it must stay `undefined`.
- *
- * `staleWorkspaceAddonNotice` covers what no per-symbol stub can — a symbol
- * the old addon *does* have, running that release's behaviour.
+ * A workspace tree that pulled a release newer than its last `bun run build:native` keeps loading the old
+ * addon (tolerated by design), so newer symbols are absent. On that stale path only, missing exports become
+ * stubs naming the addon; on a current addon an absent export stays `undefined`, a capability probe callers rely on.
  */
 import { describe, expect, it } from "bun:test";
-// Side-effect import: loads the real addon, so `nativeAddonStatus()` below
-// reflects this tree's build rather than an injected fixture.
+// Side-effect import: loads the real addon, so `nativeAddonStatus()` reflects this tree's build.
 import "../native";
-import type { NativeAddonStatus } from "../native/loader-state.js";
 import {
 	missingNativeClass,
 	missingNativeExport,
 	missingNativeExportMessage,
+	type NativeAddonStatus,
 	nativeAddonStatus,
 	reportStaleWorkspaceAddon,
 	staleWorkspaceAddonNotice,
 } from "../native/loader-state.js";
 
-const addonPath = "/w/packages/natives/native/pi_natives.linux-x64-modern.node";
-
+const addonPath = "/w/packages/natives/native/pi_natives.linux-x64.node";
 function status(overrides: Partial<NativeAddonStatus> = {}): NativeAddonStatus {
 	return {
 		path: addonPath,
@@ -41,20 +27,15 @@ function status(overrides: Partial<NativeAddonStatus> = {}): NativeAddonStatus {
 		...overrides,
 	};
 }
+const stale = status();
+const diagnostic = [addonPath, "18.1.18", "18.2.6", "bun run build:native"];
 
 describe("native exports missing from a stale addon", () => {
 	it("throws a stub naming the symbol, the addon, both releases, and the rebuild", () => {
-		const stub = missingNativeExport("hashlineIsReadTruncationNotice", status());
+		const stub = missingNativeExport("hashlineIsReadTruncationNotice", stale);
 		expect(typeof stub).toBe("function");
-		for (const expected of [
-			"hashlineIsReadTruncationNotice",
-			addonPath,
-			"18.1.18",
-			"18.2.6",
-			"bun run build:native",
-		]) {
+		for (const expected of ["hashlineIsReadTruncationNotice", ...diagnostic])
 			expect(() => stub?.()).toThrow(expected);
-		}
 	});
 
 	it("reports an unidentified addon without inventing a version", () => {
@@ -82,18 +63,15 @@ describe("native exports missing from a stale addon", () => {
 	// `bash-executor.ts` as `undefined is not a constructor`, a stack that
 	// names the executor and nothing about the addon.
 	it("throws from the constructor naming the class, the addon, both releases, and the rebuild", () => {
-		const Stub = missingNativeClass("RunTrace", status());
+		const Stub = missingNativeClass("RunTrace", stale);
 		expect(typeof Stub).toBe("function");
-		for (const expected of ["RunTrace", addonPath, "18.1.18", "18.2.6", "bun run build:native"]) {
-			expect(() => new Stub!("echo hi")).toThrow(expected);
-		}
+		for (const expected of ["RunTrace", ...diagnostic]) expect(() => new Stub!("echo hi")).toThrow(expected);
 		expect(() => new Stub!("echo hi")).not.toThrow("is not a constructor");
 	});
 
-	// `FileLock.tryAcquire`, `IpcServer.listen` and `Process.fromPid` are
-	// entered through a static, which never runs a constructor.
+	// `FileLock.tryAcquire`, `IpcServer.listen` and `Process.fromPid` enter through a static, never a constructor.
 	it("answers a static entrypoint with the same diagnostic as the constructor", () => {
-		const Stub = missingNativeClass("FileLock", status()) as unknown as { tryAcquire: () => void };
+		const Stub = missingNativeClass("FileLock", stale) as unknown as { tryAcquire: () => void };
 		expect(() => Stub.tryAcquire()).toThrow("FileLock.tryAcquire");
 		expect(() => Stub.tryAcquire()).toThrow("bun run build:native");
 	});

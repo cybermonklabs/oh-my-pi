@@ -58,8 +58,12 @@ export interface UsageHistoryResponse {
 	entries: UsageHistoryEntry[];
 }
 
-/** POST /v1/usage/observed request body — one client's batched observed usage. */
-export type ClientUsageReportRequest = ClientUsageReport;
+/**
+ * POST /v1/usage/observed request body — one client's batched observed usage.
+ * The version travels in {@link AUTH_BROKER_CLIENT_VERSION_HEADER}, never the
+ * body, so brokers with the strict pre-version schema keep accepting reports.
+ */
+export type ClientUsageReportRequest = Omit<ClientUsageReport, "version">;
 
 /** POST /v1/usage/observed response body. */
 export interface ClientUsageReportResponse {
@@ -85,6 +89,16 @@ export interface CredentialDisableRequest {
 /** POST /v1/credential/:id/disable response body. */
 export interface CredentialDisableResponse {
 	ok: boolean;
+}
+
+/**
+ * POST /v1/credential/:id/disable-if-matches request body. `expectedData` is
+ * the serialized credential the client mirrors (wire-redacted); the broker
+ * answers 409 when its row no longer matches. Response is {@link CredentialDisableResponse}.
+ */
+export interface CredentialDisableIfMatchesRequest {
+	cause?: string;
+	expectedData: string;
 }
 
 /** GET /v1/credentials/disabled response body — tombstones of auto-disabled rows. */
@@ -171,8 +185,29 @@ export const AUTH_BROKER_API_PREFIX = "/v1";
 /** Request header used by clients to advertise optional auth-broker protocol features. */
 export const AUTH_BROKER_CAPABILITIES_HEADER = "OMP-Auth-Broker-Capabilities";
 
+/**
+ * A 401 with this header rejected the bearer before any mutation the client asked for ran (a snapshot
+ * long-poll may have waited first), so the client may send the request again with another bearer.
+ */
+export const AUTH_BROKER_BEARER_REJECTED_HEADER = "OMP-Auth-Broker-Bearer-Rejected";
+
 /** Client understands independent Codex `chat` and `spark` credential-block scopes. */
 export const AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES = "codex-meter-block-scopes";
+
+/**
+ * Client of `GET /v1/snapshot/stream` understands a `retired` event: a broker with a bearer digest file
+ * sends it before it closes a stream whose bearer it no longer accepts, and the client reconnects at once.
+ */
+export const AUTH_BROKER_CAPABILITY_BEARER_RETIRED = "bearer-retired";
+
+/**
+ * Request header carrying the client's omp version on every broker request
+ * except a usage report relayed for another client.
+ */
+export const AUTH_BROKER_CLIENT_VERSION_HEADER = "x-omp-version";
+
+/** Response header carrying the broker's omp version on every response. */
+export const AUTH_BROKER_VERSION_HEADER = "OMP-Auth-Broker-Version";
 
 /**
  * Client accepts `identityKey` on disabled-credential summaries (`GET /v1/credentials/disabled`).

@@ -1,7 +1,9 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { bareModelId } from "@oh-my-pi/pi-catalog/identity/id";
 import { resolveSessionModelSelector } from "../config/model-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
 	findRetryFallbackCandidates,
 	isRetryFallbackModelKey,
@@ -10,7 +12,6 @@ import {
 	resolveRetryFallbackChainKey,
 } from "./retry-fallback-chains";
 import { cfgRetryFallbackChains } from "./settings";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 
 export type RetiredSessionModelResolution =
 	| { kind: "present" }
@@ -18,9 +19,8 @@ export type RetiredSessionModelResolution =
 	| { kind: "refused" };
 
 /**
- * Resolves a persisted selector whose provider has been removed through that
- * selector's own model-key fallback chain. Roles and the default chain are not
- * migrations: they would substitute an unrelated saved model.
+ * Resolves a saved selector whose provider was removed through that selector's
+ * own model-key chain. Role and wildcard keys cannot authorize a migration.
  */
 export function resolveRetiredSessionModel(
 	modelRegistry: ModelRegistry,
@@ -39,16 +39,14 @@ export function resolveRetiredSessionModel(
 	if (!chainKey || !isRetryFallbackModelKey(chainKey) || isRetryFallbackWildcardKey(chainKey)) {
 		return { kind: "refused" };
 	}
-	const savedBareId = saved.id.includes("/") ? saved.id.slice(saved.id.lastIndexOf("/") + 1) : saved.id;
+	const savedBareId = bareModelId(saved.id);
 
 	for (const candidate of findRetryFallbackCandidates(context, chainKey, selector, undefined, {
 		allowMissingPrimary: true,
 	})) {
 		const restored = resolveSessionModelSelector(modelRegistry, candidate.raw);
 		if (!restored) continue;
-		const candidateBareId = restored.model.id.includes("/")
-			? restored.model.id.slice(restored.model.id.lastIndexOf("/") + 1)
-			: restored.model.id;
+		const candidateBareId = bareModelId(restored.model.id);
 		if (candidateBareId !== savedBareId) continue;
 		return {
 			kind: "migrated",

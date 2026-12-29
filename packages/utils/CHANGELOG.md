@@ -4,37 +4,297 @@
 
 ### Added
 
-- Added `startBackgroundSqliteSteps`, which runs background work on a SQLite store in steps that never wait on another connection's lock: a read with no write lock decides whether work remains, each step takes the write lock without waiting and tries again a second later while another connection holds a lock, and a failure other than a busy store is logged once and stops the work
-- Added `writeIfUnlocked`, which runs a write transaction only if it can take the write lock at once and does nothing while another connection holds a lock or when the store cannot be written, for work a later open can do instead, such as making an index that only speeds reads
+- Added `TOOL_NICE` and `setToolNice(pid?)` to `@oh-my-pi/pi-utils/oom-score`, and the Linux tool processes that `ptree.spawnToolProcess` and `exec`'s `toolOomScore` start now run at nice 10
+- Added `startBackgroundSqliteSteps`, which runs background work on a SQLite store in steps that never wait on another connection's lock: a read with no write lock decides whether work remains, each step takes the write lock without waiting and tries again a second later while another connection holds a lock, and a failure other than a busy store is logged once and stops the work. Known limit: the steps run on the event loop, and their commits can stall it, mostly in WAL checkpoints, about 3 s at worst on a heavily loaded host
+- Added `getPrivateTempDir(prefix, uid)` for an account-specific directory under the OS temp directory.
+- Added `@oh-my-pi/pi-utils/entry-patches` for transcript patch validation, whole-file application and cross-window replay, including duplicate target ids and records read before their targets.
+- Added `readFileRange` for positioned reads through one held file descriptor and a bounded `limit` option for `stringifyJsonIteratively`.
+- Added `ptree.spawnToolProcess`, `ptree.exec`'s `toolOomScore` option, and `@oh-my-pi/pi-utils/oom-score` helpers to start Linux tool processes with `oom_score_adj` 1000 while keeping the caller's adjustment and the program's exec errors, arguments and environment.
+- Added cancellable ACP form elicitations through `AgentSideConnection.unstable_createElicitationWithCancel`; cancellation reaches the client handler's abort signal.
+- Added an optional `LineLimit` to `ndJsonStream`: a longest line to write, and what to send in place of a longer message. A message that is still too long never goes out: a request fails with an internal error, a response becomes one, and a notification is left out and logged.
+- Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
+- Added `writeChunksToFile` to write an async iterable of byte chunks to a file one awaited write at a time; it creates missing parent directories and empties an existing file first
+- Added `jsonDeepEquals`, `Bun.deepEquals` (not strict) for JSON-shaped data of any depth, which walks arrays and plain objects on its own stack, including a cycle through them
+- Added `restoreSymbolTags`, which restores enumerable symbol-keyed session and tool-call state onto a structured clone without copying its identity-sensitive values
+- Added `@oh-my-pi/pi-utils/json-clone`, which holds `cloneJsonTree`, `structuredCloneJSON`, `structuredCloneDeep` and `restoreSymbolTags`; all are still exported from the package root
+- `postmortem.exitAfterCleanup(code, { exit, emitExitEvent })`: runs every cleanup callback, then exits, and does not return, for a caller that must not go on; unlike `process.exit`, it waits for asynchronous cleanup callbacks first, and unlike `exitProcess`, it runs them at all. `exit: "native"` ends through `exitProcess`, past the extension-load guard, for a host-owned exit that can come while extensions load. With `exit: "native", emitExitEvent: true`, synchronous exit hooks run too, including terminal restoration; the startup composer and TUI debug socket use this option.
+
+### Fixed
+
+- `fetchWithRetry` keeps its default limit of a minute when `maxDelayMs` is 0 or below, instead of trying again without any wait.
+- `writeTarArchive` holds a `Blob` member's stream and padding to the size its header records, so a file that grows or shrinks while it is packed fails the write instead of being written under a header with its old size; it also takes an async iterable of members, each taken once the one before it is written
+- `ArchiveReader.readFileChunks` refuses a member over `maxMemberSize` naming the member size limit, not memory, since a chunked read never holds the member whole
+- Fixed `writeChunksToFile` leaving the tail of a longer existing file after the chunks it wrote
+- ACP notifications serialize deeply nested tool arguments while preserving splitlines-safe JSON records.
+- `stringifyDeepJson` preserves a user-thrown `RangeError` without repeating getters or `toJSON` callbacks.
+- Process-group cancellation escalates to SIGKILL even if the group leader exits before its descendants.
+- Process waits report an unusable retained Windows handle when descendant cleanup fails after the root exits.
+- Process-tree cancellation escalates owned Unix groups after their leader exits and reports unusable Windows handles when descendants still hold output pipes.
+- Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- `getNativesDir()` and `getNativeGrammarsDir()` now share the addon's process-stable, profile-independent resolver while retaining native, download, config-root and config-directory overrides.
+
+## [19.4.8] - 2026-12-07
+
+### Added
+
+- Added `stringifyJsonLine` and `escapeJsonLineBreakers` to `@oh-my-pi/pi-utils/json` to keep each JSON Lines record on a single line, even for readers that recognize extra line separators, such as Python’s `str.splitlines()` ([#22062](https://github.com/can1357/oh-my-pi/pull/22062) by [@abilliontokens](https://github.com/abilliontokens)).
+
+## [19.4.4] - 2026-12-04
+
+### Fixed
+
+- Recognize `EPROTO`, TLS handshake failures, and standard POSIX transport errnos (`ECONNRESET`, `ETIMEDOUT`, etc.) in `isRetryableError` so `fetchWithRetry` retries transient socket and TLS drops ([#21689](https://github.com/can1357/oh-my-pi/pull/21689) by [@adao-max](https://github.com/adao-max)).
+- Fixed oversized JSON reads hanging while source cancellation settles ([#21625](https://github.com/can1357/oh-my-pi/pull/21625) by [@dogac-fal](https://github.com/dogac-fal)).
+- A SQLite quarantine that cannot move a damaged store aside (Windows refusing the unlink while another process holds it) no longer leaves its full copy of the store behind ([#21611](https://github.com/can1357/oh-my-pi/pull/21611) by [@Xytronix](https://github.com/Xytronix))
+- Fixed runtime installs being trusted as complete when only the first dependency exists: a `bun install` that failed partway (e.g. a trusted postinstall erroring) is now detected and retried on the next use (#21731), and concurrent waiters re-probe under the install lock instead of rerunning `bun install` on an already-complete tree ([#21740](https://github.com/can1357/oh-my-pi/pull/21740) by [@koeria](https://github.com/koeria)).
+
+## [19.4.3] - 2026-12-04
+
+### Breaking Changes
+
+- Replaced the stderr guard (`suppressTerminalStderr`, `restoreTerminalStderr`, `setStderrRedirectTarget`, `isTerminalStderrSuppressed`) with the terminal output guard (`guardTerminalOutput`, `releaseTerminalOutput`, `setTerminalOutputRedirectTarget`, `isTerminalOutputGuarded`, `terminalOutputFd`), which can also keep stdout off the terminal
+
+## [19.4.2] - 2026-12-03
+
+### Added
+
+- Added `getForeignConfigReviewedPath()` and `getTaskAgentsCachePath()` to locate the migration review marker and task-agent cache, respectively, in their XDG directories ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
+
+### Fixed
+
+- A rate limit stated as hours and minutes ("will reset in 9 hours 45 minutes", as Devin words its per-model limits) now blocks the model or login, and sets the retry wait, for the minutes too instead of only the whole hours ([#21471](https://github.com/can1357/oh-my-pi/pull/21471) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.4.1] - 2026-12-01
+
+### Fixed
+
+- Fixed HTTP retry hint parsing: `Retry-After` HTTP-date values and delimited numeric values in response bodies are now recognized, and `asctime` headers without a timezone are no longer read as local time ([#21184](https://github.com/can1357/oh-my-pi/pull/21184) by [@b0r1sOm4g0](https://github.com/b0r1sOm4g0)).
+- Fixed bash commands on the main session thread picking up dotenv-only values from the launch directory after `omp --cwd`, a resume, or a `/move` before the first command. Launching from the home directory works the same as before ([#21059](https://github.com/can1357/oh-my-pi/pull/21059) by [@Dangerboi](https://github.com/Dangerboi)).
+- Fixed `resolveEquivalentPath` so it expands Windows 8.3 short-name aliases. Short and long spellings of the same path are now treated as the same path ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria)).
+
+## [19.4.0] - 2026-11-30
+
+### Breaking Changes
+
+- Replaced the Handlebars-style prompt template engine with a strict Jinja2-subset engine that supports `{% if %}`, `{% for %}` and `{{ value | filter }}`. `prompt.registerHelper`, partials and `{{{ }}}` have been removed. Rendering an `undefined` value now throws unless the render is lenient. Interpolated values are no longer reformatted.
+
+### Added
+
+- Added prompt composition tools: `prompt.fragment`, `prompt.doc`, named `{% block %}` anchors, empty `{% slot name %}` anchors and `prompt.filter` for custom template filters. Templates also support `sep` for separators between loop items and `??` for missing-value fallbacks. The `??` fallback treats `0`, `false` and `""` as real values.
+- Added an xterm-style `convertEol` option to the `vterm` terminal. With it on, each `\n` also returns the cursor to column 0. Also added `discardScrollback()` for readers that copy rows out as they scroll off the screen.
+- Added `initializeSqliteSchema(db, apply)` for SQLite schema initialization that is safe to run repeatedly. It takes a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- Fixed recovery from a damaged store so that readable input history, session titles and recaps are kept, including records between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
+
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- Removed the `getToolsDir()` export. Custom tool discovery is unchanged.
+- `@oh-my-pi/pi-utils/chalk` now detects color support on first use rather than at import time. Replace `supportsColor` and `supportsColorStderr` with `detectColorLevel(process.env, Boolean(stream.isTTY))`, using the corresponding output stream.
+
+### Added
+
+- Added `getBunStubDir()` to locate the cache directory for the `bun` executable stub used by compiled applications.
+
+### Fixed
+
+- Startup diagnostics now report elapsed wall time, distinguish overlapping and unfinished phases, and separate optional module read and evaluation times without counting loader gaps. `PI_TIMING=full` includes sub-millisecond phases and reports custom tool preparation, import, and factory times by file.
+- HTTP 429 retry guidance now honors the quota reset timestamp in `rests until <ISO-8601>` responses.
+- Fixed `parseImageMetadata` not reporting dimensions for lossless WebP images with short VP8L headers.
+- `NODE_EXTRA_CA_CERTS` now extends the runtime’s default trust store without dropping system certificates enabled by `NODE_USE_SYSTEM_CA=1`, including for remote MCP requests over HTTP or SSE ([#18556](https://github.com/can1357/oh-my-pi/issues/18556)).
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added path utilities for checking whether a path exists and whether it is lexically contained within another path without resolving symlinks.
+- Added `errorMessage()` to `@oh-my-pi/pi-utils/type-guards` for retrieving message text from thrown values.
+- Added `Laps` for timing the phases of a multi-step async path as one log record.
+
+### Fixed
+
+- Fixed path containment checks for files and directories whose names begin with `..`.
+
+## [19.2.0] - 2026-11-25
+
+### Fixed
+
+- Fatal interactive errors now display a concise cause and the path to the full log after terminal cleanup, while piped stderr continues to include the stack trace.
+- Fixed HTML parsing so <textarea> and <title> content is treated as text, preserving literal angle-bracket content while still decoding entities.
+- Child processes created by ptree without an explicit environment now inherit the current Bun environment, including values loaded from .env files after startup, on all platforms.
+
+### Removed
+
+- Removed the public getProviderInFlightRoot() API; provider in-flight limits no longer rely on a lease directory.
+
+## [19.1.0] - 2026-11-21
+
+### Added
+
+- Added `LinearRegExp` (`@oh-my-pi/pi-utils/regex`), a JavaScript-compatible regular expression engine that avoids catastrophic backtracking, with support for scoped modifiers, Unicode modes and properties, Unicode set operations, large repetitions and literal dictionaries, fixed-width block counts, and additional character classes.
+- Added `RegexStream` for detecting regular-expression matches in text received incrementally in chunks.
+- Added `getCodexClientVersionPath()` to locate the Codex client version cache record under the initialized `$XDG_CACHE_HOME/omp` directory.
+
+### Changed
+
+- Improved `LinearRegExp` performance for scans and searches involving delimiters, word backreferences, required literals or suffixes, lookbehinds, and large character alphabets.
+
+### Fixed
+
+- Fixed RAR4 extraction stalling for seconds per filter on archives that declare an out-of-range delta filter channel count; such archives are now rejected as corrupt.
+- Fixed `formatAge` to display durations of one year or more in years, such as `23y ago`, instead of months.
+
+## [19.0.0] - 2026-11-18
+
+### Added
+
+- Added utilities for formatting and parsing session spill URLs using the `local://N.log` format.
+- Added `postmortem.exitCleanlyOnStopSignals()` so long-running services exit successfully after completing cleanup on SIGINT or SIGTERM.
+
+### Fixed
+
+- Fixed Windows shell discovery incorrectly selecting the WSL `bash.exe` launcher, which could cause services to run under WSL.
+- Fixed archive opening so the extraction-size limit is enforced when an oversized member is read rather than preventing access to the entire archive.
+- Fixed `OMP_LOG_LEVEL` so it also controls console output from services such as `omp auth-broker serve`, not just log-file output.
+- Fixed Markdown parsing so emphasis and link labels are not prematurely terminated by marker characters inside code spans, autolinks, inline HTML tags, or link destinations.
+
+## [18.22.2] - 2026-11-18
+
+### Added
+
+- Added `readBoundedBody` and `readBoundedJson` for reading HTTP response bodies with a size limit, with an optional signal so a stalled peer cannot outlive the caller's deadline ([#18955](https://github.com/can1357/oh-my-pi/pull/18955) by [@Xytronix](https://github.com/Xytronix))
+
+## [18.21.0] - 2026-11-16
+
+### Fixed
+
+- Fixed bare URLs swallowing the following word when Korean, Japanese, or Chinese text follows a parenthesized URL without a space.
+
+## [18.20.3] - 2026-11-16
+
+### Fixed
+
+- Fixed HTML-to-Markdown conversion for fetched and pasted HTML to preserve whitespace in inline elements, maintain code indentation in preformatted blocks, and avoid inserting stray blank lines between block elements.
+
+## [18.20.2] - 2026-11-14
+
+### Added
+
+- Added a profile-aware data directory for managed Antigravity CLI installations and isolated account state.
+
+## [18.20.1] - 2026-11-14
+
+### Added
+
+- Added `mixHex` for blending two hexadecimal colors.
+
+### Fixed
+
+- Improved extraction of Cloud Code Assist quota reset information, including compound durations and reset timestamps, to provide more accurate retry guidance.
+
+## [18.19.0] - 2026-11-12
+
+### Added
+
+- Added browser utilities exposing trusted browser archive extraction limits and the installed WebKit host executable path.
+
+## [18.18.9] - 2026-11-11
+
+### Added
+
+- Added `prompt.renderTracked`: renders a template like `prompt.render` and reports where each `{{#each}}` iteration over a tracked item lands in the output ([#17971](https://github.com/can1357/oh-my-pi/pull/17971) by [@c-w-z](https://github.com/c-w-z))
+- Added `prompt.closeCodeFence`: closes a code fence a text leaves open, by the same rule `prompt.format` uses ([#17971](https://github.com/can1357/oh-my-pi/pull/17971) by [@c-w-z](https://github.com/c-w-z))
+
+## [18.18.8] - 2026-11-11
+
+### Removed
+
+- Removed `getConfigAgentDirName()`; use `getAgentDir()`, which also honors `PI_CODING_AGENT_DIR` ([#18684](https://github.com/can1357/oh-my-pi/issues/18684))
+
+## [18.18.6-sami.20261221-233719] - 2026-12-21
+
+### Added
+
 - Added `createIndexesIfUnlocked`, which makes the named indexes a store lacks in one `writeIfUnlocked` transaction, finding each by its name, so a store that holds them all takes no lock
+
+## [18.18.6-sami.20261219-064046] - 2026-12-19
+
+### Added
+
+- Added `writeIfUnlocked`, which runs a write transaction only if it can take the write lock at once and does nothing while another connection holds a lock or when the store cannot be written, for work a later open can do instead, such as making an index that only speeds reads
+
+## [18.18.6-sami.20261218-014014] - 2026-12-18
+
+### Fixed
+
+- Fixed `bun test` runs writing your real `~/.omp/plugins` and `~/.omp/marketplaces.json` (or their `$XDG_DATA_HOME/omp` equivalents), even from a test that timed out: test processes now keep that plugin state in an `omp-test-plugins-<pid>-<uuid>/` directory of their own under the OS temp dir.
+
+## [18.18.6-sami.20261209-223806] - 2026-12-09
+
+### Added
+
+- Added `deepEqualsAnyDepth`, `Bun.deepEquals` for values of any depth: past its stack `jsonDeepEquals` answers, the same but for a cycle through a `Map`, `Set`, `Date` or class instance
+
+## [18.18.6-sami.20261203-210257] - 2026-12-03
+
+### Added
+
 - Added `WeakValueMap`, a map that holds its values weakly, so holders of one large derived value share one copy and the map keeps none alive ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar))
-- Added a `ref` option to `sleepLong()`: `{ ref: false }` arms every chunk unreferenced, so a day-scale deadline does not by itself keep the process alive ([#17400](https://github.com/can1357/oh-my-pi/pull/17400) by [@sjawhar](https://github.com/sjawhar))
-- Added `expandTilde(path, home?)` (`@oh-my-pi/pi-utils/path`), which expands a leading `~` to the home directory; `@oh-my-pi/pi-coding-agent/tools/path-utils` re-exports it ([#17931](https://github.com/can1357/oh-my-pi/pull/17931) by [@will-bogusz](https://github.com/will-bogusz))
-- Added `stderrSharesStdoutTerminal()`, which reports whether stderr is the terminal stdout writes to ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
-- Added `headerRetryAfterMs` to `RetryHintOptions`: `extractRetryHint` merges an already parsed response-header delay with the body's signals, longest first ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+
+## [18.18.6-sami.20261128-204313] - 2026-11-28
+
+### Added
+
+- Added `structuredCloneDeep`, `structuredClone` for a value nested deeper than it can reach; a `Map`, `Set`, `Date` or class instance in such a value is copied by a `structuredClone` call of its own, so an object it shares with the rest of the value becomes two copies
+- Added `isStackOverflow`, which tells the engine's stack overflow from a `RangeError` a value's own code throws
+- Added the `isNonNullObject` and `isJsonRecord` type guards
+- Added `readFileRange(handle, start, end)`, which reads a byte range of an open file by position, so every read sees the file the handle opened
+
+### Fixed
+
+- `readByteSourceChunks` rejects a reversed, negative or non-integer range with an `ArchiveError` before any read, instead of yielding nothing, and a chunked read of a plain tar member holds each range to its own length, so a source that returns one range short and the next one long fails the read instead of yielding shifted bytes
+
+## [18.18.6-sami.20261125-164517] - 2026-11-25
+
+### Added
+
 - Added `writeTarArchive` to write a plain tar member by member, streaming `Blob` members such as `Bun.file`, with the same bytes as `writeArchive`; unlike `writeArchive` it empties `destPath` before it writes, so a failure leaves a truncated file there (write to a staging file and rename it on success)
 - Added `ArchiveReader.readFileChunks` to read an archive member in bounded chunks; plain tar files on disk yield reads of at most 1 MiB
 - Added `readByteSourceChunks` to read a byte range of a `ByteSource` as reads of at most 1 MiB
 - Added the optional `MemberSource.chunks` so a format can serve a member in bounded chunks, and `chunksOrWhole` to read a source through it or, without it, as one chunk
-- Added `writeChunksToFile` to write an async iterable of byte chunks to a file one awaited write at a time
-- Added `OMP_CONFIG_ROOT`, an absolute config root that replaces `~/.omp` on every OS (profiles, the default agent directory, and all state, data and caches move under it), and `OMP_DOWNLOAD_ROOT`, a config root that holds only the version-fixed downloads (the managed Chromium, the native addon and its grammars, FastEmbed models and runtime, tiny models), so several config roots share one copy; added `getConfigRootOverride()` and `getBrowserStateDir()`. The test preload gives every test process a config root of its own and shares only the developer's downloads
-- Added `@oh-my-pi/pi-utils/event-loop-slice` (`sliceExpired`, `nextSlice`, `mapInSlices`, `runInSlices`, `runToCompletion`, `parseJsonBytesInSlices`, `readJsonInSlices`) for CPU-bound background work that must give the event loop a turn after each 10 ms slice; concurrent passes share the budget and take it in turn, one pass through the event loop holds at most one slice, and a fetched JSON payload is decoded and parsed in slices of its own
-- `postmortem.register()` takes `afterOthers: true`: the callback starts only once every other callback of the same cleanup pass has settled, resolved or rejected, late registrations included, under the pass's one deadline, so it can release what the others would have released and find only what they left. A pass that ends at its deadline first does not start it. One without a `deadlineMs` of its own gets no time past the 10 s deadline: when another callback's `deadlineMs` held the pass open that long, it starts once that callback settles and the pass ends at once. With a `deadlineMs` of its own, the pass waits for it that long once it starts, also past the 10 s deadline. A `deadlineMs` callback's `waitMessage` does not wait for `afterOthers` callbacks.
-- `postmortem.exitAfterCleanup(code, { exit })`: runs every cleanup callback, then exits, and does not return, for a caller that must not go on; unlike `process.exit`, it waits for asynchronous cleanup callbacks first, and unlike `exitProcess`, it runs them at all. `exit: "native"` ends through `exitProcess`, past the extension-load guard, for a host-owned exit that can come while extensions load.
-- Added `stringifyDeepJson` and `stringifyJsonIteratively`, which write `JSON.stringify`'s bytes for a value nested deeper than it can reach
+- Added `stringifyDeepJson`, `JSON.stringify` that also serializes a value nested deeper than the engine's recursion allows, and `stringifyJsonIteratively`, the explicit-stack writer it falls back to on that `RangeError`, which gives `JSON.stringify`'s bytes
+- Added a `bigintAsString` option to `stringifyDeepJson` and `stringifyJsonIteratively`, which writes a bigint as its decimal string, as `stringifyJson` does
+- Added a `space` option to `stringifyDeepJson`, which indents as `JSON.stringify` does a value nested at most `INDENTED_JSON_LEVELS` (1,000) levels deep and writes a deeper one without indentation, and `nestsDeeperThan`, the depth check it uses, which imports nothing so a browser bundle can use it
+- Added a `probeDepth` option to `stringifyDeepJson`: it checks the depth first, so a value nested past `DEEP_JSON_LEVELS` (10,000) levels, the new export where a writer should switch to the iterative one, goes straight to it instead of first spending 1.5 s or more in a `JSON.stringify` that runs out of stack; with `space`, a value past `INDENTED_JSON_LEVELS` no longer pays that attempt either
+
+### Fixed
+
+- Fixed `cloneJsonTree` failing with `Maximum call stack size exceeded` on a tree nested more than about 22,500 levels deep; it keeps its own stack, and a cycle throws a `TypeError`
+- Fixed `extractRetryHint` ignoring a wait or reset window stated as a Go duration such as `try again in 6m0s`, `try again in 1m30s` or `resets in 1h30m`: its parts now add up, so a caller waits the time the provider states instead of its own backoff
+- Fixed `extractRetryHint` ignoring a wait stated in seconds (`Try again in 90 seconds.`, `try again in 45 secs`) or as `Please retry after 20 seconds.`, so a caller waits the time the provider states instead of its own backoff
+
+## [18.18.6-sami.20261124-152326] - 2026-11-24
+
+### Added
+
 - Added `isStringList()`, a type guard for an array whose every item is a string
-- Added a `bigintAsString` option to `stringifyDeepJson` and `stringifyJsonIteratively`, which writes a bigint as its decimal string
-- Added `jsonDeepEquals`, `Bun.deepEquals` for JSON-shaped values of any depth, including a cycle through arrays and plain objects
-- Added a `space` option to `stringifyDeepJson`, which indents a value up to `INDENTED_JSON_LEVELS` (1,000) levels deep and writes a deeper one on one line, and `nestsDeeperThan`, the depth check it uses
-- Added `probeDepth` and `deep` options to `stringifyDeepJson`, which write a value nested past `DEEP_JSON_LEVELS` (10,000), or one the caller knows is deep, without first trying `JSON.stringify`
-- Added a `limit` option to `stringifyJsonIteratively`, which stops writing once the text passes that many characters
-- Added `structuredCloneDeep`, `structuredClone` for a value nested deeper than it can reach; a `Map`, `Set`, `Date` or class instance in such a value is copied by a `structuredClone` call of its own, so an object it shares with the rest of the value becomes two copies
-- Added `isStackOverflow`, which tells the engine's stack overflow from a `RangeError` a value's own code throws
-- Added the `isNonNullObject` and `isJsonRecord` type guards
-- Added `@oh-my-pi/pi-utils/entry-patches`, which applies a session transcript's `entry_patch` records for any reader of the file: `applyEntryPatches` over a whole transcript, `EntryPatchReplay` over windows read one after another (a record reaches a target from an earlier window, and one read before its target waits for it), and `entryPatchesOf`, `entryAcceptsPatch` and `setPatchedFields` for results a reader stored earlier. It uses no Node API, so a browser bundle can use it; `cloneJsonTree`, `structuredCloneJSON` and `structuredCloneDeep` moved to `@oh-my-pi/pi-utils/json-clone` for the same reason and are still exported from the package root
-- Added `ptree.spawnToolProcess`, `ptree.exec`'s `toolOomScore` option, and `setToolOomScore`/`toolShellScript` (`@oh-my-pi/pi-utils/oom-score`) to start Linux tool processes with `oom_score_adj` 1000
-- Added `getPrivateTempDir(prefix, uid)` for an account's own directory (`<tmpdir>/<prefix>-<uid>`) under the OS temp dir
-- Added `readFileRange(handle, start, end)`, which reads a byte range of an open file by position, so every read sees the file the handle opened
+
+## [18.18.6-sami.20261119-075528] - 2026-11-19
+
+### Added
+
+- `postmortem.register()` takes `afterOthers: true`: the callback starts only once every other callback of the same cleanup pass has settled, resolved or rejected, late registrations included, under the pass's one deadline, so it can release what the others would have released and find only what they left. A pass that ends at its deadline first does not start it. One without a `deadlineMs` of its own gets no time past the 10 s deadline: when another callback's `deadlineMs` held the pass open that long, it starts once that callback settles and the pass ends at once. With a `deadlineMs` of its own, the pass waits for it that long once it starts, also past the 10 s deadline. A `deadlineMs` callback's `waitMessage` does not wait for `afterOthers` callbacks.
+
+## [18.18.6-sami.20261119-035007] - 2026-11-19
+
+### Added
+
+- Added `@oh-my-pi/pi-utils/event-loop-slice` (`sliceExpired`, `nextSlice`, `mapInSlices`, `runInSlices`, `runToCompletion`, `parseJsonBytesInSlices`, `readJsonInSlices`) for CPU-bound background work that must give the event loop a turn after each 10 ms slice; concurrent passes share the budget and take it in turn, one pass through the event loop holds at most one slice, and a fetched JSON payload is decoded and parsed in slices of its own
+
+## [18.18.6-sami.20261118-193650] - 2026-11-18
 
 ### Changed
 
@@ -42,20 +302,18 @@
 
 ### Fixed
 
-- Fixed `bun test` runs writing your real `~/.omp/plugins` and `~/.omp/marketplaces.json` (or their `$XDG_DATA_HOME/omp` equivalents), even from a test that timed out: test processes now keep that plugin state in an `omp-test-plugins-<pid>-<uuid>/` directory of their own under the OS temp dir.
-- `readByteSourceChunks` rejects a reversed, negative or non-integer range with an `ArchiveError` before any read, instead of yielding nothing, and a chunked read of a plain tar member holds each range to its own length, so a source that returns one range short and the next one long fails the read instead of yielding shifted bytes
-- `writeTarArchive` holds a `Blob` member's stream and padding to the size its header records, so a file that grows or shrinks while it is packed fails the write instead of being written under a header with its old size
-- `structuredCloneJSON` copies a value of any depth `JSON.parse` reads: an array or plain object goes through `structuredCloneDeep`, which copies past `structuredClone`'s stack, and the JSON copy it falls back to for a value `structuredClone` refuses is written by `stringifyDeepJson`; before, either step failed with `Maximum call stack size exceeded` near 40,000 levels
-- Fixed `cloneJsonTree` failing with `Maximum call stack size exceeded` on a tree nested more than about 22,500 levels deep; a cycle now throws a `TypeError`
-- Fixed the ACP `ndJsonStream` transport failing with `Maximum call stack size exceeded` on a message nested more than about 40,000 levels deep
-- Fixed `stringifyDeepJson` writing a value a second time, and so calling its `toJSON` methods and getters again, when one of them threw a `RangeError`; only the engine's stack overflow (`Maximum call stack size exceeded`) now falls back to the iterative writer
-- Fixed `nestsDeeperThan`, and so `stringifyDeepJson`'s `space` and `probeDepth`, calling a value's getters: a getter ran twice and a second read could answer differently, one behind a `toJSON` that `JSON.stringify` never reads could throw, and an array was read through an iterator `JSON.stringify` never calls. The check now reads own data properties only, and skips an object whose `toJSON` is a function, as `JSON.stringify` does; a field named `toJSON` that holds data, as `JSON.parse` makes of one, is a key like any other
-- Fixed `extractRetryHint` ignoring a wait or reset window stated as a Go duration such as `try again in 6m0s`, `try again in 1m30s` or `resets in 1h30m`: its parts now add up, so a caller waits the time the provider states instead of its own backoff
-- Fixed test processes (`PI_TEST_RUNTIME=1` or a Bun test entrypoint) loading `~/.env` and the config root's `.env` (`~/.omp/.env`), which put the developer's auth broker, tokens and provider keys back into a test's environment; the agent directory's and project's `.env` files still load
-- `getNativesDir()` and `getNativeGrammarsDir()` now name the directory the addon loader uses, the same for every profile, instead of a per-profile directory. It still follows `PI_NATIVES_DIR`, `OMP_DOWNLOAD_ROOT`, `OMP_CONFIG_ROOT` and `PI_CONFIG_DIR`, so two omp processes started with different values of those name different directories
 - Fixed `ChildProcess.kill()` and disposing a `ChildProcess` reporting the process's exit as an unhandled rejection when the process exits before anyone waits on it
 - Fixed a kill of a command run with `spawn(cmd, { subreaper: true })` (Linux, not `detached`) letting the command run on when the kill came while the subreaper was launching it. SIGSTOP does not end a fork in progress, and the stop signalled only the subreaper, so a command the fork added after the stop's last look survived the kill. The stop's freeze and kill now also reach the process group the subreaper leads, and Linux delivers a group signal to a child that a fork in progress adds. One gap remains: a command that leaves the group with `setsid()` or `setpgid()` (as coreutils `timeout` and job-control shells do) after its fork and before the kill escapes it, which needs another process to resume the frozen subreaper in that window
-- Fixed `extractRetryHint` ignoring a wait stated in seconds (`Try again in 90 seconds.`, `try again in 45 secs`) or as `Please retry after 20 seconds.`, so a caller waits the time the provider states instead of its own backoff
+
+## [18.18.6-sami.20261117-065612] - 2026-11-17
+
+### Added
+
+- Added `OMP_CONFIG_ROOT`, an absolute config root that replaces `~/.omp` on every OS (profiles, the default agent directory, and all state, data and caches move under it), and `OMP_DOWNLOAD_ROOT`, a config root that holds only the version-fixed downloads (the managed Chromium, the native addon and its grammars, FastEmbed models and runtime, tiny models), so several config roots share one copy; added `getConfigRootOverride()` and `getBrowserStateDir()`. The test preload gives every test process a config root of its own and shares only the developer's downloads
+
+### Fixed
+
+- Fixed test processes (`PI_TEST_RUNTIME=1` or a Bun test entrypoint) loading `~/.env` and the config root's `.env` (`~/.omp/.env`), which put the developer's auth broker, tokens and provider keys back into a test's environment; the agent directory's and project's `.env` files still load
 
 ## [18.18.2] - 2026-11-08
 
@@ -89,6 +347,18 @@
 - `ptree` commands with `subreaper: true` now reliably terminate all descendants on graceful shutdown.
 - `fatal()` in a worker thread now reaches the parent's `error` listeners instead of only exiting with code 1.
 - Fixed the terminal stderr guard leaking a copy of the terminal into processes spawned from native code.
+
+## [18.16.0-sami.20261104-021732] - 2026-11-04
+
+### Added
+
+- Added `headerRetryAfterMs` to `RetryHintOptions`: `extractRetryHint` merges an already parsed response-header delay with the body's signals, longest first ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+
+## [18.16.0-sami.20261103-165105] - 2026-11-03
+
+### Added
+
+- Added a `ref` option to `sleepLong()`: `{ ref: false }` arms every chunk unreferenced, so a day-scale deadline does not by itself keep the process alive ([#17400](https://github.com/can1357/oh-my-pi/pull/17400) by [@sjawhar](https://github.com/sjawhar))
 
 ## [18.16.0] - 2026-11-02
 

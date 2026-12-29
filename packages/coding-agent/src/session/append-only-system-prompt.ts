@@ -4,6 +4,7 @@ import { normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
 import { isRecord, isStringList, prompt } from "@oh-my-pi/pi-utils";
 import promptChangeTemplate from "../prompts/system/system-prompt-change.md" with { type: "text" };
 import { MARKER_PREFIX } from "../secrets/session-store-matcher";
+import { coldJournaledPrompt } from "./cold-message";
 import { type CustomMessage, SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE } from "./messages";
 import { branchFactsReducer } from "./open-facts";
 import {
@@ -49,7 +50,7 @@ function promptChangeDetails(message: AgentMessage): PromptChangeDetails | undef
 function isSectionChange(value: unknown): value is PromptSectionChange {
 	return (
 		isRecord(value) &&
-		isPromptSectionKind(value.kind) &&
+		(value.kind === "tag" || isPromptSectionKind(value.kind)) &&
 		typeof value.name === "string" &&
 		typeof value.ordinal === "number" &&
 		(value.change === "removed" ||
@@ -69,11 +70,16 @@ interface PromptRecord {
 	reasoningBoundary: unknown;
 }
 
-/** The fields of a `system-prompt` record whose blocks hash to its digest, or whose blocks are masked. */
+/**
+ * The fields of a `system-prompt` record whose blocks hash to its digest, or whose blocks are masked. A journal-only
+ * record (`journalOnly`, `SessionTools.recordPromptDigest`) is never replayed; a cold one says so from its mark, so its
+ * blocks are not read.
+ */
 function promptRecord(entry: SessionEntry): PromptRecord | undefined {
 	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE) return undefined;
+	if (coldJournaledPrompt(entry)?.journalOnly) return undefined;
 	const data = entry.data;
-	if (!isRecord(data)) return undefined;
+	if (!isRecord(data) || data.journalOnly === true) return undefined;
 	const { modelKey, blocks, digest, built, reasoningBoundary } = data;
 	if (typeof digest !== "string" || !isStringList(blocks)) return undefined;
 	// A masked record no longer hashes to the live prompt's digest. Replay its stored blocks.

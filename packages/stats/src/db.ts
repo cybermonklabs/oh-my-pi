@@ -1,6 +1,6 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import * as fs from "node:fs/promises";
-import type { ServiceTier, Usage } from "@oh-my-pi/pi-ai";
+import type { ServiceTier, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import {
 	calculateUncachedInputCost,
@@ -10,9 +10,9 @@ import {
 	hasRecurringTariff,
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
-import { createIndexesIfUnlocked, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { $envpos, createIndexesIfUnlocked, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
 import { ChunkedInsert, rowsPerStatement, updateFromValues, valuesList } from "./chunked-insert";
-import { classifyAgentType, type ParseSessionResult, type SessionParserState } from "./parser";
+import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
 import {
 	mergeRanges,
@@ -30,6 +30,8 @@ import type {
 	MessageErrorUpdate,
 	MessageStats,
 	MessageStatsInput,
+	SnapcompactCompactionStats,
+	ToolApprovalStats,
 	ToolCallStats,
 	ToolResultLink,
 	UserMessageLink,
@@ -153,27 +155,54 @@ const SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY = "spotlight_v5_arg_tokens";
 // count only with the arm that shipped. Every transcript that can hold
 // Spotlight entries is re-parsed once by the new rules.
 const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
-// Rows derived from an entry before an `entry_patch` record set its fields (a
-// tail read that stored the entry's rows, then met the record) are derived
-// again once, from entries carrying those fields. Only files modified since
-// the code that writes the records was committed can hold one, so older
-// cursors stay put. A cursor written before the parser tracked replies holds no
-// reply state; its next parse rebuilds that state from the transcript prefix
-// (`REPLY_VERSION` in parser.ts), so it needs no backfill of its own.
+// Rows stored before entry_patch records were applied are derived again once, for transcripts
+// modified since the first writer of those records. Older cursors remain untouched.
 const ENTRY_PATCH_BACKFILL_KEY = "entry_patch_v1";
 const ENTRY_PATCH_SINCE_MS = Date.parse("2026-11-15T13:34:58Z");
-// A reader that ignored `copyOf` stored a marked recovery copy as a call of its
-// own, and the `origin` migration gives such a row its own entry id: with that
-// migration, and never again, the files modified since the floor are derived
-// again once, so the copy's row yields to its call's first stored row. No
-// journal holds `copyOf` before the build that first writes it. The floor
-// precedes that build, so no older file holds a marked copy and older
-// cursors stay put.
+// Older readers stored marked copies as separate calls. Re-derive affected files once, only with the
+// origin-column migration, so those copies yield to their call's first stored row. No journal carries
+// copyOf before the build that writes it; this floor precedes that build. Older cursors stay put.
 const ORIGIN_BACKFILL_KEY = "messages_origin_v1";
 const ORIGIN_SINCE_MS = Date.parse("2026-12-06T07:53:12Z");
+// Snapcompact compactions are filled by the parser; transcripts ingested before
+// the table existed are re-parsed once. Compaction entries carry `method` and
+// `tokensAfter` only since this date, so older cursors stay put.
+const SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY = "snapcompact_compactions_v1";
+const SNAPCOMPACT_COMPACTIONS_SINCE_MS = Date.parse("2026-08-20T00:00:00Z");
+// `messages.purpose` is filled by the parser from `model_usage` entries, which
+// rows ingested before the column existed stored as anonymous assistant rows;
+// their transcripts are re-parsed once, which also picks up the
+// `duration`/`ttft` newer entries carry. Sessions journal `model_usage` only
+// since this date, so older cursors stay put.
+const MODEL_USAGE_PURPOSE_BACKFILL_KEY = "model_usage_purpose_v1";
+const MODEL_USAGE_SINCE_MS = Date.parse("2026-08-31T00:00:00Z");
+// Tool approval prompts are filled by the parser from `tool_approval_requested`
+// and `tool_approval_resolved` custom entries; transcripts modified since
+// approval recording shipped are re-parsed once so older cursors stay put.
+const TOOL_APPROVALS_BACKFILL_KEY = "tool_approvals_v1";
+const TOOL_APPROVALS_SINCE_MS = Date.parse("2026-11-01T00:00:00Z");
+// A reset fork (`/tan`) now leaves the requests, prompts, tool calls, approvals and Spotlight rows of its
+// copied prefix to its parent; a clone an older build synced before its parent still owns them. Re-parsing
+// the reset forks and their parents from byte zero once hands them back (see `replayInheritedPrefixes`).
+const INHERITED_PREFIX_REPLAY_KEY = "inherited_prefix_replay_v1";
+/** Header reads {@link replayInheritedPrefixes} keeps in flight. */
+const INHERITED_PREFIX_SCAN_FILES = 64;
 function shouldResetBackfill(value: string | undefined): boolean {
 	return value !== BACKFILL_COMPLETE && value !== BACKFILL_PENDING;
 }
+/** How long a stats DB statement waits on another connection's lock before failing with "database is locked". */
+const BUSY_TIMEOUT_MS = 5000;
+/**
+ * Env var overriding {@link BUSY_TIMEOUT_MS} (positive milliseconds) for the
+ * connections this module opens; for tests that hold the write lock. Read at
+ * open time, so worker threads inherit it from the spawning process.
+ */
+export const STATS_BUSY_TIMEOUT_MS_ENV = "OMP_STATS_BUSY_TIMEOUT_MS";
+
+function busyTimeoutPragma(): string {
+	return `PRAGMA busy_timeout = ${$envpos(STATS_BUSY_TIMEOUT_MS_ENV, BUSY_TIMEOUT_MS)}`;
+}
+
 /**
  * Initialize the database and create tables.
  */
@@ -182,12 +211,25 @@ export async function initDb(): Promise<Database> {
 
 	// Ensure directory exists
 	await fs.mkdir(getConfigRootDir(), { recursive: true });
+	// Re-check after awaiting mkdir so a concurrent initDb() caller does not open and leak a second handle.
+	if (db) return db;
 
-	db = new Database(getStatsDbPath());
+	const database = new Database(getStatsDbPath());
+	try {
+		initializeStatsDatabase(database);
+		db = database;
+		return database;
+	} catch (error) {
+		database.close();
+		throw error;
+	}
+}
+
+function initializeStatsDatabase(database: Database): void {
 	// Install the busy handler BEFORE any lock-taking statement. See
 	// https://github.com/can1357/oh-my-pi/issues/2421.
-	db.run("PRAGMA busy_timeout = 5000");
-	db.run("PRAGMA journal_mode = WAL");
+	database.run(busyTimeoutPragma());
+	database.run("PRAGMA journal_mode = WAL");
 	// The database is a derived cache of the transcripts, so WAL's NORMAL sync
 	// (fsync only at checkpoints) is safe: a crash can drop the newest batches,
 	// which the next sync re-ingests from their unchanged cursors. Rarer, larger
@@ -195,18 +237,18 @@ export async function initDb(): Promise<Database> {
 	// statement journal and temp b-tree every trigger-carrying insert opens stay
 	// in memory instead of a temp file, and a 64 MiB page cache (default 8 MiB)
 	// keeps more index pages of a multi-GB database resident between batches.
-	db.run("PRAGMA synchronous = NORMAL");
-	db.run("PRAGMA temp_store = MEMORY");
-	db.run("PRAGMA cache_size = -65536");
-	db.run("PRAGMA wal_autocheckpoint = 16384");
+	database.run("PRAGMA synchronous = NORMAL");
+	database.run("PRAGMA temp_store = MEMORY");
+	database.run("PRAGMA cache_size = -65536");
+	database.run("PRAGMA wal_autocheckpoint = 16384");
 
 	// Whether `messages` predates this init — drives the one-time agent_type
 	// backfill below, so it must be sampled before CREATE TABLE adds the table.
 	const messagesTableExisted =
-		db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get() !== undefined;
+		database.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").get() !== undefined;
 
 	// Create tables
-	db.run(`
+	database.run(`
 		CREATE TABLE IF NOT EXISTS messages (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			session_file TEXT NOT NULL,
@@ -226,6 +268,7 @@ export async function initDb(): Promise<Database> {
 			cache_write_tokens INTEGER NOT NULL,
 			total_tokens INTEGER NOT NULL,
 			premium_requests REAL NOT NULL,
+			aiu_nano REAL,
 			cost_input REAL NOT NULL,
 			cost_output REAL NOT NULL,
 			cost_cache_read REAL NOT NULL,
@@ -235,14 +278,13 @@ export async function initDb(): Promise<Database> {
 			cost_unpriced INTEGER NOT NULL DEFAULT 0,
 			agent_type TEXT NOT NULL DEFAULT 'main',
 			service_tier TEXT,
+			purpose TEXT,
 			origin TEXT,
 			UNIQUE(session_file, entry_id)
 		);
 
-		-- Fork-guard identity lookups key on (entry_id, timestamp). Time-first
-		-- keeps one transcript's rows in a few neighbouring leaves; entry-first
-		-- scattered every insert, delete and lookup across the whole index. The
-		-- composite also serves every timestamp range scan.
+		-- Time-first keeps one transcript's rows in neighbouring leaves and also serves range scans.
+		-- Logical-origin guards still use this index's timestamp prefix; details retain physical ids.
 		DROP INDEX IF EXISTS idx_messages_timestamp;
 		DROP INDEX IF EXISTS idx_messages_entry_timestamp;
 		CREATE INDEX IF NOT EXISTS idx_messages_timestamp_entry ON messages(timestamp, entry_id);
@@ -357,6 +399,7 @@ export async function initDb(): Promise<Database> {
 			artifacts TEXT,
 			sp_calls INTEGER,
 			sp_failures INTEGER,
+			sp_failure_causes TEXT,
 			sp_ms REAL,
 			sp_cost REAL,
 			shape_ms REAL,
@@ -367,6 +410,7 @@ export async function initDb(): Promise<Database> {
 			heat TEXT,
 			kept TEXT,
 			gated INTEGER NOT NULL DEFAULT 0,
+			windows TEXT,
 			PRIMARY KEY (session_file, tool_call_id)
 		) WITHOUT ROWID;
 		CREATE INDEX IF NOT EXISTS idx_spotlight_results_call ON spotlight_results(tool_call_id);
@@ -410,17 +454,48 @@ export async function initDb(): Promise<Database> {
 		) WITHOUT ROWID;
 		-- The fork guard of upsertSpotlightNeeds looks a call up by its id alone.
 		CREATE INDEX IF NOT EXISTS idx_spotlight_needs_call ON spotlight_needs(tool_call_id);
+
+		-- Snapcompact compactions: the session's context estimate before and after each one.
+		CREATE TABLE IF NOT EXISTS snapcompact_compactions (
+			session_file TEXT NOT NULL,
+			entry_id TEXT NOT NULL,
+			folder TEXT NOT NULL,
+			timestamp INTEGER NOT NULL,
+			tokens_before INTEGER NOT NULL,
+			tokens_after INTEGER NOT NULL,
+			PRIMARY KEY (session_file, entry_id)
+		) WITHOUT ROWID;
+		CREATE INDEX IF NOT EXISTS idx_snapcompact_compactions_entry ON snapcompact_compactions(entry_id, timestamp);
+
+		-- Tool approval prompts and their resolutions, keyed by (session_file, tool_call_id).
+		CREATE TABLE IF NOT EXISTS tool_approvals (
+			session_file TEXT NOT NULL,
+			tool_call_id TEXT NOT NULL,
+			parent_tool_call_id TEXT,
+			folder TEXT NOT NULL,
+			tool_name TEXT NOT NULL,
+			approval_mode TEXT,
+			requested_at INTEGER,
+			request_reason TEXT,
+			approved INTEGER,
+			resolved_at INTEGER,
+			resolve_reason TEXT,
+			PRIMARY KEY (session_file, tool_call_id)
+		) WITHOUT ROWID;
+		CREATE INDEX IF NOT EXISTS idx_tool_approvals_tool_requested ON tool_approvals(tool_name, requested_at);
+		CREATE INDEX IF NOT EXISTS idx_tool_approvals_call ON tool_approvals(tool_call_id);
+		CREATE INDEX IF NOT EXISTS idx_tool_approvals_requested ON tool_approvals(requested_at);
 	`);
 
-	const offsetColumns = db.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];
+	const offsetColumns = database.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];
 	if (!offsetColumns.some(column => column.name === "parser_state")) {
-		db.run("ALTER TABLE file_offsets ADD COLUMN parser_state TEXT");
+		database.run("ALTER TABLE file_offsets ADD COLUMN parser_state TEXT");
 	}
-	dropSpotlightArms(db);
+	dropSpotlightArms(database);
 	// No result was held out before this column existed, so the default is exact for old rows.
-	const spotlightResultColumns = db.query<{ name: string }, []>("PRAGMA table_info(spotlight_results)").all();
+	const spotlightResultColumns = database.query<{ name: string }, []>("PRAGMA table_info(spotlight_results)").all();
 	if (!spotlightResultColumns.some(column => column.name === "holdout")) {
-		db.run("ALTER TABLE spotlight_results ADD COLUMN holdout INTEGER NOT NULL DEFAULT 0");
+		database.run("ALTER TABLE spotlight_results ADD COLUMN holdout INTEGER NOT NULL DEFAULT 0");
 	}
 	// Filled for existing rows by the `spotlight_v4_needs` re-parse; until then plain sizes are estimated.
 	for (const [column, type] of [
@@ -432,53 +507,66 @@ export async function initDb(): Promise<Database> {
 		["kept", "TEXT"],
 		// No read was gated before this existed: the default is exact.
 		["gated", "INTEGER NOT NULL DEFAULT 0"],
+		// Failed calls by cause (JSON); shape entries before pi journaled it leave it NULL.
+		["sp_failure_causes", "TEXT"],
+		// A `;`/`,` list read's windows (JSON); NULL for a single-window original, which the columns above describe.
+		["windows", "TEXT"],
 	] as const) {
 		if (!spotlightResultColumns.some(existing => existing.name === column)) {
-			db.run(`ALTER TABLE spotlight_results ADD COLUMN ${column} ${type}`);
+			database.run(`ALTER TABLE spotlight_results ADD COLUMN ${column} ${type}`);
 		}
 	}
 	// pi's read mark went with its former edit gate.
 	if (spotlightResultColumns.some(column => column.name === "edit_likely")) {
-		db.run("ALTER TABLE spotlight_results DROP COLUMN edit_likely");
+		database.run("ALTER TABLE spotlight_results DROP COLUMN edit_likely");
 	}
-	const spotlightCallColumns = db.query<{ name: string }, []>("PRAGMA table_info(spotlight_calls)").all();
+	const spotlightCallColumns = database.query<{ name: string }, []>("PRAGMA table_info(spotlight_calls)").all();
 	if (!spotlightCallColumns.some(column => column.name === "edits")) {
-		db.run("ALTER TABLE spotlight_calls ADD COLUMN edits TEXT");
+		database.run("ALTER TABLE spotlight_calls ADD COLUMN edits TEXT");
 	}
 	// Filled for existing rows by the `spotlight_v5_arg_tokens` re-parse; until then no generic rerun is detected.
 	if (!spotlightCallColumns.some(column => column.name === "arg_tokens")) {
-		db.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
+		database.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
 	}
-	const messageColumns = db.query("PRAGMA table_info(messages)").all() as { name: string }[];
-	// Keep physical ids for request details and links; a recovery copy bills its original call.
-	// Nullable so older builds, which name their INSERT columns, can still write this database.
+	const messageColumns = database.query("PRAGMA table_info(messages)").all() as { name: string }[];
+	// Nullable so older writers can keep inserting rows with their existing column lists.
 	if (!messageColumns.some(column => column.name === "origin")) {
-		const database = db;
 		database.transaction(() => {
 			database.run("ALTER TABLE messages ADD COLUMN origin TEXT");
 			database.run("UPDATE messages SET origin = entry_id");
 			reparseModifiedSince(database, ORIGIN_BACKFILL_KEY, ORIGIN_SINCE_MS);
 		})();
 	}
-	// The rows an older writer stored after the migration, without origins: each sync repairs their sessions from
-	// their journals (`prepareSessionSync`). After a repair whose journals were readable, the index is empty until such
-	// a writer runs again; the rows of a deleted journal cannot be reconciled and stay in it.
-	db.run("CREATE INDEX IF NOT EXISTS idx_messages_origin_missing ON messages(session_file) WHERE origin IS NULL");
+	// Each sync repairs older writers' NULL-origin rows from their journals. Deleted journals keep
+	// their cached usage and remain in this partial index without disturbing other sessions' cursors.
+	database.run(
+		"CREATE INDEX IF NOT EXISTS idx_messages_origin_missing ON messages(session_file) WHERE origin IS NULL",
+	);
 	if (!messageColumns.some(column => column.name === "premium_requests")) {
-		db.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
+		database.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
+	}
+	// Server-reported Copilot AI credits (nano-AIU). NULL means unknown, never zero.
+	if (!messageColumns.some(column => column.name === "aiu_nano")) {
+		database.run("ALTER TABLE messages ADD COLUMN aiu_nano REAL");
 	}
 	if (!messageColumns.some(column => column.name === "cost_no_cache_input")) {
-		db.run("ALTER TABLE messages ADD COLUMN cost_no_cache_input REAL");
+		database.run("ALTER TABLE messages ADD COLUMN cost_no_cache_input REAL");
 	}
 	// Rows ingested before this column existed carry no served tier; a re-parse
 	// fills them from the session's assistant messages.
 	if (!messageColumns.some(column => column.name === "service_tier")) {
-		db.run("ALTER TABLE messages ADD COLUMN service_tier TEXT");
+		database.run("ALTER TABLE messages ADD COLUMN service_tier TEXT");
 	}
 	// Rows ingested before this column existed default to 0 (not unpriced), so
 	// their epoch-sentinel zeros read as free until a re-parse rewrites them.
 	if (!messageColumns.some(column => column.name === "cost_unpriced")) {
-		db.run("ALTER TABLE messages ADD COLUMN cost_unpriced INTEGER NOT NULL DEFAULT 0");
+		database.run("ALTER TABLE messages ADD COLUMN cost_unpriced INTEGER NOT NULL DEFAULT 0");
+	}
+	// Off-transcript model calls (`model_usage` entries) keep their raw purpose;
+	// assistant messages stay NULL. Rows ingested before this column existed are
+	// all NULL until the `model_usage_purpose_v1` re-parse below rewrites them.
+	if (!messageColumns.some(column => column.name === "purpose")) {
+		database.run("ALTER TABLE messages ADD COLUMN purpose TEXT");
 	}
 	// Token-usage-by-agent: each message is classified main / subagent / advisor
 	// from its transcript path. A brand-new table gets the column from CREATE
@@ -487,7 +575,7 @@ export async function initDb(): Promise<Database> {
 	// one-time path-based reclassification, gated by a meta sentinel.
 	const hasAgentTypeColumn = messageColumns.some(column => column.name === "agent_type");
 	if (!hasAgentTypeColumn) {
-		db.run("ALTER TABLE messages ADD COLUMN agent_type TEXT NOT NULL DEFAULT 'main'");
+		database.run("ALTER TABLE messages ADD COLUMN agent_type TEXT NOT NULL DEFAULT 'main'");
 	}
 	// For any pre-existing table, enroll the backfill PENDING unless a prior run
 	// already settled the sentinel — `OR IGNORE` leaves an existing
@@ -495,11 +583,13 @@ export async function initDb(): Promise<Database> {
 	// sentinel write (process killed in between) still reclassifies on the next
 	// init instead of silently leaving every row as the 'main' default. A
 	// brand-new empty table has nothing to reclassify, so it settles COMPLETE.
-	db.query("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)").run(
-		AGENT_TYPE_BACKFILL_KEY,
-		messagesTableExisted ? BACKFILL_PENDING : BACKFILL_COMPLETE,
-	);
-	db.run("CREATE INDEX IF NOT EXISTS idx_messages_timestamp_agent_type ON messages(timestamp, agent_type)");
+	// Checked before writing: an open of a settled database takes no write lock.
+	if (!database.query("SELECT 1 FROM meta WHERE key = ?").get(AGENT_TYPE_BACKFILL_KEY)) {
+		database
+			.query("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)")
+			.run(AGENT_TYPE_BACKFILL_KEY, messagesTableExisted ? BACKFILL_PENDING : BACKFILL_COMPLETE);
+	}
+	database.run("CREATE INDEX IF NOT EXISTS idx_messages_timestamp_agent_type ON messages(timestamp, agent_type)");
 	// Each behavior-metric bump invalidates previously-ingested rows. We detect
 	// the stale schema by column name and drop the table; `IF NOT EXISTS` above
 	// already produced the new schema, but we want a clean wipe + re-ingest.
@@ -520,7 +610,7 @@ export async function initDb(): Promise<Database> {
 	//   v7 -> v8: `no-op` compounds no longer count as negation; recovered
 	//             measured false negatives: `:(` emoticons -> anguish,
 	//             `why (would|did) you` -> blame, `makes no sense` -> negation.
-	const userMessageColumns = db.query("PRAGMA table_info(user_messages)").all() as {
+	const userMessageColumns = database.query("PRAGMA table_info(user_messages)").all() as {
 		name: string;
 	}[];
 	const hasStaleColumn =
@@ -531,8 +621,8 @@ export async function initDb(): Promise<Database> {
 	const hasV4Columns = userMessageColumns.some(column => column.name === "negation");
 	const hasOldUserMessages = userMessageColumns.length > 0;
 	if (hasStaleColumn || (hasOldUserMessages && !hasV4Columns)) {
-		db.run("DROP TABLE user_messages");
-		db.run(`
+		database.run("DROP TABLE user_messages");
+		database.run(`
 			CREATE TABLE user_messages (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				session_file TEXT NOT NULL,
@@ -559,28 +649,30 @@ export async function initDb(): Promise<Database> {
 	} else if (!userMessageColumns.some(column => column.name === "prose")) {
 		// v9 judge prose: the backfill below clears the rows, so defaults are
 		// only placeholders until the re-parse repopulates them.
-		db.run("ALTER TABLE user_messages ADD COLUMN prose TEXT NOT NULL DEFAULT ''");
-		db.run("ALTER TABLE user_messages ADD COLUMN prose_hash TEXT NOT NULL DEFAULT ''");
+		database.run("ALTER TABLE user_messages ADD COLUMN prose TEXT NOT NULL DEFAULT ''");
+		database.run("ALTER TABLE user_messages ADD COLUMN prose_hash TEXT NOT NULL DEFAULT ''");
 	}
-	db.run("CREATE INDEX IF NOT EXISTS idx_user_messages_prose_hash ON user_messages(prose_hash)");
-	backfillUserMessages(db);
-	backfillToolCalls(db);
-	backfillReingestCosts(db);
-	backfillUnpricedCosts(db);
-	repairUserMessageLinks(db);
-	backfillPriorityPremiumRequests(db);
-	backfillAgentType(db);
-	backfillMissingCatalogCosts(db);
-	backfillNoCacheInputCosts(db);
-	backfillForkDuplicates(db);
-	reparseModifiedSince(db, SPOTLIGHT_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
-	reparseSpotlightSessions(db, SPOTLIGHT_EDITS_BACKFILL_KEY);
-	reparseSpotlightSessions(db, SPOTLIGHT_NEEDS_BACKFILL_KEY);
-	reparseSpotlightSessions(db, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
-	reparseModifiedSince(db, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
-	reparseModifiedSince(db, ENTRY_PATCH_BACKFILL_KEY, ENTRY_PATCH_SINCE_MS);
-	ensureRollupSchema(db);
-	return db;
+	database.run("CREATE INDEX IF NOT EXISTS idx_user_messages_prose_hash ON user_messages(prose_hash)");
+	backfillUserMessages(database);
+	backfillToolCalls(database);
+	backfillReingestCosts(database);
+	backfillUnpricedCosts(database);
+	repairUserMessageLinks(database);
+	backfillPriorityPremiumRequests(database);
+	backfillAgentType(database);
+	backfillMissingCatalogCosts(database);
+	backfillNoCacheInputCosts(database);
+	backfillForkDuplicates(database);
+	reparseModifiedSince(database, SPOTLIGHT_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
+	reparseSpotlightSessions(database, SPOTLIGHT_EDITS_BACKFILL_KEY);
+	reparseSpotlightSessions(database, SPOTLIGHT_NEEDS_BACKFILL_KEY);
+	reparseSpotlightSessions(database, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
+	reparseModifiedSince(database, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
+	reparseModifiedSince(database, ENTRY_PATCH_BACKFILL_KEY, ENTRY_PATCH_SINCE_MS);
+	reparseModifiedSince(database, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
+	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
+	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
+	ensureRollupSchema(database);
 }
 
 function hasBillableCost(cost: ModelCost): boolean {
@@ -847,15 +939,16 @@ function backfillNoCacheInputCosts(database: Database): void {
 }
 
 /**
- * Re-parse, once per key, the transcripts modified since `sinceMs` by dropping
- * their cursors; every older cursor stays, so this never triggers a
- * full-history re-parse. The next sync rebuilds those files from byte zero,
- * replacing their rows. Keys: {@link SPOTLIGHT_BACKFILL_KEY} (the Spotlight
+ * Re-parse, once per key, the transcripts modified since `sinceMs` (the first
+ * day they can hold the entries the key's rows come from) by dropping their
+ * cursors; every older cursor stays, so this never triggers a full-history
+ * re-parse. The next sync rebuilds those files from byte zero, replacing their
+ * parser-filled rows. Keys: {@link SPOTLIGHT_BACKFILL_KEY} (the Spotlight
  * tables are new), {@link SPOTLIGHT_TOGGLE_BACKFILL_KEY} (the experiment became
- * a toggle), both since {@link SPOTLIGHT_SINCE_MS}; {@link ENTRY_PATCH_BACKFILL_KEY}
- * (entries carry their records' fields) since {@link ENTRY_PATCH_SINCE_MS};
- * {@link ORIGIN_BACKFILL_KEY} (rows carry their call's origin) since {@link ORIGIN_SINCE_MS}, run by the
- * migration that adds the origin column.
+ * a toggle), {@link SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY} (the table is new),
+ * {@link MODEL_USAGE_PURPOSE_BACKFILL_KEY} (`messages.purpose` is new), and
+ * {@link ENTRY_PATCH_BACKFILL_KEY} (stored rows use their entries' patched fields), and
+ * {@link ORIGIN_BACKFILL_KEY} (logical call origins), run only by the origin-column migration.
  */
 function reparseModifiedSince(database: Database, key: string, sinceMs: number): void {
 	const row = database.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key);
@@ -863,6 +956,49 @@ function reparseModifiedSince(database: Database, key: string, sinceMs: number):
 	database.transaction(() => {
 		database.query("DELETE FROM file_offsets WHERE last_modified >= ?").run(sinceMs);
 		database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, BACKFILL_COMPLETE);
+	})();
+}
+
+/**
+ * Hand each reset fork's copied prefix back to its parent once ({@link INHERITED_PREFIX_REPLAY_KEY}) by
+ * dropping the cursors of the reset forks ({@link readResetFork}) and their parents: the sync rebuilds both
+ * from byte zero, so a fork gives up every copied row and its parent takes them back when both land in
+ * one batch. A parent ingested in an earlier batch is blocked by the fork's old rows, whose removal marks
+ * a reconciliation replay; a full sync runs it before returning. Only the header line of any other
+ * transcript is read, and nothing of it is re-parsed. Runs under the sync lock, before the sync reads cursors.
+ */
+export async function replayInheritedPrefixes(): Promise<void> {
+	const database = db;
+	if (!database) return;
+	const row = database
+		.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?")
+		.get(INHERITED_PREFIX_REPLAY_KEY);
+	if (row?.value === BACKFILL_COMPLETE) return;
+	const files = database
+		.query<{ session_file: string }, []>("SELECT session_file FROM file_offsets")
+		.all()
+		.map(offset => offset.session_file);
+	const fileById = new Map<string, string>();
+	const forks: { sessionFile: string; parentSession?: string }[] = [];
+	for (let start = 0; start < files.length; start += INHERITED_PREFIX_SCAN_FILES) {
+		const batch = files.slice(start, start + INHERITED_PREFIX_SCAN_FILES);
+		const headers = await Promise.all(batch.map(readResetFork));
+		headers.forEach((header, index) => {
+			if (!header) return;
+			if (header.id !== undefined) fileById.set(header.id, batch[index]);
+			if (header.resetFork) forks.push({ sessionFile: batch[index], parentSession: header.parentSession });
+		});
+	}
+	const dropCursor = database.query("DELETE FROM file_offsets WHERE session_file = ?");
+	database.transaction(() => {
+		for (const { sessionFile, parentSession } of forks) {
+			dropCursor.run(sessionFile);
+			// A fork names its parent by session id; a branch, by file.
+			if (parentSession !== undefined) dropCursor.run(fileById.get(parentSession) ?? parentSession);
+		}
+		database
+			.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+			.run(INHERITED_PREFIX_REPLAY_KEY, BACKFILL_COMPLETE);
 	})();
 }
 
@@ -1007,6 +1143,10 @@ function* parsedRows<T>(
 	for (const result of results) yield* select(result);
 }
 
+function isValidAiuNano(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 /**
  * Commit distinct transcripts' rows, reconciliation state, and cursors together; failure rolls back the batch.
  * `changes` counts stored rows inserted, updated or deleted (cursor bookkeeping excluded), so callers can
@@ -1075,7 +1215,7 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 					const toolById = new Map(tools.map(row => [row.tool_call_id, row]));
 					const absentMessages = new Set(messageById.keys());
 					const absentUsers = new Set(userById.keys());
-					// A retraction clears a stored link, so it and each later link of its prompt apply as well.
+					// Apply each retraction and every later link of the same prompt in order.
 					const retracted = new Set<string>();
 					const absentTools = new Set(toolById.keys());
 					const stats = result.stats.filter(row => {
@@ -1136,6 +1276,41 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 					for (const table of SPOTLIGHT_TABLES) {
 						changes += database.query(`DELETE FROM ${table} WHERE session_file = ?`).run(sessionFile).changes;
 					}
+					const parsedApprovalIds = new Set(result.toolApprovals.map(row => row.toolCallId));
+					const storedApprovals = database
+						.query<{ tool_call_id: string }, [string]>(
+							"SELECT tool_call_id FROM tool_approvals WHERE session_file = ?",
+						)
+						.all(sessionFile);
+					if (storedApprovals.some(row => !parsedApprovalIds.has(row.tool_call_id))) {
+						reconcile = true;
+					}
+					if (storedApprovals.length > 0) {
+						changes += database
+							.query("DELETE FROM tool_approvals WHERE session_file = ?")
+							.run(sessionFile).changes;
+					}
+				}
+				// The parse covers the whole transcript: drop compactions it no longer holds or has
+				// rewritten. A removed one may live on in a fork, which only another replay can credit.
+				const parsedCompactions = new Map(result.snapcompactCompactions.map(row => [row.entryId, row]));
+				const storedCompactions = database
+					.query<{ entry_id: string; timestamp: number; tokens_before: number; tokens_after: number }, [string]>(
+						"SELECT entry_id, timestamp, tokens_before, tokens_after FROM snapcompact_compactions WHERE session_file = ?",
+					)
+					.all(sessionFile);
+				for (const stored of storedCompactions) {
+					const parsed = parsedCompactions.get(stored.entry_id);
+					if (parsed?.timestamp !== stored.timestamp) {
+						reconcile = true;
+					} else if (parsed.tokensBefore === stored.tokens_before && parsed.tokensAfter === stored.tokens_after) {
+						continue;
+					}
+					changes += database
+						.query("DELETE FROM snapcompact_compactions WHERE session_file = ? AND entry_id = ?")
+						.run(sessionFile, stored.entry_id).changes;
+				}
+				if (replace) {
 					if (messages.length > 0) {
 						changes += database.query("DELETE FROM messages WHERE session_file = ?").run(sessionFile).changes;
 					}
@@ -1162,6 +1337,8 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 			updateUserMessageLinks(parsedRows(writes, result => result.userLinks)) +
 			insertToolCalls(parsedRows(writes, result => result.toolCalls)) +
 			updateToolResults(parsedRows(writes, result => result.toolResults)) +
+			upsertToolApprovals(parsedRows(writes, result => result.toolApprovals)) +
+			insertSnapcompactCompactions(parsedRows(writes, result => result.snapcompactCompactions)) +
 			insertSpotlightSessions(parsedRows(writes, result => result.spotlight.sessions)) +
 			updateSpotlightTitles(parsedRows(writes, result => result.spotlight.titles)) +
 			upsertSpotlightShapes(parsedRows(writes, result => result.spotlight.shapes)) +
@@ -1192,14 +1369,10 @@ export function getDataVersion(): number | null {
 }
 
 /**
- * Start a sync: drop the cursors of the sessions holding a row that an older writer stored without its
- * origin, so this sync derives them again as for any lost cursor. Each row gets its origin, and a marked
- * copy's row yields to its call's first stored row. Reads only the partial index of such rows; after a
- * repair whose journals were readable, it is empty until an older writer runs again. The repair has two
- * limits. A copy written before `copyOf` existed carries no marker, so its row stays a call of its own. A
- * deleted journal cannot be derived again, so its rows keep their NULL origin and their usage and stay in the
- * index: each later sync finds them again without reading another journal or dropping another session's
- * cursor for them. Returns whether a reconciliation replay is pending.
+ * Drop only the cursors of sessions with older writers' NULL-origin rows, using the partial index.
+ * A readable journal is required to repair them; deleted journals keep their cached rows and are
+ * revisited without invalidating other cursors. Unmarked copies cannot be recognized as copies.
+ * Returns whether a reconciliation replay is pending.
  */
 export function prepareSessionSync(): boolean {
 	if (!db) return false;
@@ -1223,14 +1396,11 @@ export function completeSessionSync(reconcile: boolean): void {
 /**
  * Insert message stats into the database.
  *
- * Forks retain physical entry ids; recovery copies have new ids but the same
- * logical origin (`copyOf ?? id`). The fork guard counts `(origin, timestamp)`
- * once, both across transcripts and between copies in one transcript: the
- * first stored row owns the call. Its physical-row discriminator still allows
- * a re-sync of the stored entry to upsert cost and premium requests. A NULL
- * origin comes from an older writer and means `entry_id`, as it did before the
- * column existed; when a later insert names the origin of such a row, the row
- * that was stored second is deleted.
+ * Forks retain physical ids; recovery and rewind copies have new ids with the same logical origin
+ * (`copyOf ?? id`). The first stored row owns `(origin, timestamp)`, including same-file copies.
+ * Its physical identity still permits re-sync upserts of cost, premium requests, credits, purpose
+ * and timings. NULL origins from older writers mean `entry_id`; later reconciliation removes the
+ * second stored row, retaining physical ids for request details and reply links.
  */
 export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 	if (!db) return 0;
@@ -1256,6 +1426,7 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			"cache_write_tokens",
 			"total_tokens",
 			"premium_requests",
+			"aiu_nano",
 			"cost_input",
 			"cost_output",
 			"cost_cache_read",
@@ -1265,12 +1436,17 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			"cost_unpriced",
 			"agent_type",
 			"service_tier",
+			"purpose",
 		],
 		identity: ["COALESCE(origin, entry_id)", "timestamp"],
 		rowIdentity: "entry_id",
 		upsert: `ON CONFLICT(session_file, entry_id) DO UPDATE SET
 			origin = excluded.origin,
+			duration = excluded.duration,
+			ttft = excluded.ttft,
+			purpose = excluded.purpose,
 			premium_requests = MAX(messages.premium_requests, excluded.premium_requests),
+			aiu_nano = excluded.aiu_nano,
 			cost_input = excluded.cost_input,
 			cost_output = excluded.cost_output,
 			cost_cache_read = excluded.cost_cache_read,
@@ -1284,6 +1460,8 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		for (const s of stats) {
 			const { cost, unpriced } = resolveStoredCost(s);
 			const noCacheInputCost = calculateNoCacheInputCost(s.provider, s.model, s.usage, s.timestamp) ?? 0;
+			const reportedNano = s.usage.aiu?.nano;
+			const aiuNano = isValidAiuNano(reportedNano) ? reportedNano : null;
 			const origin = s.origin ?? s.entryId;
 			writer.add(
 				s.sessionFile,
@@ -1307,6 +1485,7 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 					s.usage.cacheWrite,
 					s.usage.totalTokens,
 					s.usage.premiumRequests ?? 0,
+					aiuNano,
 					cost.input,
 					cost.output,
 					cost.cacheRead,
@@ -1316,6 +1495,7 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 					unpriced ? 1 : 0,
 					s.agentType,
 					s.serviceTier ?? null,
+					s.purpose ?? null,
 				],
 			);
 		}
@@ -1323,22 +1503,14 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 	});
 }
 
-/**
- * Write the final error that a discard marker records to the request row of
- * the discarded message. The session wrote that message before a retry cap set
- * the error, so the row stored from the message's own entry does not carry it.
- *
- * Returns the number of rows actually updated.
- */
+/** Write a discarded assistant message's final error, which its marker records after the message was stored. */
 export function updateMessageErrors(updates: Iterable<MessageErrorUpdate>): number {
 	if (!db) return 0;
-
 	const stmt = db.query(`
 		UPDATE messages
 		   SET error_message = ?
 		 WHERE session_file = ? AND entry_id = ? AND error_message IS NOT ?
 	`);
-
 	let updated = 0;
 	atomically(db, () => {
 		for (const row of updates) {
@@ -1381,7 +1553,7 @@ function rowToMessageStats(row: any): MessageStats {
 		timestamp: row.timestamp,
 		duration: row.duration,
 		ttft: row.ttft,
-		stopReason: row.stop_reason as any,
+		stopReason: row.stop_reason as StopReason,
 		errorMessage: row.error_message,
 		usage: {
 			input: row.input_tokens,
@@ -1390,6 +1562,7 @@ function rowToMessageStats(row: any): MessageStats {
 			cacheWrite: row.cache_write_tokens,
 			totalTokens: row.total_tokens,
 			premiumRequests: row.premium_requests ?? 0,
+			...(row.aiu_nano !== null && row.aiu_nano !== undefined ? { aiu: { nano: row.aiu_nano as number } } : {}),
 			cost: {
 				input: row.cost_input,
 				output: row.cost_output,
@@ -1399,6 +1572,7 @@ function rowToMessageStats(row: any): MessageStats {
 			},
 		},
 		agentType: (row.agent_type as AgentType) ?? "main",
+		purpose: (row.purpose as string | null) ?? null,
 		serviceTier: (row.service_tier as ServiceTier | null) ?? null,
 		costUnpriced: row.cost_unpriced === 1,
 	};
@@ -1411,7 +1585,7 @@ export function getRecentRequests(limit = 100): MessageStats[] {
 		ORDER BY timestamp DESC 
 		LIMIT ?
 	`);
-	return (stmt.all(limit) as any[]).map(rowToMessageStats);
+	return stmt.all(limit).map(rowToMessageStats);
 }
 
 export function getRecentErrors(limit = 100, cutoff?: number | null): MessageStats[] {
@@ -1443,9 +1617,36 @@ export function getMessageById(id: number): MessageStats | null {
  * raw rows while its rebuild backlog is too large for exact reads.
  */
 export async function getDailyActivity(days = 371): Promise<DailyActivityPoint[]> {
-	const database = await initDb();
+	return dailyActivity(await initDb(), days);
+}
+
+/**
+ * {@link getDailyActivity} from the stored rows through a connection of its
+ * own that never writes: no schema setup or one-time pass runs first, so
+ * another process holding the write lock never delays or fails it (WAL
+ * readers do not wait for writers). Returns null when the stats database
+ * cannot be opened, as before one exists.
+ */
+export function readDailyActivity(days = 371): DailyActivityPoint[] | null {
+	let reader: Database;
+	try {
+		reader = new Database(getStatsDbPath(), { readwrite: true, create: false });
+	} catch {
+		// `create: false` refuses to open a database that does not exist yet.
+		return null;
+	}
+	try {
+		reader.run(busyTimeoutPragma());
+		reader.run("PRAGMA query_only = 1");
+		return dailyActivity(reader, days);
+	} finally {
+		reader.close();
+	}
+}
+
+function dailyActivity(database: Database, days: number): DailyActivityPoint[] {
 	const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
-	const rolled = getDailyActivityFromRollup(cutoff);
+	const rolled = getDailyActivityFromRollup(cutoff, database);
 	if (rolled) return rolled;
 	const stmt = database.query(`
 		SELECT
@@ -1795,10 +1996,9 @@ export function insertUserMessageStats(stats: Iterable<UserMessageStats>): numbe
 }
 
 /**
- * Backfill the responding `model`/`provider` on user-message rows that were
- * persisted before their assistant reply was parsed by an incremental tail
- * read. Each row is updated at most once because the `model IS NULL` guard
- * short-circuits subsequent passes.
+ * Link a prompt to its reply or retract the link when a discard marker names that reply.
+ * Apply updates in transcript order so a later retry can fill the cleared row. A link only fills
+ * an uncredited row; a retraction only clears a credited one.
  *
  * Returns the number of rows actually updated.
  */
@@ -2070,6 +2270,105 @@ export function updateToolResults(links: Iterable<ToolResultLink>): number {
 	return updated;
 }
 
+/**
+ * Insert snapcompact compaction rows. Forked transcripts copy compaction
+ * entries verbatim, so the fork guard keeps one row per entry across the lineage.
+ */
+export function insertSnapcompactCompactions(rows: Iterable<SnapcompactCompactionStats>): number {
+	if (!db) return 0;
+	const writer = new ChunkedInsert(db, {
+		verb: "INSERT OR IGNORE",
+		table: "snapcompact_compactions",
+		columns: ["session_file", "entry_id", "folder", "timestamp", "tokens_before", "tokens_after"],
+		identity: ["entry_id", "timestamp"],
+	});
+	return atomically(db, () => {
+		for (const row of rows) {
+			writer.add(
+				row.sessionFile,
+				[row.entryId, row.timestamp],
+				[row.sessionFile, row.entryId, row.folder, row.timestamp, row.tokensBefore, row.tokensAfter],
+			);
+		}
+		return writer.finish();
+	});
+}
+
+/**
+ * Upsert tool approval prompt records. Request and resolution entries can land
+ * in different incremental sync passes; `COALESCE` merges whichever arrives
+ * later without clobbering fields already persisted. Fork copies sharing the
+ * same `tool_call_id` route to the existing owner's `session_file` so a new
+ * outcome recorded only in a fork still merges into the deduplicated row.
+ */
+export function upsertToolApprovals(rows: Iterable<ToolApprovalStats>): number {
+	if (!db) return 0;
+	const mergeColumns = [
+		"parent_tool_call_id",
+		"approval_mode",
+		"requested_at",
+		"request_reason",
+		"approved",
+		"resolved_at",
+		"resolve_reason",
+	] as const;
+	const coalesce = (column: string) => `${column} = COALESCE(tool_approvals.${column}, excluded.${column})`;
+	const changed = (column: string) =>
+		`COALESCE(tool_approvals.${column}, excluded.${column}) IS NOT tool_approvals.${column}`;
+	const writer = new ChunkedInsert(db, {
+		verb: "INSERT",
+		table: "tool_approvals",
+		columns: [
+			"session_file",
+			"tool_call_id",
+			"parent_tool_call_id",
+			"folder",
+			"tool_name",
+			"approval_mode",
+			"requested_at",
+			"request_reason",
+			"approved",
+			"resolved_at",
+			"resolve_reason",
+		],
+		identity: ["tool_call_id"],
+		upsert: `ON CONFLICT(session_file, tool_call_id) DO UPDATE SET
+			${mergeColumns.map(coalesce).join(",\n")}
+			WHERE ${mergeColumns.map(changed).join("\n\t\t\tOR ")}`,
+	});
+	const findOwner = db.query<{ session_file: string }, [string]>(
+		"SELECT session_file FROM tool_approvals WHERE tool_call_id = ? LIMIT 1",
+	);
+	const ownerByCallId = new Map<string, string>();
+	return atomically(db, () => {
+		for (const row of rows) {
+			let owner = ownerByCallId.get(row.toolCallId);
+			if (owner === undefined) {
+				owner = findOwner.get(row.toolCallId)?.session_file ?? row.sessionFile;
+				ownerByCallId.set(row.toolCallId, owner);
+			}
+			writer.add(
+				owner,
+				[row.toolCallId],
+				[
+					owner,
+					row.toolCallId,
+					row.parentToolCallId ?? null,
+					row.folder,
+					row.toolName,
+					row.approvalMode ?? null,
+					row.requestedAt ?? null,
+					row.requestReason ?? null,
+					row.approved === undefined ? null : row.approved ? 1 : 0,
+					row.resolvedAt ?? null,
+					row.resolveReason ?? null,
+				],
+			);
+		}
+		return writer.finish();
+	});
+}
+
 /** Tables the parser fills for the Spotlight dashboard, all keyed by `session_file`. */
 const SPOTLIGHT_TABLES = [
 	"spotlight_sessions",
@@ -2141,6 +2440,7 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 			"artifacts",
 			"sp_calls",
 			"sp_failures",
+			"sp_failure_causes",
 			"sp_ms",
 			"sp_cost",
 			"shape_ms",
@@ -2151,11 +2451,12 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 			"heat",
 			"kept",
 			"gated",
+			"windows",
 		],
 		identity: ["tool_call_id"],
 		upsert: `ON CONFLICT(session_file, tool_call_id) DO UPDATE SET
 			${["tool", "in_chars", "out_chars", "in_tokens", "out_tokens", "steps", "hidden_lines"].map(fromDetails).join(",\n")},
-			${["original_url", "path", "start_line", "lines", "hidden", "artifacts", "sp_calls", "sp_failures", "sp_ms", "sp_cost", "shape_ms", "plain_chars", "plain_tokens", "capped_tokens", "heat", "kept"].map(coalesce).join(",\n")},
+			${["original_url", "path", "start_line", "lines", "hidden", "artifacts", "sp_calls", "sp_failures", "sp_failure_causes", "sp_ms", "sp_cost", "shape_ms", "plain_chars", "plain_tokens", "capped_tokens", "heat", "kept", "windows"].map(coalesce).join(",\n")},
 			has_details = MAX(spotlight_results.has_details, excluded.has_details),
 			holdout = MAX(spotlight_results.holdout, excluded.holdout),
 			score_free = MAX(spotlight_results.score_free, excluded.score_free),
@@ -2188,6 +2489,7 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 					r.artifacts ? JSON.stringify(r.artifacts) : null,
 					r.spotlight?.calls ?? null,
 					r.spotlight?.failures ?? null,
+					r.spotlight?.failureCauses ? JSON.stringify(r.spotlight.failureCauses) : null,
 					r.spotlight?.ms ?? null,
 					r.spotlight?.costUsd ?? null,
 					r.shapeMs,
@@ -2198,6 +2500,7 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 					o?.heat ?? null,
 					o ? JSON.stringify(o.kept) : null,
 					r.gated ? 1 : 0,
+					o && o.windows.length > 1 ? JSON.stringify(o.windows) : null,
 				],
 			);
 		}
@@ -2220,6 +2523,7 @@ interface StoredSpotlightNeed {
 	i: number;
 	/** 1 when another transcript already stored the row's call. */
 	claimed: number;
+	file: string | null;
 	reread: string | null;
 	edit: string | null;
 }
@@ -2254,7 +2558,7 @@ export function upsertSpotlightNeeds(rows: Iterable<SpotlightNeedRow>): number {
 					EXISTS (
 						SELECT 1 FROM spotlight_needs AS c WHERE c.tool_call_id = v.column3 AND c.session_file <> v.column2
 					) AS claimed,
-					n.reread, n.edit
+					n.file, n.reread, n.edit
 				FROM (VALUES ${valuesList(batch.length, 3)}) AS v
 				LEFT JOIN spotlight_needs AS n ON n.session_file = v.column2 AND n.tool_call_id = v.column3
 			`);
@@ -2271,7 +2575,8 @@ export function upsertSpotlightNeeds(rows: Iterable<SpotlightNeedRow>): number {
 				const prior = earlier ?? stored[i];
 				written.set(r.toolCallId, {
 					sessionFile: r.sessionFile,
-					file: r.file,
+					// A list read's later parse may first touch another window: the stored file stays.
+					file: prior.file ?? r.file,
 					open: r.open ? 1 : 0,
 					reread: JSON.stringify(mergeRanges([...ranges(prior.reread), ...r.reread])),
 					edit: JSON.stringify(mergeRanges([...ranges(prior.edit), ...r.edit])),

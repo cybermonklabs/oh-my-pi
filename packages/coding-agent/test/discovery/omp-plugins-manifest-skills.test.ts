@@ -22,7 +22,7 @@ import type { LoadContext, Provider } from "@oh-my-pi/pi-coding-agent/capability
 // Register all discovery providers as a side effect.
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
-import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const PROVIDER_ID = "omp-plugins";
 
@@ -31,8 +31,7 @@ let home: string;
 let project: string;
 let ext: string;
 
-const originalAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
-const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
+let restoreDirs: () => void;
 
 function writeFile(filePath: string, content: string): void {
 	fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -66,6 +65,7 @@ function buildExtensionPackage(packageDir: string, skillName = "my-skill"): void
 }
 
 beforeEach(() => {
+	restoreDirs = __saveDirsForTests();
 	clearCache();
 	clearOmpExtensionCliRoots();
 	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-plugins-manifest-skills-"));
@@ -82,12 +82,7 @@ beforeEach(() => {
 afterEach(() => {
 	clearCache();
 	clearOmpExtensionCliRoots();
-	if (originalAgentDirEnv) {
-		setAgentDir(originalAgentDirEnv);
-	} else {
-		setAgentDir(fallbackAgentDir);
-		delete process.env.PI_CODING_AGENT_DIR;
-	}
+	restoreDirs();
 	removeSyncWithRetries(tempDir);
 });
 

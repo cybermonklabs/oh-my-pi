@@ -18,6 +18,9 @@ const ANTHROPIC = "probe-anthropic";
 const A = "model-a";
 const B = "model-b";
 
+/** The key the fixture providers are configured with: a stand-in for a real one, which the local server never reads. */
+const FIXTURE_PLACEHOLDER = "fixture-key";
+
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
 	try {
@@ -91,13 +94,13 @@ function setup() {
 	});
 	modelRegistry.registerProvider(OPENAI, {
 		api: "openai-responses",
-		apiKey: "fixture-key",
+		apiKey: FIXTURE_PLACEHOLDER,
 		baseUrl: server.url.origin,
 		models: [spec(A)],
 	});
 	modelRegistry.registerProvider(ANTHROPIC, {
 		api: "anthropic-messages",
-		apiKey: "fixture-key",
+		apiKey: FIXTURE_PLACEHOLDER,
 		baseUrl: server.url.origin,
 		models: [spec(B)],
 	});

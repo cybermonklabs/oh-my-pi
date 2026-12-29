@@ -59,6 +59,7 @@ const spawnRpcAgent = (temp: TempDir, fixture: string, extraEnv: Record<string, 
 			XDG_CACHE_HOME: temp.join("cache"),
 			CI: "true",
 			PI_NO_TITLE: "1",
+			PI_TEST_RUNTIME: "1",
 			...extraEnv,
 		},
 		stdin: "pipe",
@@ -214,10 +215,16 @@ describe("RPC startup input dispatch", () => {
 			let heldAnswer: Record<string, unknown> | undefined;
 			let afterAnswer: Record<string, unknown> | undefined;
 			let afterSent = false;
+			const startupOrder: string[] = [];
 			const answered = Promise.withResolvers<void>();
 			void (async () => {
 				for await (const frame of readJsonl<unknown>(child.stdout as ReadableStream<Uint8Array>)) {
 					if (!isRecord(frame)) continue;
+					if (frame.type === "available_commands_update" && !startupOrder.includes("commands")) {
+						startupOrder.push("commands");
+					} else if (frame.type === "goal_updated") {
+						startupOrder.push("goal_updated");
+					}
 					if (frame.type === "ready") {
 						readyAt = Date.now();
 						// The held frame waits: the hold reads the command type, because each held type
@@ -240,6 +247,7 @@ describe("RPC startup input dispatch", () => {
 					if (frame.id === "held") {
 						heldAt = Date.now();
 						heldAnswer = frame;
+						startupOrder.push("held");
 					}
 					// Sent only now: the answer it follows means startup is over, so this reads what the
 					// frames sent during startup left behind instead of racing them.
@@ -274,6 +282,7 @@ describe("RPC startup input dispatch", () => {
 				state: stateAnswer,
 				held: heldAnswer,
 				after: afterAnswer,
+				startupOrder,
 			};
 		} finally {
 			child.kill();
@@ -282,7 +291,7 @@ describe("RPC startup input dispatch", () => {
 		}
 	};
 
-	// Seventeen agents, each waiting out one `HELD_HANDLER_MS` startup.
+	// Run each slow-startup agent in sequence so rows do not compete for the machine.
 	test("every command the startup hold covers waits for startup, and a get_state sent with it does not", async () => {
 		const objective = "ship the release";
 		// One frame of each held type. Every member of the hold now has a row that fails when that
@@ -301,8 +310,7 @@ describe("RPC startup input dispatch", () => {
 		// answer only where the comment above it says what that answer shows. The live rows drive the
 		// fixture's fake live controller, so they depend on neither the machine's audio device nor
 		// its realtime credentials.
-		// One agent at a time, in order: seventeen slow-startup agents at once would measure the
-		// machine.
+		// Run one agent at a time; each row measures command ordering rather than concurrent load.
 		const goal = await measureHeldFrame(
 			{ type: "goal", op: "create", objective },
 			{ after: { type: "goal", op: "get" } },
@@ -315,11 +323,14 @@ describe("RPC startup input dispatch", () => {
 			await measureHeldFrame({ type: "steer", message: "held steer" }),
 			await measureHeldFrame({ type: "follow_up", message: "held follow up" }),
 			await measureHeldFrame({ type: "abort_and_prompt", message: "held abort and prompt" }),
+			await measureHeldFrame({ type: "resume" }),
+			await measureHeldFrame({ type: "abort_and_deliver_queue" }),
 			// The session-change types but `new_session`, whose row is the withdrawal case below. Every
 			// payload here is unusable too: the entry ids name nothing in the session tree, and the
 			// two paths are relative, so the agent resolves them against its cwd, which is the temp
 			// dir of its own run — a session file that is not there and a session directory that is
 			// not there either.
+			await measureHeldFrame({ type: "clear_context" }),
 			await measureHeldFrame({ type: "switch_session", sessionPath: "no-such-session.jsonl" }),
 			await measureHeldFrame({ type: "branch", entryId: "no-such-entry" }),
 			await measureHeldFrame({ type: "fork", entryId: "no-such-entry" }),
@@ -338,6 +349,9 @@ describe("RPC startup input dispatch", () => {
 		// that fails, naming that type and the milliseconds by which its answer beat the handler's
 		// return.
 		expect(timings.filter(timing => timing.msFromStartupReturnToHeld <= 0)).toEqual([]);
+		// Observe goal creation itself, before its tool-set work and response. A new_session response
+		// cannot establish this boundary because that command publishes its own commands update.
+		expect(goal.startupOrder).toEqual(["commands", "goal_updated", "held"]);
 		// What the hold is for, in the one row with state to show for it: the goal the host created
 		// during startup is active when the host reads it back. The hold puts `goal create` after the
 		// startup reattach (`goalController.reconcile()`), so no part of startup runs over it.
@@ -435,8 +449,7 @@ describe("RPC startup input dispatch", () => {
 		const goalGet = await measureHeldFrame({ type: "goal", op: "get" });
 		expect(goalGet.msFromStartupReturnToHeld).toBeLessThan(0);
 		expect(goalGet.msFromReadyToState).toBeLessThan(ANSWER_BUDGET_MS);
-		// Seventeen agents of 2.5 s each run this case in about 100 s on an idle machine; the budget
-		// keeps four times that, so a loaded runner does not turn a slow machine into a failure.
+		// Keep the startup waits within the case's existing outer deadline.
 	}, 420_000);
 
 	/**
@@ -581,13 +594,102 @@ describe("RPC startup input dispatch", () => {
 		expect(sessionAfter).not.toBe(sessionBefore);
 	}, 120_000);
 
+	/** Keep stdin open throughout: only the extension's deferred shutdown can end the child. */
+	const runStartupShutdown = async (queued: Record<string, unknown>[] = []) => {
+		const temp = await TempDir.create("@omp-rpc-startup-shutdown-dialog-");
+		const child = spawnSlowStartupAgent(temp, 0, {
+			OMP_SHUTDOWN_DURING_STARTUP: "1",
+			OMP_STARTUP_DIALOG: "1",
+		});
+		const stderr = new Response(child.stderr).text();
+		try {
+			const seen: string[] = [];
+			const answers = new Map<string, Record<string, unknown>>();
+			const dialogRequested = Promise.withResolvers<void>();
+			let formId: string | undefined;
+			const outputRead = (async () => {
+				for await (const frame of readJsonl<unknown>(child.stdout as ReadableStream<Uint8Array>)) {
+					if (!isRecord(frame)) continue;
+					if (frame.type === "extension_ui_request" && frame.method === "form" && typeof frame.id === "string") {
+						formId = frame.id;
+						dialogRequested.resolve();
+						child.stdin.write(
+							`${[{ type: "get_state", id: "state" }, ...queued].map(command => JSON.stringify(command)).join("\n")}\n`,
+						);
+						await child.stdin.flush();
+					} else if (frame.type === "available_commands_update" && !seen.includes("commands")) {
+						// The first metadata publication follows extension initialization and goal reconcile.
+						seen.push("commands");
+					} else if (frame.type === "extension_ui_request" && frame.method === "notify") {
+						seen.push(String(frame.message));
+					} else if (frame.type === "response" && typeof frame.id === "string") {
+						answers.set(frame.id, frame);
+						seen.push(`${frame.id}:${frame.success}`);
+						if (frame.id === "state") {
+							// The read answered while startup still awaited its form. No later command
+							// triggers shutdown: a UI response bypasses the serial command queue.
+							child.stdin.write(
+								`${JSON.stringify({ type: "extension_ui_response", id: formId, data: { trust: "yes" } })}\n`,
+							);
+							await child.stdin.flush();
+						}
+					}
+				}
+			})().finally(() => dialogRequested.resolve());
+			// Observe early reader failures even while waiting for the startup form.
+			void outputRead.catch(() => {});
+			await withTimeout(
+				dialogRequested.promise,
+				HELD_HANDLER_MS + 30_000,
+				"the fixture never requested its startup form",
+			);
+			await withTimeout(outputRead, EXIT_BUDGET_MS, "the agent did not close its output after startup finished");
+			const exitCode = await withTimeout(
+				child.exited,
+				EXIT_BUDGET_MS,
+				"the agent did not exit after the shutdown it requested during startup",
+			);
+			return { seen, answers, exitCode, signal: child.signalCode, stderr: await stderr };
+		} finally {
+			child.kill();
+			await child.exited;
+			await temp.remove();
+		}
+	};
+
+	test("defers a shutdown session_start requests until startup finishes, answering a read meanwhile", async () => {
+		const { seen, exitCode, signal, stderr } = await runStartupShutdown();
+		expect({ seen, exitCode, signal }, stderr).toEqual({
+			seen: ["state:true", '{"trust":"yes"}', "commands"],
+			exitCode: 0,
+			signal: null,
+		});
+	}, 120_000);
+
+	test("answers a command held for startup before a shutdown requested in session_start exits, without running later commands", async () => {
+		const { seen, answers, exitCode, signal, stderr } = await runStartupShutdown([
+			{ type: "new_session", id: "held" },
+			{ type: "get_state", id: "later" },
+		]);
+		expect({ seen, exitCode, signal }, stderr).toEqual({
+			seen: ["state:true", '{"trust":"yes"}', "commands", "held:true"],
+			exitCode: 0,
+			signal: null,
+		});
+		expect(answers.get("held")).toMatchObject({
+			command: "new_session",
+			success: true,
+			data: { cancelled: false },
+		});
+		expect(answers.has("later")).toBe(false);
+	}, 120_000);
+
 	/**
 	 * A deferred shutdown the extension requests during startup must still end the process when
 	 * live frames were read during startup. The request is the extension's own `pi.shutdown()`; no
-	 * client frame raises it. `get_state` is answered while startup runs, and its
-	 * `afterSerialCommand` finds the request and drains the background tasks before the process
-	 * exits — so a live frame that waits on something the drain is holding deadlocks that exit. All
-	 * four live types are background-dispatched, so none of them waits on the serial queue.
+	 * client frame raises it. `get_state` is answered while startup runs, but shutdown waits for
+	 * startup to finish and drains the background tasks before the process exits. All four live
+	 * types are background-dispatched, so none of them waits on the serial queue.
 	 */
 	test("a shutdown requested during startup still exits with live frames read during startup", async () => {
 		const temp = await TempDir.create("@omp-rpc-startup-shutdown-");
@@ -619,8 +721,7 @@ describe("RPC startup input dispatch", () => {
 				answered.reject(readError);
 			});
 
-			// Sent once the request is in place, so the `get_state` below is the serial command whose
-			// shutdown check drains rather than racing the handler for it.
+			// Send after the request is in place: the read must answer without shutting down startup.
 			const requested = await withTimeout(
 				shutdownRequested.promise,
 				HELD_HANDLER_MS + 30_000,
@@ -902,22 +1003,17 @@ describe("RPC startup input dispatch", () => {
 	 *
 	 * The fixture's startup turn streams until it is aborted, and this case aborts it only once it
 	 * has read every answer below, so no clock decides whether a frame was answered during the turn.
-	 * A `steer` and a `prompt` go out together right after the ready frame, and each earns the
-	 * answer a frame sent during any turn earns: the steer joins the turn and is answered `success`,
-	 * and the prompt, sent with no `streamingBehavior`, is refused as busy and its `prompt_result`
-	 * reports the error. The `get_state` sent once both are answered shows the turn still streaming,
-	 * so neither waited it out. Without the option the steer waits for a turn that never ends on its
-	 * own, so the case fails at its timeout (with the earlier 60 s turn, the steer was answered only
-	 * once that turn had ended, and the prompt was then accepted and ran a turn of its own).
+	 * A `steer` sent right after the ready frame earns the answer a steer sent during any turn
+	 * earns: it joins the turn and is answered `success`. The `get_state` sent once it is answered
+	 * shows the turn still streaming, so the steer did not wait it out. Without the option the steer
+	 * waits for a turn that never ends on its own, so the case fails at its timeout.
 	 */
-	test("frames held for startup run during a turn a session_start handler started: a steer joins it and a prompt is refused as busy", async () => {
+	test("frames held for startup run during a turn a session_start handler started: a steer joins it", async () => {
 		const temp = await TempDir.create("@omp-rpc-startup-turn-");
 		const child = spawnRpcAgent(temp, "startup-turn-rpc-agent.ts");
 		try {
-			// One waiter per frame this case reads, settled by the first frame of its key: a response or
-			// a `prompt_result` is keyed by its type and id, any other frame by its type alone. The
-			// first frame wins because the agent answers a refused prompt twice: the error, then an
-			// acknowledgement.
+			// One waiter per frame this case reads, settled by the first frame of its key: a response
+			// is keyed by its type and id, any other frame by its type alone.
 			const frames = new Map<string, PromiseWithResolvers<Record<string, unknown>>>();
 			const frameFor = (key: string) => {
 				let waiter = frames.get(key);
@@ -933,8 +1029,7 @@ describe("RPC startup input dispatch", () => {
 			void (async () => {
 				for await (const frame of readJsonl<unknown>(child.stdout as ReadableStream<Uint8Array>)) {
 					if (!isRecord(frame)) continue;
-					const keyedById = frame.type === "response" || frame.type === "prompt_result";
-					frameFor(keyedById ? `${frame.type} ${String(frame.id)}` : String(frame.type)).resolve(frame);
+					frameFor(frame.type === "response" ? `response ${String(frame.id)}` : String(frame.type)).resolve(frame);
 				}
 				// A no-op for every waiter already settled; the others fail their wait at once.
 				rejectWaiters(new Error("the agent closed its output before it wrote the frame"));
@@ -942,31 +1037,18 @@ describe("RPC startup input dispatch", () => {
 				// As in the cases above: reported through the waits rather than left unobserved.
 				rejectWaiters(readError);
 			});
-			const send = async (...commands: Record<string, unknown>[]) => {
-				child.stdin.write(`${commands.map(command => JSON.stringify(command)).join("\n")}\n`);
+			const send = async (command: Record<string, unknown>) => {
+				child.stdin.write(`${JSON.stringify(command)}\n`);
 				await child.stdin.flush();
 			};
 
 			await frameFor("ready").promise;
-			// One write, so the agent reads the prompt right behind the steer.
-			await send(
-				{ type: "steer", message: "steer the startup turn", id: "steer" },
-				{ type: "prompt", message: "a prompt of its own", id: "prompt" },
-			);
-
+			await send({ type: "steer", message: "steer the startup turn", id: "steer" });
 			const steered = await frameFor("response steer").promise;
 			expect(steered).toMatchObject({ command: "steer", success: true });
-			const refused = await frameFor("response prompt").promise;
-			expect(refused).toMatchObject({
-				command: "prompt",
-				success: false,
-				error: expect.stringContaining("already processing"),
-			});
-			const promptResult = await frameFor("prompt_result prompt").promise;
-			expect(promptResult).toMatchObject({ status: "error" });
 
-			// The turn a `session_start` handler started still streams, so both frames above were
-			// answered during it rather than after it.
+			// The turn a `session_start` handler started still streams, so the steer was answered
+			// during it rather than after it.
 			await send({ type: "get_state", id: "state" });
 			const state = await frameFor("response state").promise;
 			expect(state).toMatchObject({ command: "get_state", success: true, data: { isStreaming: true } });

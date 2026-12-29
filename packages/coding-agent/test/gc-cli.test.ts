@@ -12,22 +12,22 @@ import {
 	GC_AUTO_COMPRESS_LOG,
 	scheduleGcAutoCompress,
 } from "@oh-my-pi/pi-coding-agent/cli/gc-auto-compress";
-import { type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
+import { type GcCommandFlags, type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import * as gcCompress from "@oh-my-pi/pi-coding-agent/cli/gc-compress";
 import { GC_BLOBS_WARNING } from "@oh-my-pi/pi-coding-agent/cli/gc-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/blob-store";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	sessionStagingPath,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 import {
-	getAgentDir,
 	getBlobsDir,
 	getCustomSessionFilesDir,
 	getHistoryDbPath,
@@ -44,8 +44,6 @@ import { DEEP_LEVELS, nestedChainJson, nestingOf } from "../../ai/test/helpers/d
 let root: string;
 let writes: string[] = [];
 let stderrWrites: string[] = [];
-let stdoutSpy: { mockRestore(): void } | undefined;
-let stderrSpy: { mockRestore(): void } | undefined;
 let settingsState: SettingsTestState | undefined;
 const originalExitCode = process.exitCode;
 
@@ -55,22 +53,13 @@ beforeEach(async () => {
 	writes = [];
 	stderrWrites = [];
 	process.exitCode = 0;
-	stdoutSpy = spyOn(process.stdout, "write").mockImplementation(chunk => {
-		writes.push(String(chunk));
-		return true;
-	});
-	stderrSpy = spyOn(process.stderr, "write").mockImplementation(chunk => {
-		stderrWrites.push(String(chunk));
-		return true;
-	});
+	spyOn(process.stdout, "write").mockImplementation(chunk => writes.push(String(chunk)) > 0);
+	spyOn(process.stderr, "write").mockImplementation(chunk => stderrWrites.push(String(chunk)) > 0);
 });
 
 afterEach(async () => {
-	stdoutSpy?.mockRestore();
-	stdoutSpy = undefined;
-	stderrSpy?.mockRestore();
-	stderrSpy = undefined;
 	process.exitCode = originalExitCode;
+	// Also restores every spy, including those a test installs.
 	restoreSettingsTestState(settingsState);
 	settingsState = undefined;
 	// gc and Settings.init open agent.db under root; Windows cannot delete an open file.
@@ -78,51 +67,52 @@ afterEach(async () => {
 	await fs.rm(root, { recursive: true, force: true });
 });
 
+const TS = "2026-01-01T00:00:00.000Z";
+/** Archive every completed session idle past 30 days, keeping none by count. */
+const ARCHIVE_NOW: GcCommandFlags = {
+	archive: true,
+	coldArchiveAfterDays: 30,
+	retainNewestGlobal: 0,
+	retainNewestPerCwd: 0,
+	apply: true,
+};
+const ARCHIVE_CONFIG = { ...ARCHIVE_NOW, blobs: false, wal: false, coldArchiveAfterDays: 7, apply: undefined };
+const DISABLED_CONFIG = { blobs: false, archive: false, wal: false };
+const STATS_TABLES = ["messages", "user_messages", "tool_calls", "file_offsets"] as const;
+const ENTRY_COLUMNS = "session_file TEXT NOT NULL, entry_id TEXT NOT NULL, timestamp INTEGER NOT NULL";
+const STATS_SCHEMA: Record<string, string> = {
+	messages: `(${ENTRY_COLUMNS}, UNIQUE(session_file, entry_id))`,
+	user_messages: `(${ENTRY_COLUMNS}, UNIQUE(session_file, entry_id))`,
+	tool_calls: `(${ENTRY_COLUMNS}, tool_call_id TEXT NOT NULL, UNIQUE(session_file, tool_call_id))`,
+	file_offsets: "(session_file TEXT PRIMARY KEY, offset INTEGER NOT NULL, last_modified INTEGER NOT NULL)",
+	tool_approvals:
+		"(session_file TEXT NOT NULL, tool_call_id TEXT NOT NULL, PRIMARY KEY (session_file, tool_call_id)) WITHOUT ROWID",
+};
+const HISTORY_TABLE =
+	"CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, prompt TEXT NOT NULL, session_id TEXT)";
+
+const gc = (flags: GcCommandFlags = {}) => runGcCommand({ flags: { agentDir: root, ...flags } });
+const archiveGc = (flags: GcCommandFlags = {}) => gc({ ...ARCHIVE_NOW, ...flags });
+const blobGc = () => gc({ blobs: true, apply: true });
+const exists = (file: string) => Bun.file(file).exists();
+const gcLock = () => path.join(root, "gc.lock");
+const sessionsDir = (project = "project") => path.join(getSessionsDir(root), project);
+const archiveDir = (project = "project") => path.join(root, "archive", "sessions", project);
+const statsDbPath = () => path.join(root, "stats.db");
+const blobRef = (hash: string) => `blob:sha256:${hash}`;
+const userMsg = (content: unknown) => ({ type: "message", message: { role: "user", content } });
+
 function hashFor(label: string): string {
 	return new Bun.SHA256().update(label).digest("hex");
 }
 
-async function writeSession(
-	agentDir: string,
-	project: string,
-	id: string,
-	status: "complete" | "pending" | "interrupted",
-	options: { blobRef?: string; ageDays?: number; filename?: string } = {},
-): Promise<string> {
-	const sessionDir = path.join(getSessionsDir(agentDir), project);
-	await fs.mkdir(sessionDir, { recursive: true });
-	const file = path.join(sessionDir, `${options.filename ?? id}.jsonl`);
-	const lines = [
-		JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd: "/tmp" }),
-	];
-	if (options.blobRef) {
-		lines.push(JSON.stringify({ type: "message", message: { role: "user", content: options.blobRef } }));
-	}
-	if (status === "complete") {
-		lines.push(JSON.stringify({ type: "message", message: { role: "assistant", content: [] } }));
-	} else if (status === "pending") {
-		lines.push(JSON.stringify({ type: "message", message: { role: "user", content: "waiting" } }));
-	} else {
-		lines.push(
-			JSON.stringify({
-				type: "message",
-				message: { role: "assistant", content: [{ type: "toolCall", id: "tool-1" }] },
-			}),
-		);
-	}
-	await Bun.write(file, `${lines.join("\n")}\n`);
-	if (options.ageDays !== undefined) {
-		const ts = new Date(Date.now() - options.ageDays * 86_400_000);
-		await fs.utimes(file, ts, ts);
-	}
-	return file;
+function header(id: string, extra: Record<string, unknown> = {}) {
+	return { type: "session", version: 3, id, timestamp: TS, cwd: "/tmp", ...extra };
 }
 
-async function writeBlob(agentDir: string, hash: string, content: string): Promise<string> {
-	const file = path.join(getBlobsDir(agentDir), hash);
-	await fs.mkdir(path.dirname(file), { recursive: true });
-	await Bun.write(file, content);
-	return file;
+/** One JSON line per record; strings are written verbatim. */
+function jsonl(records: unknown[]): string {
+	return records.map(record => `${typeof record === "string" ? record : JSON.stringify(record)}\n`).join("");
 }
 
 async function agePath(file: string, ageDays = 1): Promise<void> {
@@ -130,70 +120,148 @@ async function agePath(file: string, ageDays = 1): Promise<void> {
 	await fs.utimes(file, ts, ts);
 }
 
-async function writeConfig(agentDir: string, body: string): Promise<void> {
-	await fs.mkdir(agentDir, { recursive: true });
-	await Bun.write(path.join(agentDir, "config.yml"), body);
+async function writeJsonl(file: string, records: unknown[], ageDays?: number): Promise<string> {
+	await Bun.write(file, jsonl(records));
+	if (ageDays !== undefined) await agePath(file, ageDays);
+	return file;
 }
 
-async function writeProjectConfig(projectDir: string, body: string): Promise<void> {
-	const configDir = path.join(projectDir, ".omp");
-	await fs.mkdir(configDir, { recursive: true });
-	await Bun.write(path.join(configDir, "config.yml"), body);
+const STATUS_TAIL = {
+	complete: { role: "assistant", content: [] },
+	pending: { role: "user", content: "waiting" },
+	interrupted: { role: "assistant", content: [{ type: "toolCall", id: "tool-1" }] },
+};
+
+async function writeSession(
+	id: string,
+	status: keyof typeof STATUS_TAIL = "complete",
+	options: { blobRef?: string; ageDays?: number; filename?: string; project?: string; agentDir?: string } = {},
+): Promise<string> {
+	const dir = path.join(getSessionsDir(options.agentDir ?? root), options.project ?? "project");
+	const records: unknown[] = [header(id)];
+	if (options.blobRef) records.push(userMsg(options.blobRef));
+	records.push({ type: "message", message: STATUS_TAIL[status] });
+	return writeJsonl(path.join(dir, `${options.filename ?? id}.jsonl`), records, options.ageDays);
+}
+
+/** Writes a blob whose content is `label`; aged blobs are old enough to sweep. */
+async function writeBlob(label: string, aged = true): Promise<{ hash: string; file: string }> {
+	const hash = hashFor(label);
+	const file = path.join(getBlobsDir(root), hash);
+	await Bun.write(file, label);
+	if (aged) await agePath(file);
+	return { hash, file };
+}
+
+async function writeConfig(dir: string, settings: Record<string, unknown>): Promise<void> {
+	const lines = Object.entries(settings)
+		.filter(([, value]) => value !== undefined)
+		.map(([key, value]) => `  ${key}: ${value}`);
+	await Bun.write(path.join(dir, "config.yml"), ["gc:", ...lines, ""].join("\n"));
+}
+
+function queryDb(dbPath: string, sql: string): unknown[] {
+	const db = new Database(dbPath);
+	try {
+		return db.query(sql).all();
+	} finally {
+		db.close();
+	}
+}
+
+/** Runs `run` while another writer holds `id`'s session ownership lease. */
+async function withLease<T>(id: string, file: string, run: () => Promise<T>): Promise<T> {
+	const release = new FileSessionStorage().claimSession(id, file);
+	if (!release) throw new Error("Expected to claim the session lease");
+	try {
+		return await run();
+	} finally {
+		release();
+	}
+}
+
+const stats = (sql: string) => queryDb(statsDbPath(), sql);
+const history = (sql: string) => queryDb(getHistoryDbPath(root), sql);
+
+/** Creates stats.db tables; a table seeded only with paths gets the legacy single-column schema. */
+function seedStats(tables: Record<string, Array<string | Array<string | number>>>): void {
+	const db = new Database(statsDbPath());
+	try {
+		for (const table in tables) {
+			const rows = tables[table];
+			const legacy = rows.every(row => typeof row === "string");
+			db.run(`CREATE TABLE ${table} ${legacy ? "(session_file TEXT NOT NULL)" : STATS_SCHEMA[table]}`);
+			for (const row of rows) {
+				const values = typeof row === "string" ? [row] : row;
+				db.query(`INSERT INTO ${table} VALUES (${values.map(() => "?").join(", ")})`).run(...values);
+			}
+		}
+	} finally {
+		db.close();
+	}
+}
+
+/** Serves `Bun.file(path).stream()` for each mapped path: its chunks in order, then `error` if given, else EOF. */
+function spyFileStreams(streams: Map<string, Array<Uint8Array<ArrayBuffer>>>, error?: Error): void {
+	const realFile = Bun.file.bind(Bun);
+	spyOn(Bun, "file").mockImplementation((source, options) => {
+		const file = realFile(source as string, options);
+		const chunks = streams.get(String(source));
+		if (!chunks) return file;
+		file.stream = () => {
+			let index = 0;
+			return new ReadableStream<Uint8Array<ArrayBuffer>>({
+				pull(controller) {
+					if (index < chunks.length) controller.enqueue(chunks[index++]);
+					else if (error) controller.error(error);
+					else controller.close();
+				},
+			});
+		};
+		return file;
+	});
+}
+
+/** Runs `hook` before every real `fs.rename`; a throwing hook fails the rename. */
+function beforeRename(hook: (source: string, destination: string) => unknown) {
+	const rename = fs.rename.bind(fs);
+	return spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		await hook(String(source), String(destination));
+		await rename(source, destination);
+	});
+}
+
+function beforeUnlink(hook: (target: string) => unknown) {
+	const unlink = fs.unlink.bind(fs);
+	return spyOn(fs, "unlink").mockImplementation(async target => {
+		await hook(String(target));
+		await unlink(target);
+	});
 }
 
 describe("runGcCommand blob sweep", () => {
-	test("uses the active configured agent dir when --agent-dir is omitted", async () => {
-		const originalAgentDir = getAgentDir();
-		try {
-			setAgentDir(root);
-			await agePath(await writeBlob(root, hashFor("orphan"), "orphan"));
+	test("dry-run reports old unreferenced blobs; --apply deletes them, keeping referenced and fresh blobs", async () => {
+		const orphan = await writeBlob("orphan");
+		const referenced = await writeBlob("referenced");
+		const fresh = await writeBlob("fresh-orphan", false);
+		await writeSession("session-1", "complete", { blobRef: blobRef(referenced.hash) });
+		setAgentDir(root);
 
-			const result = await runGcCommand({ flags: { blobs: true } });
+		// Without --agent-dir, gc uses the active configured agent dir.
+		const dryRun = await runGcCommand({ flags: { blobs: true } });
+		expect(dryRun.agentDir).toBe(root);
+		expect(dryRun.blobs).toMatchObject({ wouldDelete: 1, deleted: 0 });
+		expect(await exists(orphan.file)).toBe(true);
 
-			expect(result.agentDir).toBe(root);
-			expect(result.blobs?.wouldDelete).toBe(1);
-		} finally {
-			setAgentDir(originalAgentDir);
-		}
+		const applied = await blobGc();
+		expect(applied.blobs).toMatchObject({ wouldDelete: 1, deleted: 1 });
+		expect(await exists(orphan.file)).toBe(false);
+		for (const kept of [referenced.file, fresh.file]) expect(await exists(kept)).toBe(true);
 	});
 
-	test("dry-run reports unreferenced blobs without deleting them", async () => {
-		const hash = hashFor("orphan");
-		const blob = await writeBlob(root, hash, "orphan");
-		await agePath(blob);
-
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true } });
-
-		expect(result.blobs?.wouldDelete).toBe(1);
-		expect(result.blobs?.deleted).toBe(0);
-		expect(await Bun.file(blob).exists()).toBe(true);
-	});
-
-	test("--apply deletes unreferenced blobs and keeps referenced blobs", async () => {
-		const orphanHash = hashFor("orphan");
-		const referencedHash = hashFor("referenced");
-		const orphan = await writeBlob(root, orphanHash, "orphan");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		await agePath(orphan);
-		await agePath(referenced);
-		await writeSession(root, "project", "session-1", "complete", {
-			blobRef: `blob:sha256:${referencedHash}`,
-		});
-
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-
-		expect(result.blobs?.wouldDelete).toBe(1);
-		expect(result.blobs?.deleted).toBe(1);
-		expect(await Bun.file(orphan).exists()).toBe(false);
-		expect(await Bun.file(referenced).exists()).toBe(true);
-	});
 	test("refuses to reclaim any blob while a session is reachable through a symlink", async () => {
-		const referencedHash = hashFor("referenced");
-		const orphanHash = hashFor("orphan");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		const orphan = await writeBlob(root, orphanHash, "orphan");
-		await agePath(referenced);
-		await agePath(orphan);
+		const referenced = await writeBlob("referenced");
+		const orphan = await writeBlob("orphan");
 		// A transcript kept elsewhere and linked into the sessions tree.
 		// Reclaiming blobs means proving which files are reachable as
 		// sessions, and that proof is not available through a link, so the
@@ -201,26 +269,22 @@ describe("runGcCommand blob sweep", () => {
 		// orphan, which this run can no longer show is unreferenced.
 		const elsewhere = path.join(root, "elsewhere");
 		await fs.mkdir(elsewhere, { recursive: true });
-		const offloaded = await writeSession(root, "project", "linked", "complete", {
-			blobRef: `blob:sha256:${referencedHash}`,
-		});
+		const offloaded = await writeSession("linked", "complete", { blobRef: blobRef(referenced.hash) });
 		const moved = path.join(elsewhere, path.basename(offloaded));
 		await fs.rename(offloaded, moved);
 		await fs.symlink(moved, offloaded);
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("reachable as a session through a symlink");
-		expect(await Bun.file(referenced).exists()).toBe(true);
-		expect(await Bun.file(orphan).exists()).toBe(true);
+		expect(await exists(referenced.file)).toBe(true);
+		expect(await exists(orphan.file)).toBe(true);
 	});
+
 	test("reads a compressed transcript by its bytes, whatever its name is", async () => {
-		const innerHash = hashFor("compressed-inner");
-		const inner = await writeBlob(root, innerHash, "inner");
-		const orphan = await writeBlob(root, hashFor("compressed-orphan"), "orphan");
-		await agePath(inner);
-		await agePath(orphan);
+		const inner = await writeBlob("compressed-inner");
+		const orphan = await writeBlob("compressed-orphan");
 		// A compressed transcript stored under a content-addressed name has
 		// no `.jsonl.gz` suffix to read. Deciding the format from the name
 		// parsed it as plain text, saw none of its references and swept the
@@ -228,25 +292,21 @@ describe("runGcCommand blob sweep", () => {
 		const externalDir = path.join(root, "external-sessions");
 		await fs.mkdir(externalDir, { recursive: true });
 		const transcript = path.join(externalDir, hashFor("compressed-transcript"));
-		await Bun.write(
-			transcript,
-			gzipSync(`${JSON.stringify({ type: "message", ref: `blob:sha256:${innerHash}` })}\n`),
-		);
+		await Bun.write(transcript, gzipSync(`${JSON.stringify({ type: "message", ref: blobRef(inner.hash) })}\n`));
 		const registryDir = getCustomSessionFilesDir(root);
 		await fs.mkdir(registryDir, { recursive: true });
 		await Bun.write(path.join(registryDir, "session-1"), transcript);
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(1);
-		expect(await Bun.file(inner).exists()).toBe(true);
-		expect(await Bun.file(orphan).exists()).toBe(false);
+		expect(await exists(inner.file)).toBe(true);
+		expect(await exists(orphan.file)).toBe(false);
 	});
 
 	test("refuses to reclaim when it cannot read back what the kernel opened", async () => {
-		const orphan = await writeBlob(root, hashFor("unknowable-orphan"), "orphan");
-		await agePath(orphan);
-		await writeSession(root, "project", "plain", "complete");
+		const orphan = await writeBlob("unknowable-orphan");
+		await writeSession("plain", "complete");
 
 		// Without `/proc/self/fd` this run cannot say which file it holds,
 		// and a sweep that cannot say that has nothing to reclaim on.
@@ -259,28 +319,24 @@ describe("runGcCommand blob sweep", () => {
 		}) as typeof fs.readlink);
 		let result: GcResult;
 		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			result = await blobGc();
 		} finally {
 			readlink.mockRestore();
 		}
 
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("could not establish how it was reached");
-		expect(await Bun.file(orphan).exists()).toBe(true);
+		expect(await exists(orphan.file)).toBe(true);
 	});
+
 	for (const [order, aliasName] of [
 		["before", "a-alias.jsonl"],
 		["after", "z-alias.jsonl"],
 	] as const) {
 		test(`sees an aliased session whichever way it sorts (${order})`, async () => {
-			const referencedHash = hashFor("alias-referenced");
-			const referenced = await writeBlob(root, referencedHash, "referenced");
-			const orphan = await writeBlob(root, hashFor("alias-orphan"), "orphan");
-			await agePath(referenced);
-			await agePath(orphan);
-			const direct = await writeSession(root, "project", "m-direct", "complete", {
-				blobRef: `blob:sha256:${referencedHash}`,
-			});
+			const referenced = await writeBlob("alias-referenced");
+			const orphan = await writeBlob("alias-orphan");
+			const direct = await writeSession("m-direct", "complete", { blobRef: blobRef(referenced.hash) });
 			// A second name for the same session, through the blob store.
 			// Collapsing the two names before opening them dropped one of
 			// them — and with it the check that would have refused — and
@@ -291,21 +347,19 @@ describe("runGcCommand blob sweep", () => {
 			const aged = new Date(Date.now() - 86_400_000);
 			await fs.lutimes(hop, aged, aged);
 
-			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			const result = await blobGc();
 
 			expect(result.blobs?.deleted).toBe(0);
 			expect(result.blobs?.errors.join("\n")).toContain("reachable as a session through a symlink");
-			expect(await Bun.file(referenced).exists()).toBe(true);
-			expect(await Bun.file(orphan).exists()).toBe(true);
+			expect(await exists(referenced.file)).toBe(true);
+			expect(await exists(orphan.file)).toBe(true);
 			expect((await fs.lstat(hop)).isSymbolicLink()).toBe(true);
 		});
 	}
+
 	test("does not let one name source collapse another's entry", async () => {
-		const referencedHash = hashFor("merge-referenced");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		const orphan = await writeBlob(root, hashFor("merge-orphan"), "orphan");
-		await agePath(referenced);
-		await agePath(orphan);
+		const referenced = await writeBlob("merge-referenced");
+		const orphan = await writeBlob("merge-orphan");
 		// One physical transcript with two names from two sources: the
 		// registry records it through a symlinked directory inside the blob
 		// store, the breadcrumb names the file directly. Merging the sources
@@ -315,7 +369,7 @@ describe("runGcCommand blob sweep", () => {
 		const external = path.join(root, "external-sessions");
 		await fs.mkdir(external, { recursive: true });
 		const transcript = path.join(external, "current.jsonl");
-		await Bun.write(transcript, `${JSON.stringify({ type: "message", ref: `blob:sha256:${referencedHash}` })}\n`);
+		await Bun.write(transcript, `${JSON.stringify({ type: "message", ref: blobRef(referenced.hash) })}\n`);
 		const linkedDir = path.join(getBlobsDir(root), hashFor("merge-dir"));
 		await fs.symlink(external, linkedDir);
 		const aged = new Date(Date.now() - 86_400_000);
@@ -327,22 +381,23 @@ describe("runGcCommand blob sweep", () => {
 		await fs.mkdir(crumbDir, { recursive: true });
 		await Bun.write(path.join(crumbDir, "tty-1"), `${external}\ncurrent.jsonl\n`);
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("reachable as a session through a symlink");
-		expect(await Bun.file(referenced).exists()).toBe(true);
-		expect(await Bun.file(orphan).exists()).toBe(true);
+		expect(await exists(referenced.file)).toBe(true);
+		expect(await exists(orphan.file)).toBe(true);
 		expect((await fs.lstat(linkedDir)).isSymbolicLink()).toBe(true);
 	});
 
 	test("still holds each session's lease while it deletes", async () => {
-		const orphan = await writeBlob(root, hashFor("held-orphan"), "orphan");
-		await agePath(orphan);
-		const session = await writeSession(root, "project", "held", "complete");
-		const header: unknown = JSON.parse((await Bun.file(session).text()).split("\n")[0] ?? "{}");
+		await writeBlob("held-orphan");
+		const session = await writeSession("held", "complete");
+		const parsedHeader: unknown = JSON.parse((await Bun.file(session).text()).split("\n")[0] ?? "{}");
 		const sessionId =
-			header && typeof header === "object" && "id" in header && typeof header.id === "string" ? header.id : "";
+			parsedHeader && typeof parsedHeader === "object" && "id" in parsedHeader && typeof parsedHeader.id === "string"
+				? parsedHeader.id
+				: "";
 		expect(sessionId).not.toBe("");
 
 		// A lease taken and given back is a question about a moment that has
@@ -360,7 +415,7 @@ describe("runGcCommand blob sweep", () => {
 			return await realUnlink(target);
 		});
 		try {
-			await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			await blobGc();
 		} finally {
 			unlink.mockRestore();
 		}
@@ -371,10 +426,10 @@ describe("runGcCommand blob sweep", () => {
 		expect(after).not.toBeNull();
 		after?.release();
 	});
+
 	test("deletes nothing when a session appears while it is deciding", async () => {
-		const orphan = await writeBlob(root, hashFor("fork-orphan"), "orphan");
-		await agePath(orphan);
-		await writeSession(root, "project", "parent", "complete");
+		const orphan = await writeBlob("fork-orphan");
+		await writeSession("parent", "complete");
 		// A session created after collection cannot be covered by a lease
 		// taken at collection: `forkFrom` gives the new journal the parent's
 		// blob references, and a manager whose session was collected moves
@@ -386,28 +441,27 @@ describe("runGcCommand blob sweep", () => {
 			if (!forked && String(target) === getBlobsDir(root)) {
 				forked = true;
 				await Bun.write(
-					path.join(getSessionsDir(root), "project", "forked.jsonl"),
-					`${JSON.stringify({ type: "message", ref: `blob:sha256:${hashFor("fork-orphan")}` })}\n`,
+					path.join(sessionsDir(), "forked.jsonl"),
+					`${JSON.stringify({ type: "message", ref: blobRef(orphan.hash) })}\n`,
 				);
 			}
 			return await (realReaddir as (...args: unknown[]) => Promise<unknown>)(target, ...rest);
 		}) as typeof fs.readdir);
 		let result: GcResult;
 		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			result = await blobGc();
 		} finally {
 			readdir.mockRestore();
 		}
 
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("appeared while the sweep was deciding");
-		expect(await Bun.file(orphan).exists()).toBe(true);
+		expect(await exists(orphan.file)).toBe(true);
 	});
 
 	test("deletes nothing when a collected session grows while it is deciding", async () => {
-		const orphan = await writeBlob(root, hashFor("grow-orphan"), "orphan");
-		await agePath(orphan);
-		const session = await writeSession(root, "project", "growing", "complete");
+		const orphan = await writeBlob("grow-orphan");
+		const session = await writeSession("growing", "complete");
 		// The same room, changed rather than added to: an append after the
 		// read can carry a reference to a blob this run has already judged
 		// unreferenced.
@@ -416,23 +470,20 @@ describe("runGcCommand blob sweep", () => {
 		const readdir = spyOn(fs, "readdir").mockImplementation((async (target: string, ...rest: unknown[]) => {
 			if (!appended && String(target) === getBlobsDir(root)) {
 				appended = true;
-				await fs.appendFile(
-					session,
-					`${JSON.stringify({ type: "message", ref: `blob:sha256:${hashFor("grow-orphan")}` })}\n`,
-				);
+				await fs.appendFile(session, `${JSON.stringify({ type: "message", ref: blobRef(orphan.hash) })}\n`);
 			}
 			return await (realReaddir as (...args: unknown[]) => Promise<unknown>)(target, ...rest);
 		}) as typeof fs.readdir);
 		let result: GcResult;
 		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			result = await blobGc();
 		} finally {
 			readdir.mockRestore();
 		}
 
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("changed while the sweep was deciding");
-		expect(await Bun.file(orphan).exists()).toBe(true);
+		expect(await exists(orphan.file)).toBe(true);
 	});
 
 	for (const [source, place] of [
@@ -440,15 +491,12 @@ describe("runGcCommand blob sweep", () => {
 		["the breadcrumbs", "breadcrumbs"],
 	] as const) {
 		test(`does not collapse two names within ${source}`, async () => {
-			const referencedHash = hashFor(`within-${place}-referenced`);
-			const referenced = await writeBlob(root, referencedHash, "referenced");
-			const orphan = await writeBlob(root, hashFor(`within-${place}-orphan`), "orphan");
-			await agePath(referenced);
-			await agePath(orphan);
+			const referenced = await writeBlob(`within-${place}-referenced`);
+			const orphan = await writeBlob(`within-${place}-orphan`);
 			const external = path.join(root, `external-${place}`);
 			await fs.mkdir(external, { recursive: true });
 			const transcript = path.join(external, "current.jsonl");
-			await Bun.write(transcript, `${JSON.stringify({ type: "message", ref: `blob:sha256:${referencedHash}` })}\n`);
+			await Bun.write(transcript, `${JSON.stringify({ type: "message", ref: blobRef(referenced.hash) })}\n`);
 			// Two entries in one source naming one physical file by two
 			// routes. Collapsing them inside the source is the same defect as
 			// collapsing them across sources: the route that would have been
@@ -470,22 +518,24 @@ describe("runGcCommand blob sweep", () => {
 				await Bun.write(path.join(crumbDir, "tty-z"), `${linkedDir}\ncurrent.jsonl\n`);
 			}
 
-			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			const result = await blobGc();
 
 			expect(result.blobs?.deleted).toBe(0);
 			expect(result.blobs?.errors.join("\n")).toContain("reachable as a session through a symlink");
-			expect(await Bun.file(referenced).exists()).toBe(true);
-			expect(await Bun.file(orphan).exists()).toBe(true);
+			expect(await exists(referenced.file)).toBe(true);
+			expect(await exists(orphan.file)).toBe(true);
 			expect((await fs.lstat(linkedDir)).isSymbolicLink()).toBe(true);
 		});
 	}
+
 	test("refuses to reclaim while a running process owns a session", async () => {
-		const orphan = await writeBlob(root, hashFor("owned-orphan"), "orphan");
-		await agePath(orphan);
-		const session = await writeSession(root, "project", "owned", "complete");
-		const header: unknown = JSON.parse((await Bun.file(session).text()).split("\n")[0] ?? "{}");
+		const orphan = await writeBlob("owned-orphan");
+		const session = await writeSession("owned", "complete");
+		const parsedHeader: unknown = JSON.parse((await Bun.file(session).text()).split("\n")[0] ?? "{}");
 		const sessionId =
-			header && typeof header === "object" && "id" in header && typeof header.id === "string" ? header.id : "";
+			parsedHeader && typeof parsedHeader === "object" && "id" in parsedHeader && typeof parsedHeader.id === "string"
+				? parsedHeader.id
+				: "";
 		expect(sessionId).not.toBe("");
 		// A descriptor freezes the file's identity, not its bytes: omp's own
 		// writer truncates in place to roll back a failed append and
@@ -496,24 +546,24 @@ describe("runGcCommand blob sweep", () => {
 		expect(lease).not.toBeNull();
 		let result: GcResult;
 		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			result = await blobGc();
 		} finally {
 			lease?.release();
 		}
 
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("owned by a running process");
-		expect(await Bun.file(orphan).exists()).toBe(true);
+		expect(await exists(orphan.file)).toBe(true);
 	});
+
 	for (const [route, flags] of [
 		["the flag", { blobs: true }],
 		["a configured sweep", {}],
 	] as const) {
 		test(`warns that reclamation needs a quiescent machine (${route})`, async () => {
-			await writeBlob(root, hashFor(`warn-${route.length}`), "orphan");
+			await writeBlob(`warn-${route.length}`, false);
 			if (route === "a configured sweep") {
-				await fs.mkdir(path.join(root, "config"), { recursive: true });
-				await Bun.write(path.join(root, "settings.json"), JSON.stringify({ gc: { blobs: true } }));
+				await writeConfig(root, { blobs: true });
 			}
 
 			const written: string[] = [];
@@ -523,7 +573,7 @@ describe("runGcCommand blob sweep", () => {
 			});
 			let result: GcResult;
 			try {
-				result = await runGcCommand({ flags: { agentDir: root, ...flags, apply: true } });
+				result = await gc({ ...flags, apply: true });
 			} finally {
 				stdout.mockRestore();
 			}
@@ -539,10 +589,10 @@ describe("runGcCommand blob sweep", () => {
 			expect(text).toContain("omp gc --wal --apply");
 		});
 	}
+
 	for (const json of [false, true]) {
 		test(`says what it deleted when a later phase fails (${json ? "json" : "text"})`, async () => {
-			const orphan = await writeBlob(root, hashFor(`late-fail-${json}`), "orphan");
-			await agePath(orphan);
+			const orphan = await writeBlob(`late-fail-${json}`);
 			// A database for the checkpoint phase to reach.
 			await fs.mkdir(path.dirname(getHistoryDbPath(root)), { recursive: true });
 			const db = new Database(getHistoryDbPath(root), { create: true });
@@ -574,11 +624,9 @@ describe("runGcCommand blob sweep", () => {
 			} as typeof Database.prototype.prepare);
 			let failure: unknown;
 			try {
-				await runGcCommand({ flags: { agentDir: root, blobs: true, wal: true, apply: true, json } }).catch(
-					error => {
-						failure = error;
-					},
-				);
+				await gc({ blobs: true, wal: true, apply: true, json }).catch(error => {
+					failure = error;
+				});
 			} finally {
 				query.mockRestore();
 				stderr.mockRestore();
@@ -590,19 +638,17 @@ describe("runGcCommand blob sweep", () => {
 			// the deletion, and what the run did survives the failure.
 			expect(failure).toBeDefined();
 			expect(errors.join("")).toContain(GC_BLOBS_WARNING);
-			expect(await Bun.file(orphan).exists()).toBe(false);
+			expect(await exists(orphan.file)).toBe(false);
 			const text = written.join("");
 			expect(text).toContain(json ? '"deleted": 1' : "blobs: 1/1 files");
 			expect(text).toContain(json ? GC_BLOBS_WARNING : "warning: blobs:");
 		});
 	}
+
 	test("does not delete while the warning is still queued", async () => {
-		const orphan = await writeBlob(root, hashFor("backpressure-orphan"), "orphan");
-		await agePath(orphan);
-		const referencedHash = hashFor("backpressure-referenced");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		await agePath(referenced);
-		await writeSession(root, "project", "live", "complete", { blobRef: `blob:sha256:${referencedHash}` });
+		const orphan = await writeBlob("backpressure-orphan");
+		const referenced = await writeBlob("backpressure-referenced");
+		await writeSession("live", "complete", { blobRef: blobRef(referenced.hash) });
 
 		// A real pipe, really full. Mocking the write cannot show this: the
 		// defect is that the bytes sit in a userspace buffer while the run
@@ -633,7 +679,7 @@ describe("runGcCommand blob sweep", () => {
 		try {
 			// While the warning cannot be delivered, nothing may go.
 			await Bun.sleep(3_000);
-			expect(await Bun.file(orphan).exists()).toBe(true);
+			expect(await exists(orphan.file)).toBe(true);
 
 			// Drained: the warning arrives, and only then the deletion.
 			const drained: Buffer[] = [];
@@ -658,8 +704,8 @@ describe("runGcCommand blob sweep", () => {
 				}
 			}
 			expect(Buffer.concat(drained).toString().slice(prefilled)).toContain("Quiescent machines only");
-			expect(await Bun.file(orphan).exists()).toBe(false);
-			expect(await Bun.file(referenced).exists()).toBe(true);
+			expect(await exists(orphan.file)).toBe(false);
+			expect(await exists(referenced.file)).toBe(true);
 		} finally {
 			child.kill();
 			await child.exited;
@@ -667,14 +713,13 @@ describe("runGcCommand blob sweep", () => {
 			await reader.close();
 		}
 	}, 60_000);
+
 	test("reads a transcript a breadcrumb registers while it is listing", async () => {
-		const referencedHash = hashFor("late-crumb-referenced");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		await agePath(referenced);
+		const referenced = await writeBlob("late-crumb-referenced");
 		const external = path.join(root, "external-sessions");
 		await fs.mkdir(external, { recursive: true });
 		const transcript = path.join(external, "registered.jsonl");
-		await Bun.write(transcript, `${JSON.stringify({ type: "message", ref: `blob:sha256:${referencedHash}` })}\n`);
+		await Bun.write(transcript, `${JSON.stringify({ type: "message", ref: blobRef(referenced.hash) })}\n`);
 		// The breadcrumb appears between gathering the exact paths and the
 		// baseline listing. Gathering them separately put the name in both
 		// censuses and in neither comparison, so the transcript was never
@@ -694,7 +739,7 @@ describe("runGcCommand blob sweep", () => {
 		}) as typeof fs.readdir);
 		let result: GcResult;
 		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			result = await blobGc();
 		} finally {
 			readdir.mockRestore();
 		}
@@ -703,7 +748,7 @@ describe("runGcCommand blob sweep", () => {
 		// changed — but the blob a registered, readable transcript refers to
 		// may not go with no error at all.
 		expect(result.blobs?.deleted).toBe(0);
-		expect(await Bun.file(referenced).exists()).toBe(true);
+		expect(await exists(referenced.file)).toBe(true);
 	});
 
 	for (const [shape, build] of [
@@ -723,39 +768,33 @@ describe("runGcCommand blob sweep", () => {
 		],
 	] as const) {
 		test(`does not mistake its own lease for another process (${shape})`, async () => {
-			const referencedHash = hashFor(`self-${shape.length}-referenced`);
-			const referenced = await writeBlob(root, referencedHash, "referenced");
-			const orphan = await writeBlob(root, hashFor(`self-${shape.length}-orphan`), "orphan");
-			await agePath(referenced);
-			await agePath(orphan);
-			const dir = path.join(getSessionsDir(root), "project");
+			const referenced = await writeBlob(`self-${shape.length}-referenced`);
+			const orphan = await writeBlob(`self-${shape.length}-orphan`);
+			const dir = sessionsDir();
 			await fs.mkdir(dir, { recursive: true });
 			// Two names, one session id. Claiming per name made this run's
 			// second claim collide with its own first and report a running
 			// owner on a tree where nothing was running.
-			const header = JSON.stringify({ id: "01a18630-42ae-7117-ba7c-029b1eee0f5a", type: "session" });
-			const body = JSON.stringify({ type: "message", ref: `blob:sha256:${referencedHash}` });
-			await build(dir, `${header}\n${body}\n`);
+			const headerLine = JSON.stringify({ id: "01a18630-42ae-7117-ba7c-029b1eee0f5a", type: "session" });
+			const body = JSON.stringify({ type: "message", ref: blobRef(referenced.hash) });
+			await build(dir, `${headerLine}\n${body}\n`);
 
-			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			const result = await blobGc();
 
 			expect(result.blobs?.errors.join("\n")).not.toContain("owned by a running process");
 			expect(result.blobs?.deleted).toBe(1);
-			expect(await Bun.file(referenced).exists()).toBe(true);
-			expect(await Bun.file(orphan).exists()).toBe(false);
+			expect(await exists(referenced.file)).toBe(true);
+			expect(await exists(orphan.file)).toBe(false);
 		});
 	}
+
 	test("keeps a blob that is itself a transcript linked into the sessions tree", async () => {
-		const innerHash = hashFor("inner");
-		const inner = await writeBlob(root, innerHash, "inner");
-		await agePath(inner);
+		const inner = await writeBlob("inner");
 		// A transcript stored in its own content-addressed blob file and linked
 		// into the sessions tree: one file with two names, and the one under
 		// `blobs/` is the only real one. Sweeping it leaves a broken link, and
 		// the blobs it references go unreferenced on the next run.
-		const session = await writeSession(root, "project", "linked-target", "complete", {
-			blobRef: `blob:sha256:${innerHash}`,
-		});
+		const session = await writeSession("linked-target", "complete", { blobRef: blobRef(inner.hash) });
 		const transcript = await Bun.file(session).bytes();
 		const transcriptHash = hashFor("transcript-as-blob");
 		const asBlob = path.join(getBlobsDir(root), transcriptHash);
@@ -764,41 +803,37 @@ describe("runGcCommand blob sweep", () => {
 		await fs.symlink(asBlob, session);
 		await agePath(asBlob);
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(0);
-		expect(await Bun.file(asBlob).exists()).toBe(true);
-		expect(await Bun.file(inner).exists()).toBe(true);
+		expect(await exists(asBlob)).toBe(true);
+		expect(await exists(inner.file)).toBe(true);
 		expect((await fs.lstat(session)).isSymbolicLink()).toBe(true);
 	});
 
 	test("keeps a blob referenced by a linked recoverable backup", async () => {
-		const referencedHash = hashFor("referenced");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		await agePath(referenced);
+		const referenced = await writeBlob("referenced-backup");
 		// A `.bak` the writer leaves for recovery, kept elsewhere and linked
 		// in — and one under a linked directory. `listFilesSync` finds both,
 		// so the sweep's own walk has to as well.
 		const elsewhere = path.join(root, "elsewhere");
 		await fs.mkdir(elsewhere, { recursive: true });
 		const backup = path.join(elsewhere, "linked.jsonl.1.bak");
-		await Bun.write(backup, `${JSON.stringify({ type: "message", ref: `blob:sha256:${referencedHash}` })}\n`);
-		const sessions = path.join(getSessionsDir(root), "project");
+		await Bun.write(backup, `${JSON.stringify({ type: "message", ref: blobRef(referenced.hash) })}\n`);
+		const sessions = sessionsDir();
 		await fs.mkdir(sessions, { recursive: true });
 		await fs.symlink(backup, path.join(sessions, "linked.jsonl.1.bak"));
 		await fs.symlink(elsewhere, path.join(sessions, "linked-dir"));
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(0);
-		expect(await Bun.file(referenced).exists()).toBe(true);
+		expect(await exists(referenced.file)).toBe(true);
 	});
+
 	test("keeps a transcript blob reached through a symlinked blob directory", async () => {
-		const innerHash = hashFor("inner-alias");
-		const inner = await writeBlob(root, innerHash, "inner");
-		const session = await writeSession(root, "project", "aliased", "complete", {
-			blobRef: `blob:sha256:${innerHash}`,
-		});
+		const inner = await writeBlob("inner-alias", false);
+		const session = await writeSession("aliased", "complete", { blobRef: blobRef(inner.hash) });
 		const transcript = await Bun.file(session).bytes();
 		// The blob store itself reached under another name: the same physical
 		// directory compares unequal to itself as a string, which used to
@@ -812,26 +847,23 @@ describe("runGcCommand blob sweep", () => {
 		await fs.rm(session);
 		await fs.symlink(asBlob, session);
 		await agePath(asBlob);
-		await agePath(path.join(elsewhere, innerHash));
+		await agePath(path.join(elsewhere, inner.hash));
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(0);
-		expect(await Bun.file(asBlob).exists()).toBe(true);
-		expect(await Bun.file(inner.replace(getBlobsDir(root), elsewhere)).exists()).toBe(true);
+		expect(await exists(asBlob)).toBe(true);
+		expect(await exists(path.join(elsewhere, inner.hash))).toBe(true);
 		expect((await fs.lstat(session)).isSymbolicLink()).toBe(true);
 	});
 
 	test("keeps every blob on the path a session is reachable through", async () => {
-		const innerHash = hashFor("inner-chain");
 		const transcriptHash = hashFor("transcript-chain");
 		const firstHop = hashFor("first-hop");
 		const secondHop = hashFor("second-hop");
 		const blobs = getBlobsDir(root);
-		const session = await writeSession(root, "project", "chained", "complete", {
-			blobRef: `blob:sha256:${innerHash}`,
-		});
-		const inner = await writeBlob(root, innerHash, "inner");
+		const inner = await writeBlob("inner-chain");
+		const session = await writeSession("chained", "complete", { blobRef: blobRef(inner.hash) });
 		const transcript = path.join(blobs, transcriptHash);
 		await Bun.write(transcript, await Bun.file(session).bytes());
 		// session → second hop → first hop → the transcript blob. Each hop is
@@ -841,24 +873,22 @@ describe("runGcCommand blob sweep", () => {
 		await fs.symlink(path.join(blobs, firstHop), path.join(blobs, secondHop));
 		await fs.rm(session);
 		await fs.symlink(path.join(blobs, secondHop), session);
-		for (const file of [transcript, path.join(blobs, firstHop), path.join(blobs, secondHop), inner]) {
+		for (const file of [transcript, path.join(blobs, firstHop), path.join(blobs, secondHop)]) {
 			await agePath(file);
 		}
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(0);
-		expect(await Bun.file(session).text()).toContain(innerHash);
-		expect(await Bun.file(inner).exists()).toBe(true);
+		expect(await Bun.file(session).text()).toContain(inner.hash);
+		expect(await exists(inner.file)).toBe(true);
 	});
+
 	test("keeps a blob a relative link reaches through a linked directory", async () => {
-		const innerHash = hashFor("inner-relative");
 		const transcriptHash = hashFor("transcript-relative");
 		const blobs = getBlobsDir(root);
-		const inner = await writeBlob(root, innerHash, "inner");
-		const session = await writeSession(root, "project", "relative", "complete", {
-			blobRef: `blob:sha256:${innerHash}`,
-		});
+		const inner = await writeBlob("inner-relative");
+		const session = await writeSession("relative", "complete", { blobRef: blobRef(inner.hash) });
 		const transcript = path.join(blobs, transcriptHash);
 		await Bun.write(transcript, await Bun.file(session).bytes());
 		await fs.rm(session);
@@ -871,18 +901,17 @@ describe("runGcCommand blob sweep", () => {
 		await fs.symlink(path.join("..", "blobs", transcriptHash), path.join(offloaded, "relative.jsonl"));
 		await fs.rm(path.dirname(session), { recursive: true });
 		await fs.symlink(path.join("..", "offloaded"), path.dirname(session));
-		for (const file of [transcript, inner]) await agePath(file);
+		await agePath(transcript);
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(0);
-		expect(await Bun.file(transcript).exists()).toBe(true);
-		expect(await Bun.file(inner).exists()).toBe(true);
+		expect(await exists(transcript)).toBe(true);
+		expect(await exists(inner.file)).toBe(true);
 	});
 
 	test("deletes nothing when a session's path cannot be followed to the end", async () => {
-		const orphan = await writeBlob(root, hashFor("orphan"), "orphan");
-		await agePath(orphan);
+		const orphan = await writeBlob("deep-orphan");
 		const blobs = getBlobsDir(root);
 		// A chain deeper than the walk follows. "I could not follow this" is
 		// not "there is nothing there", so the run keeps everything and says
@@ -894,21 +923,20 @@ describe("runGcCommand blob sweep", () => {
 			await fs.symlink(previous, link);
 			previous = link;
 		}
-		const sessions = path.join(getSessionsDir(root), "project");
+		const sessions = sessionsDir();
 		await fs.mkdir(sessions, { recursive: true });
 		await fs.symlink(previous, path.join(sessions, "deep.jsonl"));
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("no blob was deleted in this run");
-		expect(await Bun.file(orphan).exists()).toBe(true);
+		expect(await exists(orphan.file)).toBe(true);
 	});
 
 	test("deletes nothing when the blob directory stops being the one it was reading", async () => {
-		const orphan = await writeBlob(root, hashFor("orphan"), "orphan");
-		await agePath(orphan);
-		await writeSession(root, "project", "plain", "complete");
+		const orphan = await writeBlob("dir-changed-orphan");
+		await writeSession("plain", "complete");
 
 		// The identity every comparison rested on, taken away underneath it.
 		const realStat = fs.stat.bind(fs);
@@ -922,14 +950,14 @@ describe("runGcCommand blob sweep", () => {
 		}) as typeof fs.stat);
 		let result: GcResult;
 		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			result = await blobGc();
 		} finally {
 			stat.mockRestore();
 		}
 
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("identity changed");
-		expect(await Bun.file(orphan).exists()).toBe(true);
+		expect(await exists(orphan.file)).toBe(true);
 	});
 
 	test("leaves no staging link behind when the last link to a blob goes", async () => {
@@ -946,54 +974,49 @@ describe("runGcCommand blob sweep", () => {
 		const aged = new Date(Date.now() - 86_400_000);
 		await fs.lutimes(path.join(blobs, hash), aged, aged);
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBeGreaterThan(0);
 		expect(await fs.readdir(blobs)).toEqual([]);
 	});
+
 	test("keeps a blob reached through a blob-named link used as a directory", async () => {
 		const blobs = getBlobsDir(root);
-		const innerHash = hashFor("inner-prefix");
 		const prefixHash = hashFor("prefix-link");
-		const inner = await writeBlob(root, innerHash, "inner");
+		const inner = await writeBlob("inner-prefix");
 		const elsewhere = path.join(root, "offloaded-sessions");
 		await fs.mkdir(elsewhere, { recursive: true });
 		await Bun.write(
 			path.join(elsewhere, "prefixed.jsonl"),
-			`${JSON.stringify({ type: "message", ref: `blob:sha256:${innerHash}` })}\n`,
+			`${JSON.stringify({ type: "message", ref: blobRef(inner.hash) })}\n`,
 		);
 		// The blob store entry is a directory component of the session's
 		// path, not its endpoint. Deleting it breaks the session just as
 		// completely.
 		await fs.symlink(elsewhere, path.join(blobs, prefixHash));
-		const sessions = path.join(getSessionsDir(root), "project");
+		const sessions = sessionsDir();
 		await fs.mkdir(sessions, { recursive: true });
 		await fs.symlink(path.join(blobs, prefixHash, "prefixed.jsonl"), path.join(sessions, "prefixed.jsonl"));
 		const aged = new Date(Date.now() - 86_400_000);
 		await fs.lutimes(path.join(blobs, prefixHash), aged, aged);
-		await agePath(inner);
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(0);
 		expect((await fs.lstat(path.join(blobs, prefixHash))).isSymbolicLink()).toBe(true);
-		expect(await Bun.file(inner).exists()).toBe(true);
+		expect(await exists(inner.file)).toBe(true);
 	});
 
 	test("reads the session it opened, not whatever the name means afterwards", async () => {
-		const outerHash = hashFor("outer-kept");
-		const decoyHash = hashFor("decoy-referenced");
-		const outer = await writeBlob(root, outerHash, "outer");
-		const decoy = await writeBlob(root, decoyHash, "decoy");
-		await agePath(outer);
-		await agePath(decoy);
+		const outer = await writeBlob("outer-kept");
+		const decoy = await writeBlob("decoy-referenced");
 		const original = path.join(root, "external", "original");
 		await fs.mkdir(path.dirname(original), { recursive: true });
-		await Bun.write(original, `${JSON.stringify({ type: "message", ref: `blob:sha256:${outerHash}` })}\n`);
+		await Bun.write(original, `${JSON.stringify({ type: "message", ref: blobRef(outer.hash) })}\n`);
 		const offloaded = path.join(root, "offloaded");
 		await fs.mkdir(offloaded, { recursive: true });
 		await fs.symlink(path.join("..", "external", "original"), path.join(offloaded, "session.jsonl"));
-		const sessions = path.join(getSessionsDir(root), "project");
+		const sessions = sessionsDir();
 		await fs.mkdir(sessions, { recursive: true });
 		await fs.symlink(path.join(offloaded, "session.jsonl"), path.join(sessions, "session.jsonl"));
 		// The directory is swapped for a replacement whose session refers to
@@ -1004,7 +1027,7 @@ describe("runGcCommand blob sweep", () => {
 		await fs.mkdir(replacement, { recursive: true });
 		await Bun.write(
 			path.join(replacement, "session.jsonl"),
-			`${JSON.stringify({ type: "message", ref: `blob:sha256:${decoyHash}` })}\n`,
+			`${JSON.stringify({ type: "message", ref: blobRef(decoy.hash) })}\n`,
 		);
 		const realOpen = fs.open;
 		let swapped = false;
@@ -1019,7 +1042,7 @@ describe("runGcCommand blob sweep", () => {
 		}) as typeof fs.open);
 		let result: GcResult;
 		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			result = await blobGc();
 		} finally {
 			open.mockRestore();
 		}
@@ -1027,237 +1050,100 @@ describe("runGcCommand blob sweep", () => {
 		// Either answer is defensible as long as the blob the opened session
 		// refers to survives; what must not happen is deleting it on the
 		// strength of a file this run never read.
-		expect(await Bun.file(outer).exists()).toBe(true);
+		expect(await exists(outer.file)).toBe(true);
 		expect(result.blobs?.errors.length ?? 0).toBeGreaterThan(0);
 	});
 
-	test("--apply keeps fresh unreferenced blobs out of sweep candidates", async () => {
-		const blob = await writeBlob(root, hashFor("fresh-orphan"), "fresh");
-
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-
-		expect(result.blobs?.wouldDelete).toBe(0);
-		expect(result.blobs?.deleted).toBe(0);
-		expect(await Bun.file(blob).exists()).toBe(true);
-	});
-
-	test("--apply keeps a blob reused after the sweep scanned it as an old orphan", async () => {
-		const data = "reused-after-scan";
-		const blob = await writeBlob(root, hashFor(data), data);
-		await agePath(blob);
+	test.each([
+		{
+			when: "after the sweep scanned it as an old orphan",
+			intercept: "rename",
+			counts: { deleted: 0, wouldDelete: 0 },
+		},
+		{ when: "while the sweep is deleting it", intercept: "unlink", counts: {} },
+	])("--apply keeps a blob reused $when", async ({ intercept, counts }) => {
+		const data = `reused-${intercept}`;
+		const { file, hash } = await writeBlob(data);
 		const store = new BlobStore(getBlobsDir(root));
-		// A session reuses the blob (refreshing its mtime) after gc took its
-		// candidate snapshot, right before gc first moves or removes it, and
-		// before the new reference reaches a session file.
+		// A session reuses the blob (refreshing its mtime) after gc took its candidate snapshot and before the new
+		// reference reaches a session file: right before gc first moves or removes it, or while deleting it.
 		let reused = false;
-		const reuseBeforeRemoval = async (target: unknown) => {
-			if (reused || String(target) !== blob) return;
+		const reuse = async (target: string) => {
+			if (reused || !path.basename(target).includes(hash)) return;
 			reused = true;
 			await store.put(Buffer.from(data));
 		};
-		const rename = fs.rename.bind(fs);
-		const unlink = fs.unlink.bind(fs);
-		const renameSpy = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
-			await reuseBeforeRemoval(source);
-			await rename(source, destination);
-		});
-		const unlinkSpy = spyOn(fs, "unlink").mockImplementation(async target => {
-			await reuseBeforeRemoval(target);
-			await unlink(target);
-		});
-		let result: GcResult;
-		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-		} finally {
-			renameSpy.mockRestore();
-			unlinkSpy.mockRestore();
-		}
+		if (intercept === "rename") beforeRename(reuse);
+		beforeUnlink(reuse);
+
+		const result = await blobGc();
 
 		expect(reused).toBe(true);
-		expect(result.blobs?.deleted).toBe(0);
-		expect(result.blobs?.wouldDelete).toBe(0);
-		expect(await Bun.file(blob).text()).toBe(data);
-	});
-
-	test("--apply keeps a blob reused while the sweep is deleting it", async () => {
-		const data = "reused-during-delete";
-		const hash = hashFor(data);
-		const blob = await writeBlob(root, hash, data);
-		await agePath(blob);
-		const store = new BlobStore(getBlobsDir(root));
-		const unlink = fs.unlink.bind(fs);
-		let reused = false;
-		const unlinkSpy = spyOn(fs, "unlink").mockImplementation(async target => {
-			if (!reused && path.basename(String(target)).includes(hash)) {
-				reused = true;
-				await store.put(Buffer.from(data));
-			}
-			await unlink(target);
-		});
-		try {
-			await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-		} finally {
-			unlinkSpy.mockRestore();
-		}
-
-		expect(reused).toBe(true);
-		expect(await Bun.file(blob).text()).toBe(data);
+		expect(result.blobs).toMatchObject(counts);
+		expect(await Bun.file(file).text()).toBe(data);
 	});
 
 	test("--apply removes staging files abandoned by interrupted blob writes", async () => {
 		const blobDir = getBlobsDir(root);
-		await fs.mkdir(blobDir, { recursive: true });
 		const abandoned = blobStagingPath(path.join(blobDir, `${hashFor("abandoned")}.png`));
 		const inFlight = blobStagingPath(path.join(blobDir, hashFor("in-flight")));
 		await Bun.write(abandoned, "partial");
 		await agePath(abandoned);
 		await Bun.write(inFlight, "partial");
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(1);
-		expect(await Bun.file(abandoned).exists()).toBe(false);
-		expect(await Bun.file(inFlight).exists()).toBe(true);
+		expect(await exists(abandoned)).toBe(false);
+		expect(await exists(inFlight)).toBe(true);
 	});
 
-	test("--apply scans recoverable session backups before deleting blobs", async () => {
-		const referencedHash = hashFor("backup-reference");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		await agePath(referenced);
-		const sessionDir = path.join(getSessionsDir(root), "project");
-		await fs.mkdir(sessionDir, { recursive: true });
-		await Bun.write(
-			path.join(sessionDir, "lost.jsonl.1234567890.bak"),
-			[
-				JSON.stringify({ type: "session", version: 3, id: "lost", timestamp: "2026-01-01T00:00:00.000Z" }),
-				JSON.stringify({ type: "message", message: { role: "user", content: `blob:sha256:${referencedHash}` } }),
-				"",
-			].join("\n"),
-		);
+	/** Writes `transcript` referencing one old blob beside an old orphan; the sweep must keep only the reference. */
+	async function expectSweepScans(transcript: string): Promise<void> {
+		const referenced = await writeBlob(`referenced:${transcript}`);
+		const orphan = await writeBlob(`orphan:${transcript}`);
+		await writeJsonl(transcript, [header("work"), userMsg(blobRef(referenced.hash))]);
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
-		expect(result.blobs?.referenced).toBe(1);
-		expect(result.blobs?.wouldDelete).toBe(0);
-		expect(result.blobs?.deleted).toBe(0);
-		expect(await Bun.file(referenced).exists()).toBe(true);
-	});
+		expect(result.blobs).toMatchObject({ referenced: 1, deleted: 1 });
+		expect(await exists(referenced.file)).toBe(true);
+		expect(await exists(orphan.file)).toBe(false);
+	}
 
 	test("--apply resolves breadcrumbed relative session paths from their recorded cwd", async () => {
-		const referencedHash = hashFor("custom-dir-reference");
-		const orphanHash = hashFor("custom-dir-orphan");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		const orphan = await writeBlob(root, orphanHash, "orphan");
-		await agePath(referenced);
-		await agePath(orphan);
-
-		// A relative --session-dir transcript stored outside the managed roots.
+		// A relative --session-dir transcript outside the managed roots. GC runs from another cwd, so
+		// resolving the relative path from process.cwd() would miss this transcript and delete its blob.
 		const projectDir = path.join(root, "project");
-		const externalDir = path.join(projectDir, ".omp-sessions");
-		await fs.mkdir(externalDir, { recursive: true });
-		const externalFile = path.join(externalDir, "work.jsonl");
-		await Bun.write(
-			externalFile,
-			[
-				JSON.stringify({ type: "session", version: 3, id: "work", timestamp: "2026-01-01T00:00:00.000Z" }),
-				JSON.stringify({ type: "message", message: { role: "user", content: `blob:sha256:${referencedHash}` } }),
-				"",
-			].join("\n"),
-		);
-		// GC runs from another cwd, so resolving the relative path from process.cwd()
-		// would miss this transcript and delete its blob.
-		const crumbDir = getTerminalSessionsDir(root);
-		await fs.mkdir(crumbDir, { recursive: true });
-		await Bun.write(path.join(crumbDir, "tty-1"), `${projectDir}\n.omp-sessions/work.jsonl\n`);
-
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-
-		expect(result.blobs?.referenced).toBe(1);
-		expect(result.blobs?.deleted).toBe(1);
-		expect(await Bun.file(referenced).exists()).toBe(true);
-		expect(await Bun.file(orphan).exists()).toBe(false);
+		await Bun.write(path.join(getTerminalSessionsDir(root), "tty-1"), `${projectDir}\n.omp-sessions/work.jsonl\n`);
+		await expectSweepScans(path.join(projectDir, ".omp-sessions", "work.jsonl"));
 	});
 
 	test("--apply scans an exact extensionless session file after its breadcrumb is overwritten", async () => {
-		const referencedHash = hashFor("registry-reference");
-		const orphanHash = hashFor("registry-orphan");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		const orphan = await writeBlob(root, orphanHash, "orphan");
-		await agePath(referenced);
-		await agePath(orphan);
-
-		// An extensionless --session transcript whose terminal breadcrumb was
-		// overwritten by a later session is invisible to the root-scan globs.
-		const externalDir = path.join(root, "external-sessions");
-		await fs.mkdir(externalDir, { recursive: true });
-		const externalFile = path.join(externalDir, "work");
-		await Bun.write(
-			externalFile,
-			[
-				JSON.stringify({ type: "session", version: 3, id: "work", timestamp: "2026-01-01T00:00:00.000Z" }),
-				JSON.stringify({ type: "message", message: { role: "user", content: `blob:sha256:${referencedHash}` } }),
-				"",
-			].join("\n"),
-		);
-		// Only the persistent registry records the exact file — no terminal breadcrumb exists.
-		const registryDir = getCustomSessionFilesDir(root);
-		await fs.mkdir(registryDir, { recursive: true });
-		await Bun.write(path.join(registryDir, "session-1"), externalFile);
-
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-
-		expect(result.blobs?.referenced).toBe(1);
-		expect(result.blobs?.deleted).toBe(1);
-		expect(await Bun.file(referenced).exists()).toBe(true);
-		expect(await Bun.file(orphan).exists()).toBe(false);
+		// Invisible to the root-scan globs; only the persistent registry records the exact file.
+		const transcript = path.join(root, "external-sessions", "work");
+		await Bun.write(path.join(getCustomSessionFilesDir(root), "session-1"), transcript);
+		await expectSweepScans(transcript);
 	});
 
 	test("--apply keeps a blob referenced only by a session under another agent dir's managed root", async () => {
-		const referencedHash = hashFor("other-agent-dir-reference");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		await agePath(referenced);
 		const cwd = path.join(root, "project");
 		await fs.mkdir(cwd, { recursive: true });
-		const originalAgentDir = getAgentDir();
 		setAgentDir(root);
-		try {
-			// An SDK manager rooted in another agent dir's sessions still writes its
-			// blobs to this agent dir's store, whose gc never scans that root.
-			const manager = SessionManager.create(
-				cwd,
-				SessionManager.getDefaultSessionDir(cwd, path.join(root, "other-agent")),
-			);
-			const sessionFile = manager.getSessionFile();
-			await manager.close();
-			if (!sessionFile) throw new Error("Expected a persisted session file");
-			await Bun.write(
-				sessionFile,
-				[
-					JSON.stringify({ type: "session", version: 3, id: "other", timestamp: "2026-01-01T00:00:00.000Z" }),
-					JSON.stringify({ type: "message", message: { role: "user", content: `blob:sha256:${referencedHash}` } }),
-					"",
-				].join("\n"),
-			);
-			// The terminal has since moved on to another session.
-			await fs.rm(getTerminalSessionsDir(root), { recursive: true, force: true });
-
-			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-
-			expect(result.blobs?.referenced).toBe(1);
-			expect(result.blobs?.deleted).toBe(0);
-			expect(await Bun.file(referenced).exists()).toBe(true);
-		} finally {
-			setAgentDir(originalAgentDir);
-		}
+		// An SDK manager rooted in another agent dir's sessions still writes its
+		// blobs to this agent dir's store, whose gc never scans that root.
+		const manager = SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, path.join(root, "other")));
+		const sessionFile = manager.getSessionFile();
+		await manager.close();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		// The terminal has since moved on to another session.
+		await fs.rm(getTerminalSessionsDir(root), { recursive: true, force: true });
+		await expectSweepScans(sessionFile);
 	});
 
 	test("--apply preserves a blob referenced only by a SQL-backed session", async () => {
-		const referencedHash = hashFor("sql-reference");
-		const orphanHash = hashFor("sql-orphan");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		const orphan = await writeBlob(root, orphanHash, "orphan");
-		await agePath(referenced);
-		await agePath(orphan);
+		const { hash: referencedHash, file: referenced } = await writeBlob("sql-reference");
+		const { file: orphan } = await writeBlob("sql-orphan");
 
 		// The transcript referencing `referenced` lives only in a SQL table, never
 		// as a local .jsonl file, so the root-scan globs can never see it.
@@ -1298,75 +1184,41 @@ describe("runGcCommand blob sweep", () => {
 	});
 
 	test("keeps raw blob references split across chunks in journals, archives, and backups", async () => {
-		const sessionDir = path.join(getSessionsDir(root), "project");
-		const archiveDir = path.join(root, "archive", "sessions", "project");
-		const activeHash = hashFor("active-chunks");
-		const archivedHash = hashFor("archived-chunks");
-		const backupHash = hashFor("backup-chunks");
-		const orphanHash = hashFor("not-a-reference");
-		const active = await writeBlob(root, activeHash, "active");
-		const archived = await writeBlob(root, archivedHash, "archived");
-		const backup = await writeBlob(root, backupHash, "backup");
-		const orphan = await writeBlob(root, orphanHash, "orphan");
-		for (const file of [active, archived, backup, orphan]) await agePath(file);
+		const active = await writeBlob("active-chunks");
+		const archived = await writeBlob("archived-chunks");
+		const backup = await writeBlob("backup-chunks");
+		const orphan = await writeBlob("not-a-reference");
 		const encoder = new TextEncoder();
 		const journals = new Map<string, Uint8Array<ArrayBuffer>>([
-			[path.join(sessionDir, "active.jsonl"), encoder.encode(`malformed "blob:sha256:${activeHash}`)],
+			[path.join(sessionsDir(), "active.jsonl"), encoder.encode(`malformed "${blobRef(active.hash)}`)],
 			[
-				path.join(archiveDir, "archived.jsonl.gz"),
-				gzipSync(`${" ".repeat(16 * 1024 - 20)}blob:sha256:${archivedHash}\ninvalid tail`),
+				path.join(archiveDir(), "archived.jsonl.gz"),
+				gzipSync(`${" ".repeat(16 * 1024 - 20)}${blobRef(archived.hash)}\ninvalid tail`),
 			],
 			[
-				path.join(sessionDir, "lost.jsonl.1234567890.bak"),
-				encoder.encode(`broken BLOB:SHA256:${backupHash.toUpperCase()}\r\nblob:sha256:${orphanHash}x`),
+				path.join(sessionsDir(), "lost.jsonl.1234567890.bak"),
+				encoder.encode(`broken BLOB:SHA256:${backup.hash.toUpperCase()}\r\n${blobRef(orphan.hash)}x`),
 			],
 		]);
 		for (const [file, bytes] of journals) await Bun.write(file, bytes);
-		const realFile = Bun.file.bind(Bun);
-		const fileSpy = spyOn(Bun, "file").mockImplementation((source, options) => {
-			const file = realFile(source as string, options);
-			const bytes = journals.get(String(source));
-			if (bytes) {
-				file.stream = () => {
-					let offset = 0;
-					return new ReadableStream<Uint8Array<ArrayBuffer>>({
-						pull(controller) {
-							if (offset >= bytes.length) {
-								controller.close();
-								return;
-							}
-							controller.enqueue(bytes.subarray(offset, offset + 7));
-							offset += 7;
-						},
-					});
-				};
-			}
-			return file;
-		});
-		let result: GcResult;
-		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-		} finally {
-			fileSpy.mockRestore();
-		}
+		const sevenByteChunks = (bytes: Uint8Array<ArrayBuffer>) =>
+			Array.from({ length: Math.ceil(bytes.length / 7) }, (_, index) => bytes.subarray(index * 7, index * 7 + 7));
+		spyFileStreams(new Map([...journals].map(([file, bytes]) => [file, sevenByteChunks(bytes)])));
 
-		expect(result.blobs?.referenced).toBe(3);
-		expect(result.blobs?.deleted).toBe(1);
-		for (const file of [active, archived, backup]) expect(await Bun.file(file).exists()).toBe(true);
-		expect(await Bun.file(orphan).exists()).toBe(false);
+		const result = await blobGc();
+
+		expect(result.blobs).toMatchObject({ referenced: 3, deleted: 1 });
+		for (const kept of [active, archived, backup]) expect(await exists(kept.file)).toBe(true);
+		expect(await exists(orphan.file)).toBe(false);
 	});
 
 	test("refuses to delete blobs when a gzip archive fails after yielding valid references", async () => {
-		const hash = hashFor("partial-archive-reference");
-		const referenced = await writeBlob(root, hash, "referenced");
-		const orphan = await writeBlob(root, hashFor("partial-archive-orphan"), "orphan");
-		await agePath(referenced);
-		await agePath(orphan);
-		const archive = path.join(root, "archive", "sessions", "project", "broken.jsonl.gz");
-		const bytes = gzipSync(`blob:sha256:${hash}\n${"{}\n".repeat(12 * 1024)}`);
-		await Bun.write(archive, bytes.subarray(0, -4));
+		const referenced = await writeBlob("partial-archive-reference");
+		const orphan = await writeBlob("partial-archive-orphan");
+		const bytes = gzipSync(`${blobRef(referenced.hash)}\n${"{}\n".repeat(12 * 1024)}`);
+		await Bun.write(path.join(archiveDir(), "broken.jsonl.gz"), bytes.subarray(0, -4));
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		// The refusal is the command's answer, not an exception thrown past
 		// it: a caller that asked for JSON gets a result that says what was
@@ -1374,15 +1226,13 @@ describe("runGcCommand blob sweep", () => {
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("no blob was deleted in this run");
 
-		expect(await Bun.file(referenced).exists()).toBe(true);
-		expect(await Bun.file(orphan).exists()).toBe(true);
-		expect(await Bun.file(path.join(root, "gc.lock")).exists()).toBe(false);
+		for (const kept of [referenced.file, orphan.file]) expect(await exists(kept)).toBe(true);
+		expect(await exists(gcLock())).toBe(false);
 	});
 
 	test("refuses to delete blobs when a journal read fails after a complete record", async () => {
-		const orphan = await writeBlob(root, hashFor("read-error-orphan"), "orphan");
-		await agePath(orphan);
-		const session = await writeSession(root, "project", "read-error", "complete");
+		const orphan = await writeBlob("read-error-orphan");
+		const session = await writeSession("read-error", "complete");
 		// The sweep reads through the descriptor it holds, so the failure is
 		// injected there rather than at a reopen by name.
 		const realOpen = fs.open;
@@ -1405,7 +1255,7 @@ describe("runGcCommand blob sweep", () => {
 		}) as typeof fs.open);
 		let result: GcResult;
 		try {
-			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+			result = await blobGc();
 		} finally {
 			fileSpy.mockRestore();
 		}
@@ -1413,202 +1263,108 @@ describe("runGcCommand blob sweep", () => {
 		expect(result.blobs?.deleted).toBe(0);
 		expect(result.blobs?.errors.join("\n")).toContain("journal read failed");
 
-		expect(await Bun.file(orphan).exists()).toBe(true);
-		expect(await Bun.file(path.join(root, "gc.lock")).exists()).toBe(false);
-	});
-
-	test("uses configured gc selectors and retention defaults", async () => {
-		await agePath(await writeBlob(root, hashFor("orphan"), "orphan"));
-		await writeSession(root, "project", "archive-me", "complete", { ageDays: 10 });
-		await writeConfig(
-			root,
-			[
-				"gc:",
-				"  blobs: false",
-				"  archive: true",
-				"  wal: false",
-				"  coldArchiveAfterDays: 7",
-				"  retainNewestGlobal: 0",
-				"  retainNewestPerCwd: 0",
-				"",
-			].join("\n"),
-		);
-
-		const result = await runGcCommand({ flags: { agentDir: root, apply: true } });
-
-		expect(result.blobs).toBeUndefined();
-		expect(result.wal).toBeUndefined();
-		expect(result.archive?.archived).toBe(1);
-		expect(await Bun.file(path.join(root, "archive", "sessions", "project", "archive-me.jsonl.gz")).exists()).toBe(
-			true,
-		);
+		expect(await exists(orphan.file)).toBe(true);
+		expect(await exists(gcLock())).toBe(false);
 	});
 
 	test("--apply loads gc config from each requested agent dir", async () => {
 		const initializedAgentDir = path.join(root, "initialized-agent");
 		const targetAgentDir = path.join(root, "target-agent");
-		await writeConfig(
-			initializedAgentDir,
-			["gc:", "  blobs: false", "  archive: false", "  wal: false", ""].join("\n"),
-		);
+		await writeConfig(initializedAgentDir, DISABLED_CONFIG);
 		await Settings.init({ agentDir: initializedAgentDir });
-		await writeSession(targetAgentDir, "project", "archive-me", "complete", { ageDays: 10 });
-		await writeConfig(
-			targetAgentDir,
-			[
-				"gc:",
-				"  blobs: false",
-				"  archive: true",
-				"  wal: false",
-				"  coldArchiveAfterDays: 7",
-				"  retainNewestGlobal: 0",
-				"  retainNewestPerCwd: 0",
-				"",
-			].join("\n"),
-		);
+		await writeSession("archive-me", "complete", { agentDir: targetAgentDir, ageDays: 10 });
+		await writeConfig(targetAgentDir, ARCHIVE_CONFIG);
 
-		const result = await runGcCommand({ flags: { agentDir: targetAgentDir, apply: true } });
+		const result = await gc({ agentDir: targetAgentDir, apply: true });
 
 		expect(result.blobs).toBeUndefined();
 		expect(result.wal).toBeUndefined();
 		expect(result.archive?.archived).toBe(1);
-		expect(
-			await Bun.file(path.join(targetAgentDir, "archive", "sessions", "project", "archive-me.jsonl.gz")).exists(),
-		).toBe(true);
+		const archived = path.join(targetAgentDir, "archive", "sessions", "project", "archive-me.jsonl.gz");
+		expect(await exists(archived)).toBe(true);
 	});
 
-	test("invalid configured archive age falls back to schema default", async () => {
-		const session = await writeSession(root, "project", "too-new", "complete", { ageDays: 1 });
-		await writeConfig(
-			root,
-			[
-				"gc:",
-				"  blobs: false",
-				"  archive: true",
-				"  wal: false",
-				"  coldArchiveAfterDays: nope",
-				"  retainNewestGlobal: 0",
-				"  retainNewestPerCwd: 0",
-				"",
-			].join("\n"),
-		);
+	test.each([
+		{ field: "archive age", invalid: { coldArchiveAfterDays: "nope" }, ageDays: 1, kept: { wouldArchive: 0 } },
+		{
+			field: "retention counts",
+			invalid: { coldArchiveAfterDays: 0, retainNewestGlobal: "nope", retainNewestPerCwd: "nope" },
+			ageDays: 90,
+			kept: { keptNewestGlobal: 1 },
+		},
+	])("invalid configured $field falls back to schema defaults", async ({ invalid, ageDays, kept }) => {
+		const session = await writeSession("kept", "complete", { ageDays });
+		await writeConfig(root, { ...ARCHIVE_CONFIG, ...invalid });
 
-		const result = await runGcCommand({ flags: { agentDir: root, apply: true } });
+		const result = await gc({ apply: true });
 
-		expect(result.archive?.wouldArchive).toBe(0);
-		expect(result.archive?.archived).toBe(0);
-		expect(await Bun.file(session).exists()).toBe(true);
+		expect(result.archive).toMatchObject({ ...kept, archived: 0 });
+		expect(await exists(session)).toBe(true);
 	});
 
-	test("invalid configured retention counts fall back to schema defaults", async () => {
-		const session = await writeSession(root, "project", "kept-by-default", "complete", { ageDays: 90 });
-		await writeConfig(
-			root,
-			[
-				"gc:",
-				"  blobs: false",
-				"  archive: true",
-				"  wal: false",
-				"  coldArchiveAfterDays: 0",
-				"  retainNewestGlobal: nope",
-				"  retainNewestPerCwd: nope",
-				"",
-			].join("\n"),
-		);
+	test("a whitespace-only --restore refuses configured destructive maintenance", async () => {
+		const orphan = await writeBlob("keep this orphan");
+		const session = await writeSession("keep-this-session", "complete", { ageDays: 90 });
+		const transcript = await Bun.file(session).text();
+		await writeConfig(root, { ...ARCHIVE_CONFIG, blobs: true });
 
-		const result = await runGcCommand({ flags: { agentDir: root, apply: true } });
+		await expect(gc({ restore: " \t ", apply: true })).rejects.toThrow("--restore requires a non-empty");
 
-		expect(result.archive?.keptNewestGlobal).toBe(1);
-		expect(result.archive?.archived).toBe(0);
-		expect(await Bun.file(session).exists()).toBe(true);
+		expect(await Bun.file(orphan.file).text()).toBe("keep this orphan");
+		expect(await Bun.file(session).text()).toBe(transcript);
+		expect(await exists(path.join(archiveDir(), "keep-this-session.jsonl.gz"))).toBe(false);
+		expect(await exists(path.join(root, "agent.db"))).toBe(false);
+		expect(await exists(gcLock())).toBe(false);
+		expect(writes).toEqual([]);
+		expect(stderrWrites).toEqual([]);
 	});
 
 	test("explicit selectors override disabled gc config", async () => {
-		const blob = await writeBlob(root, hashFor("orphan"), "orphan");
-		await agePath(blob);
-		await writeConfig(root, ["gc:", "  blobs: false", "  archive: false", "  wal: false", ""].join("\n"));
+		const { file } = await writeBlob("orphan");
+		await writeConfig(root, DISABLED_CONFIG);
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+		const result = await blobGc();
 
 		expect(result.blobs?.deleted).toBe(1);
 		expect(result.archive).toBeUndefined();
 		expect(result.wal).toBeUndefined();
-		expect(await Bun.file(blob).exists()).toBe(false);
-	});
-
-	test("dry-run reads gc config without initializing settings storage", async () => {
-		await writeSession(root, "project", "archive-me", "complete", { ageDays: 10 });
-		await writeConfig(
-			root,
-			[
-				"gc:",
-				"  blobs: false",
-				"  archive: true",
-				"  wal: false",
-				"  coldArchiveAfterDays: 7",
-				"  retainNewestGlobal: 0",
-				"  retainNewestPerCwd: 0",
-				"",
-			].join("\n"),
-		);
-
-		const result = await runGcCommand({ flags: { agentDir: root } });
-
-		expect(result.blobs).toBeUndefined();
-		expect(result.archive?.wouldArchive).toBe(1);
-		expect(result.archive?.archived).toBe(0);
-		expect(result.wal).toBeUndefined();
-		expect(await Bun.file(path.join(root, "agent.db")).exists()).toBe(false);
-		expect(await Bun.file(path.join(root, "settings.json.bak")).exists()).toBe(false);
+		expect(await exists(file)).toBe(false);
 	});
 
 	test("dry-run merges project gc settings like apply without initializing settings storage", async () => {
 		const projectRoot = path.join(root, "project-root");
 		await fs.mkdir(projectRoot, { recursive: true });
 		setProjectDir(projectRoot);
-		await writeSession(root, "project", "archive-me", "complete", { ageDays: 10 });
-		await writeConfig(
-			root,
-			[
-				"gc:",
-				"  blobs: false",
-				"  archive: false",
-				"  wal: false",
-				"  coldArchiveAfterDays: 30",
-				"  retainNewestGlobal: 1",
-				"  retainNewestPerCwd: 1",
-				"",
-			].join("\n"),
-		);
-		await writeProjectConfig(
-			projectRoot,
-			[
-				"gc:",
-				"  archive: true",
-				"  coldArchiveAfterDays: 7",
-				"  retainNewestGlobal: 0",
-				"  retainNewestPerCwd: 0",
-				"",
-			].join("\n"),
-		);
+		await writeSession("archive-me", "complete", { ageDays: 10 });
+		await writeConfig(root, {
+			...DISABLED_CONFIG,
+			coldArchiveAfterDays: 30,
+			retainNewestGlobal: 1,
+			retainNewestPerCwd: 1,
+		});
+		await writeConfig(path.join(projectRoot, ".omp"), {
+			archive: true,
+			coldArchiveAfterDays: 7,
+			retainNewestGlobal: 0,
+			retainNewestPerCwd: 0,
+		});
 
-		const dryRun = await runGcCommand({ flags: { agentDir: root } });
+		const dryRun = await gc();
 
 		expect(dryRun.blobs).toBeUndefined();
-		expect(dryRun.archive?.wouldArchive).toBe(1);
-		expect(dryRun.archive?.archived).toBe(0);
+		expect(dryRun.archive).toMatchObject({ wouldArchive: 1, archived: 0 });
 		expect(dryRun.wal).toBeUndefined();
-		expect(await Bun.file(path.join(root, "agent.db")).exists()).toBe(false);
-		expect(await Bun.file(path.join(root, "settings.json.bak")).exists()).toBe(false);
+		expect(await exists(path.join(root, "agent.db"))).toBe(false);
+		expect(await exists(path.join(root, "settings.json.bak"))).toBe(false);
 
-		const applied = await runGcCommand({ flags: { agentDir: root, apply: true } });
+		const applied = await gc({ apply: true });
 
 		expect(applied.archive?.archived).toBe(1);
 	});
 });
 
 describe("runGcCommand history checkpoint", () => {
-	test("dry-run reports WAL checkpoint without truncating it", async () => {
+	test("dry-run reports the WAL checkpoint without truncating it; --apply checkpoints it", async () => {
 		const dbPath = getHistoryDbPath(root);
 		await fs.mkdir(path.dirname(dbPath), { recursive: true });
 		const db = new Database(dbPath);
@@ -1618,47 +1374,29 @@ describe("runGcCommand history checkpoint", () => {
 		const walPath = `${dbPath}-wal`;
 		const walBytes = (await fs.stat(walPath)).size;
 
-		const result = await runGcCommand({ flags: { agentDir: root, wal: true } });
-		const afterBytes = (await fs.stat(walPath)).size;
+		const dryRun = await gc({ wal: true });
+		const afterDryRunBytes = (await fs.stat(walPath)).size;
 		db.close();
 
-		expect(result.wal?.wouldCheckpoint).toBe(true);
-		expect(result.wal?.checkpointed).toBe(false);
-		expect(result.wal?.walBytes).toBeGreaterThan(0);
-		expect(afterBytes).toBe(walBytes);
-	});
+		expect(dryRun.wal).toMatchObject({ wouldCheckpoint: true, checkpointed: false });
+		expect(dryRun.wal?.walBytes).toBeGreaterThan(0);
+		expect(afterDryRunBytes).toBe(walBytes);
 
-	test("--apply checkpoints history WAL", async () => {
-		const dbPath = getHistoryDbPath(root);
-		await fs.mkdir(path.dirname(dbPath), { recursive: true });
-		const db = new Database(dbPath);
-		db.run("PRAGMA journal_mode=WAL");
-		db.run("CREATE TABLE history (id INTEGER PRIMARY KEY, prompt TEXT)");
-		db.run("INSERT INTO history (prompt) VALUES ('hello')");
-		db.close();
+		const applied = await gc({ wal: true, apply: true });
 
-		const result = await runGcCommand({ flags: { agentDir: root, wal: true, apply: true } });
-
-		expect(result.wal?.checkpointed).toBe(true);
-		expect(result.wal?.walBytes).toBe(0);
+		expect(applied.wal).toMatchObject({ checkpointed: true, walBytes: 0 });
 		// gc holds the last connection, so closing it after the TRUNCATE checkpoint deletes the WAL.
 		// Bun on macOS uses Apple's system SQLite, which persists the (truncated) WAL file instead.
-		if (process.platform === "darwin") {
-			expect((await fs.stat(`${dbPath}-wal`)).size).toBe(0);
-		} else {
-			expect(await Bun.file(`${dbPath}-wal`).exists()).toBe(false);
-		}
+		if (process.platform === "darwin") expect((await fs.stat(walPath)).size).toBe(0);
+		else expect(await exists(walPath)).toBe(false);
 	});
 
 	test("--apply propagates WAL checkpoint failures and releases the gc lock", async () => {
-		const dbPath = getHistoryDbPath(root);
-		await fs.mkdir(dbPath, { recursive: true });
+		await fs.mkdir(getHistoryDbPath(root), { recursive: true });
 
-		await expect(runGcCommand({ flags: { agentDir: root, wal: true, apply: true } })).rejects.toThrow(
-			"unable to open database file",
-		);
+		await expect(gc({ wal: true, apply: true })).rejects.toThrow("unable to open database file");
 
-		expect(await Bun.file(path.join(root, "gc.lock")).exists()).toBe(false);
+		expect(await exists(gcLock())).toBe(false);
 	});
 
 	test("--apply reports busy WAL checkpoints and releases the gc lock", async () => {
@@ -1675,11 +1413,11 @@ describe("runGcCommand history checkpoint", () => {
 			reader.query("SELECT * FROM history").all();
 			writer.run("INSERT INTO history (prompt) VALUES ('after-reader')");
 
-			await expect(runGcCommand({ flags: { agentDir: root, wal: true, apply: true } })).rejects.toThrow(
-				`WAL checkpoint failed for ${dbPath}: busy=1`,
-			);
+			await expect(
+				runGcCommand({ flags: { agentDir: root, wal: true, apply: true }, walBusyTimeoutMs: 50 }),
+			).rejects.toThrow(`WAL checkpoint failed for ${dbPath}: busy=1`);
 
-			expect(await Bun.file(path.join(root, "gc.lock")).exists()).toBe(false);
+			expect(await exists(gcLock())).toBe(false);
 		} finally {
 			try {
 				reader.run("COMMIT");
@@ -1687,12 +1425,12 @@ describe("runGcCommand history checkpoint", () => {
 			reader.close();
 			writer.close();
 		}
-	}, 10_000);
+	});
 });
 
 describe("runGcCommand session staging sweep", () => {
 	test("removes rewrite temps abandoned by killed writers, keeping in-flight and unrelated ones", async () => {
-		const live = await writeSession(root, "project", "live", "pending");
+		const live = await writeSession("live", "pending");
 		const abandoned = sessionStagingPath(live);
 		const inFlight = sessionStagingPath(live);
 		// Subagent transcripts nest inside the parent's artifacts directory.
@@ -1709,21 +1447,17 @@ describe("runGcCommand session staging sweep", () => {
 			await agePath(file);
 		}
 		await Bun.write(inFlight, "partial");
-		const flags = { agentDir: root, archive: true };
 
-		const dryRun = await runGcCommand({ flags });
+		const dryRun = await gc({ archive: true });
 		expect(dryRun.archive).toMatchObject({ wouldDeleteTemps: 3, deletedTemps: 0, tempBytes: 21 });
-		expect(await Bun.file(abandoned).exists()).toBe(true);
+		expect(await exists(abandoned)).toBe(true);
 
-		const applied = await runGcCommand({ flags: { ...flags, apply: true } });
+		const applied = await gc({ archive: true, apply: true });
 		expect(applied.archive).toMatchObject({ wouldDeleteTemps: 3, deletedTemps: 3, errors: [] });
-		for (const removed of [abandoned, nestedAbandoned, externalAbandoned]) {
-			expect(await Bun.file(removed).exists()).toBe(false);
-		}
-		for (const kept of [live, inFlight, externalFile, unrelated]) {
-			expect(await Bun.file(kept).exists()).toBe(true);
-		}
+		for (const removed of [abandoned, nestedAbandoned, externalAbandoned]) expect(await exists(removed)).toBe(false);
+		for (const kept of [live, inFlight, externalFile, unrelated]) expect(await exists(kept)).toBe(true);
 	});
+
 	test("sweeps the first-save temp of a missing registered session before its stale marker is pruned", async () => {
 		const target = path.join(root, "external-sessions", "first-save");
 		const marker = path.join(getCustomSessionFilesDir(root), "first-save");
@@ -1733,57 +1467,64 @@ describe("runGcCommand session staging sweep", () => {
 		await Bun.write(abandoned, "partial");
 		await agePath(abandoned);
 
-		const result = await runGcCommand({
-			flags: { agentDir: root, archive: true, stale: true, apply: true },
-		});
+		const result = await gc({ archive: true, stale: true, apply: true });
 
 		expect(result.archive).toMatchObject({ wouldDeleteTemps: 1, deletedTemps: 1, errors: [] });
 		expect(result.stale?.danglingMarkers).toBe(1);
-		expect(await Bun.file(marker).exists()).toBe(false);
-		expect(await Bun.file(abandoned).exists()).toBe(false);
-		expect(await Bun.file(target).exists()).toBe(false);
+		for (const removed of [marker, abandoned, target]) expect(await exists(removed)).toBe(false);
 	});
 });
 
 describe("runGcCommand cold-session archive", () => {
 	test("archives old completed sessions while honoring keep-count and active-status skips", async () => {
-		const archiveMe = await writeSession(root, "project", "archive-me", "complete", { ageDays: 90 });
+		const archiveMe = await writeSession("archive-me", "complete", { ageDays: 90 });
 		// 60d keeps keep-recent cold-eligible (>30d cutoff) yet unambiguously newer than
 		// archive-me's 90d, so retainNewestGlobal:1 deterministically protects it regardless
 		// of readdir order when two sessions would otherwise share an mtime millisecond.
-		const keepRecent = await writeSession(root, "project", "keep-recent", "complete", { ageDays: 60 });
-		const pending = await writeSession(root, "project", "pending", "pending", { ageDays: 90 });
-		const interrupted = await writeSession(root, "project", "interrupted", "interrupted", { ageDays: 90 });
-		await fs.mkdir(archiveMe.slice(0, -".jsonl".length), { recursive: true });
+		const keepRecent = await writeSession("keep-recent", "complete", { ageDays: 60 });
+		const pending = await writeSession("pending", "pending", { ageDays: 90 });
+		const interrupted = await writeSession("interrupted", "interrupted", { ageDays: 90 });
+		// A completed parent stays while a nested session under its artifacts is live.
+		const parent = await writeSession("parent", "complete", { ageDays: 90 });
+		const nested = path.join(parent.slice(0, -".jsonl".length), "Tan-nested.jsonl");
+		await writeJsonl(nested, [header("Tan-nested"), userMsg("waiting")], 90);
 		await Bun.write(path.join(archiveMe.slice(0, -".jsonl".length), "0.bash.log"), "artifact");
 		const original = await Bun.file(archiveMe).bytes();
 
-		const result = await runGcCommand({
-			flags: {
-				agentDir: root,
-				archive: true,
-				coldArchiveAfterDays: 30,
-				retainNewestGlobal: 1,
-				retainNewestPerCwd: 0,
-				apply: true,
-			},
-		});
-		const archived = path.join(root, "archive", "sessions", "project", "archive-me.jsonl.gz");
+		const result = await archiveGc({ retainNewestGlobal: 1 });
+		const archived = path.join(archiveDir(), "archive-me.jsonl.gz");
 
-		expect(result.archive?.archived).toBe(1);
-		expect(result.archive?.skippedActive).toBe(2);
-		expect(await Bun.file(archiveMe).exists()).toBe(false);
-		expect(await Bun.file(archived).exists()).toBe(true);
+		expect(result.archive).toMatchObject({ archived: 1, skippedActive: 3 });
+		expect(await exists(archiveMe)).toBe(false);
 		expect(new Uint8Array(gunzipSync(await Bun.file(archived).bytes()))).toEqual(original);
-		expect(await Bun.file(path.join(archived.slice(0, -".jsonl.gz".length), "0.bash.log")).exists()).toBe(true);
-		expect(await Bun.file(keepRecent).exists()).toBe(true);
-		expect(await Bun.file(pending).exists()).toBe(true);
-		expect(await Bun.file(interrupted).exists()).toBe(true);
+		expect(await exists(path.join(archiveDir(), "archive-me", "0.bash.log"))).toBe(true);
+		for (const kept of [keepRecent, pending, interrupted, parent, nested]) expect(await exists(kept)).toBe(true);
+		expect(await exists(path.join(archiveDir(), "parent.jsonl.gz"))).toBe(false);
+	});
+
+	test("keeps a session tree in place while its own or a nested session's lease is held", async () => {
+		const free = await writeSession("free", "complete", { ageDays: 90 });
+		const owned = await writeSession("owned", "complete", { ageDays: 90 });
+		const parent = await writeSession("parent", "complete", { ageDays: 90 });
+		const child = await writeJsonl(
+			path.join(parent.slice(0, -".jsonl".length), "child.jsonl"),
+			[header("child"), { type: "message", message: STATUS_TAIL.complete }],
+			90,
+		);
+
+		const [dryRun, applied] = await withLease("owned", owned, () =>
+			withLease("child", child, async () => [await archiveGc({ apply: false }), await archiveGc()]),
+		);
+
+		expect(dryRun.archive).toMatchObject({ wouldArchive: 1, skippedActive: 2 });
+		expect(applied.archive).toMatchObject({ archived: 1, skippedActive: 2, errors: [] });
+		expect(await exists(free)).toBe(false);
+		for (const kept of [owned, parent, child]) expect(await exists(kept)).toBe(true);
+		expect((await fs.readdir(archiveDir())).sort()).toEqual(["free.jsonl.gz"]);
 	});
 	test("an unqualified apply neither archives nor reclaims", async () => {
-		const cold = await writeSession(root, "project", "cold", "complete", { ageDays: 90 });
-		const orphan = await writeBlob(root, hashFor("orphan"), "orphan");
-		await agePath(orphan);
+		const cold = await writeSession("cold", "complete", { ageDays: 90 });
+		const orphan = await writeBlob("orphan");
 
 		// No phase flag, so the run takes its phases from settings — where
 		// archiving is off, because the session picker does not list what it
@@ -1791,276 +1532,141 @@ describe("runGcCommand cold-session archive", () => {
 		// cannot read it, and blob reclamation is off, because deciding that
 		// a blob is unreferenced cannot be made sound while sessions are
 		// being written. What is left cannot delete a session's data at all.
-		const result = await runGcCommand({ flags: { agentDir: root, apply: true } });
+		const result = await gc({ apply: true });
 
 		expect(result.archive).toBeUndefined();
 		expect(result.blobs).toBeUndefined();
-		expect(await Bun.file(cold).exists()).toBe(true);
-		expect(await Bun.file(orphan).exists()).toBe(true);
-		expect(await Bun.file(path.join(root, "archive", "sessions", "project", "cold.jsonl.gz")).exists()).toBe(false);
+		expect(await exists(cold)).toBe(true);
+		expect(await exists(orphan.file)).toBe(true);
+		expect(await exists(path.join(archiveDir(), "cold.jsonl.gz"))).toBe(false);
 	});
 
 	test("keeps the source journal when compression encounters a read error", async () => {
-		const session = await writeSession(root, "project", "compression-error", "complete", { ageDays: 90 });
+		const session = await writeSession("compression-error", "complete", { ageDays: 90 });
 		const original = await Bun.file(session).bytes();
-		const archiveDir = path.join(root, "archive", "sessions", "project");
-		const realFile = Bun.file.bind(Bun);
-		const fileSpy = spyOn(Bun, "file").mockImplementation((source, options) => {
-			const file = realFile(source as string, options);
-			if (source === session) {
-				file.stream = () => {
-					let yielded = false;
-					return new ReadableStream<Uint8Array<ArrayBuffer>>({
-						pull(controller) {
-							if (yielded) controller.error(new Error("compression read failed"));
-							else {
-								yielded = true;
-								controller.enqueue(original.subarray(0, original.length / 2));
-							}
-						},
-					});
-				};
-			}
-			return file;
-		});
-		let result: GcResult;
-		try {
-			result = await runGcCommand({
-				flags: {
-					agentDir: root,
-					archive: true,
-					apply: true,
-					coldArchiveAfterDays: 0,
-					retainNewestGlobal: 0,
-					retainNewestPerCwd: 0,
-				},
-			});
-		} finally {
-			fileSpy.mockRestore();
-		}
+		const half = original.subarray(0, original.length / 2);
+		spyFileStreams(new Map([[session, [half]]]), new Error("compression read failed"));
 
-		expect(result.archive?.archived).toBe(0);
-		expect(result.archive?.errors).toEqual([`${session}: compression read failed`]);
+		const result = await archiveGc();
+
+		expect(result.archive).toMatchObject({ archived: 0, errors: [`${session}: compression read failed`] });
 		expect(await Bun.file(session).bytes()).toEqual(original);
-		expect(await fs.readdir(archiveDir)).toEqual([]);
-		expect(await Bun.file(path.join(root, "gc.lock")).exists()).toBe(false);
+		expect(await fs.readdir(archiveDir())).toEqual([]);
+		expect(await exists(gcLock())).toBe(false);
 	});
 
-	test("restores byte-identical journal bytes when moving artifacts fails after compression", async () => {
-		const session = await writeSession(root, "project", "rollback", "complete");
-		const header = JSON.stringify({
-			type: "session",
-			version: 3,
-			id: "rollback",
-			timestamp: "2026-01-01T00:00:00.000Z",
-			cwd: "/tmp",
-		});
-		const message = JSON.stringify({
-			type: "message",
-			message: { role: "assistant", content: [{ type: "text", text: "界".repeat(8 * 1024) }] },
-		});
-		const original = new TextEncoder().encode(`${header}\r\n${message}`);
-		await Bun.write(session, original);
+	/** An old session with one retained artifact; returns the journal and artifacts dir paths. */
+	async function writeSessionWithArtifact(id: string, journal?: Uint8Array) {
+		const session = journal
+			? path.join(sessionsDir(), `${id}.jsonl`)
+			: await writeSession(id, "complete", { blobRef: "界".repeat(12 * 1024) });
+		if (journal) await Bun.write(session, journal);
 		await agePath(session, 90);
 		const artifacts = session.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "0.bash.log"), "retained artifact");
-		const archiveDir = path.join(root, "archive", "sessions", "project");
+		return { session, artifacts, archive: path.join(archiveDir(), `${id}.jsonl.gz`) };
+	}
+
+	test("restores byte-identical journal bytes when moving artifacts fails after compression", async () => {
+		const message = { role: "assistant", content: [{ type: "text", text: "界".repeat(8 * 1024) }] };
+		const original = new TextEncoder().encode(
+			`${JSON.stringify(header("rollback"))}\r\n${JSON.stringify({ type: "message", message })}`,
+		);
+		const { session, artifacts } = await writeSessionWithArtifact("rollback", original);
 		const cpSpy = spyOn(fs, "cp").mockImplementation(async source => {
 			if (String(source) !== artifacts) throw new Error(`unexpected copy of ${String(source)}`);
 			throw new Error("artifact move failed");
 		});
 		let result: GcResult;
 		try {
-			result = await runGcCommand({
-				flags: {
-					agentDir: root,
-					archive: true,
-					apply: true,
-					coldArchiveAfterDays: 0,
-					retainNewestGlobal: 0,
-					retainNewestPerCwd: 0,
-				},
-			});
+			result = await archiveGc();
 		} finally {
 			cpSpy.mockRestore();
 		}
-
-		expect(result.archive?.archived).toBe(0);
-		expect(result.archive?.errors).toEqual([`${session}: artifact move failed`]);
+		expect(result.archive).toMatchObject({ archived: 0, errors: [`${session}: artifact move failed`] });
 		expect(await Bun.file(session).bytes()).toEqual(original);
 		expect(await Bun.file(path.join(artifacts, "0.bash.log")).text()).toBe("retained artifact");
-		expect(await fs.readdir(archiveDir)).toEqual([]);
-		expect((await fs.readdir(path.dirname(session))).sort()).toEqual(["rollback", "rollback.jsonl"]);
+		expect(await fs.readdir(archiveDir())).toEqual([]);
+		expect((await fs.readdir(sessionsDir())).sort()).toEqual(["rollback", "rollback.jsonl"]);
 	});
 
 	test("does not publish a partial restored journal when rollback gzip validation fails", async () => {
-		const session = await writeSession(root, "project", "rollback-corrupt", "complete", {
-			blobRef: "界".repeat(12 * 1024),
-			ageDays: 90,
-		});
-		const artifacts = session.slice(0, -".jsonl".length);
-		await Bun.write(path.join(artifacts, "0.bash.log"), "retained artifact");
-		const archive = path.join(root, "archive", "sessions", "project", "rollback-corrupt.jsonl.gz");
+		const { session, artifacts, archive } = await writeSessionWithArtifact("rollback-corrupt");
 		const cpSpy = spyOn(fs, "cp").mockImplementation(async source => {
 			if (String(source) !== artifacts) throw new Error(`unexpected copy of ${String(source)}`);
-			const bytes = await Bun.file(archive).bytes();
-			await Bun.write(archive, bytes.subarray(0, -4));
+			await Bun.write(archive, (await Bun.file(archive).bytes()).subarray(0, -4));
 			throw new Error("artifact move failed");
 		});
 		let result: GcResult;
 		try {
-			result = await runGcCommand({
-				flags: {
-					agentDir: root,
-					archive: true,
-					apply: true,
-					coldArchiveAfterDays: 0,
-					retainNewestGlobal: 0,
-					retainNewestPerCwd: 0,
-				},
-			});
+			result = await archiveGc();
 		} finally {
 			cpSpy.mockRestore();
 		}
-
-		expect(result.archive?.archived).toBe(0);
-		expect(result.archive?.errors).toEqual([`${session}: artifact move failed`]);
-		expect(await Bun.file(session).exists()).toBe(false);
-		expect(await Bun.file(archive).exists()).toBe(true);
+		expect(result.archive).toMatchObject({ archived: 0, errors: [`${session}: artifact move failed`] });
+		expect(await exists(session)).toBe(false);
+		expect(await exists(archive)).toBe(true);
 		expect(await Bun.file(path.join(artifacts, "0.bash.log")).text()).toBe("retained artifact");
-		expect(await fs.readdir(path.dirname(session))).toEqual(["rollback-corrupt"]);
+		expect(await fs.readdir(sessionsDir())).toEqual(["rollback-corrupt"]);
 	});
 
 	test("does not publish a partial restored journal when the rollback destination fails", async () => {
-		const session = await writeSession(root, "project", "rollback-write", "complete", { ageDays: 90 });
+		const { session, archive } = await writeSessionWithArtifact("rollback-write");
 		const original = await Bun.file(session).bytes();
-		const artifacts = session.slice(0, -".jsonl".length);
-		await Bun.write(path.join(artifacts, "0.bash.log"), "retained artifact");
-		const archive = path.join(root, "archive", "sessions", "project", "rollback-write.jsonl.gz");
-		const rename = fs.rename.bind(fs);
-		const renameSpy = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
-			if (String(destination) === session) throw new Error("rollback publish failed");
-			await rename(source, destination);
+		// Restored transcripts publish without replacement; fail that real publisher
+		// (before any unsupported-filesystem link fallback) at the session path.
+		const publish = fsPublication.renameNoReplace;
+		spyOn(fsPublication, "renameNoReplace").mockImplementation(async (source, destination) => {
+			if (destination === session) throw new Error("rollback publish failed");
+			return publish(source, destination);
 		});
 		const cpSpy = spyOn(fs, "cp").mockImplementation(async () => {
 			throw new Error("artifact move failed");
 		});
 		let result: GcResult;
 		try {
-			result = await runGcCommand({
-				flags: {
-					agentDir: root,
-					archive: true,
-					apply: true,
-					coldArchiveAfterDays: 0,
-					retainNewestGlobal: 0,
-					retainNewestPerCwd: 0,
-				},
-			});
+			result = await archiveGc();
 		} finally {
 			cpSpy.mockRestore();
-			renameSpy.mockRestore();
 		}
 
-		expect(result.archive?.archived).toBe(0);
-		expect(result.archive?.errors).toEqual([`${session}: artifact move failed`]);
-		expect(await Bun.file(session).exists()).toBe(false);
+		expect(result.archive).toMatchObject({ archived: 0, errors: [`${session}: artifact move failed`] });
+		expect(await exists(session)).toBe(false);
 		expect(new Uint8Array(gunzipSync(await Bun.file(archive).bytes()))).toEqual(original);
-		expect(await fs.readdir(path.dirname(session))).toEqual(["rollback-write"]);
-	});
-
-	test("skips archiving parent sessions with live nested sessions", async () => {
-		const parent = await writeSession(root, "project", "parent", "complete", { ageDays: 90 });
-		const artifactsDir = parent.slice(0, -".jsonl".length);
-		const nested = path.join(artifactsDir, "Tan-nested.jsonl");
-		await fs.mkdir(artifactsDir, { recursive: true });
-		await Bun.write(
-			nested,
-			[
-				JSON.stringify({ type: "session", version: 3, id: "Tan-nested", timestamp: "2026-01-01T00:00:00.000Z" }),
-				JSON.stringify({ type: "message", message: { role: "user", content: "waiting" } }),
-				"",
-			].join("\n"),
-		);
-		await agePath(nested, 90);
-
-		const result = await runGcCommand({
-			flags: {
-				agentDir: root,
-				archive: true,
-				coldArchiveAfterDays: 30,
-				retainNewestGlobal: 0,
-				retainNewestPerCwd: 0,
-				apply: true,
-			},
-		});
-
-		expect(result.archive?.skippedActive).toBe(1);
-		expect(result.archive?.archived).toBe(0);
-		expect(await Bun.file(parent).exists()).toBe(true);
-		expect(await Bun.file(nested).exists()).toBe(true);
-		expect(await Bun.file(path.join(root, "archive", "sessions", "project", "parent.jsonl.gz")).exists()).toBe(false);
+		expect(await fs.readdir(sessionsDir())).toEqual(["rollback-write"]);
 	});
 
 	test("keeps every prompt-history, title and stats row for a session it only archived", async () => {
-		const session = await writeSession(root, "project", "archive-me", "complete", { ageDays: 90 });
+		const session = await writeSession("archive-me", "complete", { ageDays: 90 });
 		const historyDbPath = getHistoryDbPath(root);
 		await fs.mkdir(path.dirname(historyDbPath), { recursive: true });
-		const history = new Database(historyDbPath);
-		history.run("CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, prompt TEXT NOT NULL, session_id TEXT)");
-		history.run("CREATE VIRTUAL TABLE history_fts USING fts5(prompt, content='history', content_rowid='id')");
-		history.run("INSERT INTO history (prompt, session_id) VALUES ('archived prompt', 'archive-me')");
-		history.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
-		history.run("CREATE TABLE session_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL)");
-		history.run("INSERT INTO session_titles (session_id, title) VALUES ('archive-me', 'archived title')");
-		history.close();
-		const statsDbPath = path.join(root, "stats.db");
-		const statsTables = ["messages", "user_messages", "tool_calls", "file_offsets"] as const;
-		const stats = new Database(statsDbPath);
-		for (const table of statsTables) {
-			stats.run(`CREATE TABLE ${table} (session_file TEXT NOT NULL)`);
-			stats.query(`INSERT INTO ${table} (session_file) VALUES (?)`).run(session);
+		const historyDb = new Database(historyDbPath);
+		historyDb.run(HISTORY_TABLE);
+		historyDb.run("CREATE VIRTUAL TABLE history_fts USING fts5(prompt, content='history', content_rowid='id')");
+		historyDb.run("INSERT INTO history (prompt, session_id) VALUES ('archived prompt', 'archive-me')");
+		historyDb.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
+		historyDb.run("CREATE TABLE session_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL)");
+		historyDb.run("INSERT INTO session_titles (session_id, title) VALUES ('archive-me', 'archived title')");
+		historyDb.close();
+		seedStats(Object.fromEntries(STATS_TABLES.map(table => [table, [session]])));
+
+		const result = await archiveGc();
+
+		expect(result.archive).toMatchObject({ archived: 1, errors: [] });
+		expect(await exists(session)).toBe(false);
+		expect(await exists(path.join(archiveDir(), "archive-me.jsonl.gz"))).toBe(true);
+		expect(history("SELECT session_id FROM history")).toEqual([{ session_id: "archive-me" }]);
+		expect(history("SELECT h.session_id FROM history_fts f JOIN history h ON h.id = f.rowid")).toEqual([
+			{ session_id: "archive-me" },
+		]);
+		expect(history("SELECT session_id FROM session_titles")).toEqual([{ session_id: "archive-me" }]);
+		for (const table of STATS_TABLES) {
+			expect(stats(`SELECT session_file FROM ${table}`)).toEqual([{ session_file: session }]);
 		}
-		stats.close();
-
-		const result = await runGcCommand({
-			flags: {
-				agentDir: root,
-				archive: true,
-				coldArchiveAfterDays: 30,
-				retainNewestGlobal: 0,
-				retainNewestPerCwd: 0,
-				apply: true,
-			},
-		});
-
-		const historyCheck = new Database(historyDbPath);
-		const historyRows = historyCheck.query("SELECT session_id FROM history").all();
-		const ftsRows = historyCheck
-			.query("SELECT h.session_id FROM history_fts f JOIN history h ON h.id = f.rowid")
-			.all();
-		const titleRows = historyCheck.query("SELECT session_id FROM session_titles").all();
-		historyCheck.close();
-		const statsCheck = new Database(statsDbPath);
-		const statsRows = Object.fromEntries(
-			statsTables.map(table => [table, statsCheck.query(`SELECT session_file FROM ${table}`).all()]),
-		);
-		statsCheck.close();
-
-		expect(result.archive?.archived).toBe(1);
-		expect(result.archive?.errors).toEqual([]);
-		expect(await Bun.file(session).exists()).toBe(false);
-		expect(await Bun.file(path.join(root, "archive", "sessions", "project", "archive-me.jsonl.gz")).exists()).toBe(
-			true,
-		);
-		expect(historyRows).toEqual([{ session_id: "archive-me" }]);
-		expect(ftsRows).toEqual([{ session_id: "archive-me" }]);
-		expect(titleRows).toEqual([{ session_id: "archive-me" }]);
-		expect(statsRows).toEqual(Object.fromEntries(statsTables.map(table => [table, [{ session_file: session }]])));
 	});
 
 	test("CLI returns nonzero status when apply records GC errors", async () => {
-		const session = await writeSession(root, "project", "archive-me", "complete", { ageDays: 90 });
+		const session = await writeSession("archive-me", "complete", { ageDays: 90 });
 		const artifacts = session.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "0.bash.log"), "artifact");
 		const cpSpy = spyOn(fs, "cp").mockImplementation(async source => {
@@ -2068,19 +1674,9 @@ describe("runGcCommand cold-session archive", () => {
 			throw new Error("artifact move failed");
 		});
 		try {
-			await runCli([
-				"gc",
-				"--agent-dir",
-				root,
-				"--archive",
-				"--cold-archive-after-days",
-				"30",
-				"--retain-newest-global",
-				"0",
-				"--retain-newest-per-cwd",
-				"0",
-				"--apply",
-			]);
+			const archiveFlags =
+				"--archive --cold-archive-after-days 30 --retain-newest-global 0 --retain-newest-per-cwd 0";
+			await runCli(["gc", "--agent-dir", root, ...archiveFlags.split(" "), "--apply"]);
 		} finally {
 			cpSpy.mockRestore();
 		}
@@ -2092,102 +1688,48 @@ describe("runGcCommand cold-session archive", () => {
 	});
 
 	test("does not archive fresh completed sessions that may still be live", async () => {
-		const session = await writeSession(root, "project", "fresh-complete", "complete");
+		const session = await writeSession("fresh-complete");
 
-		const result = await runGcCommand({
-			flags: {
-				agentDir: root,
-				archive: true,
-				coldArchiveAfterDays: 0,
-				retainNewestGlobal: 0,
-				retainNewestPerCwd: 0,
-				apply: true,
-			},
-		});
+		const result = await archiveGc({ coldArchiveAfterDays: 0 });
 
-		expect(result.archive?.archived).toBe(0);
-		expect(result.archive?.skippedActive).toBe(1);
-		expect(await Bun.file(session).exists()).toBe(true);
+		expect(result.archive).toMatchObject({ archived: 0, skippedActive: 1 });
+		expect(await exists(session)).toBe(true);
 	});
 
 	test("dry-run does not recover orphaned session backups", async () => {
-		const sessionDir = path.join(getSessionsDir(root), "project");
-		await fs.mkdir(sessionDir, { recursive: true });
-		const primary = path.join(sessionDir, "lost.jsonl");
-		const backup = path.join(sessionDir, "lost.jsonl.1234567890.bak");
-		await Bun.write(
-			backup,
-			`${JSON.stringify({ type: "session", version: 3, id: "lost", timestamp: "2026-01-01T00:00:00.000Z" })}\n`,
-		);
+		const backup = await writeJsonl(path.join(sessionsDir(), "lost.jsonl.1234567890.bak"), [header("lost")]);
 
-		const result = await runGcCommand({ flags: { agentDir: root, archive: true } });
+		const result = await gc({ archive: true });
 
 		expect(result.archive?.scanned).toBe(0);
-		expect(await Bun.file(backup).exists()).toBe(true);
-		expect(await Bun.file(primary).exists()).toBe(false);
-	});
-
-	test("sweeps blobs only after scanning references in compressed archived sessions", async () => {
-		const referencedHash = hashFor("archived-reference");
-		const referenced = await writeBlob(root, referencedHash, "referenced");
-		await writeBlob(root, hashFor("orphan"), "orphan");
-		await agePath(path.join(getBlobsDir(root), hashFor("orphan")));
-		await writeSession(root, "project", "archive-me", "complete", {
-			ageDays: 90,
-			blobRef: `blob:sha256:${referencedHash}`,
-		});
-
-		await runGcCommand({
-			flags: {
-				agentDir: root,
-				archive: true,
-				coldArchiveAfterDays: 30,
-				retainNewestGlobal: 0,
-				retainNewestPerCwd: 0,
-				apply: true,
-			},
-		});
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
-
-		expect(result.blobs?.wouldDelete).toBe(1);
-		expect(await Bun.file(referenced).exists()).toBe(true);
+		expect(await exists(backup)).toBe(true);
+		expect(await exists(path.join(sessionsDir(), "lost.jsonl"))).toBe(false);
 	});
 });
 
 describe("runGcCommand lock handling", () => {
-	test("refuses an active gc lock", async () => {
-		const lockPath = path.join(root, "gc.lock");
-		await Bun.write(lockPath, `${process.pid}\n${new Date().toISOString()}\n`);
+	test.each([
+		{ state: "an active gc lock", takeover: false },
+		{ state: "a stale gc lock while its takeover is already in progress", takeover: true },
+	])("refuses $state", async ({ takeover }) => {
+		const live = `${process.pid}\n${new Date().toISOString()}\n`;
+		const breakerPath = `${gcLock()}.break`;
+		await Bun.write(gcLock(), takeover ? "999999999\n2026-01-01T00:00:00.000Z\n" : live);
+		if (takeover) await Bun.write(breakerPath, live);
 
-		await expect(runGcCommand({ flags: { agentDir: root, blobs: true } })).rejects.toThrow(
-			`GC already running: ${lockPath}`,
-		);
-		expect(await Bun.file(lockPath).exists()).toBe(true);
+		await expect(gc({ blobs: true })).rejects.toThrow(`GC already running: ${gcLock()}`);
+		expect(await exists(gcLock())).toBe(true);
+		expect(await exists(breakerPath)).toBe(takeover);
 	});
 
 	test("breaks stale gc locks before running", async () => {
-		const lockPath = path.join(root, "gc.lock");
-		await Bun.write(lockPath, "999999999\n2026-01-01T00:00:00.000Z\n");
-		const blob = await writeBlob(root, hashFor("orphan"), "orphan");
-		await agePath(blob);
+		await Bun.write(gcLock(), "999999999\n2026-01-01T00:00:00.000Z\n");
+		await writeBlob("orphan");
 
-		const result = await runGcCommand({ flags: { agentDir: root, blobs: true } });
+		const result = await gc({ blobs: true });
 
 		expect(result.blobs?.wouldDelete).toBe(1);
-		expect(await Bun.file(lockPath).exists()).toBe(false);
-	});
-
-	test("does not break gc locks while stale-lock takeover is already in progress", async () => {
-		const lockPath = path.join(root, "gc.lock");
-		const breakerPath = `${lockPath}.break`;
-		await Bun.write(lockPath, "999999999\n2026-01-01T00:00:00.000Z\n");
-		await Bun.write(breakerPath, `${process.pid}\n${new Date().toISOString()}\n`);
-
-		await expect(runGcCommand({ flags: { agentDir: root, blobs: true } })).rejects.toThrow(
-			`GC already running: ${lockPath}`,
-		);
-		expect(await Bun.file(lockPath).exists()).toBe(true);
-		expect(await Bun.file(breakerPath).exists()).toBe(true);
+		expect(await exists(gcLock())).toBe(false);
 	});
 });
 
@@ -2205,10 +1747,9 @@ describe("runGcCommand stale state", () => {
 		const projectDir = path.join(root, "project");
 		const liveSession = path.join(projectDir, "live.jsonl");
 		await Bun.write(liveSession, "{}\n");
-		const goneSession = path.join(projectDir, "deleted.jsonl");
 		const markers = getCustomSessionFilesDir(root);
 		const crumbs = getTerminalSessionsDir(root);
-		const danglingMarker = await writeAged(markers, "dangling", goneSession, 2);
+		const danglingMarker = await writeAged(markers, "dangling", path.join(projectDir, "deleted.jsonl"), 2);
 		const liveMarker = await writeAged(markers, "live", liveSession, 2);
 		// A lazy session records its marker before the transcript exists.
 		const lazyMarker = await writeAged(markers, "lazy", path.join(projectDir, "lazy.jsonl"));
@@ -2218,18 +1759,14 @@ describe("runGcCommand stale state", () => {
 		// exists, however long the terminal idles.
 		const freshCrumb = await writeAged(crumbs, "tty-fresh", `${projectDir}\nlazy.jsonl\nfresh\n`, 2);
 
-		const dryRun = await runGcCommand({ flags: { agentDir: root, ...staleFlags } });
+		const dryRun = await gc(staleFlags);
 		expect(dryRun.stale).toMatchObject({ danglingMarkers: 1, staleBreadcrumbs: 1, wouldDelete: 2, deleted: 0 });
-		expect(await Bun.file(danglingMarker).exists()).toBe(true);
-		expect(await Bun.file(goneCrumb).exists()).toBe(true);
+		for (const pending of [danglingMarker, goneCrumb]) expect(await exists(pending)).toBe(true);
 
-		const applied = await runGcCommand({ flags: { agentDir: root, ...staleFlags, apply: true } });
+		const applied = await gc({ ...staleFlags, apply: true });
 		expect(applied.stale).toMatchObject({ wouldDelete: 2, deleted: 2, errors: [] });
-		expect(await Bun.file(danglingMarker).exists()).toBe(false);
-		expect(await Bun.file(goneCrumb).exists()).toBe(false);
-		for (const kept of [liveMarker, lazyMarker, liveCrumb, freshCrumb]) {
-			expect(await Bun.file(kept).exists()).toBe(true);
-		}
+		for (const removed of [danglingMarker, goneCrumb]) expect(await exists(removed)).toBe(false);
+		for (const kept of [liveMarker, lazyMarker, liveCrumb, freshCrumb]) expect(await exists(kept)).toBe(true);
 	});
 
 	test("--apply expires reports and collab replicas beyond both the newest-count and age limits", async () => {
@@ -2249,17 +1786,13 @@ describe("runGcCommand stale state", () => {
 		const oldReplicaArtifact = await writeAged(path.join(collabDir, "room-old"), "1.bash.log", "out");
 		const oldReplicaMarker = await writeAged(getCustomSessionFilesDir(agentDir), hashPath(oldReplica), oldReplica);
 
-		const result = await runGcCommand({
-			flags: { agentDir, stale: true, staleRetainNewest: 1, staleRetainDays: 30, apply: true },
-		});
+		const result = await gc({ agentDir, stale: true, staleRetainNewest: 1, staleRetainDays: 30, apply: true });
 
 		expect(result.stale).toMatchObject({ expiredReports: 2, expiredReplicas: 1, deleted: 3, errors: [] });
 		for (const removed of [...oldReports, oldReplica, oldReplicaArtifact, oldReplicaMarker]) {
-			expect(await Bun.file(removed).exists()).toBe(false);
+			expect(await exists(removed)).toBe(false);
 		}
-		for (const kept of [newestReport, youngReport, unrelated, liveReplica]) {
-			expect(await Bun.file(kept).exists()).toBe(true);
-		}
+		for (const kept of [newestReport, youngReport, unrelated, liveReplica]) expect(await exists(kept)).toBe(true);
 	});
 
 	test("--apply keeps old collab replicas a terminal resumes or a running guest holds open", async () => {
@@ -2269,45 +1802,27 @@ describe("runGcCommand stale state", () => {
 		// Unique per run: the lease is machine-wide, so a fixed id would contend
 		// with the same test running concurrently elsewhere.
 		const heldId = Bun.randomUUIDv7();
-		const held = await writeAged(
-			collabDir,
-			"room-held.jsonl",
-			`${JSON.stringify({ type: "session", id: heldId, timestamp: new Date().toISOString(), cwd: root })}\n`,
-			60,
-		);
+		const heldHeader = { type: "session", id: heldId, timestamp: new Date().toISOString(), cwd: root };
+		const held = await writeAged(collabDir, "room-held.jsonl", jsonl([heldHeader]), 60);
 		const idle = await writeAged(collabDir, "room-idle.jsonl", "{}\n", 60);
 		// `--continue` in this terminal reopens the replica it last switched to.
 		await writeAged(getTerminalSessionsDir(agentDir), "tty-guest", `${root}\n${resumed}\n`);
 		// A live guest writing its replica holds the session's ownership lease.
-		const release = new FileSessionStorage().claimSession(heldId, held);
-		if (!release) throw new Error("Expected to claim the replica lease");
-		let result: GcResult;
-		try {
-			result = await runGcCommand({
-				flags: { agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true },
-			});
-		} finally {
-			release();
-		}
+		const result = await withLease(heldId, held, () =>
+			gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true }),
+		);
 
 		expect(result.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });
-		expect(await Bun.file(idle).exists()).toBe(false);
-		expect(await Bun.file(resumed).exists()).toBe(true);
-		expect(await Bun.file(held).exists()).toBe(true);
+		expect(await exists(idle)).toBe(false);
+		for (const kept of [resumed, held]) expect(await exists(kept)).toBe(true);
 	});
 
 	test("an unqualified run leaves stale state alone unless gc.stale is enabled", async () => {
-		await writeConfig(root, ["gc:", "  blobs: false", "  archive: false", "  wal: false", ""].join("\n"));
+		await writeConfig(root, DISABLED_CONFIG);
+		expect((await gc()).stale).toBeUndefined();
 
-		const unqualified = await runGcCommand({ flags: { agentDir: root } });
-		expect(unqualified.stale).toBeUndefined();
-
-		await writeConfig(
-			root,
-			["gc:", "  blobs: false", "  archive: false", "  wal: false", "  stale: true", ""].join("\n"),
-		);
-		const enabled = await runGcCommand({ flags: { agentDir: root } });
-		expect(enabled.stale?.wouldDelete).toBe(0);
+		await writeConfig(root, { ...DISABLED_CONFIG, stale: true });
+		expect((await gc()).stale?.wouldDelete).toBe(0);
 	});
 });
 
@@ -2341,6 +1856,7 @@ describe("runGcCommand session compression", () => {
 		`${JSON.stringify({ type: "message", message: { role: "toolResult", content: "line ".repeat(40) } })}\n`.repeat(
 			400,
 		);
+	const compressGc = (flags: GcCommandFlags = {}) => gc({ compress: true, ...flags });
 
 	/** Ages `file` to a timestamp with sub-millisecond digits, which a `Date` cannot carry. */
 	async function agePathSubMs(file: string, ageDays: number): Promise<void> {
@@ -2349,13 +1865,12 @@ describe("runGcCommand session compression", () => {
 	}
 
 	/** An idle session with a compressible transcript and one artifact; filler precedes its final turn. */
-	async function writeIdleSession(id: string, status: "complete" | "pending" = "complete", ageDays = 30) {
-		const file = await writeSession(root, "project", id, status);
+	async function writeIdleSession(status: "complete" | "pending" = "complete", ageDays = 30, id = Bun.randomUUIDv7()) {
+		const file = await writeSession(id, status);
 		const lines = (await Bun.file(file).text()).split("\n");
 		lines.splice(1, 0, filler.trimEnd());
 		await Bun.write(file, lines.join("\n"));
 		const artifact = path.join(file.slice(0, -".jsonl".length), "1.bash.log");
-		await fs.mkdir(path.dirname(artifact), { recursive: true });
 		await Bun.write(artifact, filler);
 		await agePathSubMs(artifact, ageDays);
 		await agePathSubMs(file, ageDays);
@@ -2373,20 +1888,20 @@ describe("runGcCommand session compression", () => {
 	}
 
 	test.skipIf(supported)("reports the phase unsupported without touching sessions", async () => {
-		const { file } = await writeIdleSession(Bun.randomUUIDv7());
+		const { file } = await writeIdleSession();
 		const before = await snapshot(file);
 
-		const result = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
+		const result = await compressGc({ apply: true });
 
 		expect(result.compress).toMatchObject({ supported: false, scanned: 0, compressed: 0, errors: [] });
 		expect(await snapshot(file)).toEqual(before);
 	});
 
 	test.skipIf(!compresses)("--apply stores an idle session compressed with identical bytes and mtimes", async () => {
-		const { file, artifact } = await writeIdleSession(Bun.randomUUIDv7());
+		const { file, artifact } = await writeIdleSession();
 		const before = await Promise.all([snapshot(file), snapshot(artifact)]);
 
-		const result = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
+		const result = await compressGc({ apply: true });
 
 		expect(result.compress).toMatchObject({
 			supported: true,
@@ -2405,71 +1920,61 @@ describe("runGcCommand session compression", () => {
 		}
 		expect((await fs.readdir(path.dirname(file))).filter(name => name.startsWith(".omp-gc-compress-"))).toEqual([]);
 
-		const rerun = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
+		const rerun = await compressGc({ apply: true });
 		expect(rerun.compress).toMatchObject({ wouldCompress: 0, compressed: 0 });
-	});
-
-	test("a dry run reports candidates without rewriting them", async () => {
-		const batches = fakeCompressionBackend();
-		const { file } = await writeIdleSession(Bun.randomUUIDv7());
-		const before = await snapshot(file);
-
-		const result = await runGcCommand({ flags: { agentDir: root, compress: true } });
-
-		expect(result.compress).toMatchObject({ sessions: 1, wouldCompress: 2, compressed: 0 });
-		expect(batches).toEqual([]);
-		expect(await snapshot(file)).toEqual(before);
 	});
 
 	test("a session whose artifact tree cannot be read does not stop the run", async () => {
 		fakeCompressionBackend();
-		const broken = await writeIdleSession(Bun.randomUUIDv7());
+		const broken = await writeIdleSession();
 		// A file where the artifact directory belongs makes the tree scan fail with ENOTDIR.
 		await fs.rm(path.dirname(broken.artifact), { recursive: true });
 		await Bun.write(path.dirname(broken.artifact), "not a directory");
-		await writeIdleSession(Bun.randomUUIDv7());
+		await writeIdleSession();
 
-		const result = await runGcCommand({ flags: { agentDir: root, compress: true, wal: true, apply: true } });
+		const result = await compressGc({ wal: true, apply: true });
 
 		expect(result.compress).toMatchObject({ scanned: 2, sessions: 1, compressed: 2 });
 		expect(result.compress?.errors).toEqual([expect.stringContaining(broken.file)]);
 		expect(result.wal).toBeDefined();
 	});
 
-	test("--apply removes only the scratch dirs a killed run left behind", async () => {
+	test("a dry run reports candidates without rewriting them; --apply removes only the scratch dirs a killed run left", async () => {
 		// Only the APFS copy-and-swap uses scratch directories.
-		fakeCompressionBackend("apfs");
-		const { file, artifact } = await writeIdleSession(Bun.randomUUIDv7());
+		const batches = fakeCompressionBackend("apfs");
+		const { file, artifact } = await writeIdleSession();
 		const inSessions = path.join(path.dirname(file), ".omp-gc-compress-a1b2c3");
-		const inArchive = path.join(root, "archive", "sessions", "project", "x", ".omp-gc-compress-d4e5f6");
+		const inArchive = path.join(archiveDir(), "x", ".omp-gc-compress-d4e5f6");
 		for (const dir of [inSessions, inArchive]) {
-			await fs.mkdir(dir, { recursive: true });
 			await Bun.write(path.join(dir, ".omp-gc-compress-owner"), "");
 			await Bun.write(path.join(dir, "copy.jsonl"), filler);
 		}
 		// An artifact that merely shares the name carries no owner marker.
 		const userArtifact = path.join(path.dirname(artifact), ".omp-gc-compress-notes", "keep.txt");
-		await fs.mkdir(path.dirname(userArtifact), { recursive: true });
 		await Bun.write(userArtifact, "keep");
 
-		const dryRun = await runGcCommand({ flags: { agentDir: root, compress: true } });
-		expect(dryRun.compress?.leftoverScratchDirs).toBe(2);
-		expect(await Bun.file(path.join(inSessions, "copy.jsonl")).exists()).toBe(true);
+		const before = await snapshot(file);
 
-		const applied = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
+		const dryRun = await compressGc();
+		expect(dryRun.compress).toMatchObject({ sessions: 1, wouldCompress: 2, compressed: 0, leftoverScratchDirs: 2 });
+		expect(batches).toEqual([]);
+		expect(await snapshot(file)).toEqual(before);
+		expect(await exists(path.join(inSessions, "copy.jsonl"))).toBe(true);
+
+		const applied = await compressGc({ apply: true });
 		expect(applied.compress).toMatchObject({ leftoverScratchDirs: 2, compressed: 2, errors: [] });
 		for (const dir of [inSessions, inArchive]) expect(await fs.exists(dir)).toBe(false);
 		expect(await Bun.file(userArtifact).text()).toBe("keep");
 	});
 
 	test.skipIf(!apfsCompresses)("a failed batch still counts its files as allocated afterwards", async () => {
-		const { file, artifact } = await writeIdleSession(Bun.randomUUIDv7());
+		const { file, artifact } = await writeIdleSession();
 		const artifactBefore = await snapshot(artifact);
 		// A read-only artifact dir cannot hold the scratch copy, so only the transcript compresses.
 		await fs.chmod(path.dirname(artifact), 0o555);
 		let result: GcResult;
 		try {
-			result = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
+			result = await compressGc({ apply: true });
 		} finally {
 			await fs.chmod(path.dirname(artifact), 0o755);
 		}
@@ -2481,103 +1986,69 @@ describe("runGcCommand session compression", () => {
 		expect(await snapshot(artifact)).toEqual(artifactBefore);
 	});
 
-	test("leaves recent and leased sessions uncompressed", async () => {
+	test("leaves recent, leased, and nested-live sessions uncompressed", async () => {
 		const batches = fakeCompressionBackend();
-		const recent = await writeIdleSession(Bun.randomUUIDv7(), "complete", 1);
+		const recent = await writeIdleSession("complete", 1);
 		// Unique per run: the lease is machine-wide.
 		const heldId = Bun.randomUUIDv7();
-		const held = await writeIdleSession(heldId);
-		const release = new FileSessionStorage().claimSession(heldId, held.file);
-		if (!release) throw new Error("Expected to claim the session lease");
-		const targets = [recent.file, recent.artifact, held.file, held.artifact];
-		const before = await Promise.all(targets.map(snapshot));
-		let result: GcResult;
-		try {
-			result = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
-		} finally {
-			release();
-		}
-
-		expect(result.compress).toMatchObject({ scanned: 2, skippedLive: 1, wouldCompress: 0, compressed: 0 });
-		expect(batches).toEqual([]);
-		expect(await Promise.all(targets.map(snapshot))).toEqual(before);
-	});
-
-	test("leaves a session uncompressed while a nested transcript is live", async () => {
-		const batches = fakeCompressionBackend();
-		const parent = await writeIdleSession(Bun.randomUUIDv7());
+		const held = await writeIdleSession("complete", 30, heldId);
+		const parent = await writeIdleSession();
 		const nestedId = Bun.randomUUIDv7();
 		// `--session` opens any path, so the transcript is found by its header, not its name.
 		const nested = path.join(path.dirname(parent.artifact), "0-subagent.log");
-		const header = JSON.stringify({
-			type: "session",
-			version: 3,
-			id: nestedId,
-			timestamp: "2026-01-01T00:00:00.000Z",
-		});
+		const nestedHeader = JSON.stringify({ type: "session", version: 3, id: nestedId, timestamp: TS });
 		// Leading JSON whitespace still parses as a header, so it must not hide the transcript.
-		await Bun.write(nested, `\n  ${header}\n${filler}`);
+		await Bun.write(nested, `\n  ${nestedHeader}\n${filler}`);
 		await agePathSubMs(nested, 30);
-		const release = new FileSessionStorage().claimSession(nestedId, nested);
-		if (!release) throw new Error("Expected to claim the nested session lease");
-		const targets = [parent.file, parent.artifact, nested];
+		const targets = [recent, held, parent].flatMap(session => [session.file, session.artifact]).concat(nested);
 		const before = await Promise.all(targets.map(snapshot));
-		let result: GcResult;
-		try {
-			result = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
-		} finally {
-			release();
-		}
 
-		expect(result.compress).toMatchObject({ skippedLive: 1, wouldCompress: 0, compressed: 0 });
+		const result = await withLease(heldId, held.file, () =>
+			withLease(nestedId, nested, () => compressGc({ apply: true })),
+		);
+
+		expect(result.compress).toMatchObject({ scanned: 3, skippedLive: 2, wouldCompress: 0, compressed: 0 });
 		expect(batches).toEqual([]);
 		expect(await Promise.all(targets.map(snapshot))).toEqual(before);
 	});
 
-	test("compresses an idle session whose last turn was interrupted", async () => {
+	test("compresses idle sessions whose last turn was interrupted or whose artifacts copy the transcript", async () => {
 		const batches = fakeCompressionBackend();
-		const interrupted = await writeIdleSession(Bun.randomUUIDv7(), "pending");
-
-		const result = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
-
-		expect(result.compress).toMatchObject({ skippedLive: 0, compressed: 2 });
-		expect(batches.flat().sort()).toEqual([interrupted.file, interrupted.artifact].sort());
-	});
-
-	test("compresses a session whose artifact tree holds a copy of its transcript", async () => {
-		fakeCompressionBackend();
-		const { file, artifact } = await writeIdleSession(Bun.randomUUIDv7());
+		const interrupted = await writeIdleSession("pending");
+		const copied = await writeIdleSession();
 		// A plain copy keeps the parent's session id; leasing that id twice must not read as live.
-		const copy = path.join(path.dirname(artifact), "backup.jsonl");
-		await fs.copyFile(file, copy);
+		const copy = path.join(path.dirname(copied.artifact), "backup.jsonl");
+		await fs.copyFile(copied.file, copy);
 		await agePathSubMs(copy, 30);
 
-		const result = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
+		const result = await compressGc({ apply: true });
 
-		expect(result.compress).toMatchObject({ skippedLive: 0, compressed: 3 });
+		expect(result.compress).toMatchObject({ skippedLive: 0, compressed: 5 });
+		const expected = [interrupted.file, interrupted.artifact, copied.file, copied.artifact, copy];
+		expect(batches.flat().sort()).toEqual(expected.sort());
 	});
 
 	test("a dry run reads past a large JSON artifact with no session header", async () => {
 		fakeCompressionBackend();
-		const { artifact } = await writeIdleSession(Bun.randomUUIDv7());
+		const { artifact } = await writeIdleSession();
 		// Pretty-printed JSON opens like a record but completes none within the header
 		// read cap, and the file continues well past it.
 		const output = path.join(path.dirname(artifact), "2.mcp_search.log");
 		await Bun.write(output, `{\n  "results": [\n${'    "row",\n'.repeat(160_000)}    "end"\n  ]\n}\n`);
 		await agePathSubMs(output, 30);
 
-		const result = await runGcCommand({ flags: { agentDir: root, compress: true } });
+		const result = await compressGc();
 
 		expect(result.compress).toMatchObject({ skippedLive: 0, sessions: 1, wouldCompress: 3, errors: [] });
 	});
 
 	test("--compress-after-days overrides gc.compressAfterDays", async () => {
 		fakeCompressionBackend();
-		await writeConfig(root, ["gc:", "  compressAfterDays: 60", ""].join("\n"));
-		await writeIdleSession(Bun.randomUUIDv7(), "complete", 30);
+		await writeConfig(root, { compressAfterDays: 60 });
+		await writeIdleSession("complete", 30);
 
-		const configured = await runGcCommand({ flags: { agentDir: root, compress: true } });
-		const overridden = await runGcCommand({ flags: { agentDir: root, compress: true, compressAfterDays: 7 } });
+		const configured = await compressGc();
+		const overridden = await compressGc({ compressAfterDays: 7 });
 
 		expect(configured.compress?.wouldCompress).toBe(0);
 		expect(overridden.compress?.wouldCompress).toBe(2);
@@ -2586,7 +2057,7 @@ describe("runGcCommand session compression", () => {
 	test.skipIf(!compresses)(
 		"the background run compresses idle sessions, then waits a day before running again",
 		async () => {
-			const { file, artifact } = await writeIdleSession(Bun.randomUUIDv7());
+			const { file, artifact } = await writeIdleSession();
 			const logPath = path.join(root, GC_AUTO_COMPRESS_LOG);
 
 			const child = await scheduleGcAutoCompress(root);
@@ -2611,7 +2082,7 @@ describe("runGcCommand session compression", () => {
 	test.skipIf(!compresses)(
 		"simultaneous launches start one background run and keep its summary",
 		async () => {
-			await writeIdleSession(Bun.randomUUIDv7());
+			await writeIdleSession();
 			const logPath = path.join(root, GC_AUTO_COMPRESS_LOG);
 			const lastRun = (Date.now() - GC_AUTO_COMPRESS_INTERVAL_MS - 60_000) / 1000;
 			await Bun.write(logPath, "previous run\n");
@@ -2633,10 +2104,10 @@ describe("runGcCommand session compression", () => {
 	test("--apply on a volume whose compression shrinks nothing leaves sessions alone", async () => {
 		const batches = fakeCompressionBackend();
 		spyOn(gcCompress, "compressionWorks").mockResolvedValue(false);
-		const { file } = await writeIdleSession(Bun.randomUUIDv7());
+		const { file } = await writeIdleSession();
 		const before = await snapshot(file);
 
-		const result = await runGcCommand({ flags: { agentDir: root, compress: true, apply: true } });
+		const result = await compressGc({ apply: true });
 
 		expect(result.compress).toMatchObject({ supported: true, scanned: 0, wouldCompress: 0, compressed: 0 });
 		expect(batches).toEqual([]);
@@ -2646,12 +2117,8 @@ describe("runGcCommand session compression", () => {
 
 	test("omp gc --compress --apply fails when the compression probe cannot run", async () => {
 		// A supported volume, but no sessions directory to hold the probe's scratch dir.
-		const volume = spyOn(gcCompress, "compressMethod").mockResolvedValue("ntfs");
-		try {
-			await runCli(["gc", "--agent-dir", root, "--compress", "--apply"]);
-		} finally {
-			volume.mockRestore();
-		}
+		spyOn(gcCompress, "compressMethod").mockResolvedValue("ntfs");
+		await runCli(["gc", "--agent-dir", root, "--compress", "--apply"]);
 
 		const stderr = stderrWrites.join("");
 		expect(process.exitCode).toBe(1);
@@ -2670,7 +2137,7 @@ describe("runGcCommand session compression", () => {
 	});
 
 	test.skipIf(supported)("the background run never starts without filesystem compression", async () => {
-		const { file } = await writeIdleSession(Bun.randomUUIDv7());
+		const { file } = await writeIdleSession();
 		const before = await snapshot(file);
 
 		expect(await scheduleGcAutoCompress(root)).toBeUndefined();
@@ -2696,28 +2163,27 @@ describe("runGcCommand session compression", () => {
 });
 
 describe("runGcCommand replay data stripping", () => {
-	const header = (id: string) =>
-		JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd: "/tmp" });
-	const assistant = (content: unknown[], extra: Record<string, unknown> = {}) =>
-		JSON.stringify({
-			type: "message",
-			message: {
-				role: "assistant",
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-opus-4-5",
-				stopReason: "stop",
-				content,
-				...extra,
-			},
-		});
-	const toolResult = (toolCallId: string, content: unknown[] = [{ type: "text", text: "ok" }]) =>
-		JSON.stringify({
-			type: "message",
-			message: { role: "toolResult", toolCallId, toolName: "read", isError: false, content },
-		});
-	const prompt = (text: string) =>
-		JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+	const ANTHROPIC = { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-5" };
+	const line = (record: unknown) => JSON.stringify(record);
+	type Fields = Record<string, unknown>;
+	const messageLine = (message: Fields, entry: Fields = {}) => line({ type: "message", ...entry, message });
+	const assistant = (content: unknown[], extra: Fields = {}, entry: Fields = {}) =>
+		messageLine({ role: "assistant", ...ANTHROPIC, stopReason: "stop", content, ...extra }, entry);
+	/** An assistant entry serialized with `message` before `type` and `content` before `role`. */
+	const reorderedAssistant = (id: string, parentId: string, content: unknown[], stopReason: string) =>
+		line({ id, parentId, message: { content, role: "assistant", ...ANTHROPIC, stopReason }, type: "message" });
+	const toolResult = (toolCallId: string, content: unknown[] = [{ type: "text", text: "ok" }], entry: Fields = {}) =>
+		messageLine({ role: "toolResult", toolCallId, toolName: "read", isError: false, content }, entry);
+	const prompt = (text: string, entry: Fields = {}) =>
+		messageLine({ role: "user", content: [{ type: "text", text }] }, entry);
+	const thinking = (text: string, sig: string) => ({ type: "thinking", thinking: text, thinkingSignature: sig });
+	/** A read call as stored after stripping; `readCall` adds its replay signature. */
+	const stripCall = (id: string, file: string) => ({ type: "toolCall", id, name: "read", arguments: { path: file } });
+	const readCall = (id: string, file: string) => ({ ...stripCall(id, file), thoughtSignature: "c2ln" });
+	const stripGc = (flags: GcCommandFlags = {}) => gc({ strip: true, apply: true, ...flags });
+	const contentOf = (record: string) => JSON.parse(record).message.content;
+	const readLines = async (file: string) => (await Bun.file(file).text()).split("\n").slice(0, -1);
+	const transcriptPath = (id: string) => path.join(sessionsDir(), `${id}.jsonl`);
 
 	/**
 	 * Two turns carrying replay data. The first is eligible. The second is the
@@ -2727,14 +2193,10 @@ describe("runGcCommand replay data stripping", () => {
 	 */
 	function replayLines(id: string): string[] {
 		return [
-			header(id),
-			assistant(
-				[
-					{ type: "thinking", thinking: "earlier", thinkingSignature: "EqQBearly", itemId: "rs_0" },
-					{ type: "toolCall", id: "call_0", name: "read", arguments: { path: "p" }, thoughtSignature: "c2ln" },
-				],
-				{ stopReason: "toolUse" },
-			),
+			line(header(id)),
+			assistant([{ ...thinking("earlier", "EqQBearly"), itemId: "rs_0" }, readCall("call_0", "p")], {
+				stopReason: "toolUse",
+			}),
 			toolResult("call_0", [
 				{
 					type: "image",
@@ -2746,7 +2208,7 @@ describe("runGcCommand replay data stripping", () => {
 			// Replay state with no copy elsewhere: a reasoning source field, a text phase, a snapshot history.
 			assistant(
 				[
-					{ type: "thinking", thinking: "field", thinkingSignature: "reasoning_content" },
+					thinking("field", "reasoning_content"),
 					{ type: "text", text: "noted", textSignature: '{"v":1,"id":"msg_1","phase":"commentary"}' },
 				],
 				{ providerPayload: { type: "openaiResponsesHistory", provider: "openai-codex", items: [] } },
@@ -2754,17 +2216,9 @@ describe("runGcCommand replay data stripping", () => {
 			prompt("keep going"),
 			assistant(
 				[
-					{ type: "thinking", thinking: "plan", thinkingSignature: "EqQBsigned", itemId: "rs_1" },
+					{ ...thinking("plan", "EqQBsigned"), itemId: "rs_1" },
 					{ type: "redactedThinking", data: "EmwKencrypted" },
-					{
-						type: "toolCall",
-						id: "call_1",
-						name: "read",
-						arguments: { path: "a" },
-						thoughtSignature: "c2ln",
-						partialArgs: '{"path":"a"}',
-						streamIndex: 0,
-					},
+					{ ...readCall("call_1", "a"), partialArgs: '{"path":"a"}', streamIndex: 0 },
 				],
 				{
 					stopReason: "toolUse",
@@ -2778,170 +2232,90 @@ describe("runGcCommand replay data stripping", () => {
 				},
 			),
 			toolResult("call_1", [
-				{
-					type: "image",
-					data: "aGk=",
-					mimeType: "image/png",
-					providerFile: { provider: "openai", id: "file_1" },
-				},
+				{ type: "image", data: "aGk=", mimeType: "image/png", providerFile: { provider: "openai", id: "file_1" } },
 			]),
-			assistant(
-				[
-					{ type: "thinking", thinking: "second", thinkingSignature: "EqQBsecond", itemId: "rs_2" },
-					{ type: "toolCall", id: "call_2", name: "read", arguments: { path: "b" }, thoughtSignature: "c2ln" },
-				],
-				{ stopReason: "toolUse" },
-			),
+			assistant([{ ...thinking("second", "EqQBsecond"), itemId: "rs_2" }, readCall("call_2", "b")], {
+				stopReason: "toolUse",
+			}),
 			toolResult("call_2"),
-			assistant([{ type: "thinking", thinking: "", thinkingSignature: "EqQBcut" }], { stopReason: "aborted" }),
+			assistant([thinking("", "EqQBcut")], { stopReason: "aborted" }),
 		];
 	}
 
-	async function writeTranscript(file: string, lines: string[], ageDays: number): Promise<void> {
-		await fs.mkdir(path.dirname(file), { recursive: true });
-		await Bun.write(file, `${lines.join("\n")}\n`);
-		await agePath(file, ageDays);
-	}
-
 	async function writeReplaySession(id: string, ageDays = 40): Promise<string> {
-		const file = path.join(getSessionsDir(root), "project", `${id}.jsonl`);
-		await writeTranscript(file, replayLines(id), ageDays);
-		return file;
+		return writeJsonl(transcriptPath(id), replayLines(id), ageDays);
 	}
 
 	function expectStripped(lines: string[], original: string[]): void {
 		expect(lines).toHaveLength(original.length);
 		expect(lines[0]).toBe(original[0]);
 		// The earlier turn loses every piece of replay data it carried.
-		expect(JSON.parse(lines[1]).message.content).toEqual([
-			{ type: "thinking", thinking: "earlier" },
-			{ type: "toolCall", id: "call_0", name: "read", arguments: { path: "p" } },
-		]);
+		expect(contentOf(lines[1])).toEqual([{ type: "thinking", thinking: "earlier" }, stripCall("call_0", "p")]);
 		// Reference-only images and state with no copy elsewhere stay intact outside the kept turn.
-		expect(lines[2]).toBe(original[2]);
-		expect(lines[3]).toBe(original[3]);
-		expect(lines[4]).toBe(original[4]);
 		// The latest turn replays natively, so both of its signed responses keep
 		// their blocks, its tool result keeps its uploaded-file reference, and its
 		// request controls and cached history stay as they were.
-		for (const index of [5, 6, 7, 8]) expect(lines[index]).toBe(original[index]);
+		for (const index of [2, 3, 4, 5, 6, 7, 8]) expect(lines[index]).toBe(original[index]);
 		// The aborted response after it never reaches a replay, so it is not kept.
-		expect(JSON.parse(lines[9]).message.content).toEqual([{ type: "thinking", thinking: "" }]);
+		expect(contentOf(lines[9])).toEqual([{ type: "thinking", thinking: "" }]);
 	}
 
 	test("a trailing turn dropped on resume leaves the earlier turn latest", async () => {
 		const id = Bun.randomUUIDv7();
-		const file = path.join(getSessionsDir(root), "project", `${id}.jsonl`);
 		const lines = [
-			header(id),
-			assistant(
-				[
-					{ type: "thinking", thinking: "step 1", thinkingSignature: "EqQBstep1" },
-					{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a" }, thoughtSignature: "c2ln" },
-				],
-				{ stopReason: "toolUse" },
-			),
+			line(header(id)),
+			assistant([thinking("step 1", "EqQBstep1"), readCall("call_1", "a")], { stopReason: "toolUse" }),
 			toolResult("call_1"),
-			assistant([
-				{ type: "thinking", thinking: "kept", thinkingSignature: "EqQBkept" },
-				{ type: "text", text: "answer" },
-			]),
+			assistant([thinking("kept", "EqQBkept"), { type: "text", text: "answer" }]),
 			prompt("one more"),
 			// Failed with partial text: session-context drops it on resume, so it
 			// must neither keep its signature nor displace the earlier turn.
-			assistant(
-				[
-					{ type: "thinking", thinking: "failed", thinkingSignature: "EqQBfail" },
-					{ type: "text", text: "partial output" },
-				],
-				{ stopReason: "error" },
-			),
+			assistant([thinking("failed", "EqQBfail"), { type: "text", text: "partial output" }], { stopReason: "error" }),
 			// Cut off before any content: dropped on replay too.
-			assistant([{ type: "thinking", thinking: "", thinkingSignature: "EqQBcut" }], { stopReason: "aborted" }),
+			assistant([thinking("", "EqQBcut")], { stopReason: "aborted" }),
 		];
-		await writeTranscript(file, lines, 40);
+		const file = await writeJsonl(transcriptPath(id), lines, 40);
 
-		const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
+		const result = await stripGc();
 
 		expect(result.strip).toMatchObject({ wouldStrip: 1, stripped: 1, records: 2 });
-		const after = (await Bun.file(file).text()).split("\n").slice(0, -1);
-		expect(after[1]).toBe(lines[1]);
-		expect(after[2]).toBe(lines[2]);
-		expect(after[3]).toBe(lines[3]);
-		expect(JSON.parse(after[5]).message.content).toEqual([
+		const after = await readLines(file);
+		for (const index of [1, 2, 3]) expect(after[index]).toBe(lines[index]);
+		expect(contentOf(after[5])).toEqual([
 			{ type: "thinking", thinking: "failed" },
 			{ type: "text", text: "partial output" },
 		]);
-		expect(JSON.parse(after[6]).message.content).toEqual([{ type: "thinking", thinking: "" }]);
+		expect(contentOf(after[6])).toEqual([{ type: "thinking", thinking: "" }]);
 	});
 
 	test("resume rules keep the latest turn across excluded commands, mid-loop compaction, branching, and key order", async () => {
 		const id = Bun.randomUUIDv7();
-		const file = path.join(getSessionsDir(root), "project", `${id}.jsonl`);
 		const lines = [
-			header(id),
+			line(header(id)),
 			// Summarized away before firstKeptEntryId: stripped.
-			JSON.stringify({
-				type: "message",
-				id: "pre_compact",
-				parentId: null,
-				message: {
-					role: "assistant",
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-opus-4-5",
-					stopReason: "stop",
-					content: [
-						{ type: "thinking", thinking: "old", thinkingSignature: "EqQBold" },
-						{ type: "text", text: "old answer" },
-					],
+			assistant(
+				[thinking("old", "EqQBold"), { type: "text", text: "old answer" }],
+				{},
+				{
+					id: "pre_compact",
+					parentId: null,
 				},
-			}),
-			// Retained by compaction (firstKeptEntryId = "turn_a"), with `message`
-			// before `type` and `content` before `role`.
-			JSON.stringify({
-				id: "turn_a",
-				parentId: "pre_compact",
-				message: {
-					content: [
-						{ type: "thinking", thinking: "step A", thinkingSignature: "EqQBsignedA" },
-						{ type: "toolCall", id: "call_a", name: "read", arguments: { path: "a" }, thoughtSignature: "c2lnA" },
-					],
-					role: "assistant",
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-opus-4-5",
-					stopReason: "toolUse",
-				},
-				type: "message",
-			}),
-			JSON.stringify({
-				type: "message",
-				id: "tr_a",
-				parentId: "turn_a",
-				message: {
-					role: "toolResult",
-					toolCallId: "call_a",
-					toolName: "read",
-					isError: false,
-					content: [{ type: "text", text: "ok" }],
-				},
-			}),
+			),
+			// Retained by compaction (firstKeptEntryId = "turn_a"), with reordered keys.
+			reorderedAssistant(
+				"turn_a",
+				"pre_compact",
+				[thinking("step A", "EqQBsignedA"), { ...readCall("call_a", "a"), thoughtSignature: "c2lnA" }],
+				"toolUse",
+			),
+			toolResult("call_a", undefined, { id: "tr_a", parentId: "turn_a" }),
 			// Hidden `!!` command excluded from provider input: does not split the turn.
-			JSON.stringify({
-				type: "message",
-				id: "hidden_bash",
-				parentId: "tr_a",
-				message: {
-					role: "bashExecution",
-					command: "pwd",
-					output: "/tmp",
-					cancelled: false,
-					excludeFromContext: true,
-				},
-			}),
+			messageLine(
+				{ role: "bashExecution", command: "pwd", output: "/tmp", cancelled: false, excludeFromContext: true },
+				{ id: "hidden_bash", parentId: "tr_a" },
+			),
 			// Mid-loop compaction retaining `turn_a`: summary is placed before `turn_a` on resume.
-			JSON.stringify({
+			line({
 				type: "compaction",
 				id: "compact_1",
 				parentId: "hidden_bash",
@@ -2950,110 +2324,90 @@ describe("runGcCommand replay data stripping", () => {
 				tokensBefore: 1000,
 			}),
 			// Abandoned user prompt on a sibling branch in file order: not on the active path.
-			JSON.stringify({
-				type: "message",
-				id: "abandoned_user",
-				parentId: "pre_compact",
-				message: { role: "user", content: [{ type: "text", text: "abandoned branch" }] },
-			}),
-			// Continues from `compact_1`, with `content` before `role`.
-			JSON.stringify({
-				id: "turn_b",
-				parentId: "compact_1",
-				message: {
-					content: [
-						{ type: "thinking", thinking: "step B", thinkingSignature: "EqQBsignedB" },
-						{ type: "text", text: "final answer" },
-					],
-					role: "assistant",
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-opus-4-5",
-					stopReason: "stop",
-				},
-				type: "message",
-			}),
+			prompt("abandoned branch", { id: "abandoned_user", parentId: "pre_compact" }),
+			// Continues from `compact_1`, with reordered keys.
+			reorderedAssistant(
+				"turn_b",
+				"compact_1",
+				[thinking("step B", "EqQBsignedB"), { type: "text", text: "final answer" }],
+				"stop",
+			),
 			// Off-branch response at the tail that preserves `activeLeafId: "turn_b"`: stripped.
-			JSON.stringify({
-				type: "message",
-				id: "off_branch",
-				parentId: "abandoned_user",
-				activeLeafId: "turn_b",
-				message: {
-					role: "assistant",
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-opus-4-5",
-					stopReason: "stop",
-					content: [
-						{ type: "thinking", thinking: "abandoned", thinkingSignature: "EqQBabandoned" },
-						{ type: "text", text: "unused" },
-					],
+			assistant(
+				[thinking("abandoned", "EqQBabandoned"), { type: "text", text: "unused" }],
+				{},
+				{
+					id: "off_branch",
+					parentId: "abandoned_user",
+					activeLeafId: "turn_b",
 				},
-			}),
+			),
 		];
-		await writeTranscript(file, lines, 40);
+		const file = await writeJsonl(transcriptPath(id), lines, 40);
 
-		const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
+		const result = await stripGc();
 
 		expect(result.strip).toMatchObject({ wouldStrip: 1, stripped: 1, records: 2 });
-		const after = (await Bun.file(file).text()).split("\n").slice(0, -1);
-		expect(JSON.parse(after[1]).message.content).toEqual([
+		const after = await readLines(file);
+		expect(contentOf(after[1])).toEqual([
 			{ type: "thinking", thinking: "old" },
 			{ type: "text", text: "old answer" },
 		]);
-		expect(after[2]).toBe(lines[2]);
-		expect(after[3]).toBe(lines[3]);
-		expect(after[7]).toBe(lines[7]);
-		expect(JSON.parse(after[8]).message.content).toEqual([
+		for (const index of [2, 3, 7]) expect(after[index]).toBe(lines[index]);
+		expect(contentOf(after[8])).toEqual([
 			{ type: "thinking", thinking: "abandoned" },
 			{ type: "text", text: "unused" },
 		]);
 	});
 
 	test("skips a transcript when a protected message loses its line index", async () => {
-		const id = Bun.randomUUIDv7();
-		const file = await writeReplaySession(id);
+		const file = await writeReplaySession(Bun.randomUUIDv7());
 		const before = await Bun.file(file).text();
 		const realBuild = sessionContext.buildSessionContext;
-		const spy = spyOn(sessionContext, "buildSessionContext").mockImplementation((...args) => {
+		spyOn(sessionContext, "buildSessionContext").mockImplementation((...args) => {
 			const built = realBuild(...args);
 			return { ...built, messages: built.messages.map(message => structuredClone(message)) };
 		});
-		try {
-			const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
-			expect(result.strip).toMatchObject({ scanned: 1, wouldStrip: 0, stripped: 0, records: 0, errors: [] });
-		} finally {
-			spy.mockRestore();
-		}
+
+		const result = await stripGc();
+
+		expect(result.strip).toMatchObject({ scanned: 1, wouldStrip: 0, stripped: 0, records: 0, errors: [] });
 		expect(await Bun.file(file).text()).toBe(before);
 	});
 
 	test("--apply strips idle transcripts except their latest replay turn, keeping mtimes and permissions", async () => {
 		const id = Bun.randomUUIDv7();
 		const file = await writeReplaySession(id);
-		const subagentId = Bun.randomUUIDv7();
-		const subagent = path.join(file.slice(0, -".jsonl".length), "0-Explore.jsonl");
 		const subagentLines = [
-			header(subagentId),
-			assistant([{ type: "thinking", thinking: "look", thinkingSignature: "EqQBsub" }], { stopReason: "toolUse" }),
+			line(header(Bun.randomUUIDv7())),
+			assistant([thinking("look", "EqQBsub")], { stopReason: "toolUse" }),
 			toolResult("call_9"),
 			prompt("and?"),
 			assistant([{ type: "text", text: "found" }], { requestControls: { messageIndex: 3 } }),
 		];
-		await writeTranscript(subagent, subagentLines, 40);
+		const subagent = await writeJsonl(
+			path.join(file.slice(0, -".jsonl".length), "0-Explore.jsonl"),
+			subagentLines,
+			40,
+		);
 		await fs.chmod(file, 0o600);
 		await fs.chmod(subagent, 0o600);
 		// Windows maps 0o600 to its own read/write bits; the contract is "unchanged by the rewrite".
 		const before = await Promise.all([file, subagent].map(target => fs.stat(target)));
 
-		const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
+		const result = await stripGc();
 
-		expect(result.strip).toMatchObject({ scanned: 1, skippedLive: 0, wouldStrip: 2, stripped: 2, records: 3 });
-		expect(result.strip?.errors).toEqual([]);
-		expectStripped((await Bun.file(file).text()).split("\n").slice(0, -1), replayLines(id));
-		const subagentAfter = (await Bun.file(subagent).text()).split("\n");
-		expect(JSON.parse(subagentAfter[1]).message.content).toEqual([{ type: "thinking", thinking: "look" }]);
+		expect(result.strip).toMatchObject({
+			scanned: 1,
+			skippedLive: 0,
+			wouldStrip: 2,
+			stripped: 2,
+			records: 3,
+			errors: [],
+		});
+		expectStripped(await readLines(file), replayLines(id));
+		const subagentAfter = await readLines(subagent);
+		expect(contentOf(subagentAfter[1])).toEqual([{ type: "thinking", thinking: "look" }]);
 		// The subagent's own latest turn replays natively too.
 		expect(subagentAfter[4]).toBe(subagentLines[4]);
 		for (const [index, target] of [file, subagent].entries()) {
@@ -3062,8 +2416,41 @@ describe("runGcCommand replay data stripping", () => {
 			expect(stat.mode).toBe(before[index].mode);
 		}
 
-		const rerun = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
+		const rerun = await stripGc();
 		expect(rerun.strip).toMatchObject({ wouldStrip: 0, stripped: 0 });
+	});
+
+	test("reduces a reasoning_details envelope to its reasoning field marker", async () => {
+		const id = Bun.randomUUIDv7();
+		const completions = { api: "openai-completions", provider: "openrouter", model: "google/gemini-3-pro-preview" };
+		const envelope = (field?: string) =>
+			JSON.stringify({
+				reasoningDetails: [
+					{ type: "reasoning.text", text: "plan", signature: "text-signature", index: 0 },
+					{ type: "reasoning.encrypted", data: "encrypted-blob", id: "call_1", index: 1 },
+				],
+				...(field ? { field } : {}),
+			});
+		const lines = [
+			line(header(id)),
+			assistant([thinking("plan", envelope("reasoning")), readCall("call_1", "a")], {
+				...completions,
+				stopReason: "toolUse",
+			}),
+			toolResult("call_1"),
+			assistant([thinking("noted", envelope())], completions),
+			prompt("keep going"),
+			assistant([{ type: "text", text: "done" }], completions),
+		];
+		const file = await writeJsonl(transcriptPath(id), lines, 40);
+
+		const result = await stripGc();
+
+		expect(result.strip).toMatchObject({ wouldStrip: 1, stripped: 1, records: 2, errors: [] });
+		const after = await readLines(file);
+		expect(contentOf(after[1])).toEqual([thinking("plan", "reasoning"), stripCall("call_1", "a")]);
+		expect(contentOf(after[3])).toEqual([{ type: "thinking", thinking: "noted" }]);
+		expect(after[5]).toBe(lines[5]);
 	});
 
 	test("a dry run rewrites nothing, and recent or leased sessions are never stripped", async () => {
@@ -3072,19 +2459,15 @@ describe("runGcCommand replay data stripping", () => {
 		// Unique per run: the lease is machine-wide.
 		const heldId = Bun.randomUUIDv7();
 		const held = await writeReplaySession(heldId);
-		const release = new FileSessionStorage().claimSession(heldId, held);
-		if (!release) throw new Error("Expected to claim the session lease");
 		const targets = [idle, recent, held];
-		const before = await Promise.all(targets.map(target => Bun.file(target).text()));
-		let dryRun: GcResult;
-		let applied: GcResult;
-		try {
-			dryRun = await runGcCommand({ flags: { agentDir: root, strip: true } });
-			expect(await Promise.all(targets.map(target => Bun.file(target).text()))).toEqual(before);
-			applied = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
-		} finally {
-			release();
-		}
+		const readAll = () => Promise.all(targets.map(target => Bun.file(target).text()));
+		const before = await readAll();
+
+		const [dryRun, applied] = await withLease(heldId, held, async () => {
+			const dry = await stripGc({ apply: false });
+			expect(await readAll()).toEqual(before);
+			return [dry, await stripGc()] as const;
+		});
 
 		expect(dryRun.strip).toMatchObject({ scanned: 3, skippedLive: 1, wouldStrip: 1, stripped: 0, records: 2 });
 		expect(dryRun.strip?.bytes).toBeGreaterThan(0);
@@ -3095,14 +2478,13 @@ describe("runGcCommand replay data stripping", () => {
 
 	test("archived sessions are stripped inside their gzip archive", async () => {
 		const id = Bun.randomUUIDv7();
-		const archive = path.join(root, "archive", "sessions", "project", `${id}.jsonl.gz`);
-		await fs.mkdir(path.dirname(archive), { recursive: true });
-		await Bun.write(archive, gzipSync(`${replayLines(id).join("\n")}\n`));
+		const archive = path.join(archiveDir(), `${id}.jsonl.gz`);
+		await Bun.write(archive, gzipSync(jsonl(replayLines(id))));
 		await fs.chmod(archive, 0o600);
 		await agePath(archive, 40);
 		const { mode } = await fs.stat(archive);
 
-		const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
+		const result = await stripGc();
 
 		expect(result.strip).toMatchObject({ scanned: 0, wouldStrip: 1, stripped: 1, errors: [] });
 		expect((await fs.stat(archive)).mode).toBe(mode);
@@ -3117,9 +2499,9 @@ describe("runGcCommand replay data stripping", () => {
 	test("strips a turn whose tool call's arguments nest deeper than JSON.stringify recurses", async () => {
 		const deepArguments = nestedChainJson();
 		const id = Bun.randomUUIDv7();
-		const file = path.join(getSessionsDir(root), "project", `${id}.jsonl`);
+		const file = transcriptPath(id);
 		const lines = [
-			header(id),
+			line(header(id)),
 			assistant(
 				[
 					{ type: "thinking", thinking: "earlier", thinkingSignature: "EqQBearly", itemId: "rs_0" },
@@ -3131,7 +2513,7 @@ describe("runGcCommand replay data stripping", () => {
 			prompt("keep going"),
 			assistant([{ type: "text", text: "done" }]),
 		];
-		await writeTranscript(file, lines, 40);
+		await writeJsonl(file, lines, 40);
 
 		const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
 
@@ -3149,7 +2531,7 @@ describe("runGcCommand replay data stripping", () => {
 		const id = Bun.randomUUIDv7();
 		const file = path.join(getSessionsDir(root), "project", `${id}.jsonl`);
 		const lines = [
-			header(id),
+			line(header(id)),
 			prompt("first"),
 			assistant([
 				{ type: "thinking", thinking: "old", thinkingSignature: "EqQBold" },
@@ -3172,7 +2554,7 @@ describe("runGcCommand replay data stripping", () => {
 			prompt("third"),
 			assistant([], { stopReason: "error", errorStatus: 429 }),
 		];
-		await writeTranscript(file, lines, 40);
+		await writeJsonl(file, lines, 40);
 
 		const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
 

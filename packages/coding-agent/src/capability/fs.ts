@@ -8,31 +8,46 @@ function resolvePath(filePath: string): string {
 	return path.resolve(filePath);
 }
 
+/** Read discovery files through a cache scoped to one scan. */
+export function createFileReader(): (filePath: string) => Promise<string | null> {
+	const cache = new Map<string, string | null>();
+	return filePath => readFileWithCache(filePath, cache, readRegularFile);
+}
+
+/** Read a discovery file through the process-local content cache. */
 export function readFile(filePath: string): Promise<string | null> {
-	return readCachedFile(filePath, async abs => {
-		// Gate on the file type first: discovery scans foreign config dirs
-		// (~/.claude, ~/.cursor, project trees), and reading a FIFO/socket/char
-		// device with `.text()` blocks until EOF — i.e. forever — hanging
-		// startup with zero output. `stat` follows symlinks, so symlinked
-		// context files (CLAUDE.md -> AGENTS.md) still resolve.
-		const stats = await fs.promises.stat(abs);
-		return stats.isFile() ? await Bun.file(abs).text() : null;
-	});
+	return readCachedFile(filePath, readRegularFile);
+}
+
+async function readRegularFile(abs: string): Promise<string | null> {
+	// Gate on the file type first: discovery scans foreign config dirs
+	// (`.claude`, `.codex`, project trees), and reading a FIFO/socket/char
+	// device with `.text()` blocks until EOF — i.e. forever — hanging
+	// startup with zero output. `stat` follows symlinks, so symlinked
+	// context files (CLAUDE.md -> AGENTS.md) still resolve.
+	const stats = await fs.promises.stat(abs);
+	return stats.isFile() ? await Bun.file(abs).text() : null;
 }
 
 /**
- * The text of `filePath` from the content cache {@link readFile} fills, under the
- * same key and {@link invalidate}; on a miss `read` reads it (`null` or a throw:
- * unreadable) and the result is cached.
+ * Read through the same process-local content cache and invalidation as
+ * {@link readFile}, using `read` on a miss. A thrown error is cached as unreadable.
  */
-export async function readCachedFile(
+export function readCachedFile(
 	filePath: string,
 	read: (abs: string) => Promise<string | null>,
 ): Promise<string | null> {
+	return readFileWithCache(filePath, contentCache, read);
+}
+
+async function readFileWithCache(
+	filePath: string,
+	cache: Map<string, string | null>,
+	read: (abs: string) => Promise<string | null>,
+): Promise<string | null> {
 	const abs = resolvePath(filePath);
-	if (contentCache.has(abs)) {
-		return contentCache.get(abs) ?? null;
-	}
+	const cached = cache.get(abs);
+	if (cached !== undefined) return cached;
 
 	let content: string | null;
 	try {
@@ -40,7 +55,7 @@ export async function readCachedFile(
 	} catch {
 		content = null;
 	}
-	contentCache.set(abs, content);
+	cache.set(abs, content);
 	return content;
 }
 
@@ -57,32 +72,6 @@ export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
 	} catch {
 		dirCache.set(abs, []);
 		return [];
-	}
-}
-
-export async function readDir(dirPath: string): Promise<string[]> {
-	const entries = await readDirEntries(dirPath);
-	return entries.map(entry => entry.name);
-}
-
-export async function walkUp(
-	startDir: string,
-	name: string,
-	opts: { file?: boolean; dir?: boolean } = {},
-): Promise<string | null> {
-	const { file = true, dir = true } = opts;
-	let current = resolvePath(startDir);
-
-	while (true) {
-		const entries = await readDirEntries(current);
-		const entry = entries.find(e => e.name === name);
-		if (entry) {
-			if (file && entry.isFile()) return path.join(current, name);
-			if (dir && entry.isDirectory()) return path.join(current, name);
-		}
-		const parent = path.dirname(current);
-		if (parent === current) return null;
-		current = parent;
 	}
 }
 

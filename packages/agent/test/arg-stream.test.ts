@@ -1,174 +1,99 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
-import type {
-	AgentContext,
-	AgentEvent,
-	AgentLoopConfig,
-	AgentMessage,
-	AgentTool,
-	StreamFn,
-} from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
+import type { AgentContext, AgentEvent, AgentLoopConfig, AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core/types";
+import type { AssistantMessage, ToolChoice } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage, createUserMessage } from "./helpers";
+import { toLlm } from "./helpers/uagent2";
 
-function identityConverter(messages: AgentMessage[]): Message[] {
-	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
-}
-
-function createStreamingTool(callbacks: {
-	pushes: string[];
-	ends: unknown[];
-	cancelled: { count: number };
-}): AgentTool {
-	return {
+/** Streams one tool call's argument `deltas`, then completes it (or fails the stream); records the receiver's calls. */
+async function streamToolArgs(deltas: string[], fail: boolean, toolChoice?: ToolChoice) {
+	const seen = { opens: 0, pushes: [] as string[], ends: [] as unknown[], cancels: 0 };
+	const tool: AgentTool = {
 		name: "streaming-tool",
 		label: "Streaming tool",
 		description: "Streams its arguments",
 		parameters: type({ value: "string" }),
-		openArgStream(init) {
+		openArgStream: init => {
+			seen.opens++;
 			return {
 				push(delta) {
-					callbacks.pushes.push(delta);
+					seen.pushes.push(delta);
 					init.emit({ delta });
 				},
 				end(args) {
-					callbacks.ends.push(args);
+					seen.ends.push(args);
 				},
 				cancel() {
-					callbacks.cancelled.count++;
+					seen.cancels++;
 				},
 			};
 		},
-		async execute() {
-			return { content: [{ type: "text", text: "ok" }], details: {} };
-		},
+		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
 	};
+	const mock = createMockModel({ responses: [{ content: ["finished"] }] });
+	let calls = 0;
+	const streamFn: typeof mock.stream = (...args) => {
+		if (calls++ > 0) return mock.stream(...args);
+		const toolCall = { type: "toolCall" as const, id: "call-1", name: tool.name, arguments: { value: "hello" } };
+		const partial: AssistantMessage = fail
+			? { ...createAssistantMessage([toolCall], "error"), errorMessage: "provider failed" }
+			: createAssistantMessage([toolCall], "toolUse");
+		const response = new AssistantMessageEventStream();
+		response.push({ type: "start", partial });
+		response.push({ type: "toolcall_start", contentIndex: 0, partial });
+		for (const delta of deltas) response.push({ type: "toolcall_delta", contentIndex: 0, delta, partial });
+		if (fail) {
+			response.push({ type: "error", reason: "error", error: partial });
+		} else {
+			response.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+			response.push({ type: "done", reason: "toolUse", message: partial });
+		}
+		return response;
+	};
+	const events: AgentEvent[] = [];
+	const context = { systemPrompt: [""], messages: [], tools: [tool] };
+	const run = agentLoop(
+		[createUserMessage("run")],
+		context,
+		{ model: mock.model, convertToLlm: toLlm, toolChoice },
+		undefined,
+		streamFn,
+	);
+	for await (const event of run) events.push(event);
+	await run.result();
+	return { ...seen, updates: events.filter(event => event.type === "tool_stream_update") };
 }
 
 describe("streamed tool arguments", () => {
 	it("forwards deltas, final arguments, and projected updates", async () => {
-		const callbacks = { pushes: [] as string[], ends: [] as unknown[], cancelled: { count: 0 } };
-		const tool = createStreamingTool(callbacks);
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({ responses: [{ content: ["finished"] }] });
-		let calls = 0;
-		const streamFn: typeof mock.stream = (model, callContext, options) => {
-			if (calls++ > 0) return mock.stream(model, callContext, options);
-			const response = new AssistantMessageEventStream();
-			const toolCall = {
-				type: "toolCall" as const,
-				id: "call-1",
-				name: tool.name,
-				arguments: { value: "hello" },
-			};
-			const partial = createAssistantMessage([toolCall], "toolUse");
-			response.push({ type: "start", partial });
-			response.push({ type: "toolcall_start", contentIndex: 0, partial });
-			for (const delta of ['{"value":', '"hello"', "}"]) {
-				response.push({ type: "toolcall_delta", contentIndex: 0, delta, partial });
-			}
-			response.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
-			response.push({ type: "done", reason: "toolUse", message: partial });
-			return response;
-		};
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-		const events: AgentEvent[] = [];
-		const run = agentLoop([createUserMessage("run")], context, config, undefined, streamFn);
-		for await (const event of run) events.push(event);
-		await run.result();
-
-		expect(callbacks.pushes).toEqual(['{"value":', '"hello"', "}"]);
-		expect(callbacks.ends).toEqual([{ value: "hello" }]);
-		expect(callbacks.cancelled.count).toBe(0);
-		expect(events.filter(event => event.type === "tool_stream_update")).toEqual([
-			{ type: "tool_stream_update", toolCallId: "call-1", toolName: tool.name, update: { delta: '{"value":' } },
-			{ type: "tool_stream_update", toolCallId: "call-1", toolName: tool.name, update: { delta: '"hello"' } },
-			{ type: "tool_stream_update", toolCallId: "call-1", toolName: tool.name, update: { delta: "}" } },
-		]);
+		const deltas = ['{"value":', '"hello"', "}"];
+		const seen = await streamToolArgs(deltas, false);
+		expect(seen.pushes).toEqual(deltas);
+		expect(seen.ends).toEqual([{ value: "hello" }]);
+		expect(seen.cancels).toBe(0);
+		expect(seen.updates).toEqual(
+			deltas.map(delta => ({
+				type: "tool_stream_update",
+				toolCallId: "call-1",
+				toolName: "streaming-tool",
+				update: { delta },
+			})),
+		);
 	});
 
 	it("cancels an unfinished receiver exactly once on a stream error", async () => {
-		const callbacks = { pushes: [] as string[], ends: [] as unknown[], cancelled: { count: 0 } };
-		const tool = createStreamingTool(callbacks);
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel();
-		const streamFn: typeof mock.stream = () => {
-			const response = new AssistantMessageEventStream();
-			const toolCall = { type: "toolCall" as const, id: "call-error", name: tool.name, arguments: {} };
-			const partial: AssistantMessage = {
-				...createAssistantMessage([toolCall], "error"),
-				errorMessage: "provider failed",
-			};
-			response.push({ type: "start", partial });
-			response.push({ type: "toolcall_start", contentIndex: 0, partial });
-			response.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"value":"half', partial });
-			response.push({ type: "error", reason: "error", error: partial });
-			return response;
-		};
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-		const run = agentLoop([createUserMessage("run")], context, config, undefined, streamFn);
-		for await (const _event of run) {
-			// Drain the event stream.
-		}
-		await run.result();
-
-		expect(callbacks.pushes).toEqual(['{"value":"half']);
-		expect(callbacks.ends).toEqual([]);
-		expect(callbacks.cancelled.count).toBe(1);
+		const seen = await streamToolArgs(['{"value":"half'], true);
+		expect(seen.pushes).toEqual(['{"value":"half']);
+		expect(seen.ends).toEqual([]);
+		expect(seen.cancels).toBe(1);
 	});
-	it("opens no argument stream on a turn with toolChoice none", async () => {
-		let opens = 0;
-		const callbacks = { pushes: [] as string[], ends: [] as unknown[], cancelled: { count: 0 } };
-		const baseTool = createStreamingTool(callbacks);
-		const tool: AgentTool = {
-			...baseTool,
-			openArgStream(init) {
-				opens++;
-				return baseTool.openArgStream?.(init);
-			},
-		};
-		const mock = createMockModel({ responses: [{ content: ["finished"] }] });
-		const context: AgentContext = {
-			systemPrompt: [""],
-			messages: [createUserMessage("earlier"), createAssistantMessage([{ type: "text", text: "ok" }], "stop")],
-			tools: [tool],
-		};
-		let calls = 0;
-		const streamFn: typeof mock.stream = (model, callContext, options) => {
-			if (calls++ > 0) return mock.stream(model, callContext, options);
-			const response = new AssistantMessageEventStream();
-			const toolCall = {
-				type: "toolCall" as const,
-				id: "call-none",
-				name: tool.name,
-				arguments: { value: "should-not-stream" },
-			};
-			const partial = createAssistantMessage([toolCall], "toolUse");
-			response.push({ type: "start", partial });
-			response.push({ type: "toolcall_start", contentIndex: 0, partial });
-			response.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"value":"should-not-stream"}', partial });
-			response.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
-			response.push({ type: "done", reason: "toolUse", message: partial });
-			return response;
-		};
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			toolChoice: "none",
-		};
-		const events: AgentEvent[] = [];
-		const run = agentLoop([createUserMessage("wrap up")], context, config, undefined, streamFn);
-		for await (const event of run) events.push(event);
-		await run.result();
 
-		expect(opens).toBe(0);
-		expect(callbacks.pushes).toEqual([]);
-		expect(callbacks.ends).toEqual([]);
-		expect(callbacks.cancelled.count).toBe(0);
-		expect(events.filter(event => event.type === "tool_stream_update")).toEqual([]);
+	it("opens no argument stream or preview when the turn chooses no tools", async () => {
+		const seen = await streamToolArgs(['{"value":"should-not-stream"}'], false, "none");
+		expect(seen).toEqual({ opens: 0, pushes: [], ends: [], cancels: 0, updates: [] });
 	});
 });
 
@@ -240,7 +165,7 @@ describe("a streamed call settles at its terminal exit", () => {
 		const order: string[] = [];
 		const tool = createSettlingTool(order);
 		const { model, streamFn } = streamOneCall(tool, "call-run", { value: "ok" });
-		await runOneCall(tool, streamFn, { model, convertToLlm: identityConverter });
+		await runOneCall(tool, streamFn, { model, convertToLlm: toLlm });
 
 		expect(order).toEqual(["execute call-run", "settle call-run"]);
 	});
@@ -251,7 +176,7 @@ describe("a streamed call settles at its terminal exit", () => {
 		const { model, streamFn } = streamOneCall(tool, "call-blocked", { value: "ok" });
 		await runOneCall(tool, streamFn, {
 			model,
-			convertToLlm: identityConverter,
+			convertToLlm: toLlm,
 			beforeToolCall: () => ({ block: true, reason: "refused" }),
 		});
 
@@ -262,7 +187,7 @@ describe("a streamed call settles at its terminal exit", () => {
 		const order: string[] = [];
 		const tool = createSettlingTool(order);
 		const { model, streamFn } = streamOneCall(tool, "call-invalid", { __parseError: "Unexpected end of JSON input" });
-		await runOneCall(tool, streamFn, { model, convertToLlm: identityConverter });
+		await runOneCall(tool, streamFn, { model, convertToLlm: toLlm });
 
 		expect(order).toEqual(["settle call-invalid"]);
 	});
@@ -271,7 +196,7 @@ describe("a streamed call settles at its terminal exit", () => {
 		const order: string[] = [];
 		const tool = createSettlingTool(order);
 		const { model, streamFn } = streamOneCall(tool, "call-errored", { value: "ok" }, "error");
-		await runOneCall(tool, streamFn, { model, convertToLlm: identityConverter });
+		await runOneCall(tool, streamFn, { model, convertToLlm: toLlm });
 
 		expect(order).toEqual(["settle call-errored"]);
 	});

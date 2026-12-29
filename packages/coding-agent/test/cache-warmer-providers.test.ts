@@ -1,19 +1,36 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import type { AssistantMessage, AssistantMessageEvent, Context, FetchImpl, Model, Usage } from "@oh-my-pi/pi-ai/types";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	FetchImpl,
+	Model,
+	SimpleStreamOptions,
+	Usage,
+} from "@oh-my-pi/pi-ai/types";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import * as awsCredentials from "@oh-my-pi/pi-ai/providers/aws-credentials";
+import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { encodeBedrockFrame as encodeBedrockTestFrame } from "../../ai/test/helpers/bedrock-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { CacheWarmer, type CacheWarmStream, type CacheWarmingRefreshEnd } from "../src/session/cache-warmer";
+import {
+	CacheWarmer,
+	type CacheWarmerDeps,
+	type CacheWarmingRefreshEnd,
+	type CacheWarmStream,
+} from "../src/session/cache-warmer";
 
 const PROMPT_TOKENS = 100_000;
-// buildModel reapplies catalog TTLs; this fixture resets it for a 1ms timer.
-const ACCELERATED_CACHE_TTL_SECONDS = 10.001;
 const CONTEXT: Context = {
 	systemPrompt: ["Keep this system prefix."],
 	messages: [{ role: "user", content: "Keep this user prefix.", timestamp: 1 }],
 };
+const encoder = new TextEncoder();
 
 interface WireCapture {
 	url?: string;
@@ -24,7 +41,13 @@ interface WireCapture {
 	terminalMetadataSent: boolean;
 }
 
-async function captureRequest(capture: WireCapture, input: string | URL | Request, init?: RequestInit): Promise<void> {
+/** Records the request and resolves `terminalGate` once it is aborted. */
+async function captureRequest(
+	capture: WireCapture,
+	terminalGate: PromiseWithResolvers<void>,
+	input: string | URL | Request,
+	init?: RequestInit,
+): Promise<void> {
 	const request =
 		input instanceof Request
 			? new Request(input, init)
@@ -34,19 +57,51 @@ async function captureRequest(capture: WireCapture, input: string | URL | Reques
 	const payload: unknown = await request.clone().json();
 	if (!isRecord(payload)) throw new Error("Expected provider request payload object");
 	capture.payload = payload;
+	const onAbort = () => {
+		capture.aborted = true;
+		terminalGate.resolve();
+	};
+	capture.signal.addEventListener("abort", onAbort, { once: true });
+	if (capture.signal.aborted) onAbort();
 }
 
-function encodeBedrockFrame(eventType: string, payload: unknown): Uint8Array {
-	return encodeBedrockTestFrame(
-		{
-			":message-type": "event",
-			":event-type": eventType,
-			":content-type": "application/json",
+/** A provider body sending `initial`, then — on the consumer's second pull, once the gate opens unaborted — `terminal`. */
+function gatedBody(
+	capture: WireCapture,
+	terminalGate: PromiseWithResolvers<void>,
+	initial: Uint8Array[],
+	terminal: Uint8Array,
+	afterInitial: Uint8Array[] = [],
+): ReadableStream<Uint8Array> {
+	let stage = afterInitial.length ? 0 : 1;
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const chunk of initial) controller.enqueue(chunk);
 		},
-		new TextEncoder().encode(JSON.stringify(payload)),
-	);
+		async pull(controller) {
+			if (stage === 0) {
+				stage = 1;
+				for (const chunk of afterInitial) controller.enqueue(chunk);
+				return;
+			}
+			if (stage !== 1) return;
+			stage = 2;
+			await terminalGate.promise;
+			if (capture.bodyCanceled) return;
+			if (!capture.signal?.aborted) {
+				controller.enqueue(terminal);
+				capture.terminalMetadataSent = true;
+			}
+			controller.close();
+		},
+		cancel() {
+			capture.bodyCanceled = true;
+			terminalGate.resolve();
+		},
+	});
 }
 
+/** Releases `onAdvance` once the consumer asks for the event after the first `eventType`. */
 function afterConsumerAdvances(
 	source: CacheWarmStream,
 	eventType: AssistantMessageEvent["type"],
@@ -54,36 +109,39 @@ function afterConsumerAdvances(
 ): CacheWarmStream {
 	return {
 		async *[Symbol.asyncIterator]() {
-			const iterator = source[Symbol.asyncIterator]();
-			let releasePending = false;
-			while (true) {
-				if (releasePending) {
-					releasePending = false;
-					onAdvance();
-				}
-				const next = await iterator.next();
-				if (next.done) return;
-				yield next.value;
-				if (next.value.type === eventType) releasePending = true;
+			for await (const event of source) {
+				yield event;
+				// Code after `yield` runs once the consumer asks for the next event.
+				if (event.type === eventType) onAdvance();
 			}
 		},
 		result: () => source.result(),
 	};
 }
 
-function makeConverseModel(): Model<"bedrock-converse-stream"> {
+function makeModel<TApi extends Api>(spec: Partial<ModelSpec<TApi>>): Model<TApi> {
 	const model = buildModel({
-		id: "us.anthropic.claude-opus-5-5",
+		id: "anthropic.claude-opus-5-5",
 		name: "Claude Opus 5.5",
+		input: ["text"],
+		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+		contextWindow: 200_000,
+		maxTokens: 128_000,
+		...spec,
+	} as ModelSpec<TApi>);
+	// buildModel reapplies catalog TTLs; reset the short tier for a 1ms timer.
+	model.promptCache = { ...model.promptCache, short: 10.001 };
+	return model;
+}
+
+function makeConverseModel(): Model<"bedrock-converse-stream"> {
+	return makeModel<"bedrock-converse-stream">({
+		id: "us.anthropic.claude-opus-5-5",
 		api: "bedrock-converse-stream",
 		provider: "amazon-bedrock",
 		baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
 		reasoning: true,
 		thinking: { mode: "anthropic-adaptive", efforts: [Effort.High], supportsDisplay: true },
-		input: ["text"],
-		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
-		contextWindow: 200_000,
-		maxTokens: 128_000,
 		compat: {
 			promptCacheMode: "explicit",
 			supportsLongPromptCacheRetention: false,
@@ -91,19 +149,35 @@ function makeConverseModel(): Model<"bedrock-converse-stream"> {
 			promptCacheMaximumCheckpoints: 2,
 		},
 	});
-	model.promptCache = { ...model.promptCache, short: ACCELERATED_CACHE_TTL_SECONDS };
-	return model;
 }
 
-function makeConverseFetch(capture: WireCapture, terminalGate: PromiseWithResolvers<void>, usage: Usage): FetchImpl {
-	const initial = [
-		encodeBedrockFrame("messageStart", { role: "assistant" }),
-		encodeBedrockFrame("contentBlockDelta", { contentBlockIndex: 0, delta: { text: "x" } }),
-	];
+const warmers = new Set<CacheWarmer>();
+
+function startWarmer(model: Model, stream: CacheWarmerDeps["stream"], options: SimpleStreamOptions) {
+	const refreshEnded = Promise.withResolvers<CacheWarmingRefreshEnd>();
+	const warmed: AssistantMessage[] = [];
+	const warmer = new CacheWarmer({ stream, getPromptTokens: () => PROMPT_TOKENS, getMode: () => "streaming" });
+	warmers.add(warmer);
+	warmer.onWarmed = message => warmed.push(message);
+	warmer.onRefreshEnd = refreshEnded.resolve;
+	warmer.start({ model, context: CONTEXT, options }, () => undefined);
+	return { warmer, refreshEnded: refreshEnded.promise, warmed };
+}
+
+function bedrockFrame(eventType: string, payload: unknown): Uint8Array {
+	return encodeBedrockTestFrame(
+		{ ":message-type": "event", ":event-type": eventType, ":content-type": "application/json" },
+		encoder.encode(JSON.stringify(payload)),
+	);
+}
+
+function createConverseHarness(usage: Usage, deferTerminal = false) {
+	const capture: WireCapture = { aborted: false, terminalMetadataSent: false };
+	const terminalAdvanced = Promise.withResolvers<void>();
 	const terminal = [
-		encodeBedrockFrame("contentBlockStop", { contentBlockIndex: 0 }),
-		encodeBedrockFrame("messageStop", { stopReason: "end_turn" }),
-		encodeBedrockFrame("metadata", {
+		bedrockFrame("contentBlockStop", { contentBlockIndex: 0 }),
+		bedrockFrame("messageStop", { stopReason: "end_turn" }),
+		bedrockFrame("metadata", {
 			usage: {
 				inputTokens: usage.input,
 				outputTokens: usage.output,
@@ -113,241 +187,107 @@ function makeConverseFetch(capture: WireCapture, terminalGate: PromiseWithResolv
 			},
 		}),
 	];
-	const fetchImpl: FetchImpl = async (input, init) => {
-		await captureRequest(capture, input, init);
-		capture.signal?.addEventListener(
-			"abort",
-			() => {
-				capture.aborted = true;
-				terminalGate.resolve();
-			},
-			{ once: true },
-		);
-		let tailSent = false;
-		const body = new ReadableStream<Uint8Array>({
-			start(controller) {
-				for (const frame of initial) controller.enqueue(frame);
-			},
-			async pull(controller) {
-				if (tailSent) return;
-				tailSent = true;
-				await terminalGate.promise;
-				if (capture.signal?.aborted) {
-					controller.close();
-					return;
-				}
-				for (const frame of terminal) controller.enqueue(frame);
-				capture.terminalMetadataSent = true;
-				controller.close();
-			},
-		});
-		return new Response(body, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } });
-	};
-	return fetchImpl;
-}
-
-function createConverseHarness(usage: Usage, deferTerminal = false) {
-	const model = makeConverseModel();
-	const capture: WireCapture = { aborted: false, terminalMetadataSent: false };
-	const terminalAdvanced = Promise.withResolvers<void>();
-	const refreshEnded = Promise.withResolvers<CacheWarmingRefreshEnd>();
-	const warmed: AssistantMessage[] = [];
 	let payloadHooks = 0;
-	const warmer = new CacheWarmer({
-		stream: (requestModel, context, options) => {
+	const h = startWarmer(
+		makeConverseModel(),
+		(model, context, options) => {
 			const terminalGate = Promise.withResolvers<void>();
-			const source = streamSimple(requestModel, context, {
-				...options,
-				fetch: makeConverseFetch(capture, terminalGate, usage),
-			});
-			return afterConsumerAdvances(source, "text_start", () => {
+			const fetch: FetchImpl = async (input, init) => {
+				await captureRequest(capture, terminalGate, input, init);
+				const initial = [
+					bedrockFrame("messageStart", { role: "assistant" }),
+					bedrockFrame("contentBlockDelta", { contentBlockIndex: 0, delta: { text: "x" } }),
+				];
+				const body = gatedBody(capture, terminalGate, initial, Buffer.concat(terminal));
+				return new Response(body, { headers: { "content-type": "application/vnd.amazon.eventstream" } });
+			};
+			return afterConsumerAdvances(streamSimple(model, context, { ...options, fetch }), "text_start", () => {
 				terminalAdvanced.resolve();
 				if (!deferTerminal) terminalGate.resolve();
 			});
 		},
-		getPromptTokens: () => PROMPT_TOKENS,
-		getMode: () => "streaming",
-	});
-	warmers.add(warmer);
-	warmer.onWarmed = message => warmed.push(message);
-	warmer.onRefreshEnd = refreshEnded.resolve;
-	warmer.start(
 		{
-			model,
-			context: CONTEXT,
-			options: {
-				cacheRetention: "long",
-				reasoning: Effort.High,
-				providerOptions: { bearerToken: "test-bedrock-token" },
-				onPayload: payload => {
-					payloadHooks++;
-					return payload;
-				},
+			cacheRetention: "long",
+			reasoning: Effort.High,
+			providerOptions: { bearerToken: "test-bedrock-token" },
+			onPayload: payload => {
+				payloadHooks++;
+				return payload;
 			},
 		},
-		() => undefined,
 	);
 	return {
-		warmer,
-		model,
+		...h,
 		capture,
 		terminalAdvanced: terminalAdvanced.promise,
-		refreshEnded: refreshEnded.promise,
-		warmed,
 		get payloadHooks() {
 			return payloadHooks;
 		},
 	};
 }
 
-function makeAnthropicModel(
-	provider: "amazon-bedrock" | "bedrock-mantle",
-	baseUrl: string,
-): Model<"anthropic-messages"> {
-	const model = buildModel({
-		id: "anthropic.claude-opus-5-5",
-		name: "Claude Opus 5.5",
-		api: "anthropic-messages",
-		provider,
-		baseUrl,
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
-		contextWindow: 200_000,
-		maxTokens: 128_000,
-		compat: { supportsLongCacheRetention: false },
-	});
-	model.promptCache = { ...model.promptCache, short: ACCELERATED_CACHE_TTL_SECONDS };
-	return model;
-}
-
-function anthropicEvent(type: string, data: unknown): Uint8Array {
-	return new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
-}
-
-function makeMessagesFetch(capture: WireCapture, terminalGate: PromiseWithResolvers<void>): FetchImpl {
-	const fetchImpl: FetchImpl = async (input, init) => {
-		await captureRequest(capture, input, init);
-		const onAbort = () => {
-			capture.aborted = true;
-			terminalGate.resolve();
-		};
-		capture.signal?.addEventListener("abort", onAbort, { once: true });
-		if (capture.signal?.aborted) onAbort();
-		let stage = 0;
-		let bodyCanceled = false;
-		const body = new ReadableStream<Uint8Array>({
-			start(controller) {
-				controller.enqueue(
-					anthropicEvent("message_start", {
-						type: "message_start",
-						message: {
-							id: "msg_1",
-							type: "message",
-							role: "assistant",
-							content: [],
-							model: "anthropic.claude-opus-5-5",
-							stop_reason: null,
-							stop_sequence: null,
-							usage: {
-								input_tokens: 1,
-								output_tokens: 0,
-								cache_read_input_tokens: PROMPT_TOKENS,
-								cache_creation_input_tokens: 0,
-							},
-						},
-					}),
-				);
-			},
-			async pull(controller) {
-				if (stage === 0) {
-					stage = 1;
-					controller.enqueue(
-						anthropicEvent("content_block_start", {
-							type: "content_block_start",
-							index: 0,
-							content_block: { type: "text", text: "" },
-						}),
-					);
-					controller.enqueue(
-						anthropicEvent("content_block_delta", {
-							type: "content_block_delta",
-							index: 0,
-							delta: { type: "text_delta", text: "x" },
-						}),
-					);
-					return;
-				}
-				if (stage === 1) {
-					stage = 2;
-					await terminalGate.promise;
-					if (capture.signal?.aborted || bodyCanceled) {
-						if (!bodyCanceled) controller.close();
-						return;
-					}
-					const chunks = [
-						anthropicEvent("content_block_stop", { type: "content_block_stop", index: 0 }),
-						anthropicEvent("message_delta", {
-							type: "message_delta",
-							delta: { stop_reason: "end_turn", stop_sequence: null },
-							usage: { output_tokens: 1 },
-						}),
-						anthropicEvent("message_stop", { type: "message_stop" }),
-					];
-					const joined = new Uint8Array(chunks.reduce((length, chunk) => length + chunk.length, 0));
-					let offset = 0;
-					for (const chunk of chunks) {
-						joined.set(chunk, offset);
-						offset += chunk.length;
-					}
-					controller.enqueue(joined);
-					capture.terminalMetadataSent = true;
-					controller.close();
-				}
-			},
-			cancel() {
-				bodyCanceled = true;
-				capture.bodyCanceled = true;
-				terminalGate.resolve();
-			},
-		});
-		return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
-	};
-	return fetchImpl;
-}
+const sse = (type: string, data: Record<string, unknown>) =>
+	`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 
 function createMessagesHarness(provider: "amazon-bedrock" | "bedrock-mantle", baseUrl: string) {
-	const model = makeAnthropicModel(provider, baseUrl);
 	const capture: WireCapture = { aborted: false, terminalMetadataSent: false };
-	const refreshEnded = Promise.withResolvers<CacheWarmingRefreshEnd>();
-	const warmer = new CacheWarmer({
-		stream: (requestModel, context, options) => {
-			const terminalGate = Promise.withResolvers<void>();
-			return streamSimple(requestModel, context, {
-				...options,
-				fetch: makeMessagesFetch(capture, terminalGate),
-			});
-		},
-		getPromptTokens: () => PROMPT_TOKENS,
-		getMode: () => "streaming",
-	});
-	warmers.add(warmer);
-	warmer.onRefreshEnd = refreshEnded.resolve;
-	warmer.start(
-		{
-			model,
-			context: CONTEXT,
-			options: {
-				cacheRetention: "long",
-				...(provider === "amazon-bedrock" ? { apiKey: "bedrock-runtime-api-key" } : {}),
-				...(provider === "bedrock-mantle"
-					? { providerOptions: { bearerToken: "mantle-bearer-token", region: "us-east-1" } }
-					: {}),
+	const start = sse("message_start", {
+		message: {
+			id: "msg_1",
+			type: "message",
+			role: "assistant",
+			content: [],
+			model: "anthropic.claude-opus-5-5",
+			stop_reason: null,
+			stop_sequence: null,
+			usage: {
+				input_tokens: 1,
+				output_tokens: 0,
+				cache_read_input_tokens: PROMPT_TOKENS,
+				cache_creation_input_tokens: 0,
 			},
 		},
-		() => undefined,
+	});
+	const text = [
+		sse("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
+		sse("content_block_delta", { index: 0, delta: { type: "text_delta", text: "x" } }),
+	];
+	const terminal = [
+		sse("content_block_stop", { index: 0 }),
+		sse("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
+		sse("message_stop", {}),
+	].join("");
+	const h = startWarmer(
+		makeModel<"anthropic-messages">({
+			api: "anthropic-messages",
+			provider,
+			baseUrl,
+			reasoning: false,
+			compat: { supportsLongCacheRetention: false },
+		}),
+		(model, context, options) => {
+			const terminalGate = Promise.withResolvers<void>();
+			const fetch: FetchImpl = async (input, init) => {
+				await captureRequest(capture, terminalGate, input, init);
+				const body = gatedBody(
+					capture,
+					terminalGate,
+					[encoder.encode(start)],
+					encoder.encode(terminal),
+					text.map(chunk => encoder.encode(chunk)),
+				);
+				return new Response(body, { headers: { "content-type": "text/event-stream" } });
+			};
+			return streamSimple(model, context, { ...options, fetch });
+		},
+		{
+			cacheRetention: "long",
+			...(provider === "amazon-bedrock"
+				? { apiKey: "bedrock-runtime-api-key" }
+				: { providerOptions: { bearerToken: "mantle-bearer-token", region: "us-east-1" } }),
+		},
 	);
-	return { warmer, model, capture, refreshEnded: refreshEnded.promise };
+	return { ...h, capture };
 }
 
 async function drain(): Promise<void> {
@@ -370,8 +310,6 @@ function makeUsage(cacheRead: number, cacheWrite: number): Usage {
 	};
 }
 
-const warmers = new Set<CacheWarmer>();
-
 beforeEach(() => vi.useFakeTimers());
 
 afterEach(async () => {
@@ -384,15 +322,11 @@ afterEach(async () => {
 describe("cache warmer provider replay behavior", () => {
 	test("Converse waits for terminal cache usage with a one-token adaptive request and unchanged prefix/effort", async () => {
 		const h = createConverseHarness(makeUsage(PROMPT_TOKENS, 0));
-		// onPayload is passed through by the warmer option clone, rather than
-		// being replaced by the adaptive thinking-budget override.
 		await advanceWarmTimer();
-		const ended = await h.refreshEnded;
-		const payload = h.capture.payload;
-		expect(ended.outcome).toBe("hit");
+		expect((await h.refreshEnded).outcome).toBe("hit");
 		expect(h.warmer.status.state).toBe("scheduled");
-		expect(h.capture.terminalMetadataSent).toBe(true);
-		expect(h.capture.aborted).toBe(false);
+		expect(h.capture).toMatchObject({ terminalMetadataSent: true, aborted: false });
+		const payload = h.capture.payload;
 		expect(payload?.inferenceConfig).toMatchObject({ maxTokens: 1 });
 		expect(payload?.additionalModelRequestFields).toMatchObject({
 			thinking: { type: "adaptive" },
@@ -403,17 +337,16 @@ describe("cache warmer provider replay behavior", () => {
 		expect(requestText).toContain("Keep this user prefix.");
 		expect(requestText).toContain('"cachePoint":{"type":"default"}');
 		expect(requestText).not.toContain('"ttl":"1h"');
-		expect(h.warmed[0]?.usage.output).toBe(1);
-		expect(h.payloadHooks).toBe(1);
 		expect(requestText).not.toContain("budget_tokens");
-		h.warmer.cancel();
+		expect(h.warmed[0]?.usage.output).toBe(1);
+		// onPayload passes through the warmer's option clone instead of being replaced by the adaptive override.
+		expect(h.payloadHooks).toBe(1);
 	});
 
 	test("Converse terminal cache writes stop warming after a miss", async () => {
 		const h = createConverseHarness(makeUsage(0, PROMPT_TOKENS));
 		await advanceWarmTimer();
-		const ended = await h.refreshEnded;
-		expect(ended.outcome).toBe("miss");
+		expect((await h.refreshEnded).outcome).toBe("miss");
 		expect(h.capture.terminalMetadataSent).toBe(true);
 		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "refresh missed the cache" });
 	});
@@ -428,58 +361,236 @@ describe("cache warmer provider replay behavior", () => {
 		expect(reachedTerminalWait).toBe(true);
 		expect(h.capture.signal?.aborted).toBe(false);
 		h.warmer.cancel();
-		const ended = await h.refreshEnded;
-		expect(ended.outcome).toBe("aborted");
+		expect((await h.refreshEnded).outcome).toBe("aborted");
 		await drain();
 		expect(h.capture.signal?.aborted).toBe(true);
 		expect(h.capture.terminalMetadataSent).toBe(false);
 	});
 
-	for (const route of [
-		{
-			name: "Bedrock Runtime /anthropic",
-			provider: "amazon-bedrock" as const,
-			baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic",
-		},
-		{
-			name: "Bedrock Mantle /anthropic",
-			provider: "bedrock-mantle" as const,
-			baseUrl: "https://bedrock-mantle.{region}.api.aws/anthropic",
-		},
-	]) {
-		test(route.name + " preserves early usage and cuts generation off", async () => {
-			const h = createMessagesHarness(route.provider, route.baseUrl);
-			await advanceWarmTimer();
-			const ended = await h.refreshEnded;
-			expect(ended.outcome).toBe("hit");
-			expect(h.capture.bodyCanceled).toBe(true);
-			expect(h.capture.terminalMetadataSent).toBe(false);
-			expect(h.capture.url).toBe(route.baseUrl.replace("{region}", "us-east-1") + "/v1/messages");
-			expect(h.capture.payload).toMatchObject({ max_tokens: 1 });
-			const requestText = JSON.stringify(h.capture.payload);
-			expect(requestText).toContain("Keep this user prefix.");
-			expect(requestText).toContain('"type":"ephemeral"');
-			expect(requestText).not.toContain('"ttl":"1h"');
-			expect(h.warmer.status.state).toBe("scheduled");
-			h.warmer.cancel();
+	test.each([
+		["Bedrock Runtime /anthropic", "amazon-bedrock", "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"],
+		["Bedrock Mantle /anthropic", "bedrock-mantle", "https://bedrock-mantle.{region}.api.aws/anthropic"],
+	] as const)("%s preserves early usage and cuts generation off", async (_name, provider, baseUrl) => {
+		const h = createMessagesHarness(provider, baseUrl);
+		await advanceWarmTimer();
+		expect((await h.refreshEnded).outcome).toBe("hit");
+		expect(h.capture).toMatchObject({
+			bodyCanceled: true,
+			terminalMetadataSent: false,
+			url: `${baseUrl.replace("{region}", "us-east-1")}/v1/messages`,
+			payload: { max_tokens: 1 },
 		});
-	}
+		const requestText = JSON.stringify(h.capture.payload);
+		expect(requestText).toContain("Keep this user prefix.");
+		expect(requestText).toContain('"type":"ephemeral"');
+		expect(requestText).not.toContain('"ttl":"1h"');
+		expect(h.warmer.status.state).toBe("scheduled");
+	});
 
 	test("budget-based mandatory Converse reasoning is refused before a provider request", () => {
 		const model = makeConverseModel();
 		model.thinking = { mode: "budget", efforts: [Effort.High], requiresEffort: true };
-		let streamCalls = 0;
-		const warmer = new CacheWarmer({
-			stream: () => {
-				streamCalls++;
-				throw new Error("unsafe budget-based replay was sent");
-			},
-			getPromptTokens: () => PROMPT_TOKENS,
-			getMode: () => "streaming",
+		const stream = vi.fn((): CacheWarmStream => {
+			throw new Error("unsafe budget-based replay was sent");
 		});
-		warmers.add(warmer);
-		warmer.start({ model, context: CONTEXT, options: { reasoning: Effort.High } }, () => undefined);
+		const { warmer } = startWarmer(model, stream, { reasoning: Effort.High });
 		expect(warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be replayed safely" });
-		expect(streamCalls).toBe(0);
+		expect(stream).not.toHaveBeenCalled();
 	});
+});
+
+describe("cache warmer expiry check at the send", () => {
+	const BEDROCK_AUTH = { providerOptions: { bearerToken: "test-bedrock-token" } };
+	const LATE_REASON = "cache expiry safety margin reached";
+
+	afterEach(() => {
+		__providerInFlightForTesting.setWaitObserver(undefined);
+		vi.restoreAllMocks();
+	});
+
+	test.each([
+		{ freedAt: 0, sent: true },
+		{ freedAt: 10_002, sent: false },
+	])(
+		"a refresh through the Bedrock compaction transport whose provider slot frees $freedAt ms after the touch is sent: $sent",
+		async ({ freedAt, sent }) => {
+			// `anthropicCompaction` routes the request through the Anthropic stream's Bedrock wrapping transport.
+			const model = makeConverseModel();
+			model.compat.supportsServerCompaction = true;
+			const slot = { maxInFlightRequests: { "amazon-bedrock": 1 } };
+			const holderSent = Promise.withResolvers<void>();
+			const releaseHolder = Promise.withResolvers<void>();
+			const holder = streamSimple(model, CONTEXT, {
+				...BEDROCK_AUTH,
+				...slot,
+				fetch: async () => {
+					holderSent.resolve();
+					await releaseHolder.promise;
+					return new Response("{}", { status: 400 });
+				},
+			}).result();
+			await holderSent.promise;
+			const queued = Promise.withResolvers<void>();
+			__providerInFlightForTesting.setWaitObserver(provider => {
+				if (provider === "amazon-bedrock") queued.resolve();
+			});
+			const urls: string[] = [];
+			const sessionOnPayload = vi.fn();
+			const touchedAt = Date.now();
+			const h = startWarmer(model, streamSimple, {
+				...BEDROCK_AUTH,
+				...slot,
+				anthropicCompaction: {},
+				onPayload: sessionOnPayload,
+				fetch: async input => {
+					urls.push(input instanceof Request ? input.url : String(input));
+					return new Response("{}", { status: 400 });
+				},
+			});
+			await advanceWarmTimer();
+			await queued.promise;
+			vi.spyOn(Date, "now").mockReturnValue(touchedAt + freedAt);
+			releaseHolder.resolve();
+			await holder;
+			await h.refreshEnded;
+			if (sent) {
+				expect(urls).toHaveLength(1);
+				expect(urls[0]).toEndWith("/invoke-with-response-stream");
+				expect(sessionOnPayload).toHaveBeenCalledTimes(1);
+			} else {
+				expect(urls).toEqual([]);
+				expect(sessionOnPayload).not.toHaveBeenCalled();
+				expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+			}
+		},
+	);
+
+	test.each([
+		{ caller: "a plain fetch", stamped: false },
+		{ caller: "a fetch transportFetch already built", stamped: true },
+	])(
+		"Converse does not resend a refresh once its entry reached the expiry floor, for $caller",
+		async ({ stamped }) => {
+			const model = makeConverseModel();
+			const touchedAt = Date.now();
+			const attempts: number[] = [];
+			const send: FetchImpl = async () => {
+				attempts.push(Date.now());
+				// Answered after the entry reached its floor, with the error Converse resends on without the payload hook.
+				vi.spyOn(Date, "now").mockReturnValue(touchedAt + 10_002);
+				return Response.json(
+					{ message: "Invalid signature in thinking block: it is bound to a different conversation prefix" },
+					{ status: 400 },
+				);
+			};
+			const h = startWarmer(model, streamSimple, {
+				...BEDROCK_AUTH,
+				fetch: stamped ? transportFetch(model, send) : send,
+			});
+			await advanceWarmTimer();
+			await h.refreshEnded;
+			expect(attempts).toHaveLength(1);
+			expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+		},
+	);
+
+	test("a refresh whose credential lookup at the wire runs past the expiry floor is not sent", async () => {
+		const model = makeConverseModel();
+		const touchedAt = Date.now();
+		const atWire = Promise.withResolvers<void>();
+		const lookedUp = Promise.withResolvers<void>();
+		let lookups = 0;
+		vi.spyOn(awsCredentials, "resolveAwsCredentials").mockImplementation(async () => {
+			// The first lookup runs before the attempt loop; the next one signs the attempt inside the transport, after
+			// its dispatch holds answered, and finishes only once the clock has passed the floor.
+			if (++lookups === 2) {
+				atWire.resolve();
+				await lookedUp.promise;
+			}
+			const id = "synthetic";
+			return { accessKeyId: id, secretAccessKey: `${id}-secret` };
+		});
+		const urls: string[] = [];
+		const h = startWarmer(model, streamSimple, {
+			fetch: async input => {
+				urls.push(input instanceof Request ? input.url : String(input));
+				return new Response("{}", { status: 400 });
+			},
+		});
+		await advanceWarmTimer();
+		await atWire.promise;
+		// Past the five-second floor of the 10.001-second entry, before it expires.
+		vi.spyOn(Date, "now").mockReturnValue(touchedAt + 5_002);
+		lookedUp.resolve();
+		await h.refreshEnded;
+		expect(urls).toEqual([]);
+		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+	});
+
+	const UNCHECKED_PROVIDER = "r38-unchecked-route";
+	const UNCHECKED_SOURCE = "test://r38-unchecked-route";
+	const uncheckedModel = (api: Api) =>
+		({
+			...makeModel({ api: "openai-responses", provider: UNCHECKED_PROVIDER, baseUrl: "https://example.invalid/v1" }),
+			api,
+		}) as Model;
+	const routeStream = () => {
+		throw new Error("the route's own stream is not called here");
+	};
+	const uncheckedRoutes = [
+		{
+			route: "an auth gateway",
+			arrange: (): Model => {
+				const model = makeConverseModel();
+				model.transport = "pi-native";
+				model.baseUrl = "https://gateway.example.invalid";
+				return model;
+			},
+		},
+		{
+			route: "an extension's provider stream",
+			arrange: (): Model => {
+				setProviderHooks(UNCHECKED_PROVIDER, { stream: routeStream });
+				return uncheckedModel("openai-responses");
+			},
+		},
+		{
+			route: "an extension's custom API",
+			arrange: (): Model => {
+				registerCustomApi("r38-unchecked-api", routeStream, UNCHECKED_SOURCE);
+				return uncheckedModel("r38-unchecked-api");
+			},
+		},
+	];
+	test.each([
+		...uncheckedRoutes.flatMap(route => [
+			{ ...route, late: 4_000, sent: true },
+			{ ...route, late: 6_000, sent: false },
+		]),
+		{ route: "pi-ai's Converse adapter", arrange: makeConverseModel, late: 6_000, sent: true },
+	])(
+		"a 150-second entry's refresh through $route whose timer fires $late ms late is sent: $sent",
+		async ({ arrange, late, sent }) => {
+			try {
+				const model = arrange();
+				// Due 15 s before expiry: 6 s late leaves 9 s, under the ten-second margin but over the 7.5 s floor
+				// that applies where the refresh is checked again as it is sent.
+				model.promptCache = { short: 150 };
+				const stream = vi.fn((): CacheWarmStream => ({
+					async *[Symbol.asyncIterator]() {},
+					result: () => Promise.reject(new Error("no reply")),
+				}));
+				const touchedAt = Date.now();
+				const { warmer } = startWarmer(model, stream, {});
+				vi.spyOn(Date, "now").mockReturnValue(touchedAt + 135_000 + late);
+				vi.advanceTimersByTime(135_000);
+				await drain();
+				expect(stream).toHaveBeenCalledTimes(sent ? 1 : 0);
+				if (!sent) expect(warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+			} finally {
+				setProviderHooks(UNCHECKED_PROVIDER, undefined);
+				unregisterCustomApis(UNCHECKED_SOURCE);
+			}
+		},
+	);
 });

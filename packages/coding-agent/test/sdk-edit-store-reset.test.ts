@@ -1,5 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -7,22 +6,38 @@ import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EditStore, hashlineFileHash } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 
 const ADVISOR_MODEL = "anthropic/claude-sonnet-4-5";
+const ADVISOR_ROSTER = [{ name: "reviewer", model: ADVISOR_MODEL }];
+
+/** The tool session a tool runs against: the sdk-built host context, not the AgentSession's own lazy field. */
+const toolSessionOf = (tool: object | undefined): ToolSession => Reflect.get(tool ?? {}, "session");
+const advisorRead = (session: AgentSession) =>
+	session.getAdvisorAgent()?.state.tools.find(tool => tool.name === "read");
 
 describe("sdk edit-store session reset", () => {
-	/** Releases of what the running test acquired, each recorded the moment it is acquired. */
+	let dir: TempDir;
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
 	let releases: Array<() => void | Promise<void>> = [];
-	/** Transcript close failures a test injects: the dispose release takes them as the expected outcome. */
-	const injectedCloseFailures = new WeakSet<object>();
-
+	let file: string;
+	beforeEach(() => {
+		dir = TempDir.createSync("@omp-edit-store-reset-");
+		releases.push(() => dir.remove());
+		authStorage = createInMemoryAuthStorage();
+		releases.push(() => authStorage.close());
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		file = dir.join("a.rs");
+	});
 	afterEach(async () => {
-		// Newest first, each on its own: one that throws skips none of the rest.
 		const pending = releases.reverse();
 		releases = [];
 		const failures: unknown[] = [];
@@ -36,17 +51,8 @@ describe("sdk edit-store session reset", () => {
 		if (failures.length > 0) throw new AggregateError(failures, "Releasing what the test acquired failed");
 	}, 60_000);
 
-	/** Creates a session in a directory of its own, recording for release each thing it acquires. */
-	async function createSession(): Promise<{ session: AgentSession; dir: string }> {
-		const authStorage = createInMemoryAuthStorage();
-		releases.push(() => authStorage.close());
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
-		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
-		const tempDir = TempDir.createSync("@omp-edit-store-reset-");
-		releases.push(() => tempDir.remove());
-		const dir = tempDir.path();
+	async function createSession(): Promise<AgentSession> {
+		const cwd = dir.path();
 		const settings = Settings.isolated({
 			"async.enabled": false,
 			"browser.enabled": false,
@@ -54,131 +60,116 @@ describe("sdk edit-store session reset", () => {
 			"compaction.enabled": false,
 			"todo.enabled": false,
 		});
-		settings.setModelRole("default", `${bundled.provider}/${bundled.id}`);
-		// The session closes its manager at dispose; this release covers a session that was never made.
-		const sessionManager = SessionManager.create(dir, dir);
+		settings.setModelRole("default", ADVISOR_MODEL);
+		const sessionManager = SessionManager.create(cwd, cwd);
+		// Register before construction: a failed SDK startup returns no session to dispose.
 		releases.push(() => sessionManager.close());
 		const { session } = await createAgentSession({
-			cwd: dir,
-			agentDir: dir,
-			sessionManager,
-			agentRegistry: new AgentRegistry(),
+			...LEAN_STARTUP,
+			cwd,
+			agentDir: cwd,
 			authStorage,
 			modelRegistry,
+			sessionManager,
+			agentRegistry: new AgentRegistry(),
 			settings,
-			model: bundled,
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			workspaceTree: {
-				rootPath: dir,
-				rendered: "",
-				truncated: false,
-				totalLines: 0,
-				agentsMdFiles: [],
-			},
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
+			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			skipPythonPreflight: undefined,
 		});
-		releases.push(() =>
-			session.dispose().catch(error => {
-				if (!injectedCloseFailures.has(error)) throw error;
-			}),
-		);
-		return { session, dir };
+		releases.push(async () => {
+			if (!session.isDisposed) await session.dispose();
+		});
+		return session;
 	}
 
-	/** The tool session the live advisor's `read` runs against. */
-	function advisorToolSession(target: AgentSession): ToolSession {
-		const read = target.getAdvisorAgent()?.state.tools.find(tool => tool.name === "read");
-		if (!read) throw new Error("Expected a live advisor holding read");
-		return Reflect.get(read, "session");
+	/** Starts the session's default advisor and returns the edit store its `read` records into. */
+	function startAdvisor(session: AgentSession) {
+		session.settings.setModelRole("advisor", ADVISOR_MODEL);
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const toolSession = toolSessionOf(advisorRead(session));
+		return { toolSession, store: getEditStore(toolSession) };
 	}
 
-	/** Starts the session's default advisor and returns the tool session its `read` runs against. */
-	function startAdvisor(target: AgentSession): ToolSession {
-		target.settings.setModelRole("advisor", ADVISOR_MODEL);
-		expect(target.setAdvisorEnabled(true)).toBe(true);
-		return advisorToolSession(target);
+	/** A closed store hands a late call its tag back but keeps nothing. */
+	function expectClosed(store: EditStore) {
+		expect(store.headText(file)).toBeNull();
+		expect(store.recordSnapshot(file, "recorded late\n", undefined)).toBe(hashlineFileHash("recorded late\n"));
+		expect(store.headText(file)).toBeNull();
 	}
 
-	it("clears the tool-side hashline store on /new so stale tags stop resolving (#13370)", async () => {
-		const { session } = await createSession();
+	/** Records a different snapshot in each store; a store two owners shared would read back only the last one. */
+	function expectIndependent(stores: Array<[string, EditStore]>) {
+		const recorded = (name: string) => `recorded in the ${name}\n`;
+		for (const [name, store] of stores) store.recordSnapshot(file, recorded(name), undefined);
+		const kept = Object.fromEntries(stores.map(([name, store]) => [name, store.headText(file)]));
+		expect(kept).toEqual(Object.fromEntries(stores.map(([name]) => [name, recorded(name)])));
+	}
 
-		// Record a tag exactly the way the read tool does: through the TOOL
-		// session's store (the sdk-built host context), not the AgentSession's
-		// own lazy field.
-		const toolSession: ToolSession = Reflect.get(session.getToolByName("read") ?? {}, "session");
+	it("clears and closes the tool-side and advisor hashline stores on /new so stale tags stop resolving (#13370)", async () => {
+		const session = await createSession();
+		const toolSession = toolSessionOf(session.getToolByName("read"));
 		const toolStore = getEditStore(toolSession);
-		const tag = toolStore.recordSnapshot("/tmp/omp-13370/a.rs", "alpha\nbeta\n", undefined);
-		expect(tag).toBeDefined();
-		expect(toolStore.byHashText("/tmp/omp-13370/a.rs", tag)).toBe("alpha\nbeta\n");
+		const tag = toolStore.recordSnapshot(file, "alpha\nbeta\n", undefined);
+		expect(toolStore.byHashText(file, tag)).toBe("alpha\nbeta\n");
+		const advisorStore = startAdvisor(session).store;
+		advisorStore.recordSnapshot(file, "read by the advisor\n", undefined);
+		expect(advisorStore.headText(file)).toBe("read by the advisor\n");
 
 		await session.newSession();
 
-		// /new fired the session-change callbacks: the tool-side store is empty,
-		// so the stale tag can't be presented as "issued in this session".
-		expect(toolStore.byHashText("/tmp/omp-13370/a.rs", tag)).toBeNull();
+		// The tool session starts a fresh conversation state: the stale tag can't be "issued in this session".
+		expect(getEditStore(toolSession).byHashText(file, tag)).toBeNull();
+		// The replaced stores are emptied and closed, or they keep snapshots until a collection their small JS wrappers
+		// never trigger, and a tool call in flight at /new records into them afterwards.
+		expectClosed(toolStore);
+		expectClosed(advisorStore);
 	}, 30_000);
 
-	it("a rebuilt advisor's read keeps its snapshot", async () => {
-		const { session, dir } = await createSession();
-		const file = path.join(dir, "a.rs");
+	it("an advisor rebuild closes the old advisor's edit store and leaves the rebuilt one's open", async () => {
+		const session = await createSession();
 		await Bun.write(file, "read by the rebuilt advisor\n");
-		const oldToolSession = startAdvisor(session);
+		const old = startAdvisor(session);
 		const oldAdvisor = session.getAdvisorAgent();
-		getEditStore(oldToolSession).recordSnapshot(file, "read before the rebuild\n", undefined);
+		old.store.recordSnapshot(file, "read by the old advisor\n", undefined);
 
-		expect(session.applyAdvisorConfigs([{ name: "reviewer", model: ADVISOR_MODEL }], undefined)).toBe(1);
+		// A WATCHDOG.yml edit rebuilds the roster, as do role changes, context reloads and toggles.
+		expect(session.applyAdvisorConfigs(ADVISOR_ROSTER, undefined)).toBe(1);
 
-		// Every rebuilt advisor runtime runs its tools against the one advisor tool
-		// session the session built, so the rebuild must leave that session's store
-		// open, and keep what it holds: closing or clearing it when a runtime stops
-		// would drop the advisors' reads.
 		expect(session.getAdvisorAgent()).not.toBe(oldAdvisor);
-		expect(advisorToolSession(session)).toBe(oldToolSession);
-		expect(getEditStore(oldToolSession).headText(file)).toBe("read before the rebuild\n");
-		const read = session.getAdvisorAgent()?.state.tools.find(tool => tool.name === "read");
-		if (!read) throw new Error("Expected the rebuilt advisor holding read");
-		await read.execute("rebuilt-advisor-read", { path: file });
-		expect(getEditStore(advisorToolSession(session)).headText(file)).toBe("read by the rebuilt advisor\n");
+		expect(toolSessionOf(advisorRead(session))).not.toBe(old.toolSession);
+		// The rebuild aborted the old advisor's turn; a read still in flight records through its own tool session.
+		expectClosed(getEditStore(old.toolSession));
+		await advisorRead(session)!.execute("rebuilt-advisor-read", { path: file });
+		expect(getEditStore(toolSessionOf(advisorRead(session))).headText(file)).toBe("read by the rebuilt advisor\n");
 	}, 30_000);
 
 	it("dispose clears and closes a session's edit stores", async () => {
-		// Regression: a parked subagent's disposed session keeps its edit stores
-		// full, up to 64 MiB of native snapshots each, until a garbage collection
-		// their small JS wrappers never trigger, and a tool call still in flight
-		// at dispose fills them again. The read tool snapshots into the tool
-		// session's store, and so do `@file` mentions in an sdk-built session; a
-		// session built without a tool session keeps its mentions in its own.
-		// The advisors' tools snapshot into the one advisor tool session the
-		// session built, which lives until dispose. Each store either holds a
-		// snapshot at dispose, or no call made it yet, and then the store a late
+		// Regression: a parked subagent's disposed session kept its edit stores full (up to 64 MiB of native snapshots
+		// each) and a tool call in flight at dispose filled them again. The read tool snapshots into the tool session's
+		// store, and so do `@file` mentions in an sdk-built session; one built without a tool session keeps mentions in
+		// its own. Each store either holds a snapshot at dispose, or no call made it yet, and then the store a late
 		// call's getter finds must not be an open one.
 		const late = "recorded by a late call\n";
 		const seen: Record<string, Record<string, string | null>> = {};
 		for (const recordedBeforeDispose of [true, false]) {
-			const { session, dir } = await createSession();
-			const file = path.join(dir, "a.rs");
+			const session = await createSession();
 			await Bun.write(file, "on disk\n");
-			const toolSession: ToolSession = Reflect.get(session.getToolByName("read") ?? {}, "session");
-			const advisorTools = startAdvisor(session);
-			expect(advisorTools).not.toBe(toolSession);
+			const toolSession = toolSessionOf(session.getToolByName("read"));
+			session.settings.setModelRole("advisor", ADVISOR_MODEL);
+			expect(session.setAdvisorEnabled(true)).toBe(true);
+			const advisorSession = toolSessionOf(advisorRead(session));
+			expect(advisorSession).not.toBe(toolSession);
 			const stores: Array<[string, () => EditStore]> = [
 				["tool session's store", () => getEditStore(toolSession)],
-				["advisor tool session's store", () => getEditStore(advisorTools)],
+				["advisor tool session's store", () => getEditStore(advisorSession)],
 				["session's own store", () => (session.editStore ??= new EditStore())],
 			];
 			if (recordedBeforeDispose) {
-				for (const [, store] of stores) {
-					store().recordSnapshot(file, "recorded before dispose\n", undefined);
-					expect(store().headText(file)).toBe("recorded before dispose\n");
-				}
+				expectIndependent(stores.map(([name, store]): [string, EditStore] => [name, store()]));
 			} else {
-				expect(toolSession.editStore).toBeUndefined();
-				expect(advisorTools.editStore).toBeUndefined();
+				expect(toolSession.state?.editStore).toBeUndefined();
+				expect(advisorSession.state?.editStore).toBeUndefined();
 				expect(session.editStore).toBeUndefined();
 			}
 
@@ -194,8 +185,7 @@ describe("sdk edit-store session reset", () => {
 				seen[`${name}, ${recordedBeforeDispose ? "recorded before dispose" : "not made before dispose"}`] = row;
 			}
 		}
-		// A late call still gets its tag back; the store keeps neither its snapshot
-		// nor a late read of the file. One assertion, so a failure shows every row.
+		// One assertion, so a failure shows every row.
 		const closed = { lateTag: hashlineFileHash(late), keptLate: null, lateFileTag: null };
 		expect(seen).toEqual({
 			"tool session's store, recorded before dispose": { keptAtDispose: null, ...closed },
@@ -207,53 +197,44 @@ describe("sdk edit-store session reset", () => {
 		});
 	}, 60_000);
 
-	it("dispose closes a session's edit stores when its transcript close fails", async () => {
-		// A close that fails still ends the session. A caller that stays open after it (the
-		// interactive mode, whose user may still `/export` or `/dump` the session) keeps the
-		// transcript; the edit snapshots are no part of it, so they go on that path too.
-		const late = "recorded by a late call\n";
-		const seen: Record<string, Record<string, string | null>> = {};
+	it("closes native stores after transcript-close failure with either transcript-retention policy", async () => {
+		const seen: Record<string, { kept: string | null; keptLate: string | null }> = {};
 		for (const keepTranscriptAfterFailedClose of [false, true]) {
-			const { session, dir } = await createSession();
-			const file = path.join(dir, "a.rs");
-			const toolSession: ToolSession = Reflect.get(session.getToolByName("read") ?? {}, "session");
-			const advisorTools = startAdvisor(session);
-			expect(advisorTools).not.toBe(toolSession);
-			const stores: Array<[string, () => EditStore]> = [
-				["tool session's store", () => getEditStore(toolSession)],
-				["advisor tool session's store", () => getEditStore(advisorTools)],
-				["session's own store", () => (session.editStore ??= new EditStore())],
+			const session = await createSession();
+			const primary = toolSessionOf(session.getToolByName("read"));
+			const advisor = startAdvisor(session);
+			expect(advisor.toolSession).not.toBe(primary);
+			const stores: Array<[string, EditStore]> = [
+				["tool", getEditStore(primary)],
+				["advisor", advisor.store],
+				["session", (session.editStore ??= new EditStore())],
 			];
-			for (const [, store] of stores) store().recordSnapshot(file, "recorded before dispose\n", undefined);
+			expectIndependent(stores);
 			const failure = new Error("injected transcript close failure");
-			injectedCloseFailures.add(failure);
 			const close = vi.spyOn(session.sessionManager, "close").mockRejectedValue(failure);
 			try {
-				await expect(session.dispose({ keepTranscriptAfterFailedClose })).rejects.toBe(failure);
+				// Transcript-retention support reads the extra field. Without it, a failed close
+				// keeps the transcript either way; neither policy may retain native snapshots.
+				const options = { drainTimeoutMs: 5_000, keepTranscriptAfterFailedClose };
+				await expect(session.dispose(options)).rejects.toBe(failure);
 			} finally {
 				close.mockRestore();
 			}
 			expect(session.isDisposed).toBe(true);
-
 			for (const [name, store] of stores) {
-				const released = store();
-				const keptAtDispose = released.headText(file);
-				released.recordSnapshot(file, late, undefined);
-				seen[`${name}, transcript ${keepTranscriptAfterFailedClose ? "kept" : "dropped"}`] = {
-					keptAtDispose,
-					keptLate: released.headText(file),
-				};
+				const kept = store.headText(file);
+				store.recordSnapshot(file, "late after failed close\n");
+				seen[`${name}/${keepTranscriptAfterFailedClose}`] = { kept, keptLate: store.headText(file) };
 			}
 		}
-		// One assertion, so a failure shows every row.
-		const closed = { keptAtDispose: null, keptLate: null };
+		const closed = { kept: null, keptLate: null };
 		expect(seen).toEqual({
-			"tool session's store, transcript dropped": closed,
-			"advisor tool session's store, transcript dropped": closed,
-			"session's own store, transcript dropped": closed,
-			"tool session's store, transcript kept": closed,
-			"advisor tool session's store, transcript kept": closed,
-			"session's own store, transcript kept": closed,
+			"tool/false": closed,
+			"advisor/false": closed,
+			"session/false": closed,
+			"tool/true": closed,
+			"advisor/true": closed,
+			"session/true": closed,
 		});
 	}, 60_000);
 });

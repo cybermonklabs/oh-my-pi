@@ -12,7 +12,7 @@ import type { NativeAddonStatus } from "../../native/loader-state.js";
 import { missingNativeClass, reportStaleWorkspaceAddon } from "../../native/loader-state.js";
 
 const addon: NativeAddonStatus = {
-	path: "/w/packages/natives/native/pi_natives.linux-x64-modern.node",
+	path: "/w/packages/natives/native/pi_natives.linux-x64.node",
 	version: "18.1.18",
 	packageVersion: "18.2.6",
 	stale: true,

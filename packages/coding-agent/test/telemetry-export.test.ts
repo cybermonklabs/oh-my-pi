@@ -12,12 +12,6 @@ import { estimateProviderCost } from "@oh-my-pi/pi-coding-agent/telemetry-export
 import { cfgTelemetryOtlpExportEnabled } from "@oh-my-pi/pi-coding-agent/telemetry-settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-/**
- * Gating contract for the OTLP export bootstrap. These cases all short-circuit
- * before a provider is registered, so they never mutate the module singleton
- * and are order-independent. Transport-path probes run in subprocesses so any
- * registered global provider can't leak into the test runner.
- */
 const OTEL_KEYS = [
 	"OTEL_EXPORTER_OTLP_ENDPOINT",
 	"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
@@ -75,135 +69,76 @@ function probeEnv(home: TempDir): Record<string, string | undefined> {
 	};
 }
 
-describe("initTelemetryExport gating", () => {
-	it("never exports from a test process to a collector off this machine", async () => {
-		// What a developer's shell or `~/.omp/agent/.env` sets: an in-process
-		// `runRootCommand` would otherwise register real exporters aimed at it.
-		const collectors = {
-			OTEL_EXPORTER_OTLP_ENDPOINT: "https://collector.example.invalid",
-			OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "http://10.0.0.1:4318/v1/logs",
-			OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://localhost.example.invalid:4318/v1/metrics",
-		};
-		Object.assign(process.env, collectors);
-		await initTelemetryExport(true);
-		expect(isTelemetryExportEnabled()).toBe(false);
-		// Nor can a test declare one of them as a receiver of its own.
-		for (const endpoint of Object.values(collectors)) {
-			expect(() => allowTelemetryReceiverForTests(endpoint)).toThrow("must be on loopback");
-		}
-	});
+const traces = { OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "http://localhost:4318/v1/traces" };
+const all = { OTEL_EXPORTER_OTLP_ENDPOINT: "http://localhost:4318" };
+const disabled = { OTEL_TRACES_EXPORTER: "none", OTEL_LOGS_EXPORTER: "none", OTEL_METRICS_EXPORTER: "none" };
 
-	it("keeps OTLP export disabled when the user opts out despite configured endpoints", async () => {
-		process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = "http://localhost:4318/v1/traces";
-		const settings = Settings.isolated({ "telemetry.otlpExportEnabled": false });
-		await initTelemetryExport(cfgTelemetryOtlpExportEnabled.get(settings));
-		expect(isTelemetryExportEnabled()).toBe(false);
-	});
-
-	it("stays disabled when OTEL_SDK_DISABLED=true even with an endpoint", async () => {
-		process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://localhost:4318";
-		process.env.OTEL_SDK_DISABLED = "true";
-		await initTelemetryExport(true);
-		expect(isTelemetryExportEnabled()).toBe(false);
-	});
-
-	it("stays disabled when OTEL_TRACES_EXPORTER=none and only the traces endpoint is set", async () => {
-		process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = "http://localhost:4318";
-		process.env.OTEL_TRACES_EXPORTER = "none";
-		await initTelemetryExport(true);
-		expect(isTelemetryExportEnabled()).toBe(false);
-	});
-
-	it("declines unsupported OTLP protocols instead of misrouting spans", async () => {
-		// Declared as the test's own receiver, so only the protocol can decline it.
-		using _receiver = allowTelemetryReceiverForTests("http://localhost:4317");
-		process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://localhost:4317";
-		process.env.OTEL_EXPORTER_OTLP_PROTOCOL = "grpc";
-		await initTelemetryExport(true);
-		expect(isTelemetryExportEnabled()).toBe(false);
-
-		process.env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL = "http/json";
-		await initTelemetryExport(true);
-		expect(isTelemetryExportEnabled()).toBe(false);
-	});
-
-	it("honors the kill-switches case-insensitively per the OTEL env contract", async () => {
-		process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://localhost:4318";
-		process.env.OTEL_SDK_DISABLED = "TRUE";
-		await initTelemetryExport(true);
-		expect(isTelemetryExportEnabled()).toBe(false);
-
-		delete process.env.OTEL_SDK_DISABLED;
-		process.env.OTEL_TRACES_EXPORTER = "otlp,None";
-		process.env.OTEL_LOGS_EXPORTER = "none";
-		process.env.OTEL_METRICS_EXPORTER = "none";
-		await initTelemetryExport(true);
-		expect(isTelemetryExportEnabled()).toBe(false);
-	});
-
-	it("stays disabled when every signal exporter is set to none", async () => {
-		process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://localhost:4318";
-		process.env.OTEL_TRACES_EXPORTER = "none";
-		process.env.OTEL_LOGS_EXPORTER = "none";
-		process.env.OTEL_METRICS_EXPORTER = "none";
-		await initTelemetryExport(true);
-		expect(isTelemetryExportEnabled()).toBe(false);
-	});
+// Negative probes never register a global provider; positive probes require subprocesses.
+it.each([
+	["user opts out", traces, false],
+	["SDK disabled", { ...all, OTEL_SDK_DISABLED: "TRUE" }, true],
+	["traces disabled", { ...traces, OTEL_TRACES_EXPORTER: "none" }, true],
+	["unsupported gRPC", { ...all, OTEL_EXPORTER_OTLP_PROTOCOL: "grpc" }, true],
+	["unsupported traces encoding", { ...traces, OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: "http/json" }, true],
+	["all signals disabled", { ...all, ...disabled }, true],
+	["case-insensitive exporter opt-out", { ...all, ...disabled, OTEL_TRACES_EXPORTER: "otlp,None" }, true],
+] as const)("keeps telemetry off when %s", async (_name, env, enabled) => {
+	// Declared as the test's own receiver, so only the case's own setting can keep export off.
+	using _receiver = allowTelemetryReceiverForTests(all.OTEL_EXPORTER_OTLP_ENDPOINT);
+	Object.assign(process.env, env);
+	const settings = Settings.isolated({ "telemetry.otlpExportEnabled": enabled });
+	await initTelemetryExport(cfgTelemetryOtlpExportEnabled.get(settings));
+	expect(isTelemetryExportEnabled()).toBe(false);
 });
 
-describe("initTelemetryExport exporter selection", () => {
-	it("does not send OTLP when console is explicitly selected for every signal", async () => {
-		const probe = fileURLToPath(new URL("./otel-non-otlp-probe.ts", import.meta.url));
-		using home = TempDir.createSync("@omp-otel-probe-home-");
-		const proc = Bun.spawn([process.execPath, probe], {
-			env: probeEnv(home),
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "ignore",
-		});
-		const output = new Response(proc.stdout).text();
-		const exitCode = await proc.exited;
-
-		expect({ exitCode, output: (await output).trim() }).toEqual({
-			exitCode: 0,
-			output: "PROBE: NO_EXPORT",
-		});
-	}, 10_000);
+it("never exports from a test process to a collector off this machine", async () => {
+	// What a developer's shell or `~/.omp/agent/.env` sets: an in-process
+	// `runRootCommand` would otherwise register real exporters aimed at it.
+	const collectors = {
+		OTEL_EXPORTER_OTLP_ENDPOINT: "https://collector.example.invalid",
+		OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "http://10.0.0.1:4318/v1/logs",
+		OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://localhost.example.invalid:4318/v1/metrics",
+	};
+	Object.assign(process.env, collectors);
+	await initTelemetryExport(true);
+	expect(isTelemetryExportEnabled()).toBe(false);
+	// Nor can a test declare one of them as a receiver of its own.
+	for (const endpoint of Object.values(collectors)) {
+		expect(() => allowTelemetryReceiverForTests(endpoint)).toThrow("must be on loopback");
+	}
 });
 
-describe("initTelemetryExport signals export path", () => {
-	it("exports every OTLP/proto signal and merged resource attributes", async () => {
-		// Positive initialization registers process-global providers, so each
-		// scenario still runs in its own process. Starting the independent probes
-		// together avoids serially paying three Bun startup and exporter-flush waits.
-		const probes = [
-			["traces", "./otel-export-probe.ts"],
-			["logs and metrics", "./otel-signals-probe.ts"],
-			["resource attributes", "./otel-resource-probe.ts"],
-		] as const;
-		using home = TempDir.createSync("@omp-otel-probe-home-");
-		const results = await Promise.all(
-			probes.map(async ([name, relativePath]) => {
-				const probe = fileURLToPath(new URL(relativePath, import.meta.url));
-				const proc = Bun.spawn([process.execPath, probe], {
-					// Bun otherwise inherits the process's original native environment,
-					// including external OTEL kill-switches removed in beforeEach.
-					env: probeEnv(home),
-					stdin: "ignore",
-					stdout: "ignore",
-					stderr: "ignore",
-				});
-				return [name, await proc.exited] as const;
-			}),
-		);
+async function runProbe(relativePath: string, env: Record<string, string | undefined>, capture = false) {
+	const probe = fileURLToPath(new URL(relativePath, import.meta.url));
+	const proc = Bun.spawn([process.execPath, probe], {
+		env,
+		stdin: "ignore",
+		stdout: capture ? "pipe" : "ignore",
+		stderr: "inherit",
+	});
+	const output = proc.stdout ? new Response(proc.stdout).text() : undefined;
+	return { code: await proc.exited, output: (await output)?.trim() };
+}
 
-		expect(Object.fromEntries(results)).toEqual({
-			traces: 0,
-			"logs and metrics": 0,
-			"resource attributes": 0,
-		});
-	}, 20_000);
-});
+it("does not send OTLP for explicit console exporters", async () => {
+	using home = TempDir.createSync("@omp-otel-probe-home-");
+	expect(await runProbe("./otel-non-otlp-probe.ts", probeEnv(home), true)).toEqual({
+		code: 0,
+		output: "PROBE: NO_EXPORT",
+	});
+}, 10_000);
+
+it("exports traces, logs, metrics and merged resource attributes", async () => {
+	const probes = ["./otel-export-probe.ts", "./otel-signals-probe.ts", "./otel-resource-probe.ts"];
+	using home = TempDir.createSync("@omp-otel-probe-home-");
+	const results = await Promise.all(probes.map(async probe => (await runProbe(probe, probeEnv(home))).code));
+	expect(results).toEqual([0, 0, 0]);
+}, 20_000);
+
+it("exits promptly when the collector accepts logs but never responds", async () => {
+	using home = TempDir.createSync("@omp-otel-probe-home-");
+	expect((await runProbe("./fixtures/otel-shutdown-probe.ts", probeEnv(home))).code).toBe(0);
+}, 15_000);
 
 describe("initTelemetryExport with an inherited loopback collector", () => {
 	/**
@@ -306,20 +241,6 @@ describe("initTelemetryExport with an inherited loopback collector", () => {
 			collected: [],
 		});
 	}, 20_000);
-});
-
-describe("OTLP shutdown", () => {
-	it("releases the process promptly when a collector accepts logs but never responds", async () => {
-		const probe = fileURLToPath(new URL("./fixtures/otel-shutdown-probe.ts", import.meta.url));
-		using home = TempDir.createSync("@omp-otel-probe-home-");
-		const proc = Bun.spawn([process.execPath, probe], {
-			env: probeEnv(home),
-			stdin: "ignore",
-			stdout: "ignore",
-			stderr: "inherit",
-		});
-		expect(await proc.exited).toBe(0);
-	}, 15_000);
 });
 
 describe("estimateProviderCost", () => {

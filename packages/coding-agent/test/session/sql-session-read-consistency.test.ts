@@ -33,7 +33,7 @@ import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Longest, recordClient, recordStorage } from "../helpers/longest-value";
 import { raceAfterFirstChunk } from "./chunked-read-race";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 
 type SqlClient = InstanceType<typeof SQL>;
@@ -195,7 +195,7 @@ class Db {
 		} else {
 			this.#url = url;
 		}
-		this.client = new SQL(this.#url);
+		this.client = openTestSqlClient(this.#url);
 	}
 
 	open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
@@ -209,7 +209,7 @@ class Db {
 	 * statements as another process's do.
 	 */
 	openElsewhere(): Promise<SqlSessionStorage> {
-		const client = new SQL(this.#url);
+		const client = openTestSqlClient(this.#url);
 		this.#others.push(client);
 		return this.open({
 			options: { adapter: this.adapter },

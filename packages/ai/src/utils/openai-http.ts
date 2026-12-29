@@ -14,7 +14,7 @@
  *   captured response body for the strict-tools fallback and the responses
  *   chain-state detectors, which regex over `error.message`.
  */
-import { fetchWithRetry, readSseJsonOrText, type SseEventObserver } from "@oh-my-pi/pi-utils";
+import { fetchWithRetry, isRecord, readSseJsonOrText, type SseEventObserver } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { OpenAIHttpError } from "../error";
 import { guardedRequestUrl } from "../model-call-guard";
@@ -23,7 +23,7 @@ export { OpenAIHttpError };
 
 import type { Api, FetchImpl, Model } from "../types";
 import type { CapturedHttpErrorResponse } from "./http-inspector";
-import { getShouldRetryFromHeaders } from "./retry-after";
+import { getShouldRetryFromHeaders, getZeroRateLimitHeader } from "./retry-after";
 
 /**
  * Total attempts (initial + retries). Parity with the removed SDK clients'
@@ -33,6 +33,9 @@ import { getShouldRetryFromHeaders } from "./retry-after";
  * transient 408/429/5xx retries can never extend the caller's deadline.
  */
 const DEFAULT_MAX_ATTEMPTS = 6;
+
+/** Longest wait before one more attempt; a response that asks for a longer one ends the request. */
+const MAX_RETRY_DELAY_MS = 60_000;
 
 /** Bound the `Error.message` allocation for proxy HTML error pages and the like. */
 const MAX_DETAIL_CHARS = 4096;
@@ -76,6 +79,11 @@ export interface OpenAIStreamRequestInit {
 	maxAttempts?: number;
 	/** `false`: a 429 ends the request after one attempt (see `StreamOptions.retryRateLimits`). */
 	retryRateLimits?: boolean;
+	/**
+	 * The caller's cap on one wait (see `StreamOptions.maxRetryDelayMs`): a response that asks for a longer one ends
+	 * the request. It only shortens this transport's own cap, {@link MAX_RETRY_DELAY_MS}; 0 and below leave that one.
+	 */
+	maxRetryDelayMs?: number;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
 	/**
@@ -116,15 +124,19 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			signal: init.signal,
 			fetch: init.fetch,
 			maxAttempts: init.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+			maxDelayMs: Math.min(init.maxRetryDelayMs ?? MAX_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS),
 			// A server/gateway `x-should-retry: false` verdict is terminal, as it was
 			// under the removed SDK client. A proxy concurrency-admission 429
 			// (`rate_limit_type: max_parallel_requests`) surfaces immediately instead of
 			// being slept-and-retried here; session recovery owns its backoff/fallback
-			// (issue #8854). An OpenAI `cyber_policy` refusal, even one a gateway relays
-			// as a 5xx, is never sent again: each copy adds to the organization's record.
+			// (issue #8854). So does a 429 with a zero `x-ratelimit-limit-*`
+			// allowance: the plan cannot serve this model, so no replay succeeds (#19300).
+			// An OpenAI `cyber_policy` refusal, even one a gateway relays as a 5xx, is
+			// never sent again: each copy adds to the organization's record.
 			shouldRetryResponse: async (response, bodyText) =>
 				!(init.retryRateLimits === false && response.status === 429) &&
 				getShouldRetryFromHeaders(response.headers) !== false &&
+				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&
 				!AIError.isCyberPolicyRefusal(bodyText) &&
 				(init.shouldRetryResponse === undefined || (await init.shouldRetryResponse(response, bodyText))),
@@ -186,6 +198,42 @@ async function* decodeStream<TEvent>(
 	}
 }
 
+/**
+ * Message and machine code of a failed OpenAI-compatible response, for the
+ * nested `{ error: { message, code | type } }` envelope and the flat
+ * `{ error: "text", code }` / `{ message, code }` shapes. `detail` is the raw
+ * body when none of them parses, and empty when the envelope is present but
+ * carries no text anywhere. The code is the shared body reader's
+ * (`responseErrorDetail`): the body's code (OpenAI's `cyber_policy` refusal by
+ * its sentence too), else a numeric `error.code`, else the error's `type`.
+ */
+export async function readOpenAIErrorEnvelope(
+	response: Response,
+): Promise<{ detail: string | undefined; code: string | undefined }> {
+	const bodyText = await response.text();
+	let bodyJson: unknown;
+	try {
+		bodyJson = JSON.parse(bodyText);
+	} catch {}
+	const parsed = OpenAIHttpError.parseEnvelope(bodyJson, bodyText);
+	const { code } = AIError.responseErrorDetail(bodyText);
+	if (!isRecord(bodyJson)) return { detail: parsed.detail, code };
+
+	const { error, message } = bodyJson;
+	const topMessage = typeof message === "string" && message.length > 0 ? message : undefined;
+	if (isRecord(error)) {
+		// A nested envelope without usable text: a top-level message is the next
+		// best thing. Failing that, an empty message reports no detail and a
+		// missing one keeps the raw body.
+		if (typeof error.message === "string" && error.message.length > 0) return { detail: parsed.detail, code };
+		if (topMessage !== undefined) return { detail: topMessage, code };
+		return { detail: error.message === "" ? "" : parsed.detail, code };
+	}
+	const text = typeof error === "string" && error.length > 0 ? error : topMessage;
+	if (text !== undefined) return { detail: text, code };
+	return { detail: error === "" ? "" : parsed.detail, code };
+}
+
 /** Decode a non-2xx response into an {@link OpenAIHttpError} without consuming it twice. */
 export async function captureOpenAIHttpError(response: Response): Promise<AIError.OpenAIHttpError> {
 	let bodyText: string | undefined;
@@ -200,17 +248,25 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 			bodyText = undefined;
 		}
 	} catch {}
+	const sanitizedBodyText =
+		bodyJson === undefined && bodyText !== undefined
+			? (AIError.summarizeHtmlErrorBody(bodyText, response.status, response.headers.get("content-type")) ?? bodyText)
+			: bodyText;
 	const captured: CapturedHttpErrorResponse = {
 		status: response.status,
 		headers: response.headers,
-		bodyText,
+		bodyText: sanitizedBodyText,
 		bodyJson,
 	};
-	const { detail, code } = OpenAIHttpError.parseEnvelope(bodyJson, bodyText);
+	const { detail, code } = OpenAIHttpError.parseEnvelope(bodyJson, sanitizedBodyText);
 	// "status code (no body)" matches the SDK's former APIError phrasing;
-	// `finalizeErrorMessage` keys a repair path on that exact wording.
-	const message = detail
+	// `formatProviderErrorText` keys a repair path on that exact wording.
+	let message = detail
 		? `${response.status} ${detail.length > MAX_DETAIL_CHARS ? detail.slice(0, MAX_DETAIL_CHARS) : detail}`
 		: `${response.status} status code (no body)`;
+	// Headers do not reach persisted turns; carry a zero allowance in the text so
+	// retry/rotation classifiers and the user both see it (#19300).
+	const zeroLimitHeader = response.status === 429 ? getZeroRateLimitHeader(response.headers) : undefined;
+	if (zeroLimitHeader) message += ` ${AIError.formatZeroAllowanceNotice(zeroLimitHeader)}`;
 	return new AIError.OpenAIHttpError(message, captured, code);
 }

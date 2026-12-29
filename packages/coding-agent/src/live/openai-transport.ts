@@ -1,6 +1,7 @@
 /**
  * Live voice on OpenAI's API (`live.provider: openai`): GPT-Live's public session API, billed to an
- * API key instead of the ChatGPT (Codex) subscription that {@link CodexLiveTransport} uses.
+ * API key instead of the ChatGPT (Codex) subscription that {@link LiveTransport} uses (or the
+ * `live.endpoint` server it signals instead).
  *
  * One session request (`POST {base}/live/sessions`, the session settings and the WebRTC SDP offer in
  * one JSON body) answered by a 201 that names the session and carries the SDP answer; then the
@@ -12,6 +13,7 @@
 import { getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
 import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
 import { isRecord, logger, sleepLong, toError } from "@oh-my-pi/pi-utils";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import type { ModelRegistry } from "../config/model-registry";
 import { kNoAuth } from "../config/model-provider-discovery";
 import {
@@ -21,14 +23,15 @@ import {
 	type LiveServerEvent,
 	parseLiveServerEvent,
 } from "./protocol";
-import type { CodexLiveTransport, LiveTransportCallbacks } from "./transport";
-import { readBodyCapped } from "../web/response-body";
+import type { LiveTransport, LiveTransportCallbacks } from "./transport";
 
 /** The provider whose key (and base URL, when models.yml sets one) the route uses; also its proxy scope. */
 const OPENAI_PROVIDER = "openai";
 const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 /** The GPT-Live model a call asks for. */
 export const OPENAI_LIVE_MODEL = "gpt-live-1.1";
+/** The route this transport's call goes to (GPT-Live with the `openai` provider's key). */
+export const OPENAI_LIVE_ROUTE = { provider: OPENAI_PROVIDER, id: OPENAI_LIVE_MODEL } as const;
 const MAX_ERROR_BODY_LENGTH = 2_048;
 /** The most of the session response read: its SDP answer is a few KB. */
 const MAX_SESSION_RESPONSE_BYTES = 256 * 1024;
@@ -199,6 +202,9 @@ function toOpenAIMessage(message: LiveClientMessage): { type: string } {
 			return toOpenAIAppend(message.channel, null, message.content);
 		case "session.close":
 			return { type: "session.close" };
+		default:
+			// A custom Realtime endpoint accepts session.update; GPT-Live's settings go in its session POST.
+			throw new Error(`Unsupported GPT-Live client message: ${message.type}`);
 	}
 }
 
@@ -248,9 +254,9 @@ export interface OpenAILiveTransportOptions {
 	signal?: AbortSignal;
 }
 
-/** GPT-Live call over its public API, with a native or caller-owned media peer; the surface of {@link CodexLiveTransport}. */
+/** GPT-Live call over its public API, with a native or caller-owned media peer; the surface of {@link LiveTransport}. */
 export class OpenAILiveTransport implements Pick<
-	CodexLiveTransport,
+	LiveTransport,
 	"sdpAnswer" | "connected" | "connect" | "send" | "pushAudio" | "setMuted" | "close"
 > {
 	readonly #options: OpenAILiveTransportOptions;
@@ -407,7 +413,7 @@ export class OpenAILiveTransport implements Pick<
 				`GPT-Live session request was redirected (${response.status}) to ${location}; no redirect is followed`,
 			);
 		}
-		const received = await readBodyCapped(response, MAX_SESSION_RESPONSE_BYTES);
+		const received = await readBoundedBody(response, MAX_SESSION_RESPONSE_BYTES);
 		const text = received ? new TextDecoder().decode(received.bytes) : "";
 		if (!response.ok) {
 			const reply = redactKey(text.trim().replaceAll(/\s+/g, " "), route.apiKey);

@@ -10,43 +10,47 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import {
+	$env,
+	structuredCloneDeep,
 	directoryIsEnterable,
 	directoryIsMissing,
+	getAgentDir,
 	getBlobsDir,
 	getProjectDir,
 	getSessionsDir,
 	isEexist,
 	isEnoent,
 	isEnotdir,
-	isEnotempty,
 	isFsError,
 	isRecord,
 	logger,
 	pathIsWithin,
 	stringifyDeepJson,
 	stringifyJson,
-	structuredCloneDeep,
 	toError,
+	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
-import {
-	applyEntryPatches as applyStoredEntryPatches,
-	ENTRY_PATCH_CUSTOM_TYPE,
-	entryAcceptsPatch,
-	isEntryPatchData,
-	isEntryPatchRecord,
-} from "@oh-my-pi/pi-utils/entry-patches";
-import { isTaskToolDetails, type StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import * as snapcompact from "@oh-my-pi/snapcompact";
+import { applyEntryPatches as applyStoredEntryPatches, isEntryPatchData } from "@oh-my-pi/pi-utils/entry-patches";
+import { isTaskToolDetails } from "../task/task-details";
+import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
+import { sessionAiu } from "./aiu-billing";
+import type { SessionTreePosition } from "../modes/view-model/status-line/host";
+import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { noteMintedSessionId } from "../exec/session-processes";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
+import { resolveLocalRoot } from "../internal-urls/local-root";
 import { isSettingsInitialized, Settings } from "../config/settings";
-import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
-import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import { messageVersions } from "../hindsight/transcript";
-import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../hindsight/memory-transcript";
+import {
+	hasStoredMemoryTranscriptRanges,
+	memoryTranscriptReducer,
+	sealMemoryTranscriptRanges,
+} from "../hindsight/memory-transcript";
 import { hasStoredPromptRanges, sealStoredPromptRanges } from "./session-tools";
+import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
+import { journalOnlyCopiesForPath } from "./stored-system-prompt";
 import {
 	coalesceStoredSessionLines,
 	storedSessionLine,
@@ -54,12 +58,15 @@ import {
 	type StoredSessionLine,
 } from "./session-entry-ranges";
 import {
+	processSessionStoreMasker,
 	recordMaskedHistory,
 	type SessionStoreMask,
 	type StoreMaskingBinding,
-	sessionStoreMaskFor,
-	settingsStoreMask,
+	storeMaskingOf,
 } from "../secrets/session-store-mask";
+import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
+import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
+import { PARENT_MOVE_WAIT_MS, reserveArtifactCopy, trackArtifactCopy } from "./artifact-copies";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
@@ -73,15 +80,27 @@ import {
 	wholeTargetsOf,
 } from "./cold-entries";
 import {
+	type BranchFacts,
+	type BranchPositions,
+	belongsCold,
+	belongsColdUnder,
+	branchFactsHoldFor,
 	carryRulesDigest,
 	type ColdBoundary,
+	type ColdRules,
 	coldBoundary,
+	coldBoundaryUnder,
 	coldCutPathIndex,
+	coldRules,
 	coldKindOf,
+	type KeptWholeKind,
+	keptWholeKindOf,
+	newestKeptOnPath,
 	type ReadCompactions,
 	readCompactions,
 	streamedKeptStart,
 } from "./cold-entry-policy";
+import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
 import type { Journal } from "./compaction-summary-entry";
@@ -95,17 +114,15 @@ import {
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
 } from "./messages";
-import type { WorkPoolYieldItem } from "../task/workpool-yield";
-import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import {
 	createInterruptedToolResults,
 	SESSION_ACTIVATION_CUSTOM_TYPE,
 	sessionExitFollowsLastMessage,
 } from "./exit-diagnostics";
-import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
+	isRolloverRequestEntry,
 	modelContextReducer,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
@@ -120,40 +137,66 @@ import {
 	type CustomEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
-	MODEL_CANDIDATES_ENTRY_TYPE,
 	PREWALK_MODEL_CHANGE_ROLE,
+	isRouterModelChange,
 	type FileEntry,
-	type HeldChangeBase,
 	type LabelEntry,
-	type LivePromptBuild,
 	type ModeChangeEntry,
 	type ModelChangeEntry,
+	type ModelFallbackCause,
+	type ModelFallbackOf,
 	type ModelUsageEntry,
+	type ModelUsageRecord,
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
+	isAutomaticForkTrigger,
+	type SessionForkTrigger,
+	parseSessionOrigin,
 	type PathFence,
 	type ResetBoundaryEntry,
 	type ResumeIdSet,
 	type ResumeRecord,
+	type SamplingChangeEntry,
+	type SamplingOverrides,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
 	type SessionEntry,
 	type SessionHeader,
+	type PersistedSessionInit,
 	type SessionInitEntry,
 	type SessionMessageEntry,
+	type SessionOrigin,
 	type SessionTitleSource,
+	type SessionSpend,
 	type SessionTreeNode,
+	TAN_FORK_BOUNDARY_CUSTOM_TYPE,
 	type ThinkingLevelChangeEntry,
 	TITLE_CHANGE_ENTRY_TYPE,
 	type TitleChangeEntry,
 	type TtsrInjectionEntry,
 	type UsageStatistics,
+	type WritableEntry,
 } from "./session-entries";
+import { readSessionHeaderIdSync, readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
+import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type { SessionStorageChunk } from "./indexed-session-storage";
-import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
+import {
+	type ArchiveRestoreLineage,
+	ArchiveRestoreIdentityError,
+	archiveForSessionRestore,
+	archivedSessionPathForLive,
+	archiveRestoreCommand,
+	inspectSessionRestoreState,
+	isArchivedSessionPath,
+	type RestoredSession,
+	restoreArchivedSession,
+	recordSessionRestoreMove,
+	recordSessionRestoreRewrite,
+} from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
+	findNewestSessionContinuation,
 	findRecentSessionContinuation,
 	findSessionContinuation,
 	isEmptySession,
@@ -162,8 +205,11 @@ import {
 	listSessions,
 	listSessionsForPicker,
 	movesConversation,
+	parseSessionFileName,
 	type PickerListing,
 	type RecentSessionSelection,
+	resolveExplicitSessionId,
+	SessionIdError,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -183,6 +229,8 @@ import {
 	resolveBlobRefsInEntriesSync,
 	SESSION_TAIL_FIRST_WINDOW_BYTES,
 	SESSION_TAIL_WINDOW_GROWTH,
+	resolveSessionReadOnlyImages,
+	resolveSessionRequestImages,
 	type SessionFileVisit,
 	type SessionHead,
 	type SessionLoadResult,
@@ -199,7 +247,7 @@ import {
 	visitSessionFile,
 	visitSessionSuffix,
 } from "./session-loader";
-import { generateId, lacksEntryId, SessionEntryMigration, UnindexedCount } from "./session-migrations";
+import { generateId, lacksEntryId, SessionEntryMigration } from "./session-migrations";
 import {
 	buildResumeRecord,
 	holdResumeRecord,
@@ -222,21 +270,37 @@ import {
 	SessionReducerReads,
 	sessionReducersDigest,
 } from "./session-reducers";
+// Registers the compaction-change and cold-mark indexes before any manager creates its indexes.
+import "./cold-mark-changes";
+import "./compaction-changes";
+import {
+	type SessionEntryIndexHooks,
+	type SessionEntryIndexKind,
+	sessionEntryIndexKinds,
+} from "./session-entry-indexes";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import "./core-reducers";
+import { coreReducers, isCoreReducer } from "./core-reducers";
 import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
-import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
+import {
+	branchFactsReducer,
+	compactionCountReducer,
+	requestedModelRoleReducer,
+	samplingOverridesReducer,
+	sessionFactsReducer,
+} from "./open-facts";
 import {
 	computeDefaultSessionDir,
+	computeDefaultSessionDirAsync,
 	hasPositiveMovedProjectEvidence,
 	materializeTerminalBreadcrumb,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
+	sessionDirForCwd,
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
 import { maskSessionEntry, maskTitleUpdate } from "./session-entry-mask";
-import { forgetExternalizedImages, persistedEntryText } from "./session-persistence";
+import { forgetExternalizedBlobs, persistedEntryText } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	artifactKey,
@@ -245,23 +309,26 @@ import {
 	defaultSessionStorage,
 	DRAFT_ONLY_SESSION_MARKER,
 	FileSessionStorage,
-	isPostgresLeaseFenceTimeout,
 	isSameJournalFile,
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
 	isSqlStoreError,
 	isWriterFault,
 	MemorySessionStorage,
+	readStoredSlices,
+	relocateArtifactsDirectory,
 	retryRacedRead,
 	SESSION_DRAFT_NAME,
 	SESSION_HEADER_PREFIX_BYTES,
+	sessionHeaderIdInPrefix,
 	type SessionClaimHolder,
+	sessionJournalLiveness,
+	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
-	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
 	sessionLeaseRoot,
@@ -278,10 +345,20 @@ import {
 	normalizeSessionWorkspace,
 	normalizeWorkspaceDirectory,
 } from "./session-workspace";
-import { recordSessionRecap, recordSessionTitle } from "./session-index";
+import {
+	recordPredictionAcceptance,
+	recordPredictionOffers,
+	recordSessionRecap,
+	recordSessionTitle,
+} from "./session-index";
 import {
 	applyEntryPatches,
+	ENTRY_PATCH_CUSTOM_TYPE,
 	type EntryPatch,
+	type EntryPatchTargets,
+	entryAcceptsPatch,
+	holdsNoPatches,
+	isEntryPatchRecord,
 	maskEntryPatchRecord,
 	setPatchedFields,
 	toEntryPatchData,
@@ -294,6 +371,7 @@ import {
 	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
 	toolResultPruneTargets,
 } from "./tool-result-prunes";
+import { withGcLock } from "./gc-lock";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const utf8Encoder = new TextEncoder();
@@ -320,8 +398,14 @@ const MAX_WRITE_CONFLICT_RECOVERIES = 3;
  */
 const RECORD_LINE_JSON = { bigintAsString: true, probeDepth: true } as const;
 
-/** Drains a switch runs for writes made while it loads its target, before it sets the new file (#setSessionFile). */
-const GAP_DRAIN_PASSES = 4;
+/** Where an automatic fork branches off: the last entry it kept, and the session whose own turn that is. */
+export interface SessionBranchOrigin {
+	forkedAt: string | null;
+	branchOf: string;
+}
+
+/** Bytes read from a session file to identify its header or walk a rewind's `branchOf` chain. */
+const SESSION_HEADER_PEEK_BYTES = 64 * 1024;
 
 /**
  * What a store holds at a session's path: nothing, a body (by stored byte length and {@link snapshotFingerprint},
@@ -334,7 +418,7 @@ type StoredTranscriptState =
 
 /** A fresh session id. */
 export function mintSessionId(): string {
-	return Bun.randomUUIDv7();
+	return noteMintedSessionId(Bun.randomUUIDv7());
 }
 
 /**
@@ -360,14 +444,21 @@ export function isSessionExclusive(): boolean {
  */
 const sessionMoveOffs = new Map<string, { to: string; copied: Promise<void> }>();
 
-/** How long a subagent transcript whose parent's lease is lost waits for the parent to go on in a sibling. */
-const PARENT_MOVE_WAIT_MS = 1000;
-
 /** How long an `OMP_SESSION_EXCLUSIVE=1` stop waits to learn who holds the session before it ends the process without naming them. */
 const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
 
 /** How often an open that waits on a session's file lease (see `#waitForOpenFileClaim`) tries to take it again. */
 const OPEN_FILE_CLAIM_RETRY_MS = 100;
+/** How often `/new` saves again what was recorded while it saved, before it gives up with {@link SessionStillWrittenError}. */
+export const LEAVE_PASSES = 4;
+
+/** `/new` did not leave the session: something recorded more each time the session was saved. */
+export class SessionStillWrittenError extends Error {
+	constructor() {
+		super("This session was not left, because it is still being written to. Repeat the command.");
+		this.name = "SessionStillWrittenError";
+	}
+}
 
 /**
  * `moveTo` refused and left the session where it was: another live omp
@@ -378,6 +469,13 @@ export class SessionMoveRefusedError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "SessionMoveRefusedError";
+	}
+}
+
+export class SessionForkSourceChangedError extends Error {
+	constructor() {
+		super("Cannot fork session: the source changed during preparation.");
+		this.name = "SessionForkSourceChangedError";
 	}
 }
 
@@ -433,12 +531,24 @@ function sameJournal(storage: SessionStorage, a: string, b: string): boolean {
  * in it are copied through `storage`, which holds them as rows under
  * `session.storage: sql` (under file storage the directory copy already
  * placed them, and the storage pass finds nothing left to do). Failures are
- * logged, never thrown.
+ * logged, never thrown. A reader of the destination's artifacts waits for the
+ * copy while it runs (`awaitSessionArtifactsCopied` in `./artifact-copies`).
  */
-export async function copySessionArtifacts(
+export function copySessionArtifacts(
 	sourceSessionFile: string,
 	destinationSessionFile: string,
 	storage: SessionStorage = defaultSessionStorage(),
+): Promise<void> {
+	return trackArtifactCopy(
+		destinationSessionFile,
+		copyArtifactsInto(sourceSessionFile, destinationSessionFile, storage),
+	);
+}
+
+async function copyArtifactsInto(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	storage: SessionStorage,
 ): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
@@ -498,170 +608,6 @@ export async function copySessionArtifacts(
 	}
 }
 
-/** The numeric id an artifact file name (`<id>.<tool>.log`) carries, if any. */
-function artifactIdOf(name: string): string | undefined {
-	return /^(\d+)\./.exec(name)?.[1];
-}
-
-/**
- * Move one directory entry without replacing anything that has appeared at
- * `to` since the caller listed the destination. `link(2)` refuses an existing
- * target where `rename(2)` would silently overwrite it; where hard links are
- * unavailable an exclusive copy keeps the same guarantee. A directory rename
- * only ever replaces an empty directory, which is harmless.
- */
-async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: boolean): Promise<void> {
-	if (isDirectory) {
-		await fs.promises.rename(from, to);
-		return;
-	}
-	try {
-		await fs.promises.link(from, to);
-	} catch (err) {
-		if (isEexist(err)) throw err;
-		await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
-	}
-	try {
-		await fs.promises.unlink(from);
-	} catch (err) {
-		// The entry has landed; a second copy left behind is not a failed move.
-		if (!isEnoent(err)) logger.debug("Artifact placed but its source copy could not be removed", { from, to });
-	}
-}
-
-/** What `destination` currently holds: entries by name, and the artifact ids (`<id>.<tool>.log`) already in use. */
-async function destinationOccupancy(
-	destination: string,
-): Promise<{ occupants: Map<string, fs.Dirent>; takenIds: Set<string> }> {
-	const present = await fs.promises.readdir(destination, { withFileTypes: true });
-	const occupants = new Map(present.map(entry => [entry.name, entry]));
-	const takenIds = new Set<string>();
-	for (const entry of present) {
-		const id = artifactIdOf(entry.name);
-		if (id !== undefined) takenIds.add(id);
-	}
-	return { occupants, takenIds };
-}
-
-/**
- * Move `source`'s entries into `destination`, recursing into directories that
- * exist on both sides, then remove `source` once it is empty. Nothing at the
- * destination is ever replaced: an entry whose name — or, for `<id>.<tool>.log`
- * artifact files, whose id — is already taken stays at the source, as does one
- * whose move fails. Once moving has begun this never throws, so the caller is
- * never left with a session file rolled back away from artifacts that already
- * moved. Returns the entries left at the source, each with its reason.
- */
-async function mergeDirectoryInto(
-	source: string,
-	destination: string,
-	stranded: string[] = [],
-	prefix = "",
-): Promise<string[]> {
-	let { occupants, takenIds } = await destinationOccupancy(destination);
-	const strandedBefore = stranded.length;
-	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
-		const from = path.join(source, entry.name);
-		const to = path.join(destination, entry.name);
-		const label = prefix + entry.name;
-		const id = artifactIdOf(entry.name);
-		try {
-			// A writer can publish another `<id>.*` file while earlier entries move,
-			// and a different file name slips past link(2)'s EEXIST; list again right
-			// before an id-bearing move so the check is one syscall old, not the
-			// whole merge. Inside the boundary: a failed listing strands this entry
-			// like a failed move would, instead of aborting a merge already under way.
-			if (id !== undefined) ({ occupants, takenIds } = await destinationOccupancy(destination));
-			const occupant = occupants.get(entry.name);
-			if (occupant === undefined && (id === undefined || !takenIds.has(id))) {
-				if (entry.isDirectory()) {
-					try {
-						await moveEntryWithoutReplacing(from, to, true);
-					} catch (err) {
-						if (!isFsError(err) || err.code !== "EXDEV") throw err;
-						await fs.promises.mkdir(to);
-						await mergeDirectoryInto(from, to, stranded, `${label}/`);
-					}
-				} else {
-					await moveEntryWithoutReplacing(from, to, false);
-				}
-			} else if (occupant?.isDirectory() && entry.isDirectory()) {
-				await mergeDirectoryInto(from, to, stranded, `${label}/`);
-			} else {
-				stranded.push(`${label} (${occupant === undefined ? "id" : "name"} taken)`);
-			}
-		} catch (err) {
-			// ENOENT: the entry vanished under us (a writer's temp file); nothing to move.
-			if (!isEnoent(err)) stranded.push(`${label} (${isFsError(err) ? err.code : String(err)})`);
-		}
-	}
-	try {
-		await fs.promises.rmdir(source);
-	} catch (err) {
-		// Still occupied by a collision recorded above, by an entry a writer landed
-		// mid-merge, or held open (EBUSY): the directory stays behind.
-		if (!isEnoent(err) && (stranded.length === strandedBefore || !isEnotempty(err))) {
-			stranded.push(`${prefix || "."} (${isFsError(err) ? err.code : String(err)})`);
-		}
-	}
-	return stranded;
-}
-
-/**
- * Relocate a session's artifacts directory for {@link SessionManager.moveTo}.
- *
- * The destination may already exist: a session moving back into a bucket it
- * lived in before finds its own `<id>/` there whenever a writer that captured
- * the old path — subagents adopt the parent's `ArtifactManager`, eval
- * subprocesses inherit `PI_ARTIFACTS_DIR` — kept writing after the move away.
- * Renaming onto an existing directory fails with a platform-specific code
- * (ENOTEMPTY, EEXIST, EPERM on Windows), so the fallback is decided by what is
- * there, not by the code: an existing directory is merged into.
- *
- * A name or artifact id taken on both sides is left at the source rather than
- * resolved: artifact ids resolve by `<id>.` prefix against one directory, so
- * overwriting the destination copy or parking a renamed duplicate beside it
- * would each destroy or misdirect a referenced artifact. The copy already at
- * the destination keeps the id; the session's own copy stays at the source,
- * retained on disk under the path the header's `previousSessionFiles` records
- * but not reachable through `artifact://` — two writers that shared one id
- * space cannot both be.
- */
-async function relocateArtifactsDirectory(source: string, destination: string): Promise<"renamed" | "merged"> {
-	try {
-		await fs.promises.rename(source, destination);
-		return "renamed";
-	} catch (err) {
-		// lstat on both sides: a symlink is never merged through, whichever end it
-		// is on — the destination's target is not this session's directory, and a
-		// symlinked source would have its target's contents moved out from under
-		// it. Only a real directory on each side is a merge.
-		const [occupant, origin] = await Promise.all([
-			fs.promises.lstat(destination).catch((statErr: unknown) => {
-				if (isEnoent(statErr)) return null;
-				throw err;
-			}),
-			fs.promises.lstat(source),
-		]);
-		if (occupant === null && origin.isDirectory() && isFsError(err) && err.code === "EXDEV") {
-			await fs.promises.mkdir(destination);
-		} else if (occupant === null || !occupant.isDirectory() || !origin.isDirectory()) {
-			throw err;
-		}
-	}
-	const stranded = await mergeDirectoryInto(source, destination);
-	if (stranded.length > 0) {
-		logger.warn("Merged session artifacts into an existing directory; some entries left at source", {
-			source,
-			destination,
-			stranded,
-		});
-	} else {
-		logger.info("Merged session artifacts into an existing directory", { source, destination });
-	}
-	return "merged";
-}
-
 /**
  * Resolve a breadcrumb's recorded session file to its interactive root. Subagent
  * (and other artifact) sessions live inside a parent session's artifacts dir —
@@ -713,6 +659,8 @@ function resetUsageCost(usage: Usage | undefined): void {
 	usage.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 	usage.credits = undefined;
 	usage.premiumRequests = undefined;
+	usage.aiu = undefined;
+	usage.aiuMissing = undefined;
 }
 
 /** Clear child billing kept in task results without discarding their token counts. */
@@ -742,11 +690,52 @@ function resetNestedTaskBilling(extractedToolData: Record<string, unknown[]> | u
 	for (const task of tasks) resetTaskResultBilling(task);
 }
 
+/**
+ * `SessionHeader.inheritedThroughEntryId` for a session holding only `kept` of `all`: the last kept
+ * entry at or before `marker` in `all`'s file order, so the inherited prefix still ends where it did.
+ */
+function inheritedMarkerWithin(
+	kept: readonly SessionEntry[],
+	all: readonly SessionEntry[],
+	marker: string | undefined,
+): string | undefined {
+	if (marker === undefined) return undefined;
+	const position = new Map(all.map((entry, index) => [entry.id, index]));
+	const markerAt = position.get(marker);
+	if (markerAt === undefined) return undefined;
+	let inherited: string | undefined;
+	for (const entry of kept) {
+		const at = position.get(entry.id);
+		if (at !== undefined && at <= markerAt) inherited = entry.id;
+	}
+	return inherited;
+}
+
+/**
+ * End of `entries`' inherited prefix: the header's `inheritedThroughEntryId`, else, for a `/tan` clone
+ * written before that marker, the entry before its last `tan-fork-boundary` (the boundary follows the
+ * copied entries). Derived sessions carry the result as their header marker, so the prefix survives a
+ * branch that drops the boundary itself.
+ */
+function inheritedPrefixEnd(marker: string | undefined, entries: readonly SessionEntry[]): string | undefined {
+	if (marker !== undefined) return marker;
+	let previous: string | undefined;
+	let end: string | undefined;
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE) {
+			end = previous;
+			continue;
+		}
+		previous = entry.id;
+	}
+	return end;
+}
+
 function isAssistantEntry(entry: SessionEntry): boolean {
 	return entry.type === "message" && entry.message.role === "assistant";
 }
 
-/** Whether a record read back from a session file is shaped like a session entry (not a header). */
+/** Whether a stored non-header record has the identity fields of a session entry. */
 function isAppendedEntry(record: unknown): record is SessionEntry {
 	return (
 		typeof record === "object" &&
@@ -800,18 +789,31 @@ function orderedByTimestamp(a: SessionTreeNode, b: SessionTreeNode): number {
 	return new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime();
 }
 
+function entriesByTimestamp(a: SessionEntry, b: SessionEntry): number {
+	return new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime();
+}
+
+function sameTreePosition(a: SessionTreePosition | undefined, b: SessionTreePosition | undefined): boolean {
+	if (a === undefined || b === undefined) return a === b;
+	return a.ahead === b.ahead && a.branch?.index === b.branch?.index && a.branch?.count === b.branch?.count;
+}
+
 /**
  * The most recent model role on `branch`, or undefined when no model change
  * was recorded. `skipEphemeral` passes over temporary switches (retry fallback
  * hops, prewalk, context promotion), returning the role last assigned.
+ * `skipRouterMoves` passes over only the router's records of its route (a move to a
+ * fallback and the return from it, {@link isRouterModelChange}), returning the role the
+ * requested model's own entry was written under: what a resume or a session switch restores.
  */
 export function lastModelChangeRole(
 	branch: readonly SessionEntry[],
-	options?: { skipEphemeral?: boolean },
+	options?: { skipEphemeral?: boolean; skipRouterMoves?: boolean },
 ): string | undefined {
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index];
 		if (entry.type !== "model_change") continue;
+		if (options?.skipRouterMoves && isRouterModelChange(entry)) continue;
 		const role = entry.role ?? "default";
 		if (options?.skipEphemeral && (role === EPHEMERAL_MODEL_CHANGE_ROLE || role === PREWALK_MODEL_CHANGE_ROLE)) {
 			continue;
@@ -834,13 +836,172 @@ export function conversationTip(
 }
 
 /**
- * The id of the newest entry of `path` that a copy of the path ({@link SessionManager.createBranchedSession}) keeps
- * under its own id, `undefined` when there is none: the copy re-creates every label under a new id and leaves the
- * pending Hindsight records out, so a record or event that names where a branch stands for a copy to find names
- * this entry.
+ * The id of the newest entry of `path` that a copy keeps, `undefined` when there is none. A copy of the path
+ * ({@link SessionManager.createBranchedSession}) re-creates every label under a new id and leaves pending
+ * Hindsight records with the source ({@link isLeftOutOfBranchCopy}), so a record or event that names where a
+ * branch stands for a copy to find names this entry.
  */
 export function newestCopiedEntryId(path: readonly SessionEntry[]): string | undefined {
 	return path.findLast(entry => !isLeftOutOfBranchCopy(entry))?.id;
+}
+
+const MIN_POSITION_SLOTS = 16;
+
+/**
+ * {@link BranchFacts.positions} of a memo's branch: an open-addressed table of 32-bit id hashes and positions that
+ * doubles past three quarters full. A collection does not scan typed storage for pointers. A slot whose hash matches
+ * answers only when the entry at its position in `branch` has the asked id, which holds because the ids of a branch's
+ * entries never change and an append at the leaf pushes its entry onto `branch` before it sets that entry's position.
+ * A journal's load checks no id field and the hash refuses `undefined` and `null`, so ids that are not strings go to a
+ * Map, which answers them exactly.
+ */
+class BranchPositionTable implements BranchPositions {
+	readonly #branch: readonly SessionEntry[];
+	/** Slot `i` holds a hash at `2 * i` and a position plus one at `2 * i + 1`, 0 for an empty slot. */
+	#slots: Uint32Array;
+	#count = 0;
+	/** Made for the first id that is not a string, so a session of string ids allocates none. */
+	#others: Map<unknown, number> | undefined;
+
+	constructor(branch: readonly SessionEntry[]) {
+		this.#branch = branch;
+		let capacity = MIN_POSITION_SLOTS;
+		while (branch.length * 4 > capacity * 3) capacity *= 2;
+		this.#slots = new Uint32Array(capacity * 2);
+	}
+
+	get(id: string): number | undefined {
+		if (typeof id !== "string") return this.#others?.get(id);
+		const slots = this.#slots;
+		const mask = slots.length / 2 - 1;
+		const hash = Bun.hash.xxHash32(id);
+		for (let at = hash & mask; slots[2 * at + 1] !== 0; at = (at + 1) & mask) {
+			if (slots[2 * at] !== hash) continue;
+			const position = slots[2 * at + 1]! - 1;
+			if (this.#branch[position]!.id === id) return position;
+		}
+		return undefined;
+	}
+
+	set(id: string, position: number): void {
+		if (typeof id !== "string") {
+			(this.#others ??= new Map<unknown, number>()).set(id, position);
+			return;
+		}
+		const slots = this.#slots;
+		const mask = slots.length / 2 - 1;
+		const hash = Bun.hash.xxHash32(id);
+		let at = hash & mask;
+		for (; slots[2 * at + 1] !== 0; at = (at + 1) & mask) {
+			if (slots[2 * at] === hash && this.#branch[slots[2 * at + 1]! - 1]!.id === id) {
+				slots[2 * at + 1] = position + 1;
+				return;
+			}
+		}
+		slots[2 * at] = hash;
+		slots[2 * at + 1] = position + 1;
+		this.#count++;
+		if (this.#count * 8 > slots.length * 3) this.#grow();
+	}
+
+	#grow(): void {
+		const old = this.#slots;
+		const slots = new Uint32Array(old.length * 2);
+		const mask = slots.length / 2 - 1;
+		for (let from = 0; from < old.length; from += 2) {
+			if (old[from + 1] === 0) continue;
+			let at = old[from]! & mask;
+			while (slots[2 * at + 1] !== 0) at = (at + 1) & mask;
+			slots[2 * at] = old[from]!;
+			slots[2 * at + 1] = old[from + 1]!;
+		}
+		this.#slots = slots;
+	}
+}
+
+/**
+ * The active branch as {@link SessionEntryIndex} keeps it, with the positions its readers would otherwise scan for
+ * ({@link BranchFacts}), built with the branch and extended with it on an append at the leaf.
+ */
+interface BranchMemo extends BranchFacts {
+	leaf: string | null | undefined;
+	generation: number;
+	readonly branch: SessionEntry[];
+	readonly compactions: number[];
+	readonly positions: BranchPositionTable;
+	readonly newestKept: Record<KeptWholeKind, number>;
+	newestReset: number;
+	notes: readonly number[];
+	readonly requests: number[];
+	/**
+	 * Position in `branch` of its deepest fork, -1 for none, undefined until a scan finds it again. A fork stays one:
+	 * the index only ever adds siblings and user turns.
+	 */
+	fork: number | undefined;
+	/** The part of `branch` from a cut on ({@link SessionEntryIndex.branchViewFrom}), and what it was taken at. */
+	fromCut?: {
+		readonly start: number;
+		readonly compactions: ReadCompactions["distinct"];
+		readonly revision: number;
+		readonly view: SessionEntry[];
+	};
+}
+
+/** The facts of {@link BranchMemo} found by a walk over `branch`. */
+function branchFactsOf(
+	branch: readonly SessionEntry[],
+): Pick<BranchMemo, "compactions" | "positions" | "newestKept" | "newestReset" | "notes" | "requests"> {
+	const positions = new BranchPositionTable(branch);
+	const compactions: number[] = [];
+	const requests: number[] = [];
+	let newestReset = -1;
+	for (let index = 0; index < branch.length; index++) {
+		const entry = branch[index]!;
+		positions.set(entry.id, index);
+		if (entry.type === "compaction") compactions.push(index);
+		else if (entry.type === "reset_boundary") newestReset = index;
+		if (isRolloverRequestEntry(entry)) requests.push(index);
+	}
+	return {
+		compactions,
+		positions,
+		newestKept: newestKeptOnPath(branch),
+		newestReset,
+		notes: contextNotesEntriesRead(branch).map(entry => positions.get(entry.id)!),
+		requests,
+	};
+}
+
+/** Whether `entry` itself, not another entry of its id, lies on `memo`'s branch. */
+function onBranch(memo: BranchMemo, entry: SessionEntry): boolean {
+	const at = memo.positions.get(entry.id);
+	return at !== undefined && memo.branch[at] === entry;
+}
+
+/** One instance of each registered {@link SessionEntryIndexKind}, by kind ({@link SessionManager.entryIndex}). */
+type EntryIndexes = ReadonlyMap<SessionEntryIndexKind<SessionEntryIndexHooks>, SessionEntryIndexHooks>;
+
+function freshEntryIndexes(entries: readonly SessionEntry[]): EntryIndexes {
+	return new Map(sessionEntryIndexKinds().map(kind => [kind, kind.create(entries)]));
+}
+
+function noteEntry(indexes: EntryIndexes, entry: SessionEntry, position: number): void {
+	for (const index of indexes.values()) index.note(entry, position);
+}
+
+function noteChanged(indexes: EntryIndexes, changed: Iterable<SessionEntry>): void {
+	for (const entry of changed) for (const index of indexes.values()) index.changed?.(entry);
+}
+
+/** `targets`, adding each entry a patch or prune record looks up to `looked`. */
+function targetsNoting(targets: EntryPatchTargets, looked: Set<SessionEntry>): EntryPatchTargets {
+	return {
+		get(id) {
+			const target = targets.get(id);
+			if (target) looked.add(target);
+			return target;
+		},
+	};
 }
 
 /**
@@ -866,30 +1027,26 @@ export class SessionEntryIndex {
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
 	// An insert that extends the current leaf appends to the memo in place
-	// (O(1)) instead of discarding it. `branchView()` hands the memo out
-	// read-only and live: it grows when such an insert lands, while a leaf
-	// change or rebuild starts a fresh array (the old one is never mutated).
+	// (O(1)) instead of discarding it, and one that leaves the leaf where it
+	// was keeps it. `branchView()` hands the memo out read-only and live: it
+	// grows when such an insert lands, while a leaf change or rebuild starts a
+	// fresh array (the old one is never mutated).
 	#generation = 0;
-	#branchCache: { leaf: string | null | undefined; generation: number; branch: SessionEntry[] } | undefined;
+	#branchCache: BranchMemo | undefined;
 	/**
-	 * The branch view from a cut on ({@link branchViewFrom}), and what it was taken at: the branch view, the cut's start
-	 * on it, the compactions the cut comes from and the entries' body revision. An insert that extends the branch memo
-	 * extends this view in the same step; it is dropped with the branch memo.
+	 * Ids of entries that have a sibling and whose own subtree contains a user turn ({@link isUserRequestEntry}). Fork
+	 * readers need only these marks. When an only child gains a sibling, {@link #holdsUserTurn} finds its state from
+	 * the subtree. Recovery paths that drop a failed reply branch the session too, but leave no user turn behind, so
+	 * they never read as forks.
 	 */
-	#fromCut:
-		| {
-				branch: readonly SessionEntry[];
-				start: number;
-				compactions: ReadCompactions["distinct"];
-				revision: number;
-				view: SessionEntry[];
-		  }
-		| undefined;
+	#withUserTurn = new Set<string>();
+	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
 
 	/** Empty the index, its fence too. */
 	clear(): void {
 		this.#entriesById.clear();
 		this.#children.clear();
+		this.#withUserTurn.clear();
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
@@ -897,21 +1054,28 @@ export class SessionEntryIndex {
 		this.#fence = undefined;
 		this.#generation++;
 		this.#branchCache = undefined;
-		this.#fromCut = undefined;
 	}
 
 	/**
-	 * Index `entries` afresh, fenced by `fence`. Throws {@link SessionHistoryNotLoadedError} for a fenced index rebuilt
-	 * without a fence: its walks would end at the cut. {@link clear} first drops the fence, once the entries before the
-	 * cut are among `entries`.
+	 * Index `entries` afresh, fenced by `fence`; `each` is called with each entry and its position as the pass inserts
+	 * it. Throws {@link SessionHistoryNotLoadedError} for a fenced index rebuilt without a fence: its walks would end at
+	 * the cut. {@link clear} first drops the fence, once the entries before the cut are among `entries`.
 	 */
-	rebuild(entries: readonly SessionEntry[], fence?: PathFence): void {
+	rebuild(
+		entries: readonly SessionEntry[],
+		fence?: PathFence,
+		each?: (entry: SessionEntry, position: number) => void,
+	): void {
 		if (this.#fence && !fence) {
 			throw new SessionHistoryNotLoadedError("rebuild the entry index without its fence at the cut");
 		}
 		this.clear();
 		this.#fence = fence;
-		for (const entry of entries) this.insert(entry);
+		for (let position = 0; position < entries.length; position++) {
+			const entry = entries[position]!;
+			this.insert(entry);
+			each?.(entry, position);
+		}
 		this.settleLeaf(entries);
 	}
 
@@ -920,7 +1084,6 @@ export class SessionEntryIndex {
 		this.#fence = fence;
 		this.#generation++;
 		this.#branchCache = undefined;
-		this.#fromCut = undefined;
 	}
 
 	/** The fence path walks meet, while the session is read from a compaction's cut on. */
@@ -945,28 +1108,51 @@ export class SessionEntryIndex {
 		this.#leaf = nextLeaf;
 		this.#generation++;
 		const cache = this.#branchCache;
-		if (
-			isNew &&
-			nextLeaf === entry.id &&
-			cache !== undefined &&
-			cache.generation === this.#generation - 1 &&
-			cache.leaf === previousLeaf &&
-			entry.parentId === previousLeaf &&
-			entry.parentId !== null
-		) {
-			cache.branch.push(entry);
+		const current =
+			isNew && cache !== undefined && cache.generation === this.#generation - 1 && cache.leaf === previousLeaf;
+		let extended = false;
+		if (current && nextLeaf === entry.id && entry.parentId === previousLeaf && entry.parentId !== null) {
+			const position = cache.branch.push(entry) - 1;
 			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
-			if (this.#fromCut?.branch === cache.branch) this.#fromCut.view.push(entry);
+			cache.fromCut?.view.push(entry);
+			cache.positions.set(entry.id, position);
+			if (entry.type === "compaction") cache.compactions.push(position);
+			const kind = keptWholeKindOf(entry);
+			if (kind) cache.newestKept[kind] = position;
+			if (entry.type === "reset_boundary") cache.newestReset = position;
+			cache.notes = contextNotesReadAfter(cache.notes, entry, position);
+			if (isRolloverRequestEntry(entry)) cache.requests.push(position);
 			cache.leaf = entry.id;
+			cache.generation = this.#generation;
+			extended = true;
+		} else if (
+			current &&
+			nextLeaf === previousLeaf &&
+			nextLeaf !== entry.id &&
+			// A walk from the leaf would now reach the entry only as the parent the branch's first entry lacks.
+			cache.branch[0]?.parentId !== entry.id
+		) {
 			cache.generation = this.#generation;
 		} else {
 			this.#branchCache = undefined;
-			this.#fromCut = undefined;
 		}
 
 		const bucket = this.#children.get(entry.parentId);
-		if (bucket) bucket.push(entry);
-		else this.#children.set(entry.parentId, [entry]);
+		if (bucket) {
+			bucket.push(entry);
+			// The only child until now gains a sibling: from here on a fork may count it.
+			if (bucket.length === 2 && this.#holdsUserTurn(bucket[0]!)) this.#withUserTurn.add(bucket[0]!.id);
+		} else this.#children.set(entry.parentId, [entry]);
+		// A child indexed before its parent (an out-of-order journal) can already hold a user turn.
+		const marksUserTurn = this.#holdsUserTurn(entry);
+		const memo = this.#branchCache;
+		const joins = marksUserTurn ? this.#markUserTurn(entry, extended ? undefined : memo) : undefined;
+		// An extended branch can gain a fork only at the appended entry. A user turn that lands off the branch can make
+		// one entry already on it a fork: the branch's child of the parent the newly marked entries join it at.
+		if (extended && memo?.fork !== undefined && this.#forkBranches(entry)) memo.fork = memo.branch.length - 1;
+		else if (joins !== undefined && memo?.fork !== undefined && joins > memo.fork) {
+			if (this.#forkBranches(memo.branch[joins]!)) memo.fork = joins;
+		}
 
 		if (entry.type === "label") {
 			if (entry.label) this.#labels.set(entry.targetId, entry.label);
@@ -1005,7 +1191,6 @@ export class SessionEntryIndex {
 		this.#leaf = id;
 		this.#generation++;
 		this.#branchCache = undefined;
-		this.#fromCut = undefined;
 	}
 
 	/**
@@ -1015,7 +1200,136 @@ export class SessionEntryIndex {
 	 */
 	detachBranchView(): void {
 		this.#branchCache = undefined;
-		this.#fromCut = undefined;
+	}
+
+	/**
+	 * Mark `entry` and its ancestors that have a sibling as holding a user turn, up to the first one marked already or
+	 * the first ancestor that is a user turn itself: every ancestor of a user turn indexed before was marked then, or
+	 * when it gained a sibling. With `memo`, the position in its branch of the entry whose siblings gained a newly
+	 * marked one: the branch's child of the parent a newly marked entry off the branch hangs from, or the branch's root
+	 * for a new root; undefined for none. An entry off the branch whose parent lies on it before the branch's end has a
+	 * sibling there, so it is newly marked exactly when the walk passes it.
+	 */
+	#markUserTurn(entry: SessionEntry, memo?: BranchMemo): number | undefined {
+		let joins: number | undefined;
+		let cursor: SessionEntry | undefined = entry;
+		// The bound ends a walk round a parent cycle of a corrupt journal.
+		for (let steps = this.#entriesById.size; cursor && steps > 0; steps--) {
+			if (this.#hasSibling(cursor)) {
+				if (this.#withUserTurn.has(cursor.id)) break;
+				this.#withUserTurn.add(cursor.id);
+			} else if (cursor !== entry && isUserRequestEntry(cursor)) break;
+			const parent: SessionEntry | undefined =
+				cursor.parentId === null ? undefined : this.#entriesById.get(cursor.parentId);
+			if (memo && joins === undefined && !onBranch(memo, cursor)) {
+				if (parent) {
+					const at = memo.positions.get(parent.id);
+					if (at !== undefined && memo.branch[at] === parent && at + 1 < memo.branch.length) joins = at + 1;
+				} else if (cursor.parentId === null && memo.branch[0]?.parentId === null) {
+					joins = 0;
+				}
+			}
+			cursor = parent;
+		}
+		return joins;
+	}
+
+	/** Whether `entry` shares its parent with another entry. */
+	#hasSibling(entry: SessionEntry): boolean {
+		const siblings = this.#children.get(entry.parentId);
+		return siblings !== undefined && siblings.length > 1;
+	}
+
+	/**
+	 * Whether `entry`'s subtree, itself included, holds a user turn: found down its line of only children, at a user
+	 * turn, at a fork (whose branches {@link #withUserTurn} answers for) or at the line's end.
+	 */
+	#holdsUserTurn(entry: SessionEntry): boolean {
+		let cursor = entry;
+		for (let steps = this.#entriesById.size; steps > 0; steps--) {
+			if (isUserRequestEntry(cursor)) return true;
+			const children = this.#children.get(cursor.id);
+			if (children === undefined || children.length === 0) return false;
+			if (children.length > 1) return children.some(child => this.#withUserTurn.has(child.id));
+			cursor = children[0]!;
+		}
+		return false;
+	}
+
+	/**
+	 * Where the active leaf sits in the tree: the branch it is on at the deepest
+	 * fork its path passes through, and the user turns on the newest
+	 * continuation below it. Undefined at the tip of a session without forks;
+	 * the same object while the position is unchanged.
+	 */
+	treePosition(): SessionTreePosition | undefined {
+		const memo = this.#treePositionMemo;
+		if (memo?.generation === this.#generation) return memo.position;
+		const next = this.#computeTreePosition();
+		const position = memo && sameTreePosition(memo.position, next) ? memo.position : next;
+		this.#treePositionMemo = { generation: this.#generation, position };
+		return position;
+	}
+
+	/** Compaction entries on the active branch: how many times its context was compacted. */
+	compactionCount(): number {
+		return this.#memo(true).compactions.length;
+	}
+
+	/** What the cold policy and the cut search read of the active branch ({@link BranchFacts}); unfenced. */
+	branchFacts(): BranchFacts {
+		return this.#memo(false);
+	}
+
+	/**
+	 * The branches at the parent of `entry` that make it a fork: its own and each sibling whose subtree holds a user
+	 * turn; undefined for fewer than two.
+	 */
+	#forkBranches(entry: SessionEntry): SessionEntry[] | undefined {
+		const siblings = this.#children.get(entry.parentId);
+		if (!Array.isArray(siblings) || siblings.length < 2) return undefined;
+		const branches = siblings.filter(sibling => sibling === entry || this.#withUserTurn.has(sibling.id));
+		return branches.length < 2 ? undefined : branches;
+	}
+
+	/** Position in `path` of its deepest fork ({@link #forkBranches}), -1 for none. */
+	#deepestFork(path: readonly SessionEntry[]): number {
+		for (let index = path.length - 1; index >= 0; index--) if (this.#forkBranches(path[index]!)) return index;
+		return -1;
+	}
+
+	#computeTreePosition(): SessionTreePosition | undefined {
+		const memo = this.#memo(true);
+		memo.fork ??= this.#deepestFork(memo.branch);
+		let branch: SessionTreePosition["branch"];
+		if (memo.fork !== -1) {
+			const entry = memo.branch[memo.fork]!;
+			const branches = this.#forkBranches(entry)!.sort(entriesByTimestamp);
+			branch = { index: branches.indexOf(entry) + 1, count: branches.length };
+		}
+
+		let ahead = 0;
+		const seen = new Set<string>();
+		let cursor = this.#leaf;
+		while (true) {
+			// An only child is taken unasked: it holds a user turn when any entry below it does, and a line that holds
+			// none adds no turn to the count.
+			const children = this.#children.get(cursor);
+			const next =
+				children?.length === 1
+					? children[0]
+					: children
+							?.filter(child => this.#withUserTurn.has(child.id))
+							.sort(entriesByTimestamp)
+							.at(-1);
+			if (!next || seen.has(next.id)) break;
+			seen.add(next.id);
+			if (isUserRequestEntry(next)) ahead++;
+			cursor = next.id;
+		}
+
+		if (branch === undefined) return ahead === 0 ? undefined : { ahead };
+		return { branch, ahead };
 	}
 
 	childrenOf(parentId: string): SessionEntry[] {
@@ -1045,15 +1359,20 @@ export class SessionEntryIndex {
 		return this.#walk(id);
 	}
 
-	/** Internal folds can read the loaded suffix without claiming it is a whole branch. */
+	/** Assistant reply ending the turn at `leafId`, skipping any later side-channel entries. */
+	predictionTurnId(leafId: string): string | undefined {
+		const leaf = this.#entriesById.get(leafId);
+		if (leaf?.type === "message" && leaf.message.role === "assistant") return leaf.id;
+		const branch = leafId === this.#leaf ? this.branchView() : this.#walk(leafId);
+		return branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant")?.id;
+	}
+
+	/**
+	 * The memoized active-leaf branch, without copying. Callers MUST NOT mutate it. Unfenced, internal folds read the
+	 * loaded suffix without claiming it is a whole branch.
+	 */
 	branchView(fenced = true): readonly SessionEntry[] {
-		if (fenced && this.#fence) this.#walk(this.#leaf);
-		const cache = this.#branchCache;
-		if (cache !== undefined && cache.generation === this.#generation) return cache.branch;
-		const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
-		const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
-		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
-		return branch;
+		return this.#memo(fenced).branch;
 	}
 
 	/**
@@ -1064,20 +1383,75 @@ export class SessionEntryIndex {
 	 * `branchView()`'s.
 	 */
 	branchViewFrom(start: number, compactions: ReadCompactions, revision: number): readonly SessionEntry[] {
-		const branch = this.branchView(false);
-		const memo = this.#fromCut;
+		const memo = this.#memo(false);
+		const { distinct } = compactions;
+		const kept = memo.fromCut;
 		if (
-			memo?.branch === branch &&
-			memo.start === start &&
-			memo.revision === revision &&
-			memo.compactions.length === compactions.distinct.length &&
-			memo.compactions.every((compaction, index) => compaction === compactions.distinct[index])
+			kept?.start === start &&
+			kept.revision === revision &&
+			kept.compactions.length === distinct.length &&
+			kept.compactions.every((compaction, index) => compaction?.entry === distinct[index]?.entry)
 		) {
-			return memo.view;
+			return kept.view;
 		}
-		const view = branch.slice(start);
-		this.#fromCut = { branch, start, compactions: compactions.distinct, revision, view };
+		const view = memo.branch.slice(start);
+		memo.fromCut = { start, compactions: distinct, revision, view };
 		return view;
+	}
+
+	/**
+	 * The branch memo, built by one walk from the leaf when the last one no longer holds. Fenced, it meets the fence
+	 * where a walk would: a walk from the leaf ends early only at an entry whose parent the index lacks, which is the
+	 * branch's first entry.
+	 */
+	#memo(fenced: boolean): BranchMemo {
+		let memo = this.#branchCache;
+		if (memo === undefined || memo.generation !== this.#generation) {
+			const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
+			const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
+			let fork = -1;
+			for (let index = branch.length - 1; index >= 0 && fork === -1; index--) {
+				if (this.#forkBranches(branch[index]!)) fork = index;
+			}
+			memo = this.#branchCache = {
+				leaf: this.#leaf,
+				generation: this.#generation,
+				branch,
+				...branchFactsOf(branch),
+				fork,
+			};
+		}
+		const head = memo.branch[0];
+		if (fenced && this.#fence && head?.parentId && !this.#entriesById.has(head.parentId)) this.#fence.crossed(head);
+		return memo;
+	}
+
+	/**
+	 * Find the branch facts again over the same branch, after held entries changed in place in a way that can change
+	 * an input of theirs ({@link recheckBranchFacts}, or a change no announcement names).
+	 */
+	refreshBranchFacts(): void {
+		const memo = this.#branchCache;
+		if (memo !== undefined && memo.generation === this.#generation) {
+			this.#branchCache = { ...memo, ...branchFactsOf(memo.branch) };
+		}
+	}
+
+	/**
+	 * Find the branch facts again when an in-place change of one of `changed` left them wrong for it
+	 * ({@link branchFactsHoldFor}); an entry off the branch is in no fact.
+	 */
+	recheckBranchFacts(changed: Iterable<SessionEntry>): void {
+		const memo = this.#branchCache;
+		if (memo === undefined || memo.generation !== this.#generation) return;
+		for (const entry of changed) {
+			const position = memo.positions.get(entry.id);
+			if (position === undefined || memo.branch[position] !== entry) continue;
+			if (!branchFactsHoldFor(memo, entry, position)) {
+				this.refreshBranchFacts();
+				return;
+			}
+		}
 	}
 
 	#walk(leaf: string | null): SessionEntry[] {
@@ -1169,6 +1543,35 @@ export type ReadonlySessionManager = Pick<
 	| "putBlob"
 	| "putBlobSync"
 >;
+
+/**
+ * Opaque handle for ownership held during a transactional session change (see
+ * {@link SessionManager.takeSessionClaim}, {@link SessionManager.commitSessionClaim},
+ * {@link SessionManager.restoreSessionClaim}, and {@link SessionManager.reserveNewSessionId}).
+ */
+export interface SessionClaimHandle {
+	readonly sessionId: string;
+}
+
+/** An explicit new id held before a live session's teardown; {@link SessionManager.newSession} consumes it. */
+export interface NewSessionClaim extends SessionClaimHandle, Disposable {
+	readonly sessionFile: string;
+	readonly timestamp: string;
+}
+
+/**
+ * This process's ownership claim on one session. `release` is unset while another live process
+ * holds the session, once the claim was given up, and once it was lost. `refs` counts
+ * `#sessionClaim`, every unsettled switch or new-session handle in `#switchClaims`, and an
+ * earlier-session append authorized by that same manager. Each holder releases only its own
+ * counted reference.
+ */
+interface OwnedSessionClaim {
+	readonly sessionId: string;
+	file: string;
+	release: (() => void) | undefined;
+	refs: number;
+}
 
 /**
  * A store-mask epoch: one number per `SessionStoreMask` snapshot object, from one monotonic process-wide sequence that
@@ -1264,12 +1667,18 @@ interface PatchedEntryMask {
 interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
+	sessionStorageDirs: readonly string[];
 	sessionId: string;
 	sessionName: string | undefined;
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
+	archiveRestoreNotice?: SessionArchiveRestoreNotice;
+	archiveLineage?: ArchiveRestoreLineage;
 	expectedDiskSize: number | null;
 	titleUpdatedAt: string;
+	journal: Journal;
+	/** See `#editsUnpublished`. */
+	editsUnpublished: boolean;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
 	needsRewrite: boolean;
@@ -1277,6 +1686,7 @@ interface SessionManagerStateSnapshot {
 	durable: { count: number; size: number } | undefined;
 	draftOnlySessionCleanupArmed: boolean;
 	fallbackRuntimeOnly: boolean;
+	fallbackSessionDir: string | undefined;
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
@@ -1288,8 +1698,6 @@ interface SessionManagerStateSnapshot {
 	leafId: string | null;
 	storedLines: ReadonlyMap<string, StoredSessionLine>;
 	provenance: JournalProvenance;
-	/** The journal a compaction summary's link names ({@link SessionManager.getJournal}). */
-	journal: Journal;
 	provenanceWholeRevision: number;
 	provenancePatchRevision: number;
 	provenanceInvalid: boolean;
@@ -1298,6 +1706,7 @@ interface SessionManagerStateSnapshot {
 	patchMasks: ReadonlyMap<SessionEntry, PatchedEntryMask | undefined>;
 	untrustedEntries: ReadonlySet<SessionEntry>;
 	acceptedEntryPatchRevisions: ReadonlyMap<SessionEntry, number>;
+	/** Ids of the entries whose line on disk holds {@link TRANSCRIPT_READ_CAP} bytes or more. */
 	oversizedLines: ReadonlySet<string>;
 	/** The store the cold ones among `entries` were written to; shared with the manager that captured them. */
 	coldStore: ColdEntryStore | undefined;
@@ -1343,6 +1752,8 @@ interface LoadedTranscript extends SessionFileVisit {
 	header: SessionHeader | undefined;
 	entries: SessionEntry[];
 	index: SessionEntryIndex;
+	/** The entry indexes, noted in the load's pass ({@link SessionManager.entryIndex}). */
+	entryIndexes: EntryIndexes;
 	coldStore: ColdEntryStore | undefined;
 	/** Whether a migration changed the entries, so the file needs a rewrite. */
 	migrated: boolean;
@@ -1424,12 +1835,13 @@ interface TranscriptTail {
 /** How {@link SessionManager.forkFrom} turns each source entry into one of the fork's. */
 interface ForkEntryOptions {
 	resetInheritedCost?: boolean;
-	seance?: boolean;
 }
 
 /** Where `SessionManager.#loadTranscript` reads a transcript from and what it does to each entry. */
 interface TranscriptLoadOptions {
 	throwIfMissing?: boolean;
+	/** Request a raw-byte fingerprint of this many post-header bytes, not a transcript read cap. */
+	contentSnapshotBytes?: number;
 	fork?: ForkEntryOptions;
 	/**
 	 * The transcript already read whole (a small file `probeSessionFile` loaded, right after it read the path by its
@@ -1445,16 +1857,6 @@ interface DiskQueueOptions {
 	epoch?: number;
 }
 
-/**
- * What a fenced atomic rewrite did. `published`: it published the transcript.
- * `skipped`: it stopped before publishing (a released manager, a pending drop,
- * a move) or the disk epoch moved under it, so the file is not marked current
- * and a later write publishes the transcript; a body that landed before the
- * epoch moved is still recorded as durable. `handedOver`: it handed the
- * store's refusal of it to the queued-conflict recovery, which publishes it.
- */
-type FencedRewriteOutcome = "published" | "skipped" | "handedOver";
-
 /** A {@link SessionManager.dropSession} of the current session file whose delete has not settled. */
 interface PendingDrop {
 	sessionFile: string;
@@ -1464,6 +1866,9 @@ interface PendingDrop {
 	titleHeld: boolean;
 	settled: PromiseWithResolvers<void>;
 }
+
+/** A fenced rewrite published, was superseded, or handed its write conflict to queued recovery. */
+type FencedRewriteOutcome = "published" | "skipped" | "handedOver" | "appends";
 
 /**
  * A {@link SessionManager.moveTo} relocation in flight: the journal's path before and after the move, and where the
@@ -1494,8 +1899,9 @@ interface AtomicEntryBatch {
  * The state a full-file body was serialized from, cheap to compare against
  * the live state. Entries change only by append, array replacement (which
  * bumps the entries generation), or an in-place update announced through
- * `rewriteEntries()` or `patchEntries()` (which bump the revision); the title
- * slot and header are small and compared by value.
+ * `notifyBodyMutated()` (also called by `rewriteEntries()`), `notifyPruned()`
+ * or `patchEntries()` (which bump the revision); the title slot and header are
+ * small and compared by value.
  */
 interface SessionBodyStamp {
 	generation: number;
@@ -1751,6 +2157,8 @@ interface ForeignEntries {
 	/** How many of this manager's entries, in order from the first, the file holds before them. */
 	shared: number;
 	extendsFrontier: boolean;
+	/** For a copy that only appends ({@link SessionManager.#appendsOnly}): the ids of its entries the file holds. */
+	held?: ReadonlySet<string>;
 }
 
 /**
@@ -1766,101 +2174,6 @@ interface SessionFileBody {
 	readonly bytes: number;
 	readonly oversizedLines: ReadonlySet<string>;
 	stamp: SessionBodyStamp;
-}
-
-/**
- * Whether the JSON of `value` may hold `bytes` bytes or more. Over-estimates:
- * a string's UTF-16 unit counts 6 bytes (`\uXXXX`), any other scalar 24; stops
- * once the estimate reaches `bytes`.
- */
-function jsonMayReach(value: unknown, bytes: number): boolean {
-	let estimate = 0;
-	const pending: unknown[] = [value];
-	while (pending.length > 0) {
-		const next = pending.pop();
-		if (typeof next === "string") {
-			estimate += 2 + 6 * next.length;
-		} else if (Array.isArray(next)) {
-			estimate += 2 + next.length;
-			for (const item of next) pending.push(item);
-		} else if (isRecord(next)) {
-			estimate += 2;
-			for (const key in next) {
-				estimate += 4 + 6 * key.length;
-				pending.push(next[key]);
-			}
-		} else {
-			estimate += 24;
-		}
-		if (estimate >= bytes) return true;
-	}
-	return false;
-}
-
-/**
- * Whether `entry`, as read from its file before a migration, record or blob
- * changes it (so its JSON is its line), holds {@link TRANSCRIPT_READ_CAP}
- * bytes or more; only an entry whose JSON may reach that size is serialized
- * to measure it.
- */
-function isOversizedEntry(entry: FileEntry): boolean {
-	if (!jsonMayReach(entry, TRANSCRIPT_READ_CAP)) return false;
-	const json = stringifyJson(entry);
-	return json !== undefined && Buffer.byteLength(json, "utf8") >= TRANSCRIPT_READ_CAP;
-}
-
-/**
- * Compare the UTF-8 encoding of a generated JSONL body to the durable file's raw
- * bytes without materializing either transcript. Nothing is decoded, so no decoder
- * normalization (such as dropping a leading byte-order mark) can make different
- * bytes match.
- */
-async function fileMatchesLines(filePath: string, lines: Iterable<string>): Promise<boolean> {
-	const iterator = lines[Symbol.iterator]();
-	const expected = Buffer.allocUnsafe(ACK_COMPARE_WINDOW_BYTES);
-	let expectedLength = 0;
-	let expectedOffset = 0;
-	let line = "";
-	let lineRead = 0;
-
-	/** Encode the next window of the body into `expected`; false once the body is exhausted. */
-	const encodeNextWindow = (): boolean => {
-		while (lineRead === line.length) {
-			const next = iterator.next();
-			if (next.done) return false;
-			line = next.value;
-			lineRead = 0;
-		}
-		// `encodeInto` never splits a code point, and the window always fits one.
-		const { read, written } = utf8Encoder.encodeInto(line.slice(lineRead), expected);
-		lineRead += read;
-		expectedLength = written;
-		expectedOffset = 0;
-		return true;
-	};
-
-	try {
-		for await (const chunk of Bun.file(filePath).stream()) {
-			let chunkOffset = 0;
-			while (chunkOffset < chunk.byteLength) {
-				if (expectedOffset === expectedLength && !encodeNextWindow()) return false;
-				const sharedLength = Math.min(expectedLength - expectedOffset, chunk.byteLength - chunkOffset);
-				const differs = expected.compare(
-					chunk,
-					chunkOffset,
-					chunkOffset + sharedLength,
-					expectedOffset,
-					expectedOffset + sharedLength,
-				);
-				if (differs !== 0) return false;
-				expectedOffset += sharedLength;
-				chunkOffset += sharedLength;
-			}
-		}
-	} catch {
-		return false;
-	}
-	return expectedOffset === expectedLength && !encodeNextWindow();
 }
 
 /**
@@ -2025,6 +2338,100 @@ function* wholeText(readText: () => string): Generator<Uint8Array> {
 }
 
 /**
+ * Whether the JSON of `value` may hold `bytes` bytes or more. Over-estimates:
+ * a string's UTF-16 unit counts 6 bytes (`\uXXXX`), any other scalar 24; stops
+ * once the estimate reaches `bytes`.
+ */
+function jsonMayReach(value: unknown, bytes: number): boolean {
+	let estimate = 0;
+	const pending: unknown[] = [value];
+	while (pending.length > 0) {
+		const next = pending.pop();
+		if (typeof next === "string") {
+			estimate += 2 + 6 * next.length;
+		} else if (Array.isArray(next)) {
+			estimate += 2 + next.length;
+			for (const item of next) pending.push(item);
+		} else if (isRecord(next)) {
+			estimate += 2;
+			for (const key in next) {
+				estimate += 4 + 6 * key.length;
+				pending.push(next[key]);
+			}
+		} else {
+			estimate += 24;
+		}
+		if (estimate >= bytes) return true;
+	}
+	return false;
+}
+
+/**
+ * Whether `entry`, as read from its file before a migration, record or blob
+ * changes it (so its JSON is its line), holds {@link TRANSCRIPT_READ_CAP}
+ * bytes or more; only an entry whose JSON may reach that size is serialized
+ * to measure it.
+ */
+function isOversizedEntry(entry: FileEntry): boolean {
+	if (!jsonMayReach(entry, TRANSCRIPT_READ_CAP)) return false;
+	const json = stringifyJson(entry);
+	return json !== undefined && Buffer.byteLength(json, "utf8") >= TRANSCRIPT_READ_CAP;
+}
+/**
+ * Compare the UTF-8 encoding of a generated JSONL body to the durable file's raw
+ * bytes without materializing either transcript. Nothing is decoded, so no decoder
+ * normalization (such as dropping a leading byte-order mark) can make different
+ * bytes match.
+ */
+async function fileMatchesLines(filePath: string, lines: Iterable<string>): Promise<boolean> {
+	const iterator = lines[Symbol.iterator]();
+	const expected = Buffer.allocUnsafe(ACK_COMPARE_WINDOW_BYTES);
+	let expectedLength = 0;
+	let expectedOffset = 0;
+	let line = "";
+	let lineRead = 0;
+
+	/** Encode the next window of the body into `expected`; false once the body is exhausted. */
+	const encodeNextWindow = (): boolean => {
+		while (lineRead === line.length) {
+			const next = iterator.next();
+			if (next.done) return false;
+			line = next.value;
+			lineRead = 0;
+		}
+		// `encodeInto` never splits a code point, and the window always fits one.
+		const { read, written } = utf8Encoder.encodeInto(line.slice(lineRead), expected);
+		lineRead += read;
+		expectedLength = written;
+		expectedOffset = 0;
+		return true;
+	};
+
+	try {
+		for await (const chunk of Bun.file(filePath).stream()) {
+			let chunkOffset = 0;
+			while (chunkOffset < chunk.byteLength) {
+				if (expectedOffset === expectedLength && !encodeNextWindow()) return false;
+				const sharedLength = Math.min(expectedLength - expectedOffset, chunk.byteLength - chunkOffset);
+				const differs = expected.compare(
+					chunk,
+					chunkOffset,
+					chunkOffset + sharedLength,
+					expectedOffset,
+					expectedOffset + sharedLength,
+				);
+				if (differs !== 0) return false;
+				expectedOffset += sharedLength;
+				chunkOffset += sharedLength;
+			}
+		}
+	} catch {
+		return false;
+	}
+	return expectedOffset === expectedLength && !encodeNextWindow();
+}
+
+/**
  * Whether `loaded` still describes the current session object without parsing
  * it again. Size, mtime, and inode are not authoritative (an in-place rewrite
  * can keep all three, and an indexed backend's stat reads only its local
@@ -2081,6 +2488,18 @@ export interface SessionPersistenceNotice {
 	to: string;
 }
 
+/** The transcript is readable; these artifact sources remain protected until recovery completes. */
+export interface SessionArchiveRestoreNotice {
+	reason: "archive-recovery";
+	sessionFile: string;
+	archiveFile: string;
+	unrestoredArtifacts: string[];
+	notRestored: string[];
+	restoreCommand: string;
+}
+
+export type SessionStorageNotice = SessionPersistenceNotice | SessionArchiveRestoreNotice;
+
 /**
  * What {@link SessionManager.flush}, {@link SessionManager.flushSync} and {@link SessionManager.close} reject with
  * once an `OMP_SESSION_EXCLUSIVE=1` stop sealed a session whose storage does not hold every entry: the stop writes
@@ -2101,6 +2520,43 @@ export class SessionExclusiveStopError extends Error {
 	}
 }
 
+/** What an `OMP_SESSION_EXCLUSIVE=1` stop knows of its cause when it starts. */
+interface ExclusiveStopDetail {
+	/** The holder the caller already knows: a refused claim's, as its wait heard it while that holder's lease was live. */
+	holder?: SessionClaimHolder;
+	/** The reason in words, in place of the reason's default. */
+	why?: string;
+	/**
+	 * Set when a claim the storage refused stops the session: whether its final attempt was locked out (see
+	 * `SessionAcquireOptions.onLockedOut`).
+	 */
+	refusedClaim?: { lockedOut: boolean };
+}
+
+/**
+ * The cause an `OMP_SESSION_EXCLUSIVE=1` stop prints after `Session <id> stops (<reason>): `, from `why`, the
+ * holder its lease row names (`holder`, `undefined` when the stop found none: no row, or a read that failed or
+ * timed out, which the text does not tell apart) and, for a refused claim, how its final attempt ended. Database
+ * lock contention on the final attempt is reported whatever the row says, and a holder whose heartbeat expired is
+ * never called one that holds the lease: when `why` is the reason's default wording (`defaultWhy`), which claims a
+ * live holder, an expired holder gets a neutral reason instead; a specific reason (a takeover) is kept. `lastSeen`
+ * marks a holder the claim's wait heard because the stop could not read the row.
+ */
+export function exclusiveStopText(
+	why: string,
+	holder: SessionClaimHolder | undefined,
+	options: { refusedClaim?: { lockedOut: boolean }; lastSeen?: boolean; defaultWhy?: boolean } = {},
+): string {
+	const row = holder
+		? `host ${holder.host}, pid ${holder.pid}${holder.expired ? ", whose heartbeat has expired" : ""}${options.lastSeen ? ", as last seen while waiting" : ""}`
+		: undefined;
+	const names = row ? `its lease row names ${row}` : "the stop could not name its lease's holder";
+	if (options.refusedClaim?.lockedOut) return `database lock contention blocked its final claim attempt; ${names}`;
+	if (options.refusedClaim && (!holder || holder.expired)) return `its claim was refused; ${names}`;
+	if (options.defaultWhy && holder?.expired) return `this process does not hold its lease (${row})`;
+	return row ? `${why} (${row})` : why;
+}
+
 /**
  * Thrown by {@link SessionManager.forkFrom} when the fork source is missing.
  * The CLI maps this to a clean session-resolution failure at its own boundary
@@ -2114,15 +2570,60 @@ export class ForkSourceNotFoundError extends Error {
 }
 
 /**
- * What {@link SessionManager.createWithSessionId} did with a launcher-chosen id. Only `created`
- * wrote anything.
- * - `held`: a stored session already holds the id.
- * - `owned-elsewhere`: another live omp process owns the id.
+ * Result of reserving a launcher-chosen session id before publishing its session. `stored-elsewhere`: under a store's
+ * claim, before anything is published, another stored session holds the id where the lookup does not open it (a copy
+ * under another machine's sessions root). A store without claims reports that as `owned-elsewhere`.
  */
 export type SessionIdCreation =
 	| { status: "created"; manager: SessionManager }
 	| { status: "held" }
-	| { status: "owned-elsewhere" };
+	| { status: "owned-elsewhere" }
+	| { status: "stored-elsewhere" };
+
+/**
+ * A count of a transcript's entries toward its "unindexed" verdict: it has
+ * non-header entries and none of them has an id, so it may predate ids
+ * altogether (see migrateToCurrentVersion).
+ */
+class UnindexedCount {
+	#sawEntry = false;
+	#sawId = false;
+
+	/** Counts `entry`; true when it is a non-header entry with an id, which settles the verdict as false. */
+	add(entry: FileEntry): boolean {
+		if (entry.type === "session") return false;
+		this.#sawEntry = true;
+		if (lacksEntryId(entry)) return false;
+		this.#sawId = true;
+		return true;
+	}
+
+	/** The verdict on the entries counted so far. */
+	get unindexed(): boolean {
+		return this.#sawEntry && !this.#sawId;
+	}
+}
+
+/**
+ * What opening or switching to a requested file must do about archive recovery.
+ * `live` is an availability fallback: recovery failed or its state is unknown, but
+ * the requested live file has a readable session header. Its `failure` is thrown
+ * if the fresh load fails, so a fallback never mints a blank session.
+ */
+type SessionRecovery =
+	| { kind: "none" }
+	| { kind: "restored"; restored: RestoredSession }
+	| { kind: "live"; failure: Error };
+
+/**
+ * Reducer reads for a session this manager opens. Only a memory backend reads the memory transcript, and its live state
+ * keeps a journal item for every entry it folds, so sharing the first fold with it would keep an unused journal in a
+ * session without a memory backend. A memory backend folds it on its own first read; the other core reducers share
+ * their first fold.
+ */
+function openReducerReads(): SessionReducerReads {
+	return new SessionReducerReads(coreReducers().filter(reducer => reducer !== memoryTranscriptReducer));
+}
 
 /**
  * Stores and navigates an append-only conversation journal.
@@ -2137,10 +2638,10 @@ export type SessionIdCreation =
  * `fsync`'d. In-flight streaming text is intentionally not durable until
  * `message_end` persists the finished message.
  *
- * While an in-place atomic rewrite is publishing, a concurrent completed append
- * supersedes that publish with a synchronous full-body rewrite so the entry is
- * software-crash durable before the append returns; the abandoned atomic's
- * `commitGuard` then refuses to clobber the fresher body.
+ * On file and memory storage, a concurrent completed append supersedes an
+ * in-place atomic rewrite with a synchronous full-body rewrite. Its
+ * `commitGuard` then refuses to clobber the fresher body. Indexed appends wait
+ * for the publish and extend its confirmed body instead.
  *
  * During {@link moveTo}, appends write a full body to the live relocation path
  * (source until rename, destination once the rename has landed) so a crash mid-
@@ -2207,12 +2708,23 @@ export class SessionManager {
 	/** Additional workspace directories beyond cwd (multi-root). Normalized absolute, deduped, excludes cwd. */
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
+	/** Where a new session goes during a fallback; unset, the default directory of the runtime cwd. */
+	#fallbackSessionDir: string | undefined;
 	#sessionDir: string;
+	// A picked session file may sit beside project source. Its inferred parent
+	// is not a storage directory; only directories designated for sessions are.
+	#sessionStorageDirs: readonly string[];
 	readonly #persist: boolean;
 	readonly #storage: SessionStorage;
 	readonly #blobs: BlobStore;
+	/**
+	 * history.db holding this session's idle recap journal; undefined: the
+	 * process agent dir's, resolved on every write. See {@link setRecapJournalPath}.
+	 */
+	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
+	#archiveLineage: ArchiveRestoreLineage | undefined;
 	/**
 	 * Every session this manager went on from, by session id: the file it last left that session at,
 	 * and the order mark of that leave. See {@link getLeftSessions}.
@@ -2229,21 +2741,37 @@ export class SessionManager {
 	#sessionName: string | undefined;
 	#titleSource: SessionTitleSource | undefined;
 	#titleRevision = 0;
+	#branchNavigationRevision = 0;
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
+	/**
+	 * Bumped with {@link #bodyRevision} by every in-place update but a prune's ({@link notifyPruned}), which changes
+	 * nothing a core reducer folds: the key of the core reducers' cached states ({@link readReducer}).
+	 */
+	#coreFoldRevision = 0;
 	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
 	#loadRevision = 0;
 	/** Bumped each time the entries are replaced by entries read in whole ({@link readRevision}). */
 	#readRevision = 0;
-	/** The session reducers' states over this session's entries ({@link readReducer}). */
-	readonly #reducerReads = new SessionReducerReads();
+	/**
+	 * The session reducers' states over this session's entries ({@link readReducer}), replaced with each session this
+	 * manager opens ({@link openReducerReads}).
+	 */
+	#reducerReads = openReducerReads();
 	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
 	readonly #readEntries: SessionEntryReader = ids => ids.map(id => this.#index.get(id));
 	#sessionFile: string | undefined;
+	/**
+	 * The file {@link dropSession} deleted while it was current ({@link #endDroppedSessionFile}): a close after the
+	 * drop drains that path, its delete and its claim's release, not every path of the store.
+	 */
+	#droppedSessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
 	#entriesArray: SessionEntry[] = [];
+	/** The registered entry indexes over `#entries` ({@link entryIndex}); replaced with every replacement of the list. */
+	#entryIndexes = freshEntryIndexes(this.#entriesArray);
 	#storedLines = new Map<string, StoredSessionLine>();
 	/**
 	 * Bumped by every replacement of the entry array. The durable frontier and
@@ -2284,30 +2812,67 @@ export class SessionManager {
 	 * The leaf, the entries, the newest compaction or the model changed since
 	 * the cut was last applied: set by {@link #setLeaf} when the leaf moves,
 	 * {@link #reindexEntries}, {@link #recordEntry} for a compaction,
-	 * {@link #staleColdBoundary} when it adopts a model, and
+	 * {@link #staleColdBoundary} when it adopts a model, {@link #coldRulesMoved}
+	 * when a named change moved what the cut keeps whole, and
 	 * {@link #resetColdCut} when asked; cleared by {@link buildSessionContext}
 	 * once the build that applies the cut made its entries whole and returned.
 	 */
 	#coldCutStale = false;
+	/**
+	 * Where the cut last applied lay on the branch, by a context build or a re-cool that decided every entry: its index
+	 * and that of the oldest compaction a build reads ({@link ColdRules}). Unset until one applies it.
+	 */
+	#appliedCut: { readonly cut: number; readonly firstReadCompaction: number } | undefined;
+	/**
+	 * The entries changes named since the cut was last checked ({@link #coldRulesMoved}). The check drains it; the
+	 * re-cool candidates keep each entry until a re-cool, so a build after every change checks only the new one.
+	 */
+	readonly #uncheckedChanges = new Set<SessionEntry>();
+	/**
+	 * What the last re-cool, or the last cut a context build applied, left ({@link recoolEntries}): the entry list and
+	 * its length then, and the entries the cut kept whole by position. Unset until one of them runs, and when the cold
+	 * store is replaced.
+	 */
+	#recooled:
+		| { readonly entries: SessionEntry[]; readonly length: number; readonly kept: ReadonlySet<SessionEntry> }
+		| undefined;
+	/** The entries the next re-cool checks beyond those appended since: made whole by a write, or not stored. */
+	readonly #recoolCandidates = new Set<SessionEntry>();
 
 	/** A full body reached the session file and nothing has replaced it since; crosses the lazy file-creation gate. */
 	#fileIsCurrent = false;
 	/**
 	 * Content or header changes no full rewrite has published yet (load
 	 * migration or sanitize, `rewriteEntries()`, header edits, a new file).
-	 * Appends leave it to the next full rewrite unless a PostgreSQL lease fence timed out.
+	 * Appends never wait for it: the next full rewrite carries it, and while a
+	 * rewrite a PostgreSQL lease fence timeout refused is owed, the next append
+	 * queues that rewrite ({@link #owesLeaseFenceRewrite}).
 	 */
 	#rewriteRequired = false;
 	/** What the session file durably holds; appends extend it and anything else republishes. */
 	#durable: DurableFrontier | undefined;
 	/** Outstanding confirmations of appends a deferring backend accepted. */
 	readonly #pendingAppendConfirmations = new Set<Promise<void>>();
+	/** Only a whole rewrite makes the file hold the entries as they are: one was edited in place since the last rewrite. */
+	#editsUnpublished = false;
+	#journal: Journal = {};
 	/**
-	 * The unsaved entries a {@link newSession} refused to abandon, as the
-	 * entries generation and length then; a second call for the same entries
-	 * switches anyway.
+	 * The session whose journal this manager, a copy, was handed while the host left it ({@link cloneCurrentSession}), for
+	 * the output of a command still running. A stored entry there is the host's: it can come back and change one, or mask
+	 * it by the secrets of a project this copy is not in.
 	 */
-	#refusedSessionSwitch: { generation: number; count: number } | undefined;
+	#handedId: string | undefined;
+	/** A caller asked for a whole body ({@link rewriteEntries}) that has not landed yet. */
+	#askedWhole = false;
+
+	/**
+	 * What was unsaved when this session refused to be left: the entries generation and length then, and the in-place
+	 * edits ({@link #bodyRevision}); a second call for the same state leaves anyway. Without `revision`, which a failed
+	 * {@link dropSession} leaves out, an unsaved edit goes too. `logged`: the log names the edit it is left without.
+	 */
+	#refusedSessionSwitch: { generation: number; count: number; revision?: number; logged?: true } | undefined;
+	/** The state in which the store had confirmed everything of this session, or what a second call gives up. */
+	#savedToLeave: { generation: number; count: number; revision: number } | undefined;
 	/**
 	 * Set while {@link dropSession} deletes the current session file. Until it
 	 * settles nothing writes that path: appends stay in memory past the
@@ -2374,12 +2939,20 @@ export class SessionManager {
 	 * landed. {@link close} publishes the transcript once its drain settles.
 	 */
 	#closeOwesPublish = false;
+	/**
+	 * The subagent transcript whose write the lease fence refused because its parent's lease is another holder's
+	 * (see #noteDiskFailure). Such a transcript neither moves off nor stops, so {@link close} publishes nothing of it.
+	 * Only a refusal of the current file sets it, and it names the current file or nothing: cleared once a write of
+	 * this manager lands, and whenever the manager adopts a file or goes on in another one.
+	 */
+	#parentLeaseRefusedFile: string | undefined;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
 	#forceFileCreation = false;
 	/**
 	 * Armed only when this manager observed a draft sidecar lifecycle that
-	 * materialized an otherwise metadata-only session file. Explicit
-	 * ensureOnDisk() callers (ACP session/new, handoff) must survive close().
+	 * materialized an otherwise metadata-only session file, or by
+	 * dropOnCloseIfEmpty() (ACP session/close). Other explicit ensureOnDisk()
+	 * records (ACP session/new, handoff) must survive close().
 	 */
 	#draftOnlySessionCleanupArmed = false;
 
@@ -2403,17 +2976,28 @@ export class SessionManager {
 	#heldBasis: StoredTranscriptState | undefined;
 	/** The send the store queue started for this session, while it runs (see {@link #sendOnce}). */
 	#storeSend: Promise<void> | undefined;
+	/** Settles once a move of this session (see {@link #moveTo}) has landed or rolled back. */
+	#relocation: Promise<void> | undefined;
+	/** Closes of this manager now running: while one runs, no landed write chooses it for a send. */
+	#runningCloses = 0;
+	/**
+	 * The whole rewrite a synchronous write queued for {@link #rewriteAtomically}: one of a session read from its
+	 * newest compaction's cut on, which reads the entries before the cut first (see {@link #rewriteWithHistory}), or
+	 * one an append queued while a rewrite a PostgreSQL lease fence timeout refused is owed
+	 * ({@link #owesLeaseFenceRewrite}). Never rejects: its failure is latched as any write's is. Flush, close and a
+	 * session switch wait for it.
+	 */
+	#pendingWholeRewrite: Promise<void> | undefined;
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
 	#entriesReleased = false;
-	/** Set by {@link seal} with `keepEntries`: the end of a hold does not release the entries. */
-	#keepsEntries = false;
 	/**
-	 * Set by a {@link close} that failed and left the store of older entry bodies open, for the transcript
-	 * it holds (see {@link #hold}) or for an owner that keeps the entries (see {@link seal}): releasing the
-	 * entries closes that store, as the close would have (see {@link releaseRetainedEntries}).
+	 * Set by {@link seal} with `keepEntries`: the end of a hold does not release the entries, and close
+	 * retains the cold store for its owner.
 	 */
+	#keepsEntries = false;
+	/** A failed close kept its cold store open until `releaseRetainedEntries`. */
 	#closeLeftColdStore = false;
 	/** Serializes async disk work (flush/close/atomic rewrite). Appends are synchronous and bypass it. */
 	#diskTail: Promise<void> = Promise.resolve();
@@ -2436,6 +3020,8 @@ export class SessionManager {
 	#atomicRewriteFenceEpoch: number | null = null;
 	/** Set by synchronous appends that land while an atomic replacement is active. */
 	#atomicRewriteDirty = false;
+	/** A fenced indexed rewrite canceled by seal can still owe content after its waiting entries are appended. */
+	#sealSupersededRewrite = false;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path, which its `phase` decides
@@ -2447,21 +3033,23 @@ export class SessionManager {
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
 	#artifactManager: ArtifactManager | null = null;
-	#artifactManagerSessionFile: string | null = null;
+	#artifactManagerLocalRoot: string | null = null;
 	#adoptedArtifactManager: ArtifactManagerApi | null = null;
-	#inMemoryArtifacts: Map<string, string> | null = null;
-	#inMemoryArtifactCounter = 0;
 
 	#suppressBreadcrumb = false;
 	/** `secrets.maskSessionStore` and agent dir of the session this manager writes for ({@link setStoreMasking}). */
 	#storeMasking: StoreMaskingBinding | undefined;
 	/**
+	 * Client this process serves, from `PI_SESSION_ORIGIN` (the Chrome extension's native host sets `chrome`): stamped
+	 * on every session file the manager starts, and such a process writes no terminal breadcrumb, so `--continue`
+	 * in a terminal never picks its sessions.
+	 */
+	readonly #origin: SessionOrigin | undefined;
+	/**
 	 * Shared provenance cell for the current journal; shared with snapshots and handover clones, preserved
 	 * across moves, rollbacks, same-journal reloads, and reclaims, and replaced for a new or unrelated journal.
 	 */
 	#journalProvenance: JournalProvenance = createJournalProvenance();
-	/** The journal this manager holds, for a compaction summary's link to its compaction ({@link getJournal}). */
-	#journal: Journal = {};
 	/** The shared cell's `wholeRevision` at which this manager's journal view was established or refreshed. */
 	#provenanceWholeRevision = 0;
 	/** The shared cell's `patchRevision` at which this manager's journal view was established or refreshed. */
@@ -2501,51 +3089,42 @@ export class SessionManager {
 	 */
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
+	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
-	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
-	/**
-	 * Observers of the journal this manager writes moving to another path or
-	 * another session. Whoever published this manager's file keeps its copy
-	 * current from here: the agent registry carries it as the running agent's
-	 * `sessionFile`, and a roster scan reads that to tell which session runs a
-	 * transcript, so a stale copy hides the agent under one name and answers
-	 * for it under another.
-	 */
-	#sessionFileChangedCallbacks = new Set<() => void>();
-	/** Every notice raised so far, replayed to each later subscriber. */
-	#persistenceNotices: SessionPersistenceNotice[] = [];
+	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageNotice) => void, boolean>();
+	/** Move history plus the current incomplete-archive latch, replayed to eligible subscribers. */
+	#persistenceNotices: SessionStorageNotice[] = [];
 	/**
 	 * This process's ownership claim on the session it last wrote or opened
 	 * for writing, keyed by session id so every path to the journal meets it.
 	 * `release` is unset while another live process holds the session, after
 	 * {@link close} gave the claim up, and once the claim was lost.
 	 */
-	#sessionClaim: { sessionId: string; release: (() => void) | undefined } | undefined;
+	#sessionClaim: OwnedSessionClaim | undefined;
 	/**
-	 * Set once an `OMP_SESSION_EXCLUSIVE=1` session began to stop (see {@link #stopExclusive}): what a flush or close
-	 * that finds an entry unsaved rejects with, once `announced` (the stop line is on stderr), and whether the seal
-	 * dropped an entry appended after the stop.
+	 * Claims held by transactional switches and explicit new-session reservations. A switch holds its
+	 * outgoing claim until {@link commitSessionClaim} or {@link restoreSessionClaim} settles it; a
+	 * new-session reservation holds the incoming claim until reset consumes it or its handle is disposed.
+	 * Nested switches may share one claim. {@link close} gives them all up, so a closed manager keeps no lease.
 	 */
+	readonly #switchClaims = new Map<SessionClaimHandle, OwnedSessionClaim>();
+	/** The id the session had in each notice's `from`, for a move to a sibling under a new id ({@link movedOffSessionId}). */
+	readonly #movedOffSessionIds = new WeakMap<SessionPersistenceNotice, string>();
+	/** The exclusive stop, announced before a failed flush or close reports its unsaved entries. */
 	#exclusiveStop: { error: SessionExclusiveStopError; announced: Promise<void>; dropped: boolean } | undefined;
 	/**
-	 * The entries the last load read from storage, by file, entries generation and count: storage holds each of them,
-	 * also when the load leaves no durable frontier (a migrated file, a torn last record, an unknown size), until the
-	 * array is replaced, the session moves to another file, or an entry is appended.
+	 * Entries a load read from storage, by generation rather than by the array, so a replaced transcript stays
+	 * collectable; a load proves entries even when it owes migration. A confirmed write moves the durable frontier.
 	 */
-	#loadedEntries: { file: string; generation: number; count: number } | undefined;
+	#storedEntries: { file: string; generation: number; count: number } | undefined;
 	/**
 	 * Set while this manager holds its session from a compaction's cut on: what the entries before the cut give it,
 	 * and where {@link loadHistory} reads them. `#entries` then holds the entries from the cut on, and every count of
-	 * them (the durable frontier, {@link #loadedEntries}) counts from the cut.
+	 * them (the durable frontier, {@link #storedEntries}) counts from the cut.
 	 */
 	#history: SessionHistory | undefined;
 	/** The {@link loadHistory} of {@link #history} in flight. */
 	#historyLoad: Promise<void> | undefined;
-	/**
-	 * An atomic rewrite queued by a synchronous write that needs older history
-	 * or to retry a PostgreSQL lease fence timeout. Failures are latched for flush and close.
-	 */
-	#pendingWholeRewrite: Promise<void> | undefined;
 	/**
 	 * A move off `file` (session `sessionId`) that a session read from its newest compaction's cut on owes: a write, a
 	 * refused claim or a lease loss found another writer owning the file while the entries before the cut were not
@@ -2586,8 +3165,6 @@ export class SessionManager {
 	#queuedConflictRecoveries = 0;
 	/** The files this manager moved off, so a conflict a write to one reports retries at the sibling it went on in. */
 	readonly #movedOffFrom = new Set<string>();
-	/** The id the session had in each notice's `from`, for a move to a sibling under a new id ({@link movedOffSessionId}). */
-	readonly #movedOffSessionIds = new WeakMap<SessionPersistenceNotice, string>();
 	/** Write conflicts a recovery took over: the store's drain reports them again, and they are no failure. */
 	readonly #takenOverConflicts = new WeakSet<Error>();
 	/**
@@ -2615,17 +3192,20 @@ export class SessionManager {
 		sessionDir: string,
 		persist: boolean,
 		storage: SessionStorage,
+		sessionStorageDirs?: readonly string[],
 		coldStore: boolean = persist,
 	) {
 		this.#cwd = cwd;
 		// Absolute, so session files (and `PI_SESSION_FILE` in bash and eval) stay
 		// valid after a command changes directory: `--session-dir` may be relative.
 		this.#sessionDir = sessionDir ? path.resolve(sessionDir) : sessionDir;
+		this.#sessionStorageDirs = sessionStorageDirs ?? (persist && this.#sessionDir ? [this.#sessionDir] : []);
 		this.#persist = persist;
 		this.#storage = storage;
 		// A storage that keeps blobs beside the local store (SQL) gets each one a session
 		// persists and cannot draw again, landed before the transcript write that names it.
 		this.#blobs = new BlobStore(getBlobsDir(), storage.blobTier);
+		this.#origin = parseSessionOrigin($env.PI_SESSION_ORIGIN);
 		this.#coldStoreEnabled = coldStore;
 
 		if (persist && sessionDir) {
@@ -2644,7 +3224,7 @@ export class SessionManager {
 
 	#rememberBreadcrumb(cwd: string, sessionFile: string, fresh = false): void {
 		this.#breadcrumbFresh = fresh;
-		if (this.#suppressBreadcrumb) return;
+		if (this.#suppressBreadcrumb || this.#origin) return;
 		writeTerminalBreadcrumb(cwd, sessionFile, fresh, {
 			remoteStorage: !(this.#storage instanceof FileSessionStorage),
 		});
@@ -2704,20 +3284,21 @@ export class SessionManager {
 	 * once per failure episode, so the agent is warned once.
 	 */
 	#noteDiskFailure(errorLike: unknown): Error {
-		// Lease loss moves or stops a live session (see #onSessionClaimLost). A sealed main session instead
-		// reports a refused final write from close(). A stopped session reports its stop and a subagent
-		// follows its parent's lease.
+		// A write the lease fence refused is no storage failure: the claim is lost, and the loss moves or stops the
+		// session (see #onSessionClaimLost); a subagent transcript follows its parent. Once a main session is sealed
+		// (a dispose's close), nothing moves or stops it any more, so the entries a write of its file carried are lost:
+		// that refusal is the failure close() reports. A stopped session reports through its stop. A subagent
+		// transcript (its path under its parent's stem) never takes that path, sealed or not: its claim is its parent's
+		// lease, which it neither moves off nor stops.
 		if (errorLike instanceof SessionLeaseLostError) {
 			const file = this.#sessionFile;
+			// A publish queued for a file this manager has since left can be refused after the switch: that refusal
+			// says nothing of the current file.
+			const ofCurrentFile = !!file && path.resolve(errorLike.path) === file;
 			const root = file ? sessionLeaseRoot(file) : undefined;
 			const subagent = !!file && !!root && path.resolve(file).startsWith(`${root.stem}${path.sep}`);
-			if (
-				this.#followParentMove() ||
-				subagent ||
-				!this.#released ||
-				this.#exclusiveStop ||
-				path.resolve(errorLike.path) !== file
-			) {
+			if (subagent && ofCurrentFile) this.#parentLeaseRefusedFile = file;
+			if (this.#followParentMove() || subagent || !this.#released || this.#exclusiveStop || !ofCurrentFile) {
 				return errorLike;
 			}
 		}
@@ -2734,7 +3315,7 @@ export class SessionManager {
 		else if (!this.#heldBasis) this.#leaveStoreQueue();
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
-		forgetExternalizedImages(this.#blobs);
+		forgetExternalizedBlobs(this.#blobs);
 
 		if (!this.#diskFailureLogged) {
 			this.#diskFailureLogged = true;
@@ -2752,34 +3333,52 @@ export class SessionManager {
 	#notifyPersistenceNotice(notice: SessionPersistenceNotice): void {
 		logger.warn("Session moved to a new file", { ...notice });
 		this.#persistenceNotices.push(notice);
-		for (const observer of this.#persistenceNoticeCallbacks) this.#invokePersistenceObserver(observer, notice);
+		for (const [observer] of this.#persistenceNoticeCallbacks) this.#invokePersistenceObserver(observer, notice);
 	}
 
-	/**
-	 * Observe the journal this manager writes moving: a resume or a branch
-	 * (`setSessionFile`), a new session, a `/move`, a restored state, and a
-	 * write that found the file owned elsewhere and went to a sibling. The
-	 * callback runs after the manager points at the new file, and only when
-	 * the file really changed. Returns the unsubscribe.
-	 */
-	onSessionFileChanged(callback: () => void): () => void {
-		this.#sessionFileChangedCallbacks.add(callback);
-		return () => this.#sessionFileChangedCallbacks.delete(callback);
+	#archiveRestoreNotice(): SessionArchiveRestoreNotice | undefined {
+		for (const notice of this.#persistenceNotices) {
+			if (notice.reason === "archive-recovery") return notice;
+		}
+		return undefined;
+	}
+
+	/** Replace the current archive notice silently, including during rollback. */
+	#latchArchiveRestoreNotice(notice: SessionArchiveRestoreNotice | undefined): void {
+		this.#persistenceNotices = this.#persistenceNotices.filter(entry => entry.reason !== "archive-recovery");
+		if (notice) this.#persistenceNotices.push(notice);
+	}
+
+	#setArchiveRestoreNotice(notice?: SessionArchiveRestoreNotice): void {
+		const previous = this.#archiveRestoreNotice();
+		if (!previous && !notice) return;
+		if (previous && notice && Bun.deepEquals(previous, notice)) return;
+		this.#latchArchiveRestoreNotice(notice);
+		if (!notice) return;
+		logger.warn(
+			`Archived artifacts remain unrestored: ${notice.unrestoredArtifacts.join(", ")}. Retry with \`${notice.restoreCommand}\`.`,
+			{ path: notice.archiveFile, notRestored: notice.notRestored },
+		);
+		for (const [observer, includeArchive] of this.#persistenceNoticeCallbacks) {
+			if (includeArchive) this.#invokePersistenceObserver(observer, notice);
+		}
 	}
 
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
-		for (const observer of this.#sessionFileChangedCallbacks) this.#invokePersistenceObserver(observer, undefined);
+		this.#notifyLocationListeners();
 	}
 
 	/**
 	 * Hold this process's ownership claim on `#sessionId`, moving it off a
-	 * previous session. Write paths claim, so the first process to write a
-	 * session owns it and inspection (`omp share`, `--export`, `render`) never
-	 * does; on a storage that can answer at once, opening a session for
-	 * writing claims it first ({@link claimOpenedSession}). A failed claim is
-	 * retried on the next write, so a writer takes over once the owner closed
-	 * the session or exited.
+	 * previous session. New drafts and write paths claim, so the first process
+	 * to write a session owns it and inspection (`omp share`, `--export`,
+	 * `render`) never does; on a storage that can answer at once, opening a
+	 * session for writing claims it first ({@link claimOpenedSession}). Returns
+	 * false when the storage refuses the claim. A failed claim of an existing
+	 * session is retried on the next write, so a writer takes over once the
+	 * owner closed the session or exited; a caller-chosen new id must fail
+	 * before publishing its breadcrumb.
 	 *
 	 * The claim is a writer's: a second manager on one journal — this process
 	 * reopening a session it already runs — is refused here and moved to a
@@ -2787,27 +3386,53 @@ export class SessionManager {
 	 * journal this manager itself handed to a clone; see
 	 * {@link #reclaimsJournalHandedToClone}.
 	 */
-	#claimSession(options?: { handover?: boolean }): void {
+	#claimSession(options?: { draftCwd?: string; draftDirectories?: readonly string[]; handover?: boolean }): boolean {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
-		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return;
+		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return true;
 		const current = this.#sessionClaim;
-		if (current?.sessionId === sessionId && current.release) return;
-		if (current && current.sessionId !== sessionId) current.release?.();
+		if (current?.sessionId === sessionId && current.release) return true;
+		SessionManager.#releaseClaimRef(current);
+		// A reload can revisit the journal whose claim this manager detached
+		// for its transactional switch. Share that claim, not a second writer
+		// slot, while preserving the switch handles' reference accounting.
+		if (this.#shareDetachedSessionClaim(sessionId, sessionFile)) return true;
 		const handover = options?.handover === true || this.#reclaimsJournalHandedToClone(sessionId, sessionFile);
 		// The storage also checks that the path still holds this session: if
 		// another session was moved onto it, the claim fails and the next write
 		// moves this session to a sibling instead of appending into that journal.
-		// A storage that learns only later that the claim is not held says so through `onLost`.
 		this.#sessionClaim = {
 			sessionId,
+			file: sessionFile,
 			release:
 				this.#storage.claimSession(sessionId, sessionFile, {
+					...options,
 					writer: true,
 					handover,
 					onLost: () => this.#onSessionClaimLost(sessionId),
 				}) ?? undefined,
+			refs: 1,
 		};
+		return this.#sessionClaim.release !== undefined;
+	}
+
+	/** Share only this manager's live detached claim on this journal, without taking another writer slot. */
+	#shareDetachedSessionClaim(sessionId: string, sessionFile: string): boolean {
+		if (this.#switchClaims.size === 0) return false;
+		if (this.#storage.acquireSessionClaim) {
+			// SQL journals need not exist on the filesystem. Their retained claim
+			// and the backend's loss fence, not a native-file probe, prove ownership.
+			if (this.#storage.sessionClaimLost?.(sessionLeaseId(sessionFile) || sessionId)) return false;
+		} else if (readSessionHeaderIdSync(sessionFile) !== sessionId || sessionJournalLiveness(sessionFile) !== "here") {
+			return false;
+		}
+		for (const held of this.#switchClaims.values()) {
+			if (held.sessionId !== sessionId || !held.release || !isSameJournalFile(held.file, sessionFile)) continue;
+			held.refs++;
+			this.#sessionClaim = held;
+			return true;
+		}
+		return false;
 	}
 
 	/**
@@ -2852,28 +3477,6 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether a switch to `sessionFile` (session `sessionId`) is this manager reading again the session it holds now:
-	 * same id, same journal file, and a live writer claim on it (a reload, `AgentSession.reload()`). The switch's
-	 * claim then meets this manager's own writer slot, which the manager keeps through the load (a write in between
-	 * takes it); the adoption lets the switch's duplicate slot go. Narrow as
-	 * {@link #reclaimsJournalHandedToClone}: another manager of this process on the same journal is refused, and a
-	 * second omp process is untouched (`handover` only waives this process's own one-writer refusal). On a store that
-	 * keeps keys as given, a copy of the session at another key (the absolute key a relative one resolves to) is
-	 * another journal: the manager gives its claim of the key it leaves back, as the store's own writer slot,
-	 * which hands over only at the same key, expects.
-	 */
-	#rereadsItsOwnSession(sessionId: string, sessionFile: string): boolean {
-		const claim = this.#sessionClaim;
-		return (
-			this.#sessionId === sessionId &&
-			claim?.sessionId === sessionId &&
-			claim.release !== undefined &&
-			this.#sessionFile !== undefined &&
-			sameJournal(this.#storage, this.#sessionFile, sessionFile)
-		);
-	}
-
-	/**
 	 * Take this process's writer claim on the session now, instead of at the
 	 * first append, and keep taking it for every session this manager switches
 	 * to afterwards. A session handed to a running agent loop writes its
@@ -2906,7 +3509,7 @@ export class SessionManager {
 			if (!this.#writerOwned || this.#sessionClaim !== claimed) return;
 			this.#writerOwned = false;
 			if (claimed === claimBefore) return;
-			claimed?.release?.();
+			SessionManager.#releaseClaimRef(claimed);
 			// Cleared rather than restored: the next write re-claims, and a
 			// claim this manager no longer holds must not read as held.
 			this.#sessionClaim = undefined;
@@ -2934,8 +3537,7 @@ export class SessionManager {
 		if (this.#released) return false;
 		const held = this.#sessionClaim;
 		if (held?.sessionId === this.#sessionId && held.release && this.#storage.sessionClaimLost?.(this.#leaseId())) {
-			held.release();
-			held.release = undefined;
+			SessionManager.#giveUpClaim(held);
 			if (this.#followParentMove()) return false;
 			if (this.#history && this.#sessionFile && !isSessionExclusive()) {
 				this.#moveOffOwed = { file: this.#sessionFile, sessionId: this.#sessionId };
@@ -2952,10 +3554,33 @@ export class SessionManager {
 		return (this.#sessionFile && sessionLeaseId(this.#sessionFile)) || this.#sessionId;
 	}
 
+	/** The path a close drains: the current file, else the one {@link dropSession} deleted while it was current. */
+	#closingPath(): string | undefined {
+		return this.#sessionFile ?? this.#droppedSessionFile;
+	}
+
 	/** Whether this manager owes a move off the file it has now ({@link #moveOffOwed}). */
 	#owesMoveOff(): boolean {
 		const owed = this.#moveOffOwed;
 		return owed !== undefined && owed.file === this.#sessionFile && owed.sessionId === this.#sessionId;
+	}
+
+	/** Whether this is a copy that may replace nothing stored (`#handedId`): no caller asked it for a whole body. */
+	#keepsStored(): boolean {
+		return this.#handedId === this.#sessionId && !this.#askedWhole;
+	}
+
+	/**
+	 * Whether this is a copy that writes nothing but the entries its session's file lacks, after them. It writes a whole
+	 * body only where no file is there, or at the sibling it moves to.
+	 */
+	#appendsOnly(): boolean {
+		return (
+			this.#keepsStored() &&
+			this.#expectedDiskSize !== null &&
+			!this.#owesMoveOff() &&
+			!this.#sessionOwnedElsewhere()
+		);
 	}
 
 	/**
@@ -2967,16 +3592,15 @@ export class SessionManager {
 	 * storage without `acquireSessionClaim` answers `held`.
 	 */
 	async #holdClaim(
-		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } = {},
+		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void; onLockedOut?: () => void } = {},
 	): Promise<"held" | "refused" | "superseded"> {
 		const sessionFile = this.#sessionFile;
 		if (!this.#storage.acquireSessionClaim || !this.#persist || !sessionFile) return "held";
 		const sessionId = this.#sessionId;
 		const current = this.#sessionClaim;
 		if (current?.sessionId === sessionId && current.release) return "held";
-		if (current && current.sessionId !== sessionId) current.release?.();
+		SessionManager.#releaseClaimRef(current);
 		this.#sessionClaim = undefined;
-		// Opening for writing claims as the journal's one writer, as #claimSession does.
 		const release = await this.#storage.acquireSessionClaim(sessionId, sessionFile, {
 			...options,
 			writer: true,
@@ -2987,7 +3611,7 @@ export class SessionManager {
 			release?.();
 			return "superseded";
 		}
-		this.#sessionClaim = { sessionId, release: release ?? undefined };
+		this.#sessionClaim = { sessionId, file: sessionFile, release: release ?? undefined, refs: 1 };
 		return release ? "held" : "refused";
 	}
 
@@ -3013,11 +3637,15 @@ export class SessionManager {
 		if (this.#released) return;
 		if (!this.#storage.acquireSessionClaim) return this.#waitForOpenFileClaim(options);
 		let holder: SessionClaimHolder | undefined;
+		let lockedOut = false;
 		const outcome = await this.#holdClaim({
 			waitMs: options.waitMs,
 			onWait: found => {
 				holder = found;
 				options.onWait?.(found);
+			},
+			onLockedOut: () => {
+				lockedOut = true;
 			},
 		});
 		if (outcome === "refused") {
@@ -3031,10 +3659,39 @@ export class SessionManager {
 				// A close, a switch or a write's move off the file during the read leaves nothing to move here.
 				if (this.#released || this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
 			}
-			this.#moveOffSessionFile("open-elsewhere", { holder, why: "another omp process holds its lease" });
+			this.#moveOffSessionFile("open-elsewhere", {
+				holder,
+				why: "another omp process holds its lease",
+				refusedClaim: { lockedOut },
+			});
 		} else if (outcome === "held") {
 			await this.#reloadIfWrittenElsewhere();
 		}
+	}
+
+	/**
+	 * A reload keeps this manager's own live claim, including one detached by its transactional switch. On a store that
+	 * keeps keys as given, a copy of the session at another key is another journal ({@link sameJournal}).
+	 */
+	#rereadsItsOwnSession(sessionId: string, sessionFile: string): boolean {
+		if (
+			this.#sessionId !== sessionId ||
+			this.#sessionFile === undefined ||
+			!sameJournal(this.#storage, this.#sessionFile, sessionFile)
+		) {
+			return false;
+		}
+		// The caller just read this id from the target through the actual storage.
+		// AgentSession detached its claim before calling setSessionFile; retain a
+		// manager reference before taking the reload's duplicate handover slot.
+		if (!this.#sessionClaim) this.#shareDetachedSessionClaim(sessionId, sessionFile);
+		const claim = this.#sessionClaim;
+		return (
+			claim?.sessionId === sessionId &&
+			claim.release !== undefined &&
+			sameJournal(this.#storage, claim.file, sessionFile) &&
+			!this.#storage.sessionClaimLost?.(sessionLeaseId(sessionFile) || sessionId)
+		);
 	}
 
 	/**
@@ -3138,8 +3795,7 @@ export class SessionManager {
 		if (this.#released || !this.#persist) return;
 		// A move in flight checks its claim itself before it writes either path.
 		if (this.#sessionFileRelocating) return;
-		claim.release();
-		claim.release = undefined;
+		SessionManager.#giveUpClaim(claim);
 		// A subagent transcript follows its parent to the sibling the parent moves to.
 		if (this.#followParentMove()) return;
 		if (this.#history && !isSessionExclusive()) {
@@ -3306,19 +3962,21 @@ export class SessionManager {
 		await this.#storage.load?.({ paths: [next] });
 		if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
 		this.#closeWriterEventually();
-		this.#sessionClaim?.release?.();
+		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 		this.#sessionFile = next;
 		// The parent's copy holds a copy of this transcript, which this manager goes on in.
 		this.#journal = { copiedFrom: this.#journal };
 		this.#heldAdoptionFile = undefined;
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: next };
-		// The parent's copy holds this transcript's durable bytes; the publish replaces them.
+		// The parent's copy holds this transcript's durable bytes; the publish replaces them. The frontier
+		// described the file this transcript left, so nothing it recorded is known of `next` until that publish.
 		this.#expectedDiskSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
+		this.#durable = undefined;
+		this.#parentLeaseRefusedFile = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
 		this.#rememberBreadcrumb(this.#cwd, next);
 		this.#claimSession();
 		this.#notifyPersistenceNotice({ reason: "open-elsewhere", from: childFile, to: next });
@@ -3332,17 +3990,17 @@ export class SessionManager {
 	 * Stop this `OMP_SESSION_EXCLUSIVE=1` session instead of moving it to
 	 * another id: seal it, so nothing more is written anywhere, and end the
 	 * process non-zero, naming the reason and, for a lease, its holder's host
-	 * and pid. The launcher that named the session restarts it under the
-	 * same id. The holder is looked up for at most
-	 * {@link EXCLUSIVE_STOP_HOLDER_LOOKUP_MS}: a database that stopped
-	 * answering must not keep a sealed session's process alive. Until the
-	 * process ends, a flush or close that finds an entry storage does not hold
-	 * rejects with the stop instead of reporting it saved.
+	 * and pid ({@link exclusiveStopText}). The launcher that named the session
+	 * restarts it under the same id. The holder is read from the lease row as
+	 * it stands for at most {@link EXCLUSIVE_STOP_HOLDER_LOOKUP_MS}: a database
+	 * that stopped answering must not keep a sealed session's process alive.
+	 * A refused claim's stop reads it again even when the claim's wait heard a
+	 * holder, whose lease may have expired since; when that read gives nothing,
+	 * the stop names the holder the wait heard, as last seen. Until the
+	 * process ends, a flush or close that finds an entry storage does not
+	 * hold rejects with the stop instead of reporting it saved.
 	 */
-	#stopExclusive(
-		reason: SessionPersistenceNotice["reason"],
-		detail: { holder?: SessionClaimHolder; why?: string },
-	): void {
+	#stopExclusive(reason: SessionPersistenceNotice["reason"], detail: ExclusiveStopDetail): void {
 		if (this.#exclusiveStop) return;
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
@@ -3363,17 +4021,21 @@ export class SessionManager {
 		void (async () => {
 			try {
 				const lookup =
-					detail.holder === undefined && reason === "open-elsewhere"
+					reason === "open-elsewhere" && (detail.holder === undefined || detail.refusedClaim)
 						? this.#storage.sessionClaimHolder?.(this.#leaseId())
 						: undefined;
-				const holder =
-					detail.holder ??
-					(lookup &&
-						(await Promise.race([
-							lookup.catch(() => undefined),
-							Bun.sleep(EXCLUSIVE_STOP_HOLDER_LOOKUP_MS).then(() => undefined),
-						])));
-				const by = holder ? ` (host ${holder.host}, pid ${holder.pid})` : "";
+				const read =
+					lookup &&
+					(await Promise.race([
+						lookup.catch(() => undefined),
+						Bun.sleep(EXCLUSIVE_STOP_HOLDER_LOOKUP_MS).then(() => undefined),
+					]));
+				const holder = read ?? detail.holder;
+				const text = exclusiveStopText(why, holder, {
+					refusedClaim: detail.refusedClaim,
+					lastSeen: !read && detail.holder !== undefined && detail.refusedClaim !== undefined,
+					defaultWhy: detail.why === undefined,
+				});
 				logger.error("Session stops: OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id", {
 					sessionId,
 					sessionFile,
@@ -3381,7 +4043,7 @@ export class SessionManager {
 					holder,
 				});
 				process.stderr.write(
-					`Session ${sessionId} stops (${reason}): ${why}${by}. OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id.\n`,
+					`Session ${sessionId} stops (${reason}): ${text}. OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id.\n`,
 				);
 			} finally {
 				announced.resolve();
@@ -3394,22 +4056,27 @@ export class SessionManager {
 		})();
 	}
 
-	/**
-	 * Whether the `OMP_SESSION_EXCLUSIVE=1` stop `stop` left an entry storage does not hold: one the durable frontier
-	 * does not cover as confirmed (its write was refused, or never confirmed) and the last load did not read from
-	 * storage either, or one appended after the stop, which the seal dropped. Nothing writes either once the session
-	 * stopped.
-	 */
-	#stopLeftEntriesUnsaved(stop: { dropped: boolean }): boolean {
+	/** Whether storage holds every entry, by its last confirmed write or by the load. */
+	#holdsEveryEntry(): boolean {
+		const stored = this.#storedEntries;
 		const durable = this.#durable;
-		const loaded = this.#loadedEntries;
-		const stored =
+		return (
 			(durable?.generation === this.#entriesGeneration && durable.confirmed === this.#entries.length) ||
-			(loaded !== undefined &&
-				loaded.file === this.#sessionFile &&
-				loaded.generation === this.#entriesGeneration &&
-				loaded.count === this.#entries.length);
-		return stop.dropped || (!stored && this.#shouldHaveSessionFile());
+			(stored !== undefined &&
+				stored.file === this.#sessionFile &&
+				stored.generation === this.#entriesGeneration &&
+				stored.count === this.#entries.length)
+		);
+	}
+
+	/** Whether entries that belong in the session file are not proven stored. */
+	#lacksEntries(): boolean {
+		return this.#hasUnsavedEntries() && !this.#holdsEveryEntry();
+	}
+
+	/** Whether the stop dropped an entry or left one outside the last confirmed write or load. */
+	#stopLeftEntriesUnsaved(stop: { dropped: boolean }): boolean {
+		return stop.dropped || (!this.#holdsEveryEntry() && this.#shouldHaveSessionFile());
 	}
 
 	/**
@@ -3431,7 +4098,7 @@ export class SessionManager {
 	async #rejectIfStopLeftEntriesUnsaved(): Promise<void> {
 		const stop = this.#exclusiveStop;
 		if (!stop) return;
-		await this.#storage.drain(this.#sessionFile).catch(() => undefined);
+		await this.#storage.drain(this.#closingPath()).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		if (!this.#stopLeftEntriesUnsaved(stop)) return;
 		await stop.announced;
@@ -3439,20 +4106,23 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether another writer owns this session (a live omp process, or a second
-	 * manager in this process on the same journal), so this process's next write
-	 * would move it to a sibling (`"open-elsewhere"`) instead of appending.
-	 * Claims the session when it is free, as a write would.
+	 * The stored size a whole write of `target` states that it replaces. Every whole write takes it here, so a copy's
+	 * body replaces nothing stored whichever way it came: it lands where no file is, or where a caller asked for it with
+	 * {@link rewriteEntries}. Otherwise the store refuses it as a write conflict, whose recovery appends the entries the
+	 * file lacks.
 	 */
-	isOwnedElsewhere(): boolean {
-		return this.#sessionOwnedElsewhere();
+	#replacedSize(target: string, stored: number | null = this.#expectedDiskSize): number | null {
+		if (stored === null || !this.#keepsStored()) return stored;
+		logger.warn("Kept a session copy's whole transcript from replacing the stored one", { sessionFile: target });
+		return null;
 	}
 
 	/**
 	 * `#sessionFile` when `error` reports that it changed since this manager
 	 * last wrote it, which the caller can recover from; `undefined` reports the
 	 * conflict as before. A fresh file that already exists is never recovered,
-	 * so a colliding sibling cannot move again. Backends that defer sync
+	 * so a colliding sibling cannot move again, except the handed one that a
+	 * copy found missing, which it appends to. Backends that defer sync
 	 * publishes also report as before: there a conflict can be this manager
 	 * racing its own unconfirmed publish, not another writer. The one
 	 * exception is a write this manager queued (`queued`) on a store that
@@ -3465,7 +4135,7 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (
 			!(error instanceof SessionWriteConflictError) ||
-			error.expectedSize === null ||
+			(error.expectedSize === null && !this.#keepsStored()) ||
 			!sessionFile ||
 			path.resolve(error.path) !== path.resolve(sessionFile) ||
 			!this.#persist ||
@@ -3524,7 +4194,8 @@ export class SessionManager {
 				}
 				const entry = raw as SessionEntry;
 				if (!this.#index.has(entry.id)) {
-					foreign.push(entry);
+					// Of a session read from its newest compaction's cut on, those before the first one it holds are its own.
+					if (!this.#history || shared.size > 0) foreign.push(entry);
 					return true;
 				}
 				shared.add(entry.id);
@@ -3558,7 +4229,13 @@ export class SessionManager {
 					shared.size >= durable.confirmed;
 				let at = this.#entries.length;
 				while (at > 0 && !shared.has(this.#entries[at - 1]!.id)) at--;
-				return { foreign, at, shared: shared.size, extendsFrontier };
+				return {
+					foreign,
+					at,
+					shared: shared.size,
+					extendsFrontier,
+					held: this.#keepsStored() ? shared : undefined,
+				};
 			},
 		};
 	}
@@ -3574,15 +4251,25 @@ export class SessionManager {
 	 * them with the rest. A `tool_result_prune` record among them blanks the
 	 * tool results it names, and an `entry_patch` record sets its fields on
 	 * the entries it names, as a load does: the rewrite writes those effects
-	 * inline and the patch record empty.
+	 * inline and the patch record empty. The entries a copy that only appends
+	 * holds and the file lacks (`held`) go last: they follow as an append,
+	 * whatever else the host changed.
 	 */
 	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
+		// Foreign bytes have not passed the archive's content proof. Preserve
+		// normal conflict recovery, but never mint archive lineage from their ids.
+		this.#archiveLineage = undefined;
 		const leaf = this.#index.leafId();
 		const durable = this.#durable;
+		const { held } = found;
+		const from = durable?.generation === this.#entriesGeneration ? durable.confirmed : 0;
+		const lacking = held && this.#entries.slice(from).filter(entry => !held.has(entry.id));
 		const kept: SessionEntry[] = [];
 		for (const entry of found.foreign) {
 			// A recovery that raced this one may already have kept it.
 			if (this.#index.has(entry.id)) continue;
+			// Measure the stored line before replaying foreign patch records changes its content.
+			if (diskSize >= TRANSCRIPT_READ_CAP && isOversizedEntry(entry)) this.#oversizedLines.add(entry.id);
 			// Each insert moves the leaf onto the entry it keeps, and the leaf goes back below: a branch view handed
 			// out before must not grow with entries off its branch. Detached at the first record kept, so an adoption
 			// that keeps none leaves the view, which reads in flight compare, as it was.
@@ -3591,23 +4278,45 @@ export class SessionManager {
 			kept.push(entry);
 		}
 		this.#index.setLeaf(leaf);
-		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		if (lacking) {
+			const last = new Set(lacking);
+			this.#entries = [...this.#entries.filter(entry => !last.has(entry)), ...kept, ...lacking];
+			// No record built on this copy's lines vouches for the file's.
+			this.#provenanceInvalid = true;
+			if (this.#rewriteRequired) {
+				logger.warn("Left a session copy's own change out of the stored transcript, which only takes its entries", {
+					sessionFile: this.#sessionFile,
+				});
+			}
+			this.#fileIsCurrent = true;
+			this.#rewriteRequired = false;
+		} else {
+			this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		}
+		// The spliced entries move every later one: the indexes start afresh over the whole list.
+		this.#renoteEntries();
 		this.#expectedDiskSize = diskSize;
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
 		const hydrated: SessionEntry[] = [];
-		const targets = wholeTargetsOf(this.#index, hydrated);
+		const replayed = new Set<SessionEntry>();
+		const targets = targetsNoting(wholeTargetsOf(this.#index, hydrated), replayed);
 		const pruned = applyToolResultPrunes(kept, targets);
 		const patched = applyEntryPatches(kept, targets);
+		this.#noteChanged(replayed);
 		for (const target of hydrated) {
 			if (!convertToColdEntry(target, () => this.#openColdStore()))
 				resolveBlobRefsInEntriesSync([target], this.#blobs);
 		}
-		if (pruned || patched) this.#bodyRevision++;
-		this.#durable =
-			found.extendsFrontier && durable && kept.length === found.foreign.length
-				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
-				: undefined;
+		if (pruned || patched) this.#noteBodyChanged();
+		if (lacking) {
+			this.#durable = durableFrontier(this.#entriesGeneration, this.#entries.length - lacking.length, diskSize);
+		} else {
+			this.#durable =
+				found.extendsFrontier && durable && kept.length === found.foreign.length
+					? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
+					: undefined;
+		}
 		if (kept.length > 0)
 			logger.warn("Kept session entries another writer added", {
 				sessionFile: this.#sessionFile,
@@ -3676,7 +4385,8 @@ export class SessionManager {
 				}
 				if (!isAppendedEntry(record)) return false;
 				if (this.#index.has(record.id)) {
-					if (foreign.length > 0 || this.#entries[shared]?.id !== record.id) return false;
+					const own = this.#entries[shared];
+					if (!own || foreign.length > 0 || own.id !== record.id || own.parentId !== record.parentId) return false;
 					shared++;
 					continue;
 				}
@@ -3696,6 +4406,17 @@ export class SessionManager {
 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
 		this.#adoptForeignEntries({ foreign, at: shared, shared, extendsFrontier: true }, storedSize);
 		return this.#durable !== undefined;
+	}
+
+	/**
+	 * Leave `#sessionFile` to a writer that changed it during each read of a write-conflict recovery: move to a sibling
+	 * ({@link #moveOffSessionFile}). A copy that may replace nothing stored ({@link #keepsStored}) stays there: the
+	 * sibling would get its whole transcript as it was handed over. It keeps its entries, as after a read that failed.
+	 */
+	#leaveContestedFile(): string | undefined {
+		if (this.#sessionFile && this.#keepsStored())
+			throw new SessionWriteConflictError(this.#sessionFile, this.#expectedDiskSize, null);
+		return this.#moveOffSessionFile("contested");
 	}
 
 	/**
@@ -3728,7 +4449,7 @@ export class SessionManager {
 		// The file's entries before the newest compaction's cut are not loaded, so all of them would read as another
 		// writer's: the conflict is reported, and an asynchronous recovery reads them first.
 		if (!contested || this.#history) return undefined;
-		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile();
 		for (let reads = 1; ; reads++) {
 			const chunks = transcriptByteChunksSync(contested, this.#storage);
 			if (!chunks) return undefined;
@@ -3737,7 +4458,7 @@ export class SessionManager {
 				visitEntriesFromChunksSync(chunks, scan.visit, scan.options);
 			} catch (readError) {
 				if (readError instanceof SessionReadConflictError) {
-					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile();
 					continue;
 				}
 				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
@@ -3755,28 +4476,19 @@ export class SessionManager {
 	}
 
 	/**
-	 * Asynchronous {@link #recoverFromWriteConflictSync}, reading the storage's
-	 * chunk stream. For a write this manager queued (`queued`, see
-	 * {@link #recoverQueuedConflict}) on a backend that defers publishes it
-	 * first lets this manager's own queued writes to the file settle and
-	 * reloads the store's index, so the content it reads back, and the size
-	 * the retry is checked against, are the store's, never a write of this
-	 * manager still in flight; a conflict on a file this manager already moved
-	 * off retries at the sibling it went on in. A switch waits for a recovery
-	 * the drain started before it reads the session it leaves
-	 * ({@link #setSessionFile}), and records a move off one makes while it
-	 * loads ({@link #activeSwitch}).
-	 *
-	 * A read that another writer's full write or delete cut off
-	 * (`SessionReadConflictError`: SQL storage's chunked read) is read again
-	 * from the start, at most {@link MAX_WRITE_CONFLICT_RECOVERIES} reads in
-	 * all; past that the other writer is still rewriting the file, and the
-	 * session moves to a sibling as `contested`. The file still holds this
-	 * session, so it is never taken for a `replaced` one, and the publish is
-	 * never retried without a whole read: its size check could pass against
-	 * the other writer's body of the same size and overwrite it. Every move off
-	 * here comes after the entries before the newest compaction's cut of a
-	 * session read from it on are read: the sibling is published whole.
+	 * Asynchronous `#recoverFromWriteConflictSync`, reading the storage's chunk stream.
+	 * Queued SQL writes first settle and refresh the index, so read-back and the
+	 * retry's size describe storage, not this manager's optimistic writes.
+	 * A conflict on a file already left retries at its sibling. A read another
+	 * writer's full write or delete interrupts retries from the start, at most
+	 * MAX_WRITE_CONFLICT_RECOVERIES reads. Past that bound the session moves
+	 * off as contested; a partial read never authorizes a rewrite. A switch
+	 * waits for a recovery the drain started before it reads the session it
+	 * leaves ({@link #setSessionFile}), and records a move off one makes while
+	 * it loads ({@link #activeSwitch}).
+	 * Every move off here comes after the entries before the newest
+	 * compaction's cut of a session read from it on are read: the sibling is
+	 * published whole.
 	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number, queued = false): Promise<string | undefined> {
 		if (
@@ -3796,8 +4508,17 @@ export class SessionManager {
 				await this.loadHistory();
 				if (this.#sessionFile !== contested) return this.#sessionFile;
 			}
-			return this.#moveOffSessionFile("contested");
+			return this.#leaveContestedFile();
 		}
+		return this.#readSessionFileBack(contested);
+	}
+
+	/**
+	 * Read `contested`, the session file, whole and take what it holds: another writer's entries are kept beside this
+	 * manager's ({@link #adoptForeignEntries}), and its size is the one the next write states. Returns the path to write,
+	 * or `undefined` for a session that stops.
+	 */
+	async #readSessionFileBack(contested: string): Promise<string | undefined> {
 		if (this.#storage.defersSyncPublish) {
 			await this.#storage.confirmWrites?.(contested).catch(() => undefined);
 			await this.#storage.refresh?.({ paths: [contested] });
@@ -3805,7 +4526,7 @@ export class SessionManager {
 		}
 		// The scan tells this manager's entries from another writer's: the ones before the newest compaction's cut
 		// are read first, or all of them would read as the other writer's.
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		const epoch = this.#diskEpoch;
 		let scan = this.#foreignEntryScan();
 		for (let reads = 1; ; reads++) {
@@ -3820,11 +4541,13 @@ export class SessionManager {
 				// A synchronous rewrite during the read already recovered; retry against its result.
 				if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 				if (readError instanceof SessionReadConflictError) {
-					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile();
 					// One scan serves one read: what the cut-off read found says nothing about the next.
 					scan = this.#foreignEntryScan();
 					continue;
 				}
+				// A store that is away says nothing of the file, and the sibling would get the copy's whole transcript.
+				if (this.#appendsOnly() && isSessionStoreOutage(readError)) throw readError;
 				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
 				this.#expectedDiskSize = null;
 				this.#oversizedLines = new Set();
@@ -3840,6 +4563,25 @@ export class SessionManager {
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
 		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
 		return contested;
+	}
+
+	/**
+	 * Append the entries of a copy that only appends ({@link #appendsOnly}) which its file lacks, after whatever else the
+	 * file holds now, on the disk queue. Resolves to `false` where the copy has to write a whole body after all: no file
+	 * is there now, or it moved to a sibling. Rejects with `refusal` once the host wrote during each of
+	 * {@link MAX_WRITE_CONFLICT_RECOVERIES} reads: such a read no longer says what the file lacks.
+	 */
+	async #appendLacking(sessionFile: string, refusal: Error): Promise<boolean> {
+		for (let reads = 0; reads < MAX_WRITE_CONFLICT_RECOVERIES; reads++) {
+			if (!(await this.#readSessionFileBack(sessionFile))) throw refusal;
+			if (!this.#appendsOnly()) return false;
+			this.#healMissingEntries(true);
+			await this.#closeWriterHandle();
+			await this.#storage.drain(sessionFile);
+			await Promise.all(this.#pendingAppendConfirmations);
+			if (!this.#hasUnsavedEntries()) return true;
+		}
+		throw refusal;
 	}
 
 	/**
@@ -3866,8 +4608,10 @@ export class SessionManager {
 		if (!this.#recoversQueuedConflicts() || !(error instanceof SessionWriteConflictError)) return false;
 		if (sessionFile !== this.#sessionFile || !this.#conflictedSessionFile(error, true)) return false;
 		this.#takenOverConflicts.add(error);
-		this.#fileIsCurrent = false;
-		this.#rewriteRequired = true;
+		if (!this.#appendsOnly()) {
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+		}
 		if (this.#queuedConflictRecovery) return true;
 		const recoveries = this.#queuedConflictRecoveries++;
 		const generation = this.#switchGeneration;
@@ -3886,6 +4630,11 @@ export class SessionManager {
 				if (!retryPath) {
 					this.#takenOverConflicts.delete(error);
 					this.#noteDiskFailure(error);
+					return;
+				}
+				if (this.#appendsOnly()) {
+					// A close appends what is missing once this recovery ended.
+					if (!this.#released) this.#appendToCurrentSessionFile();
 					return;
 				}
 				this.#fileIsCurrent = false;
@@ -3925,7 +4674,7 @@ export class SessionManager {
 	 *
 	 * The artifact copy runs in the background so a move never blocks the turn
 	 * loop on a large artifacts directory; the sibling's artifact manager waits
-	 * for it before scanning ids or resolving `artifact://`, and flush/close
+	 * for it before scanning ids or resolving spills, and flush/close
 	 * await it. Returns the sibling.
 	 *
 	 * The session moved off is recorded as left (see {@link getLeftSessions}), unless `recordLeft` is false: a
@@ -3937,7 +4686,7 @@ export class SessionManager {
 	 */
 	#moveOffSessionFile(
 		reason: SessionPersistenceNotice["reason"],
-		detail: { holder?: SessionClaimHolder; why?: string } = {},
+		detail: ExclusiveStopDetail = {},
 		place?: { dir: string; parentSession: string },
 		{ recordLeft = true }: { recordLeft?: boolean } = {},
 	): string | undefined {
@@ -3950,8 +4699,8 @@ export class SessionManager {
 		if (recordLeft) this.#recordLeftSession(previousSessionId, from);
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
-		// The sibling is a fork of the journal left behind.
-		this.#journal = { copiedFrom: this.#journal };
+		this.#archiveLineage = undefined;
+		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(
 			place?.dir ?? path.dirname(from),
@@ -3976,20 +4725,32 @@ export class SessionManager {
 		};
 		this.#closeWriterEventually();
 		this.#sessionFile = to;
+		// The sibling is a copy of the journal left behind.
+		this.#journal = { copiedFrom: this.#journal };
 		this.#moveOffOwed = undefined;
 		// A switch loading its new file leaves this sibling, not the session moved off (see #activeSwitch).
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: to };
 		this.#expectedDiskSize = null;
 		this.#oversizedLines = new Set();
 		this.#durable = undefined;
+		this.#parentLeaseRefusedFile = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
+		// A spill the old manager is still saving lands in the old root: copy that root once those saves settle, so the
+		// link a save returns after the move opens in the sibling too. Readers of the sibling wait for the whole of it.
+		const overtaken = this.#artifactManager;
 		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
-		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
-		this.#pendingArtifactCopy = { sessionFile: to, done: copySessionArtifacts(from, to, this.#storage) };
+		this.#artifactManagerLocalRoot = null;
+		const copied = overtaken
+			? trackArtifactCopy(
+					to,
+					overtaken.settled().then(() => copySessionArtifacts(from, to, this.#storage)),
+				)
+			: copySessionArtifacts(from, to, this.#storage);
+		this.#pendingArtifactCopy = { sessionFile: to, done: copied };
 		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
 		this.#movedOffFrom.add(path.resolve(from));
+		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
 		this.#rememberBreadcrumb(this.#cwd, to, this.#breadcrumbFresh);
 		this.#claimSession();
 		const notice: SessionPersistenceNotice = { reason, from, to };
@@ -4062,19 +4823,6 @@ export class SessionManager {
 		}
 	}
 
-	/**
-	 * Drains the writer and waits for the confirmations of the appends it took, so a claim released next covers every
-	 * write made under it, as {@link close} waits before its claim goes. A write made during the wait adds its own
-	 * confirmation, which the next pass waits for: at most GAP_DRAIN_PASSES passes.
-	 */
-	async #drainWrites(): Promise<void> {
-		for (let pass = 0; pass < GAP_DRAIN_PASSES; pass++) {
-			await this.#drainAndCloseWriter();
-			if (this.#pendingAppendConfirmations.size === 0) return;
-			await Promise.all(this.#pendingAppendConfirmations);
-		}
-	}
-
 	#closeWriterEventually(): void {
 		const writer = this.#writer;
 		this.#writer = undefined;
@@ -4100,7 +4848,7 @@ export class SessionManager {
 		// The frontier stays: a repair body that landed unverified starts with
 		// the same entries, and any other change to the file's size makes the
 		// next append republish instead.
-		forgetExternalizedImages(this.#blobs);
+		forgetExternalizedBlobs(this.#blobs);
 		if (!this.#diskFailureLogged) {
 			this.#diskFailureLogged = true;
 			logger.error("Session persistence became indeterminate.", {
@@ -4228,15 +4976,20 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		recoveries = 0,
 	): Promise<void> {
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		// A subagent transcript whose parent's lease it cannot hold publishes under the parent's sibling.
 		if (sessionFile === this.#sessionFile && this.#holdForParentMove()) {
 			throw new SessionLeaseLostError(sessionFile, this.#leaseId());
 		}
+		let target = sessionFile;
+		if (this.#appendsOnly()) {
+			if (await this.#appendLacking(sessionFile, operationError)) return;
+			if (this.#history) await this.loadHistory();
+			target = this.#sessionFile ?? sessionFile;
+		}
 		// The fence refuses before a move changes the id and the file.
 		this.#assertHistoryLoaded("write the session file whole");
-		let target = sessionFile;
-		if (sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()) {
+		if (target === this.#sessionFile && this.#sessionOwnedElsewhere()) {
 			const sibling = this.#moveOffSessionFile("open-elsewhere");
 			// A session that stops instead publishes nothing more, at its old path least of all.
 			if (!sibling) throw new SessionLeaseLostError(sessionFile, this.#leaseId());
@@ -4254,7 +5007,7 @@ export class SessionManager {
 					refused = !commitGuard();
 					return !refused;
 				});
-			const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard };
+			const options = { expectedSize: this.#replacedSize(target), commitGuard: guard };
 			try {
 				await (this.#storage.writeLinesAtomic
 					? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -4288,14 +5041,16 @@ export class SessionManager {
 				} catch (drainFailure) {
 					recoveryErrors.push(toError(drainFailure));
 				}
+				let matches: boolean;
 				try {
-					if (!(await this.#bodyMatchesStorage(target, body))) {
-						recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
-						throw this.#latchIndeterminate(operationError, recoveryErrors);
-					}
+					matches = await this.#bodyMatchesStorage(target, body);
 				} catch (readFailure) {
 					if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
 					recoveryErrors.push(toError(readFailure));
+					throw this.#latchIndeterminate(operationError, recoveryErrors);
+				}
+				if (!matches) {
+					recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 					throw this.#latchIndeterminate(operationError, recoveryErrors);
 				}
 			}
@@ -4352,15 +5107,34 @@ export class SessionManager {
 	 * of this thread's global settings (the instance `Settings.init` made, or a worker's mirror) and
 	 * masks nothing without them. `null`, not `undefined`, so a writer that took one mask for a whole
 	 * body can pass "no mask" on without a default parameter asking again.
+	 *
+	 * The mask holds the secrets.yml of every project that this journal, or one it was copied from, had
+	 * in this process. A live entry keeps the value that an earlier project names, and a move, a branch
+	 * or a copy handed this journal ({@link cloneCurrentSession}) writes that entry again.
 	 */
 	storeMask(): SessionStoreMask | null {
-		const bound = this.#storeMasking;
-		if (bound) return sessionStoreMaskFor(bound.enabled(), { cwd: this.#cwd, agentDir: bound.agentDir });
-		if (!isSettingsInitialized()) return null;
-		return settingsStoreMask(Settings.instance, this.#cwd);
+		const bound = this.#storeMasking ?? (isSettingsInitialized() ? storeMaskingOf(Settings.instance) : undefined);
+		if (!bound?.enabled()) return null;
+		this.#noteProject();
+		const cwds: string[] = [];
+		for (let journal: Journal | undefined = this.#journal; journal; journal = journal.copiedFrom) {
+			if (journal.projects) cwds.push(...journal.projects);
+		}
+		return processSessionStoreMasker(bound.agentDir).snapshot(...cwds);
 	}
 
-	#resetJournalProvenance(cell: JournalProvenance = createJournalProvenance(), invalid = false): void {
+	/** Note the present working directory for {@link storeMask}: at each write, and at each entry, which a later one stores. */
+	#noteProject(): void {
+		this.#journal.projects ??= new Set();
+		this.#journal.projects.add(this.#cwd);
+	}
+
+	#resetJournalProvenance(
+		cell: JournalProvenance = createJournalProvenance(),
+		invalid = false,
+		journal: Journal = {},
+	): void {
+		this.#journal = journal;
 		this.#journalProvenance = cell;
 		this.#provenanceWholeRevision = cell.wholeRevision;
 		this.#provenancePatchRevision = cell.patchRevision;
@@ -4866,7 +5640,10 @@ export class SessionManager {
 	 * Record that the session file (when `atSessionFile`) now holds the body
 	 * serialized as `stamp`, `bytes` long. Only a body serialized from the live
 	 * entry array moves the durable frontier; one that also carries every later
-	 * change settles pending content and a latched failure.
+	 * change settles pending content and a latched failure. While a rewrite a
+	 * PostgreSQL lease fence timeout refused is owed, a body that carries every
+	 * content change settles the pending content even when entries recorded
+	 * since still wait for their append.
 	 */
 	#recordPublish(
 		stamp: SessionBodyStamp,
@@ -4876,8 +5653,9 @@ export class SessionManager {
 		writeToken: WholeWriteToken,
 	): void {
 		this.#expectedDiskSize = bytes;
-		SessionManager.#storeAccepted(this.#storage, this);
 		this.#oversizedLines = new Set(oversizedLines);
+		SessionManager.#storeAccepted(this.#storage, this);
+		this.#parentLeaseRefusedFile = undefined;
 		if (!atSessionFile || stamp.generation !== this.#entriesGeneration) {
 			if (atSessionFile) {
 				for (const entry of this.#entries) {
@@ -4918,10 +5696,18 @@ export class SessionManager {
 			}
 		}
 		this.#storedLines = new Map(stamp.layout.lines);
+		let emptiedPatchRecords = false;
 		for (let index = 0; index < stamp.entryCount; index++) {
 			const entry = this.#entries[index]!;
 			const line = this.#storedLines.get(entry.id);
 			if (line) rememberStoredSessionLine(entry, line);
+			// A whole body writes each patch record empty (`withoutEntryPatches`): its patches are in their targets'
+			// lines. The record this manager holds takes the same form, so its readers agree with the file's.
+			if (isEntryPatchRecord(entry) && !holdsNoPatches(entry.data)) {
+				(entry as WritableEntry<CustomEntry>).data = { patches: [] };
+				emptiedPatchRecords = true;
+				this.#notePublished(entry);
+			}
 			const maskEpoch = stamp.layout.maskEpochs.get(entry.id);
 			if (maskEpoch !== undefined && refreshProvenance) {
 				this.#lineMaskEpochs.set(entry, { epoch: maskEpoch, wholeRevision: refreshedRev });
@@ -4950,6 +5736,7 @@ export class SessionManager {
 					delete entry.resume;
 					this.#recordMaskEpochs.delete(entry);
 				}
+				this.#notePublished(entry);
 			}
 		}
 		if (refreshProvenance && stamp.revision === this.#bodyRevision) {
@@ -4963,14 +5750,18 @@ export class SessionManager {
 			}
 		}
 		if (stamp.layout.resumes.size > 0) this.#loadRevision++;
+		if (emptiedPatchRecords) this.#coreFoldRevision++;
 		this.#durable = durableFrontier(stamp.generation, stamp.entryCount, bytes);
+		this.#askedWhole = false;
 		const allEntries = stamp.entryCount === this.#entries.length;
+		if (stamp.revision === this.#bodyRevision) this.#editsUnpublished = false;
 		if (
 			(allEntries || this.#owesLeaseFenceRewrite()) &&
 			stamp.revision === this.#bodyRevision &&
 			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)
 		) {
 			this.#rewriteRequired = false;
+			this.#sealSupersededRewrite = false;
 			// The body edit has landed even if appends that raced it still need confirmation.
 			if (allEntries) this.#clearDiskError();
 		}
@@ -4980,6 +5771,11 @@ export class SessionManager {
 	#allEntriesHandedToStorage(): boolean {
 		const durable = this.#durable;
 		return durable?.generation === this.#entriesGeneration && durable.issued === this.#entries.length;
+	}
+
+	/** Whether a way out of the session has entries or an in-place edit to save first, which can refuse. */
+	holdsUnsavedChange(): boolean {
+		return this.#hasUnsavedEntries() || this.#owesEdit();
 	}
 
 	/** Whether entries that belong in the session file have not all been handed to storage. */
@@ -5048,19 +5844,17 @@ export class SessionManager {
 			})
 			.catch(err => {
 				onSettle?.(false);
-				// The loss already moved this session and republished it, or stopped it (see #onSessionClaimLost),
-				// unless the session was sealed (see #noteDiskFailure).
+				if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
+				// A sealed main session must report a fenced refusal through close; subagents follow their parent.
 				if (err instanceof SessionLeaseLostError) {
-					if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
 					this.#noteDiskFailure(err);
 					return;
 				}
+				// Another writer changed the file: recover as a write-time conflict does.
+				if (generation === this.#deferredPublishGen && this.#recoverQueuedConflict(err, sessionFile)) return;
 				// A publish for a session this manager has since left describes
 				// none of the current session's state; it is only reported.
 				if (sessionFile === this.#sessionFile) {
-					if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
-					// Another writer changed the file: recover as a write-time conflict does.
-					if (generation === this.#deferredPublishGen && this.#recoverQueuedConflict(err, sessionFile)) return;
 					this.#fileIsCurrent = false;
 					try {
 						this.#expectedDiskSize = this.#storage.existsSync(sessionFile)
@@ -5128,20 +5922,31 @@ export class SessionManager {
 					bytesSinceGc += lineBytes;
 					yield line;
 				}
+				// A restored transcript's archive lineage covers the entry bytes a pass yields: their proof is
+				// recorded once the pass is complete, before an atomic publish of them (#recordArchiveRewrite).
+				const fingerprint = manager.#archiveLineage ? new Bun.CryptoHasher("sha256") : undefined;
+				let contentBytes = 0;
 				for (let index = 0; index < entryCount; index++) {
 					const entry = entries[index]!;
-					const line = manager.#lineFor(entry, mask, true, layout, bytes, writeToken);
+					const line = withLoopPhase("session.rewrite", () =>
+						manager.#lineFor(entry, mask, true, layout, bytes, writeToken),
+					);
 					const lineBytes = Buffer.byteLength(line, "utf8");
 					layout.lines.set(entry.id, { start: bytes, bytes: lineBytes });
-					bytes += lineBytes;
 					if (lineBytes > TRANSCRIPT_READ_CAP) oversizedLines.add(entry.id);
+					bytes += lineBytes;
 					bytesSinceGc += lineBytes;
+					if (fingerprint) {
+						fingerprint.update(line);
+						contentBytes += lineBytes;
+					}
 					yield line;
 					if (bytesSinceGc >= 64 * 1024 * 1024) {
 						Bun.gc(false);
 						bytesSinceGc = 0;
 					}
 				}
+				if (fingerprint) manager.#recordArchiveRewrite(headerLine, contentBytes, fingerprint.digest("hex"));
 			},
 		};
 		const stamp: SessionBodyStamp = {
@@ -5161,6 +5966,28 @@ export class SessionManager {
 			},
 			stamp,
 		};
+	}
+
+	/**
+	 * Extend a restored transcript's archive recovery proof to a rewrite's
+	 * entry bytes (`bytes` long, SHA-256 `digest`) under `headerLine`, before
+	 * the rewrite publishes them (see `recordSessionRestoreRewrite`).
+	 */
+	#recordArchiveRewrite(headerLine: string, bytes: number, digest: string): void {
+		const lineage = this.#archiveLineage;
+		if (!lineage) return;
+		try {
+			recordSessionRestoreRewrite(lineage, this.#sessionId, {
+				bytes,
+				digest,
+				headerDigest: new Bun.CryptoHasher("sha256").update(headerLine).digest("hex"),
+			});
+		} catch (error) {
+			// Metadata failure is not permission to refuse a normal rewrite.
+			// The old durable proof/sources stay; later opens report uncertainty.
+			this.#archiveLineage = undefined;
+			logger.warn("Could not extend archive recovery snapshot; archive sources remain protected", { error });
+		}
 	}
 
 	#historyContainsAssistantMessage(): boolean {
@@ -5233,6 +6060,11 @@ export class SessionManager {
 
 		// A subagent transcript whose parent's lease it cannot hold publishes under the parent's sibling, once it exists.
 		if (this.#holdForParentMove()) return;
+		if (this.#appendsOnly()) {
+			// It reads the file before it appends, which waits: a write here would be a whole body.
+			this.#queueWholeRewrite();
+			return;
+		}
 		if (this.#history && !(isSessionExclusive() && this.#sessionOwnedElsewhere())) {
 			this.#rewriteWithHistory();
 			return;
@@ -5262,7 +6094,7 @@ export class SessionManager {
 				this.#closeWriterEventually();
 				for (let recoveries = 0; ; recoveries++) {
 					try {
-						const options = { expectedSize: this.#expectedDiskSize };
+						const options = { expectedSize: this.#replacedSize(targetPath) };
 						if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 						else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);
 						break;
@@ -5271,6 +6103,10 @@ export class SessionManager {
 						if (retryPath) {
 							targetPath = retryPath;
 							this.#settleWholeWrite(writeToken, false);
+							if (this.#appendsOnly()) {
+								this.#queueWholeRewrite();
+								return;
+							}
 							writeToken = this.#beginWholeWrite();
 							body = this.#serializeBody(writeToken);
 							continue;
@@ -5378,18 +6214,6 @@ export class SessionManager {
 		this.#queueWholeRewrite();
 	}
 
-	#queueWholeRewrite(): void {
-		if (this.#pendingWholeRewrite) return;
-		const rewrite: Promise<void> = this.#rewriteAtomically()
-			.catch((error: unknown) => {
-				this.#noteDiskFailure(error);
-			})
-			.finally(() => {
-				if (this.#pendingWholeRewrite === rewrite) this.#pendingWholeRewrite = undefined;
-			});
-		this.#pendingWholeRewrite = rewrite;
-	}
-
 	/**
 	 * Rewrite the whole file atomically (temp-write + rename, EPERM-safe) on the
 	 * disk chain. The body is serialized after the writer is closed. The fence
@@ -5411,9 +6235,15 @@ export class SessionManager {
 		if (this.#released) return;
 		// The body is the whole file: the entries before the newest compaction's cut of a session read from it on are
 		// read first, or the body's serialization refuses (SessionHistoryNotLoadedError).
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		// A publish now would state the size the recovery is reading again.
 		if (!queuedRecovery && this.#queuedConflictRecovery) await this.#queuedConflictRecovery;
+		if (this.#appendsOnly()) {
+			const sessionFile = this.#sessionFile;
+			const refusal = new SessionWriteConflictError(sessionFile, this.#expectedDiskSize, null);
+			if ((await this.#scheduleDiskWork(() => this.#appendLacking(sessionFile, refusal))) !== false) return;
+			if (this.#history) await this.loadHistory();
+		}
 
 		const startEpoch = this.#diskEpoch;
 		const outcome: FencedRewriteOutcome =
@@ -5434,6 +6264,8 @@ export class SessionManager {
 				// Entries recorded while it published follow it as one append (see #appendToCurrentSessionFile).
 				if (!this.#released && this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
 				return;
+			case "appends":
+				return this.#rewriteAtomically(queuedRecovery);
 			case "handedOver":
 				await this.#queuedConflictRecovery;
 				if (this.#rewriteRequired && this.#diskFailure) throw this.#diskFailure;
@@ -5444,7 +6276,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * The first write of a new session file (a subagent's transcript, a seance
+	 * The first write of a new session file (a subagent's transcript, a
 	 * fork). A store that refuses it, or a SQL store whose database or client
 	 * fails it ({@link isSqlStoreError}: an ended connection, SQLSTATE 25P03,
 	 * any server error), leaves the session as a failed append does: the
@@ -5472,18 +6304,20 @@ export class SessionManager {
 
 	/**
 	 * Fenced atomic-rewrite loop behind `#rewriteAtomically`. Holds
-	 * `#atomicRewriteActive` across
-	 * the writer close and the full-file replace, and loops on
-	 * `#atomicRewriteDirty` so any fenced append that lands during the rewrite
-	 * is captured before the task resolves. Skips (`skipped`) when the disk
-	 * epoch moved so callers skip current-marking updates; a body that landed
-	 * before that change still advances the durable byte record after
-	 * readback. If seal overtook the reply, a confirmed current body also
-	 * clears its own fresh breadcrumb without replacing a newer pointer.
-	 * A refusal handed to queued-conflict recovery is `handedOver`, not
-	 * thrown: the caller settles with that recovery.
+	 * `#atomicRewriteFenceEpoch` across the writer close and full-file replace,
+	 * and loops on `#atomicRewriteDirty` so any fenced append during the rewrite
+	 * is captured before the task resolves. On a store that defers its
+	 * publishes, entries recorded while the body published follow it as one
+	 * append when they are all the body lacks, instead of another full
+	 * rewrite. Returns `skipped` when the disk epoch moved so callers skip
+	 * current-marking updates; a body that landed before that change still
+	 * advances the durable byte record after readback. A refusal it hands to
+	 * the queued-conflict recovery is `handedOver`, not thrown: the caller
+	 * settles with that recovery.
+	 * If seal overtook the reply, a confirmed current body also clears its own
+	 * fresh breadcrumb without replacing a newer pointer.
 	 */
-	async #runFencedAtomicRewrite(epoch: number, queuedRecovery: boolean): Promise<FencedRewriteOutcome> {
+	async #runFencedAtomicRewrite(epoch: number, queuedRecovery = false): Promise<FencedRewriteOutcome> {
 		if (this.#released) return "skipped";
 		if (this.#deferRewriteForPendingDrop()) return "skipped";
 		this.#atomicRewriteFenceEpoch = epoch;
@@ -5508,10 +6342,12 @@ export class SessionManager {
 				if (this.#diskEpoch !== epoch) return "skipped";
 				const writeToken = this.#beginWholeWrite();
 				let published = false;
+				// The body this pass published: entries recorded meanwhile may follow it as one append.
+				let publishedStamp: SessionBodyStamp | undefined;
 				try {
 					const body = this.#serializeBody(writeToken);
 					const options = {
-						expectedSize: this.#expectedDiskSize,
+						expectedSize: this.#replacedSize(sessionFile),
 						commitGuard: () => !this.#released && this.#diskEpoch === epoch,
 					};
 					try {
@@ -5533,6 +6369,7 @@ export class SessionManager {
 							(await this.#recoverFromWriteConflict(error, recoveries, queuedRecovery))
 						) {
 							recoveries++;
+							if (this.#appendsOnly()) return "appends";
 							// Publish the whole transcript against what the recovery found on the next pass.
 							this.#atomicRewriteDirty = true;
 							continue;
@@ -5580,8 +6417,16 @@ export class SessionManager {
 					}
 					this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
 					published = true;
+					publishedStamp = body.stamp;
 				} finally {
 					this.#settleWholeWrite(writeToken, published);
+				}
+				if (
+					publishedStamp &&
+					this.#atomicRewriteDirty &&
+					this.#appendEntriesRecordedSince(sessionFile, publishedStamp)
+				) {
+					this.#atomicRewriteDirty = false;
 				}
 			} while (this.#atomicRewriteDirty);
 			return "published";
@@ -5594,6 +6439,42 @@ export class SessionManager {
 			// unconditionally would strand appends during the newer publish.
 			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
 		}
+	}
+
+	/**
+	 * On a store that defers its publishes, save the entries that waited for the
+	 * fenced rewrite of `sessionFile` (see `#appendToCurrentSessionFile`) as one
+	 * append after its landed body. Returns `false`, leaving them to another
+	 * full rewrite, on any other store, during an atomic entry batch or a move,
+	 * when the journal changed in another way than by those entries, or when
+	 * that append fails before it reaches the store.
+	 */
+	#appendEntriesRecordedSince(sessionFile: string, stamp: SessionBodyStamp): boolean {
+		if (
+			!this.#storage.defersSyncPublish ||
+			this.#atomicEntryBatch ||
+			this.#sessionFileRelocating ||
+			sessionFile !== this.#sessionFile
+		) {
+			return false;
+		}
+		const durable = this.#durable;
+		if (
+			!durable ||
+			stamp.generation !== this.#entriesGeneration ||
+			durable.generation !== stamp.generation ||
+			this.#entries.length < stamp.entryCount ||
+			stamp.revision !== this.#bodyRevision ||
+			stamp.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)
+		) {
+			return false;
+		}
+		// The body and the entries after it hold the whole journal: an entry
+		// recorded before the caller marks the file current appends after them.
+		this.#fileIsCurrent = true;
+		this.#rewriteRequired = false;
+		this.#appendTailPastFrontier(durable);
+		return this.#allEntriesHandedToStorage();
 	}
 
 	#appendToSessionFile(entry: SessionEntry): void {
@@ -5639,9 +6520,11 @@ export class SessionManager {
 	 * exactly what the durable frontier records, append every entry past the
 	 * frontier as one write: usually the entry just recorded, after a failure
 	 * also the ones that missed the file, so no successor lands before its
-	 * parent. Anything else republishes the whole journal. Never throws: the
-	 * core turn loop calls it without try/catch, and a failure is reported and
-	 * retried by the next append.
+	 * parent. Anything else republishes the whole journal. While a rewrite
+	 * refused by a lease fence timeout is owed, it also queues that whole
+	 * rewrite after the append. Never throws: the core turn loop calls it
+	 * without try/catch, and a failure is reported and retried by the next
+	 * append.
 	 */
 	#appendToCurrentSessionFile(): void {
 		if (this.#pendingDropOfSessionFile()) return;
@@ -5653,32 +6536,31 @@ export class SessionManager {
 		//   unconfirmed there is none: the entry waits for the move to settle.
 		// - in-place atomic fence: supersede the pending publish with a
 		//   synchronous full-body rewrite; bumping `#diskEpoch` abandons the
-		//   in-flight atomic via its `commitGuard`. Not on a store that
-		//   publishes later: its index already holds the in-flight body, so a
-		//   synchronous rewrite checked against the size before it is refused.
-		//   There the entry waits: it follows the rewrite as one append once
-		//   the rewrite lands, and a repair publishes again with it.
+		//   in-flight atomic via its `commitGuard`. Not on a store that defers
+		//   its publishes (`defersSyncPublish`): its index can already hold the
+		//   in-flight body, so a synchronous rewrite stated against the size
+		//   before it is refused. There the entry waits: the fenced rewrite
+		//   appends it once its body lands, and an authoritative repair
+		//   publishes the whole transcript again with it. The final publication
+		//   of a move leaves it to the move's own flush instead, which fails the
+		//   move when the append fails: a second full write would store it
+		//   where the caller is told it could not be stored.
 		if (this.#sessionFileRelocating) {
 			this.#rewriteSynchronously();
 			return;
 		}
 		if (this.#atomicRewriteFenceEpoch !== null && this.#atomicRewriteFenceEpoch === this.#diskEpoch) {
-			if (this.#storage.defersSyncPublish) {
-				if (this.#authoritativeRepair) this.#atomicRewriteDirty = true;
+			if (!this.#storage.defersSyncPublish) {
+				this.#atomicRewriteDirty = true;
+				this.#rewriteSynchronously();
 				return;
 			}
-			this.#atomicRewriteDirty = true;
-			this.#rewriteSynchronously();
+			if (this.#authoritativeRepair || !this.#relocationWriteToken) this.#atomicRewriteDirty = true;
 			return;
 		}
 		// The size check and the writer read the store's view of the file: wait for its directory to load.
 		if (this.#sessionFile && this.#waitsForScope(this.#sessionFile)) {
 			this.#fileIsCurrent = false;
-			return;
-		}
-		// The pending rewrite's post-publish call must be able to send entries that raced it.
-		if (!this.#pendingWholeRewrite && !this.#queuedConflictRecovery && this.#owesLeaseFenceRewrite()) {
-			this.#queueWholeRewrite();
 			return;
 		}
 		// Not written yet, a structural change, another live owner, or bytes
@@ -5693,6 +6575,21 @@ export class SessionManager {
 			return;
 		}
 		this.#appendTailPastFrontier(durable);
+		// The append keeps this synchronous (flushSync); only a whole rewrite carries edits to stored entries.
+		if (!this.#queuedConflictRecovery && this.#owesLeaseFenceRewrite()) this.#queueWholeRewrite();
+	}
+
+	/** Queue {@link #rewriteAtomically} as {@link #pendingWholeRewrite}, unless one is pending already. */
+	#queueWholeRewrite(): void {
+		if (this.#pendingWholeRewrite) return;
+		const rewrite: Promise<void> = this.#rewriteAtomically()
+			.catch((error: unknown) => {
+				this.#noteDiskFailure(error);
+			})
+			.finally(() => {
+				if (this.#pendingWholeRewrite === rewrite) this.#pendingWholeRewrite = undefined;
+			});
+		this.#pendingWholeRewrite = rewrite;
 	}
 
 	/**
@@ -5776,6 +6673,7 @@ export class SessionManager {
 						if (resume) entry.resume = resume;
 						else delete entry.resume;
 						this.#loadRevision++;
+						this.#notePublished(entry);
 					}
 				}
 				from = to;
@@ -5808,6 +6706,7 @@ export class SessionManager {
 			this.#expectedDiskSize = durable.confirmedSize;
 			if (end === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
 			SessionManager.#storeAccepted(this.#storage, this);
+			this.#parentLeaseRefusedFile = undefined;
 			return;
 		}
 		// A backend that only queues the publish (indexed) confirms later: the
@@ -5841,6 +6740,7 @@ export class SessionManager {
 				this.#expectedDiskSize = durable.confirmedSize;
 				if (durable.confirmed === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
 				SessionManager.#storeAccepted(this.#storage, this);
+				this.#parentLeaseRefusedFile = undefined;
 			},
 			err => {
 				// The store keeps every append queued before this one and
@@ -5890,15 +6790,7 @@ export class SessionManager {
 		await this.#writeTitleSlot(update);
 	}
 
-	/**
-	 * Write `update` into the title slot in place on the disk queue. When that
-	 * fails, rewrite the whole file as any full rewrite does
-	 * ({@link #rewriteAtomically}), once that disk work settled: it waits for a
-	 * recovery in flight, the entries recorded meanwhile follow it as one
-	 * append, and it settles with a recovery it hands its refusal to. A write
-	 * that moved the disk epoch meanwhile (a synchronous rewrite, a repair)
-	 * already published the header, and with it the title.
-	 */
+	/** Write `update` into the title slot in place on the disk queue; when that fails, rewrite the whole file. */
 	async #writeTitleSlot(update: SessionTitleUpdate): Promise<void> {
 		const epoch = this.#diskEpoch;
 		const slotFailed = await this.#scheduleDiskWork(
@@ -5934,17 +6826,30 @@ export class SessionManager {
 		}
 	}
 
-	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
+	/** `origin`: where an automatic fork that kept nothing branches off (see {@link resolveBranchOrigin}). */
+	#resetToNewSession(
+		options?: NewSessionOptions,
+		forcedSessionFile?: string,
+		origin?: SessionBranchOrigin,
+		reservation?: NewSessionClaim,
+	): string | undefined {
+		const reservedClaim = reservation ? this.#switchClaims.get(reservation) : undefined;
+		if (reservation && (reservation.sessionId !== options?.sessionId || !reservedClaim?.release)) {
+			throw new Error("The new session's ownership claim is no longer held.");
+		}
 		const previousSessionFile = this.#sessionFile;
 		this.#diskTail = Promise.resolve();
 		this.#forgetMoveOffs();
 		this.#clearDiskError();
+		this.#parentLeaseRefusedFile = undefined;
 		this.#expectedDiskSize = null;
 		this.#oversizedLines = new Set();
+		this.#archiveLineage = undefined;
 		this.#reconcileSessionDirForFallback();
 		if (options?.sessionDir && this.#persist) {
 			this.#sessionDir = path.resolve(options.sessionDir);
 			this.#storage.ensureDirSync(this.#sessionDir);
+			this.#rememberSessionStorageDir(this.#sessionDir);
 		}
 		this.#sessionId = options?.sessionId ?? mintSessionId();
 		this.#taskSiblingCandidate = undefined;
@@ -5953,14 +6858,17 @@ export class SessionManager {
 		this.#titleUpdatedAt = "";
 		this.#hasTitleSlot = true;
 
-		const timestamp = nowIso();
+		const timestamp = reservation?.timestamp ?? nowIso();
 		this.#header = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
 			id: this.#sessionId,
 			timestamp,
 			cwd: this.#cwd,
+			origin: this.#origin,
 			parentSession: options?.parentSession,
+			forkTrigger: options?.parentSession === undefined ? undefined : (options.forkTrigger ?? "linked"),
+			...origin,
 			providerPromptCacheKey: options?.providerPromptCacheKey,
 			taskPromptCacheKey: options?.taskPromptCacheKey,
 		};
@@ -5975,14 +6883,19 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 
 		this.#entries = [];
+		this.#reducerReads = openReducerReads();
+		this.#entryIndexes = freshEntryIndexes(this.#entries);
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
+		this.#storedEntries = undefined;
 		this.#history = undefined;
 		this.#historyLoad = undefined;
 		this.#resetJournalProvenance();
-		this.#journal = {};
 		this.#index.clear();
 		this.#resetColdCut(undefined, false);
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
+		this.#editsUnpublished = false;
 		this.#loadedMalformedRecords = 0;
 		this.#forceFileCreation = false;
 		this.#draftOnlySessionCleanupArmed = false;
@@ -5991,26 +6904,38 @@ export class SessionManager {
 		this.#turnOutputBaseline = 0;
 		this.#turnEvalOutput = 0;
 		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
+		this.#artifactManagerLocalRoot = null;
 		this.#adoptedArtifactManager = null;
-		this.#inMemoryArtifacts = null;
-		this.#inMemoryArtifactCounter = 0;
 
 		if (this.#persist) {
 			this.#sessionFile =
 				forcedSessionFile ??
+				reservation?.sessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 			this.#holdPath(this.#sessionFile);
+			if (reservedClaim && reservation) {
+				this.#switchClaims.delete(reservation);
+				SessionManager.#releaseClaimRef(this.#sessionClaim);
+				this.#sessionClaim = reservedClaim;
+			} else {
+				const claimed = this.#claimSession({ draftCwd: this.#cwd, draftDirectories: this.#additionalDirectories });
+				if (!claimed && options?.sessionId !== undefined) {
+					throw new SessionIdError(`Session id ${this.#sessionId} is already in use.`);
+				}
+			}
 			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 		} else {
 			this.#sessionFile = undefined;
 		}
 
+		this.#setArchiveRestoreNotice(undefined);
 		this.#notifySessionFileChanged(previousSessionFile);
 		return this.#sessionFile;
 	}
 
 	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
+		// Restoring the session this manager already holds (a failed move's rollback) opens no session.
+		if (header.id !== this.#sessionId) this.#reducerReads = openReducerReads();
 		this.#adoptHeader(header);
 		this.#entries = entries;
 		this.#loadRevision++;
@@ -6027,8 +6952,15 @@ export class SessionManager {
 	 * index of a session read from its newest compaction on is fenced at the cut ({@link #pathFence}).
 	 */
 	#reindexEntries(): void {
-		this.#index.rebuild(this.#entries, this.#history ? this.#pathFence : undefined);
+		const indexes = freshEntryIndexes(this.#entries);
+		this.#index.rebuild(this.#entries, this.#history ? this.#pathFence : undefined, (entry, position) =>
+			noteEntry(indexes, entry, position),
+		);
+		this.#entryIndexes = indexes;
 		this.#coldCutStale = true;
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
+		this.#uncheckedChanges.clear();
 	}
 
 	/**
@@ -6072,21 +7004,40 @@ export class SessionManager {
 	/**
 	 * Start over with `store` as the cold store: the cut is computed again, for
 	 * no model yet, at the next context build when `stale`, else once a trigger
-	 * marks it stale.
+	 * marks it stale. A cut that is not stale is the one the load applied, for
+	 * no model, to the entries it read (a cleared session holds none).
 	 */
 	#resetColdCut(store: ColdEntryStore | undefined, stale: boolean): void {
 		this.#adoptColdStore(store);
 		this.#coldCutModel = undefined;
 		this.#coldCutStale = stale;
+		if (stale || !this.#coldStoreEnabled) {
+			this.#appliedCut = undefined;
+		} else {
+			const rules = coldRules(this.#index.branchView(false), undefined, this.#index.branchFacts());
+			this.#appliedCut = { cut: rules.cut, firstReadCompaction: rules.firstReadCompaction };
+		}
+		this.#uncheckedChanges.clear();
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
 	}
 
 	/** Make `store` the one new cold entries go to, holding it in place of the previous one. */
 	#adoptColdStore(store: ColdEntryStore | undefined): void {
 		if (store === this.#coldStore) return;
-		this.#coldStore?.release(false);
+		if (this.#coldStore) {
+			// The entries the left store and the re-cool name belong to the list this manager is leaving; another
+			// manager's that share the store stay for it.
+			this.#coldStore.takeHydrated(this.#owns);
+			this.#coldStore.release(false);
+			this.#recoolCandidates.clear();
+			this.#uncheckedChanges.clear();
+		}
 		this.#closeLeftColdStore = false;
 		store?.retain();
 		this.#coldStore = store;
+		// Entries cold in the previous store note their hydrations there, out of reach of the next re-cool.
+		this.#recooled = undefined;
 	}
 
 	/**
@@ -6123,16 +7074,18 @@ export class SessionManager {
 	}
 
 	/**
-	 * The boundary to apply before the next context build, or undefined when
-	 * the last one still holds. A trigger (load, compaction, branch move) marks
-	 * it stale. A build that names a model whose provider or API differs from
-	 * the model the cut was computed for adopts that model, whose readable
-	 * compaction can start the context earlier, and computes the cut again: the
-	 * first build for a model switched to reads no cold entry. A build that only
-	 * measures (`measureOnly`) changes neither. The cut stays stale until the
-	 * build applies it ({@link buildSessionContext}).
+	 * The boundary to apply before the next context build, with the rules it was
+	 * found by, or undefined when the last one still holds. A trigger (load,
+	 * compaction, branch move) marks it stale. A build that names a model whose
+	 * provider or API differs from the model the cut was computed for adopts
+	 * that model, whose readable compaction can start the context earlier, and
+	 * computes the cut again: the first build for a model switched to reads no
+	 * cold entry. A build that only measures (`measureOnly`) changes neither.
+	 * The cut stays stale until the build applies it ({@link buildSessionContext}).
 	 */
-	#staleColdBoundary(options: SessionContextBuildOptions | undefined): ColdBoundary | undefined {
+	#staleColdBoundary(
+		options: SessionContextBuildOptions | undefined,
+	): { boundary: ColdBoundary; rules: ColdRules } | undefined {
 		if (!this.#coldStoreEnabled || options?.measureOnly) return undefined;
 		const model = options?.transcript ? undefined : options?.model;
 		const current = this.#coldCutModel;
@@ -6140,9 +7093,63 @@ export class SessionManager {
 			this.#coldCutModel = model;
 			this.#coldCutStale = true;
 		}
-		if (!this.#coldCutStale) return undefined;
-		return coldBoundary(this.#entries, this.#index.branchView(false), this.#coldCutModel);
+		this.#takeHydrated();
+		if (!this.#coldCutStale && this.#uncheckedChanges.size === 0) return undefined;
+		const path = this.#index.branchView(false);
+		const rules = coldRules(path, this.#coldCutModel, this.#index.branchFacts());
+		if (!this.#coldCutStale) {
+			if (!this.#coldRulesMoved(path, rules)) return undefined;
+			this.#coldCutStale = true;
+		}
+		return { boundary: coldBoundaryUnder(this.#entries, path, rules), rules };
 	}
+
+	/**
+	 * Whether the changes named since the cut was last applied moved what it keeps whole under `rules`, found for
+	 * `path`: the cut or the oldest compaction a build reads lies elsewhere, an entry the rules keep whole by position
+	 * is cold, or a cold entry a change named belongs whole under them. A change of no input of the cold policy (a
+	 * compaction's warning, an archive view kept in its preserved data) moves none of them, and the applied cut holds.
+	 */
+	#coldRulesMoved(path: readonly SessionEntry[], rules: ColdRules): boolean {
+		try {
+			const applied = this.#appliedCut;
+			if (applied?.cut !== rules.cut || applied.firstReadCompaction !== rules.firstReadCompaction) return true;
+			for (const entry of rules.kept) if (isColdEntry(entry)) return true;
+			const positions = this.#index.branchFacts().positions;
+			for (const entry of this.#uncheckedChanges) {
+				if (!isColdEntry(entry) || this.#index.get(entry.id) !== entry) continue;
+				const position = positions.get(entry.id);
+				if (
+					!belongsColdUnder(
+						rules,
+						entry,
+						position !== undefined && path[position] === entry ? position : undefined,
+					)
+				)
+					return true;
+			}
+			return false;
+		} finally {
+			this.#uncheckedChanges.clear();
+		}
+	}
+
+	/**
+	 * Take this manager's entries a write made whole from the cold store as re-cool candidates, check the branch facts
+	 * against them and tell the entry indexes they changed: a write to a cold entry that no announcement names can
+	 * change an input of either. Taken at a re-cool and before each context build checks the cut, not at the write.
+	 */
+	#takeHydrated(): void {
+		const hydrated = this.#coldStore?.takeHydrated(this.#owns);
+		if (!hydrated?.size) return;
+		const entries = hydrated as ReadonlySet<SessionEntry>;
+		// The indexes hear first: a fact found again may read what they keep of the entry.
+		this.#noteChanged(entries);
+		this.#index.recheckBranchFacts(entries);
+	}
+
+	/** Whether `entry` is one this manager holds; managers that share a cold store take only their own hydrations. */
+	readonly #owns = (entry: object): boolean => this.#index.get((entry as SessionEntry).id) === entry;
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
 		return {
@@ -6171,12 +7178,14 @@ export class SessionManager {
 			if (this.#exclusiveStop) this.#exclusiveStop.dropped = true;
 			return;
 		}
+		this.#noteProject();
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}
 		this.#recordedHere.add(entry);
 		this.#entries.push(entry);
 		const leafBefore = this.#index.leafId();
+		noteEntry(this.#entryIndexes, entry, this.#entries.length - 1);
 		this.#index.insert(entry);
 		// An insert that selects an off-branch entry moves the leaf as `#setLeaf` does.
 		if (this.#index.leafId() !== leafBefore && entry.parentId !== leafBefore) this.#coldCutStale = true;
@@ -6273,26 +7282,37 @@ export class SessionManager {
 		}
 	}
 
-	#artifactManagerForSession(): ArtifactManagerApi | null {
+	/**
+	 * The spill manager: the adopted parent's, else one over this session's
+	 * `local://` root — `<session>/local`, or `$TMPDIR/omp-local/<sessionId>`
+	 * without a session file. Rebuilt when that root moves.
+	 */
+	#artifactManagerForSession(): ArtifactManagerApi {
 		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager;
 
 		const sessionFile = this.#sessionFile;
-		if (!sessionFile) {
-			this.#artifactManager = null;
-			this.#artifactManagerSessionFile = null;
-			return null;
-		}
-
-		if (this.#artifactManager && this.#artifactManagerSessionFile === sessionFile) return this.#artifactManager;
+		const sessionDir = artifactsDirectoryFor(sessionFile);
+		const localRoot = resolveLocalRoot({ getArtifactsDir: () => sessionDir, getSessionId: () => this.#sessionId });
+		if (this.#artifactManager && this.#artifactManagerLocalRoot === localRoot) return this.#artifactManager;
 
 		const pendingCopy = this.#pendingArtifactCopy;
 		this.#artifactManager = new ArtifactManager(
-			sessionFile.slice(0, -JSONL_SUFFIX_LENGTH),
-			pendingCopy?.sessionFile === sessionFile ? pendingCopy.done : undefined,
-			this.getSeanceSourceArtifactsDir() ?? undefined,
+			localRoot,
+			sessionDir,
+			sessionFile && pendingCopy?.sessionFile === sessionFile ? pendingCopy.done : undefined,
 		);
-		this.#artifactManagerSessionFile = sessionFile;
+		this.#artifactManagerLocalRoot = localRoot;
 		return this.#artifactManager;
+	}
+
+	#notifyLocationListeners(): void {
+		for (const callback of Array.from(this.#locationChangedCallbacks)) {
+			try {
+				callback();
+			} catch (err) {
+				logger.warn("SessionManager: location change hook failed", { error: String(err) });
+			}
+		}
 	}
 
 	#notifySessionNameListeners(): void {
@@ -6320,6 +7340,16 @@ export class SessionManager {
 	/** Synchronous variant of {@link putBlob} for rebuild-only render paths. */
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
 		return this.#blobs.putSync(data, options);
+	}
+
+	/** Materialize stored attachments without retaining their bytes in session history. */
+	resolveRequestImages<T extends object>(values: T[]): Promise<T[]> {
+		return resolveSessionRequestImages(values, this.#blobs);
+	}
+
+	/** Restore detached consumer images without writing blobs or references back to the tier. */
+	resolveReadOnlyImages<T extends object>(values: T[]): Promise<T[]> {
+		return resolveSessionReadOnlyImages(values, this.#blobs);
 	}
 
 	/** Capture complete entry history for external rollback readers; clones use the internal partial-state snapshot. */
@@ -6378,21 +7408,28 @@ export class SessionManager {
 		return {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
+			sessionStorageDirs: this.#sessionStorageDirs,
 			sessionId: this.#sessionId,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
 			titleUpdatedAt: this.#titleUpdatedAt,
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
+			archiveRestoreNotice: this.#archiveRestoreNotice(),
+			archiveLineage: this.#archiveLineage ? { ...this.#archiveLineage } : undefined,
 			expectedDiskSize: this.#expectedDiskSize,
+			oversizedLines: new Set(this.#oversizedLines),
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
+			journal: this.#journal,
+			editsUnpublished: this.#editsUnpublished,
 			durable:
 				this.#durable?.generation === this.#entriesGeneration && this.#durable.issued === this.#durable.confirmed
 					? { count: this.#durable.confirmed, size: this.#durable.confirmedSize }
 					: undefined,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
+			fallbackSessionDir: this.#fallbackSessionDir,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
 			// Entries are snapshotted by reference (switch/reload replaces the
 			// array wholesale). The header is cloned: moveTo mutates it in place
@@ -6403,7 +7440,6 @@ export class SessionManager {
 			leafId: this.#index.leafId(),
 			storedLines: new Map(this.#storedLines),
 			provenance: cell,
-			journal: this.#journal,
 			provenanceWholeRevision,
 			provenancePatchRevision,
 			provenanceInvalid,
@@ -6412,7 +7448,6 @@ export class SessionManager {
 			patchMasks,
 			untrustedEntries,
 			acceptedEntryPatchRevisions,
-			oversizedLines: new Set(this.#oversizedLines),
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
 			history: this.#history,
@@ -6427,12 +7462,24 @@ export class SessionManager {
 	 */
 	cloneCurrentSession(options?: { persist?: boolean }): SessionManager {
 		const persist = options?.persist ?? this.#persist;
-		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#coldStoreEnabled);
+		const clone = new SessionManager(
+			this.#cwd,
+			this.#sessionDir,
+			persist,
+			this.#storage,
+			this.#sessionStorageDirs,
+			this.#coldStoreEnabled,
+		);
 		clone.#storeMasking = this.#storeMasking;
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.#captureState());
+		clone.#handedId = persist ? this.#sessionId : undefined;
+		// A change the host still owes stays the host's.
+		clone.#rewriteRequired = false;
 		if (!persist) {
 			clone.#sessionFile = undefined;
+			clone.#setArchiveRestoreNotice(undefined);
+			clone.#archiveLineage = undefined;
 			clone.#expectedDiskSize = null;
 			clone.#oversizedLines = new Set();
 			clone.#fileIsCurrent = false;
@@ -6476,6 +7523,9 @@ export class SessionManager {
 	}
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
+		// A switch refused while a transcript is held (see #refuseSwitchWhileHeld) changed nothing, and a rollback must
+		// not replace the entries or the file the hold sends.
+		if (this.#heldBasis !== undefined) return;
 		const previousSessionFile = this.#sessionFile;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
@@ -6483,7 +7533,12 @@ export class SessionManager {
 
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
+		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
+		// A refusal of the file the snapshot names still holds; one of another file says nothing of it.
+		if (this.#parentLeaseRefusedFile !== this.#sessionFile) this.#parentLeaseRefusedFile = undefined;
+		this.#latchArchiveRestoreNotice(snapshot.archiveRestoreNotice);
+		this.#archiveLineage = snapshot.archiveLineage ? { ...snapshot.archiveLineage } : undefined;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#oversizedLines = new Set(snapshot.oversizedLines);
 		this.#fileIsCurrent = snapshot.onDisk;
@@ -6491,6 +7546,7 @@ export class SessionManager {
 		this.#forceFileCreation = snapshot.onDisk;
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
+		this.#fallbackSessionDir = snapshot.fallbackSessionDir;
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		// A snapshot of a session read from its newest compaction on holds the entries from the cut on.
@@ -6500,6 +7556,7 @@ export class SessionManager {
 		// The leaf the snapshot had, not the newest entry the replay above leaves it on.
 		if (snapshot.leafId === null || this.#index.has(snapshot.leafId)) this.#index.setLeaf(snapshot.leafId);
 		this.#storedLines = new Map(snapshot.storedLines);
+		this.#editsUnpublished = snapshot.editsUnpublished;
 		// Replace (never merge) provenance cell and per-entry provenance classes from the snapshot.
 		this.#journalProvenance = snapshot.provenance;
 		this.#journal = snapshot.journal;
@@ -6547,7 +7604,7 @@ export class SessionManager {
 		// A rolled-back switch gives up the claim it took on the session it opened.
 		const claim = this.#sessionClaim;
 		if (claim && claim.sessionId !== this.#sessionId) {
-			claim.release?.();
+			SessionManager.#releaseClaimRef(claim);
 			this.#sessionClaim = undefined;
 		}
 
@@ -6555,7 +7612,7 @@ export class SessionManager {
 		this.#titleUpdatedAt = snapshot.titleUpdatedAt;
 		this.#hasTitleSlot = snapshot.hasTitleSlot;
 		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
+		this.#artifactManagerLocalRoot = null;
 		this.#adoptedArtifactManager = null;
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
@@ -6565,17 +7622,154 @@ export class SessionManager {
 	}
 
 	/**
+	 * Detach the current session's ownership lease without releasing its OS lock, so a
+	 * transactional switch (`AgentSession.switchSession`) can hold the outgoing lease until
+	 * commit and restore it on rollback with no gap another process could claim. When an outer
+	 * switch already detached a live claim for the current session (for example, a nested switch
+	 * started from a same-session reload), this switch shares that claim via a handle of its own.
+	 * The switch passes the returned handle back to {@link commitSessionClaim} or
+	 * {@link restoreSessionClaim}.
+	 */
+	takeSessionClaim(): SessionClaimHandle | undefined {
+		let claim = this.#sessionClaim;
+		if (claim?.release && this.#heldBasis) {
+			// The claim a held transcript keeps (see close) stays with the hold until its send: a switch that takes it
+			// after the close (one admitted before a dispose) shares it with a reference of its own.
+			claim.refs++;
+		} else if (claim) {
+			this.#sessionClaim = undefined;
+			if (!claim.release) {
+				SessionManager.#releaseClaimRef(claim);
+				claim = undefined;
+			}
+		}
+		if (!claim && !this.#released) {
+			for (const active of this.#switchClaims.values()) {
+				if (active.sessionId === this.#sessionId && active.release) {
+					active.refs++;
+					claim = active;
+					break;
+				}
+			}
+		}
+		if (!claim) return undefined;
+		const handle: SessionClaimHandle = { sessionId: claim.sessionId };
+		this.#switchClaims.set(handle, claim);
+		return handle;
+	}
+
+	/**
+	 * Finalize a claim {@link takeSessionClaim} detached once its switch commits: releases this
+	 * switch's reference when switching to another session (releasing the OS lock once no other
+	 * holder remains), or retains the claim across a same-session reload without duplicating its
+	 * holder count. On a sealed manager (a dispose ran during the switch) this reference is
+	 * released either way: nothing would close it again.
+	 */
+	commitSessionClaim(previousClaim: SessionClaimHandle | undefined): void {
+		if (!previousClaim) return;
+		const claim = this.#switchClaims.get(previousClaim);
+		if (!claim) return;
+		this.#switchClaims.delete(previousClaim);
+		if (!this.#released && claim.release && claim.sessionId === this.#sessionId && !this.#sessionClaim?.release) {
+			SessionManager.#releaseClaimRef(this.#sessionClaim);
+			this.#sessionClaim = claim;
+			return;
+		}
+		SessionManager.#releaseClaimRef(claim);
+	}
+
+	/**
+	 * Undo a switch's claim change on rollback: releases any claim acquired on the aborted
+	 * target and restores the outgoing claim {@link takeSessionClaim} detached. On a sealed
+	 * manager (a dispose ran during the switch) the outgoing claim is released, not restored.
+	 * `sessionFile` is the file the rollback returns to. Where its header now names another
+	 * session (a writer without the lease replaced it while the switch ran), every claim on the
+	 * claim's session is given up, with every switch's handle on one, so no later commit attaches
+	 * one again: the next write claims anew, the storage refuses the replaced file, and the
+	 * session moves to a sibling.
+	 */
+	restoreSessionClaim(previousClaim: SessionClaimHandle | undefined, sessionFile: string | undefined): void {
+		const claim = previousClaim ? this.#switchClaims.get(previousClaim) : undefined;
+		if (previousClaim) this.#switchClaims.delete(previousClaim);
+		// The claim a held transcript keeps (see close) is the hold's, not one the switch took on its target.
+		if (!this.#heldBasis) {
+			SessionManager.#releaseClaimRef(this.#sessionClaim);
+			this.#sessionClaim = undefined;
+		}
+		if (!claim) return;
+		if (this.#released) {
+			SessionManager.#releaseClaimRef(claim);
+			return;
+		}
+		// A restored claim lets the next write skip the storage's header check, so read the header
+		// once here. A missing file or one with no readable header still counts as this session's,
+		// as the storage's own claim counts it.
+		const onDisk = sessionFile ? readSessionHeaderIdSync(sessionFile) : undefined;
+		if (onDisk !== undefined && onDisk !== claim.sessionId) {
+			this.#giveUpSessionClaims(claim.sessionId, claim);
+			return;
+		}
+		this.#sessionClaim = claim;
+	}
+
+	/**
+	 * Give up every ownership claim this manager holds on `sessionId` at once, `#sessionClaim` when
+	 * it is on that session and every switch's handle on it, without closing the writer: for a
+	 * session that failed closed and writes no more (`AgentSession.switchSession` when the cwd could
+	 * not be changed back), so another process can claim it while this one lives on, also when a
+	 * switch started meanwhile holds the claim in its own handle. Claims on other sessions stay. A
+	 * later write claims anew.
+	 */
+	giveUpSessionClaim(sessionId: string): void {
+		const claim = this.#sessionClaim?.sessionId === sessionId ? this.#sessionClaim : undefined;
+		if (claim) this.#sessionClaim = undefined;
+		this.#giveUpSessionClaims(sessionId, claim);
+	}
+
+	/**
+	 * Give up `claim`, if any, and the claim of every switch's handle on `sessionId`, removing those
+	 * handles, so no holder is left and no later commit attaches one again.
+	 */
+	#giveUpSessionClaims(sessionId: string, claim: OwnedSessionClaim | undefined): void {
+		for (const [handle, held] of this.#switchClaims) {
+			if (held.sessionId !== sessionId) continue;
+			this.#switchClaims.delete(handle);
+			SessionManager.#giveUpClaim(held);
+		}
+		SessionManager.#giveUpClaim(claim);
+	}
+
+	/** Drop one reference to `claim`, releasing its OS lease once the last holder settles. */
+	static #releaseClaimRef(claim: OwnedSessionClaim | undefined): void {
+		if (!claim || claim.refs <= 0) return;
+		if (--claim.refs > 0) return;
+		claim.release?.();
+		claim.release = undefined;
+	}
+
+	/**
+	 * Release `claim`'s OS lease at once regardless of remaining references: by {@link close}, and
+	 * by {@link #giveUpSessionClaims} for a session whose file was replaced or that failed closed.
+	 */
+	static #giveUpClaim(claim: OwnedSessionClaim | undefined): void {
+		if (!claim) return;
+		claim.refs = 0;
+		claim.release?.();
+		claim.release = undefined;
+	}
+
+	/**
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
-	 * sibling candidate the forward move dropped. The entries and the leaf
-	 * stay as they are, a record another writer appended that the move took
-	 * in among them. The session file goes back
+	 * sibling candidate the forward move dropped. The session file goes back
 	 * to the snapshot's own key: on a store that keeps keys as given, a
 	 * relative key's session would otherwise land at the absolute key the
 	 * resolved directory and its name make, apart from the key the restored
 	 * state, its claim and its stored tree name (file storage resolves both to
-	 * one file, and moves there as before). The captured header is
+	 * one file, and moves there as before). The entries and the leaf stay as
+	 * they are, a record another writer appended that the move took in among
+	 * them. The captured header is
 	 * persisted after relocation so a fresh open of the source session sees the
 	 * pre-move metadata, including workspace roots the move filtered out.
 	 * Rollbacks must not re-enter forward-move hooks, so this bypasses
@@ -6597,7 +7791,7 @@ export class SessionManager {
 				`could not relocate the session back to ${snapshot.sessionDir} (${error instanceof Error ? error.message : String(error)}); the session file remains at ${movedFile}`,
 			);
 		}
-		// What the move changed goes back: the cwd, the directory, the file, the header with its title, and the
+		// What the move changed goes back: the cwd, the directories, the file, the header with its title, and the
 		// runtime-only fallback and stashed sibling candidate it dropped. The entries, the leaf and the journal state
 		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
 		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
@@ -6606,6 +7800,7 @@ export class SessionManager {
 			...this.#captureState(),
 			cwd: snapshot.cwd,
 			sessionDir: snapshot.sessionDir,
+			sessionStorageDirs: snapshot.sessionStorageDirs,
 			sessionFile: snapshot.sessionFile,
 			header: snapshot.header,
 			sessionName: snapshot.sessionName,
@@ -6613,6 +7808,7 @@ export class SessionManager {
 			titleUpdatedAt: snapshot.titleUpdatedAt,
 			hasTitleSlot: snapshot.hasTitleSlot,
 			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
+			fallbackSessionDir: snapshot.fallbackSessionDir,
 			taskSiblingCandidate: snapshot.taskSiblingCandidate,
 		});
 		// Persist the captured header so disk and memory agree after a fresh open.
@@ -6643,11 +7839,21 @@ export class SessionManager {
 		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } },
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+		this.#refuseSwitchWhileHeld();
 		const previousSessionFile = this.#sessionFile;
+		const leftMark = this.#leftSessionsMark;
 		const switched: { left?: { id: string; file: string } } = {};
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
+		// The paths this switch left settle before it returns: the session left and each sibling or fork a move off it
+		// made, their writes and the releases of the claims that fence them. A drain of one path waits for that path
+		// alone, so the drains of this manager's current file during the switch no longer cover them; no other
+		// session's writes are waited for.
+		const leftPaths = new Set(this.getLeftSessions(leftMark).map(entry => entry.file));
+		if (previousSessionFile !== undefined && previousSessionFile !== this.#sessionFile)
+			leftPaths.add(previousSessionFile);
+		for (const file of leftPaths) await this.#storage.drain(file).catch(() => undefined);
 		this.#notifySessionFileChanged(previousSessionFile);
 	}
 
@@ -6695,14 +7901,19 @@ export class SessionManager {
 		// the switch's duplicate slot go.
 		const rereads = this.#rereadsItsOwnSession(sessionId, key);
 		let holder: SessionClaimHolder | undefined;
+		let lockedOut = false;
 		let release: (() => void) | null;
 		for (;;) {
 			holder = undefined;
+			lockedOut = false;
 			release = await storage.acquireSessionClaim(sessionId, key, {
 				waitMs: claim.waitMs,
 				onWait: found => {
 					holder = found;
 					claim.onWait?.(found);
+				},
+				onLockedOut: () => {
+					lockedOut = true;
 				},
 				writer: true,
 				handover: rereads || this.#reclaimsJournalHandedToClone(sessionId, key),
@@ -6718,7 +7929,7 @@ export class SessionManager {
 		// The claim is this call's until the load adopts it with the id: every other way out lets it go, a throw, a
 		// file that holds another session by then, or one emptied since its header was read (a new session starts
 		// there, under an id of its own).
-		const claimed = { sessionId, release, holder, adopted: false };
+		const claimed = { sessionId, release, holder, lockedOut, adopted: false };
 		try {
 			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads });
 		} finally {
@@ -6726,11 +7937,165 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * The one archive-recovery decision for {@link open} (with or without
+	 * `throwIfMissing`) and {@link setSessionFile}:
+	 *
+	 * - A requested archive restores, or fails with its cause and retry command.
+	 *   An occupant B at its live destination is an identity conflict.
+	 * - An unpaired live path without a restore record skips inspection. An owned
+	 *   path with absent inspection and no archive keeps ordinary ENOENT/new loading.
+	 * - A live path with evidence (a by-id or legacy record, including a pending
+	 *   bound to its paired archive after a move, or an existing paired archive)
+	 *   restores. A failure falls back to the requested file only after proving a
+	 *   readable header and a fresh valid load, and only if it is not durably
+	 *   incomplete. An identity conflict opens an existing B only as B.
+	 * - Unknown lookup, inspection or archive access falls back the same way.
+	 *
+	 * A missing path with archive evidence therefore never becomes a blank session.
+	 * Remote backends and unrelated paths have no filesystem pair.
+	 */
+	static async #resolveSessionRecovery(requestedFile: string, storage: SessionStorage): Promise<SessionRecovery> {
+		if (!(storage instanceof FileSessionStorage)) return { kind: "none" };
+		if (isArchivedSessionPath(requestedFile)) {
+			try {
+				return { kind: "restored", restored: await restoreArchivedSession(requestedFile) };
+			} catch (error) {
+				throw SessionManager.#recoveryError("Cannot finish archive recovery", requestedFile, requestedFile, error);
+			}
+		}
+		const paired = archivedSessionPathForLive(requestedFile);
+		const inspectionFailure = (error: unknown) =>
+			SessionManager.#recoveryError("Cannot inspect local archive recovery state", requestedFile, paired, error);
+		let archiveFile: string | undefined;
+		try {
+			archiveFile = await archiveForSessionRestore(requestedFile);
+		} catch (error) {
+			const inspection = await inspectSessionRestoreState(requestedFile).catch(() => {
+				throw inspectionFailure(error);
+			});
+			if (inspection.state === "incomplete") throw inspectionFailure(error);
+			return SessionManager.#openRequestedLive(requestedFile, inspectionFailure(error), {
+				message: "Cannot inspect local archive recovery state",
+				path: inspection.state === "unknown" ? inspection.path : requestedFile,
+				error,
+			});
+		}
+		// Keep the by-id lookup above: a moved session can have recovery outside
+		// the sessions tree. Without that evidence an unpaired path is unrelated.
+		if (!paired && archiveFile === undefined) return { kind: "none" };
+		let incomplete = archiveFile !== undefined;
+		if (!incomplete) {
+			const inspection = await inspectSessionRestoreState(requestedFile).catch(error => {
+				throw inspectionFailure(error);
+			});
+			if (inspection.state === "unknown") {
+				return SessionManager.#openRequestedLive(requestedFile, inspectionFailure(inspection.error), {
+					message: "Cannot inspect local archive recovery state",
+					path: inspection.path,
+					error: inspection.error,
+				});
+			}
+			incomplete = inspection.state === "incomplete";
+			archiveFile = paired;
+		}
+		if (!archiveFile) return { kind: "none" };
+		if (!incomplete) {
+			try {
+				if (!(await storage.exists(archiveFile))) return { kind: "none" };
+			} catch (error) {
+				return SessionManager.#afterRecoveryFailure(requestedFile, archiveFile, error);
+			}
+		}
+		try {
+			return { kind: "restored", restored: await restoreArchivedSession(archiveFile, undefined, requestedFile) };
+		} catch (error) {
+			return SessionManager.#afterRecoveryFailure(requestedFile, archiveFile, error);
+		}
+	}
+
+	/** Re-inspect after a failure: a record it left behind, or one already there, is never bypassed. */
+	static async #afterRecoveryFailure(
+		requestedFile: string,
+		archiveFile: string,
+		error: unknown,
+	): Promise<SessionRecovery> {
+		const failure = SessionManager.#recoveryError(
+			"Cannot finish archive recovery",
+			requestedFile,
+			archiveFile,
+			error,
+		);
+		if (error instanceof ArchiveRestoreIdentityError)
+			return SessionManager.#openRequestedLive(requestedFile, failure);
+		const inspection = await inspectSessionRestoreState(requestedFile).catch(() => {
+			throw failure;
+		});
+		if (inspection.state === "unknown") {
+			logger.warn(`Cannot inspect local archive recovery state: ${toError(inspection.error).message}`, {
+				path: inspection.path,
+				error: inspection.error,
+			});
+		}
+		if (inspection.state === "incomplete") throw failure;
+		return SessionManager.#openRequestedLive(requestedFile, failure, {
+			message: "Cannot access paired archive",
+			path: archiveFile,
+			error,
+		});
+	}
+
+	/** Prove a readable session header before offering the requested live file as a fallback. */
+	static async #openRequestedLive(
+		requestedFile: string,
+		failure: Error,
+		warning?: { message: string; path: string; error: unknown },
+	): Promise<SessionRecovery> {
+		const readable = await readSessionHeaderPrefix(requestedFile).catch(() => undefined);
+		if (!readable) throw failure;
+		if (warning) {
+			logger.warn(`${warning.message}; opening the readable live session: ${toError(warning.error).message}`, {
+				path: warning.path,
+				error: warning.error,
+			});
+		}
+		return { kind: "live", failure };
+	}
+
+	static #recoveryError(
+		action: string,
+		requestedFile: string,
+		archiveFile: string | undefined,
+		error: unknown,
+	): Error {
+		return new Error(
+			`${action} for "${requestedFile}": ${toError(error).message}.` +
+				(archiveFile ? ` Retry with \`${archiveRestoreCommand(archiveFile)}\`.` : ""),
+			{ cause: error },
+		);
+	}
+
+	/** Keep the recovery's cause and retry command when its fresh probe or load fails. */
+	static #recoveryLoadError(requestedFile: string, recovery: SessionRecovery, error: unknown): unknown {
+		if (recovery.kind === "live") return recovery.failure;
+		if (recovery.kind === "restored") {
+			return SessionManager.#recoveryError(
+				"Cannot finish archive recovery",
+				requestedFile,
+				recovery.restored.archivePath,
+				error,
+			);
+		}
+		return error;
+	}
+
 	async #setSessionFile(
 		sessionFile: string,
 		options?: Pick<TranscriptLoadOptions, "throwIfMissing" | "preloaded"> & {
 			newSession?: NewSessionOptions;
 			keepClaim?: boolean;
+			/** The archive recovery {@link open} already resolved for this file (see {@link #resolveSessionRecovery}). */
+			recovery?: SessionRecovery;
 			/**
 			 * Set by `#open`, which waited for the file's pending {@link appendCustomEntriesToFile} writes before its
 			 * load, or, for that writer's own load, must not: the load then does not wait for them.
@@ -6744,6 +8109,8 @@ export class SessionManager {
 				sessionId: string;
 				release: (() => void) | null;
 				holder: SessionClaimHolder | undefined;
+				/** Whether the storage reported the claim's final attempt locked out (`onLockedOut`). */
+				lockedOut: boolean;
 				adopted: boolean;
 			};
 			/**
@@ -6753,8 +8120,8 @@ export class SessionManager {
 			 */
 			switched?: { left?: { id: string; file: string } };
 			/**
-			 * {@link open}'s choice of workspace: the cwd of the header it probed, and the session dir
-			 * and launch cwd it chose from. A transcript replaced since records its own, which then chooses.
+			 * {@link open}'s choice of workspace: the cwd of the header it probed, and the session dir and launch
+			 * cwd it chose from. A transcript replaced since records its own, which then chooses.
 			 */
 			opened?: { probedCwd: string | undefined; sessionDir: string | undefined; initialCwd: string | undefined };
 			/**
@@ -6765,101 +8132,79 @@ export class SessionManager {
 			head?: SessionHead;
 		},
 	): Promise<void> {
-		// An append to this file that is still running (a stopped work pool's discards) lands first,
-		// so the session loads it and its next entry follows it. `#open` waits before its own load.
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
-		// Let the old session finish a queued rewrite before its entries and claim are replaced.
+		// A whole rewrite queued for the session left, such as one that reads the entries before the newest compaction's
+		// cut first (#rewriteWithHistory), publishes it, or the sibling it moves to, before the switch reads anything.
 		await this.#pendingWholeRewrite;
 		// Entries that wait for the store to load the session file are written to it before the switch leaves it; when
 		// that load fails, the switch rejects with the failure, as flush() does, and changes nothing.
 		const loadFailure = await this.#writeEntriesWaitingForLoad();
 		if (loadFailure) throw loadFailure;
-		await this.#drainWrites();
-		// A queued write's conflict the drain met starts a recovery (#recoverQueuedConflict): it keeps the other
-		// writer's entries and publishes the transcript again, or moves this session to a sibling. Let it finish, as
-		// flush() does, before the switch gives up the claim and reads the session it leaves: its entries are then
-		// published and its sibling is the session left. Bound: one wait per recovery of a chain, which ends by its
-		// (MAX_WRITE_CONFLICT_RECOVERIES + 1)th, as that one moves the session off as contested. A recovery still
-		// running past the bound reports what it could not publish (#recoverQueuedConflict).
-		for (let pass = 0; this.#queuedConflictRecovery && pass <= MAX_WRITE_CONFLICT_RECOVERIES; pass++) {
-			await this.#queuedConflictRecovery;
-		}
-		// A write the drain or a recovery was the first to see refused can stop the session: it stays the session the
-		// stop judges, and the switch leaves nothing.
-		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
-		// What the drain left: a write while the switch loads shows as new disk work (see the load below).
-		let drainedTail = this.#diskTail;
-		this.#clearDiskError();
-		this.#draftOnlySessionCleanupArmed = false;
-		// A switch gives up the previous file. Opening claims nothing: the first
-		// write does, or claimOpenedSession(), so inspecting a session never counts
-		// as owning it. A reread of the same session under its claim keeps it. A
-		// manager a running agent loop owns re-claims the new file below.
-		if (!options?.keepClaim) {
-			this.#sessionClaim?.release?.();
-			this.#sessionClaim = undefined;
-			this.#forgetMoveOffs();
-		}
+		await this.#drainBeforeSwitch();
 		const switching = options?.switched !== undefined;
 		if (options?.switched) {
-			// Until the load below sets the new file, a write lands in the session left, and a move off it (a write's,
-			// a lease loss's, a follow's or a recovery's) records the sibling it makes there (see #activeSwitch).
 			this.#activeSwitch = options.switched;
-			// A transcript adopted under a refused claim that no follow has forked or moved yet was never this
-			// manager's (see #heldAdoptionFile).
 			if (this.#sessionFile && this.#heldAdoptionFile !== this.#sessionFile) {
 				options.switched.left = { id: this.#sessionId, file: this.#sessionFile };
 			}
 		}
-
 		const priorSessionId = this.#sessionId;
 		const priorSessionFile = this.#sessionFile;
 		const priorCellBeforeRead = {
+			journal: this.#journal,
 			cell: this.#journalProvenance,
 			wholeRevision: this.#journalProvenance.wholeRevision,
 			patchRevision: this.#journalProvenance.patchRevision,
 			quiescent: this.#journalProvenance.activeWholeWrites === 0 && this.#journalProvenance.activePatches === 0,
-			// Read with the cell: a write during the load can move this manager to a sibling, another journal.
-			journal: this.#journal,
 		};
 		const peerCellsBeforeRead = new Map<
 			string,
-			{ cell: JournalProvenance; wholeRevision: number; patchRevision: number; quiescent: boolean; journal: Journal }
+			{
+				journal: Journal;
+				cell: JournalProvenance;
+				wholeRevision: number;
+				patchRevision: number;
+				quiescent: boolean;
+			}
 		>();
-		let resolvedSessionFile: string;
-		let loaded: LoadedTranscript | undefined;
+		let requestedFile = path.resolve(sessionFile);
+		let resolvedSessionFile = requestedFile;
+		let restored: RestoredSession | undefined;
+		let archiveLineage: ArchiveRestoreLineage | undefined;
+		let loaded: LoadedTranscript;
 		let headerCwd: string | undefined;
 		let headerCwdEnterable = false;
+		let reprobedWorkspace: { cwd: string; sessionDir: string } | undefined;
 		try {
 			const refreshWithRead = readsRefreshing(this.#storage);
-			// An earlier probe is only a strategy hint; the refreshing visit below must read the current bytes.
-			const preloaded = refreshWithRead ? undefined : options?.preloaded;
-			// A refreshing store opens with one refreshing read, so it takes no tail read (#loadTranscriptTail): it
-			// reads the whole session, and its stored row with it.
-			const tailRead = !refreshWithRead;
-			// `gc --archive` leaves cold transcripts gzipped outside the sessions
-			// tree. Bring one back to its own path before anything reads or appends
-			// to it: the writer appends raw JSONL, so a `.jsonl.gz` must never
-			// become this manager's session file.
 			// The key the store keeps the session under (#sessionKey): on a store that keeps keys as given, a relative
 			// key it holds, or a new subagent transcript under its parent's own prefix, as given. A same-path whole
 			// probe (`preloaded`, from #open) already selected that key: adoption keeps it without resolving it again.
-			const requestedFile = preloaded
+			requestedFile = options?.preloaded
 				? sessionFile
 				: await SessionManager.#sessionKey(sessionFile, this.#storage, options?.newSession?.parentSession);
-			resolvedSessionFile = isArchivedSessionPath(requestedFile)
-				? (await restoreArchivedSession(requestedFile)).sessionPath
-				: requestedFile;
-			// Keep this point read after pending writes, claim release and archive restoration. On Redis it reads
-			// the transcript and its stored row together; neither the resolver nor #open's earlier workspace probe
-			// can supply this row because another writer may have changed the file while those calls yielded.
-			// Otherwise a key-indexed store answers the synchronous calls on the session file only for a path it
-			// loaded: read it by its key, anew even when an earlier load of its directory holds it, so a file another
-			// process wrote since that load opens as stored, never as missing. `open`'s probe made that read of the
-			// path it names, and read the transcript it hands over whole (`preloaded`) right after it, so the entries
-			// and the index come from one read: load keeps that snapshot unless its scope was released, and only a
-			// release since then can have let go of the key, and the load reads it again then. Its directory is not
-			// loaded; a call on another path loads that path, or the directory it lists.
+			resolvedSessionFile = requestedFile;
+			const recovery =
+				options?.recovery ?? (await SessionManager.#resolveSessionRecovery(requestedFile, this.#storage));
+			restored = recovery.kind === "restored" ? recovery.restored : undefined;
+			if (restored) resolvedSessionFile = restored.sessionPath;
+			// An earlier probe is only a strategy hint on a refreshing store; its read below must read the current bytes.
+			// A recovery never reuses a probe as its transcript either: it reads a fresh valid file through the ordinary
+			// cold loader, fingerprinting the same raw bytes before migration or patch replay.
+			const preloaded = refreshWithRead || recovery.kind !== "none" ? undefined : options?.preloaded;
+			// A refreshing store opens with one refreshing read, so it takes no tail read (#loadTranscriptTail): it
+			// reads the whole session, and its stored row with it. A recovered transcript is read whole too.
+			const tailRead = !refreshWithRead && recovery.kind === "none";
+			// Keep this point read after pending writes and archive restoration. On Redis it reads the transcript and
+			// its stored row together; neither the resolver nor #open's earlier workspace probe can supply this row
+			// because another writer may have changed the file while those calls yielded. Otherwise a key-indexed
+			// store answers the synchronous calls on the session file only for a path it loaded: read it by its key,
+			// anew even when an earlier load of its directory holds it, so a file another process wrote since that
+			// load opens as stored, never as missing. `open`'s probe made that read of the path it names, and read the
+			// transcript it hands over whole (`preloaded`) right after it, so the entries and the index come from one
+			// read: load keeps that snapshot unless its scope was released, and only a release since then can have
+			// let go of the key, and the load reads it again then. Its directory is not loaded; a call on another
+			// path loads that path, or the directory it lists.
 			if (preloaded && resolvedSessionFile === sessionFile) {
 				await this.#storage.load?.({ paths: [resolvedSessionFile] });
 			} else if (!refreshWithRead) {
@@ -6871,112 +8216,134 @@ export class SessionManager {
 				if (liveClone) {
 					const peerCell = liveClone.#journalProvenance;
 					peerCellsBeforeRead.set(handedId, {
+						journal: liveClone.#journal,
 						cell: peerCell,
 						wholeRevision: peerCell.wholeRevision,
 						patchRevision: peerCell.patchRevision,
 						quiescent: peerCell.activeWholeWrites === 0 && peerCell.activePatches === 0,
-						journal: liveClone.#journal,
 					});
 				}
 			}
 			// A session that holds a compaction is read from its newest compaction's cut on, its older entries left
-			// for loadHistory(); an archived copy, and a transcript the caller already read whole, are read whole. So
-			// is one whose claim another process refused: the adoption below moves it to a sibling (or its parent
-			// follow does), published whole, before any await could read the entries before a cut.
+			// for loadHistory(); a recovered transcript (an archived copy among them), and a transcript the caller
+			// already read whole, are read whole. So is one whose claim another process refused: the adoption below
+			// moves it to a sibling (or its parent follow does), published whole, before any await could read the
+			// entries before a cut.
 			const refusedClaim = options?.claimed?.release === null;
-			loaded =
-				(!tailRead || preloaded || resolvedSessionFile !== requestedFile || refusedClaim
-					? undefined
-					: await this.#loadTranscriptTail(resolvedSessionFile, options?.head, options?.throwIfMissing)) ??
-				(await this.#loadTranscript(resolvedSessionFile, {
-					throwIfMissing: options?.throwIfMissing,
-					preloaded,
-					refresh: refreshWithRead,
-				}));
-			if (loaded.invalidHeader) {
-				throw new Error(
-					`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
-				);
+			try {
+				loaded =
+					(!tailRead || preloaded || resolvedSessionFile !== requestedFile || refusedClaim
+						? undefined
+						: await this.#loadTranscriptTail(resolvedSessionFile, options?.head, options?.throwIfMissing)) ??
+					(await this.#loadTranscript(resolvedSessionFile, {
+						throwIfMissing: options?.throwIfMissing || recovery.kind !== "none",
+						preloaded,
+						contentSnapshotBytes: restored?.lineage?.snapshot.bytes,
+						refresh: refreshWithRead,
+					}));
+				if (recovery.kind !== "none" && (loaded.invalidHeader || !loaded.header)) {
+					loaded.coldStore?.close();
+					throw new Error(
+						loaded.invalidHeader
+							? `Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed.`
+							: `Cannot resume session "${resolvedSessionFile}": the session file holds no entries.`,
+					);
+				}
+			} catch (error) {
+				throw SessionManager.#recoveryLoadError(requestedFile, recovery, error);
 			}
-			// Every await of the load runs before the new file is set, so the file, the id and the entries change in
-			// one step: a write in between would claim the session left's id at the new file's path. The load itself
-			// migrates the entries, applies their prune and patch records, and gives the blobs they name their
-			// reference rows (see #loadTranscript).
-			// Another writer can replace the transcript between `open`'s header probe and this load, which reads it
-			// again: the workspace then comes from the header loaded here (#openWorkspace, set with the new file
-			// below), so whether its cwd can be entered is read even when that cwd is this manager's.
-			const opened = options?.opened;
-			const reprobed = opened && loaded.header?.cwd !== opened.probedCwd ? opened : undefined;
-			const recordedCwd = loaded.header?.cwd;
-			if (recordedCwd) {
-				headerCwd = path.resolve(recordedCwd);
+			if (restored?.lineage && Bun.deepEquals(loaded.contentSnapshot, restored.lineage.snapshot)) {
+				archiveLineage = { ...restored.lineage };
+			}
+			try {
+				if (loaded.invalidHeader) {
+					throw new Error(
+						`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
+					);
+				}
+				// Every await of the load runs before the new file is set, so the file, the id and the entries change
+				// in one step: a write in between would claim the session left's id at the new file's path. The load
+				// itself migrates the entries, applies their prune and patch records, and gives the blobs they name
+				// their reference rows (see #loadTranscript).
+				// Another writer can replace the transcript between `open`'s header probe and this load, which reads
+				// it again: the workspace then comes from the header loaded here, by `open`'s own rule
+				// (#openWorkspace), so whether its cwd can be entered is read even when that cwd is this manager's.
+				const opened = options?.opened;
+				const reprobed = opened && loaded.header?.cwd !== opened.probedCwd ? opened : undefined;
+				headerCwd = loaded.header?.cwd ? path.resolve(loaded.header.cwd) : undefined;
 				headerCwdEnterable =
+					headerCwd !== undefined &&
 					(reprobed !== undefined || headerCwd !== path.resolve(this.#cwd)) &&
 					(await directoryIsEnterable(headerCwd));
-			}
-			// A write while the switch loaded went to the session left, or to the sibling a move off it made: let it
-			// land there, and a recovery it started finish, before the new file is set, as the drain above did for the
-			// writes before. A follow is not waited for: one that moves now is recorded (#activeSwitch), and once the
-			// new file is set it moves nothing (#switchedSince). Bound: GAP_DRAIN_PASSES drains. A write's bytes go to
-			// the writer of the file it was made at when it is made (#appendToCurrentSessionFile), so a write after the
-			// last drain still lands in the session left; only its confirmation is not waited for.
-			for (
-				let pass = 0;
-				pass < GAP_DRAIN_PASSES &&
-				(this.#diskTail !== drainedTail ||
-					this.#queuedConflictRecovery ||
-					this.#pendingWholeRewrite ||
-					this.#pendingAppendConfirmations.size > 0);
-				pass++
-			) {
-				await this.#pendingWholeRewrite;
-				await this.#drainWrites();
-				for (let wait = 0; this.#queuedConflictRecovery && wait <= MAX_WRITE_CONFLICT_RECOVERIES; wait++) {
-					await this.#queuedConflictRecovery;
+				if (reprobed) {
+					reprobedWorkspace = await SessionManager.#openWorkspace(
+						loaded.header?.cwd,
+						headerCwdEnterable,
+						resolvedSessionFile,
+						reprobed.sessionDir,
+						reprobed.initialCwd,
+						this.#storage,
+					);
 				}
-				drainedTail = this.#diskTail;
+				// Writes and recoveries during the load still belong to the outgoing transcript: settle them,
+				// including conflict recovery, claim-loss recovery and a whole rewrite that waits for the entries
+				// before the newest compaction's cut, before any target state is adopted.
+				await this.#drainBeforeSwitch();
+				// A close that held its transcript while the target loaded keeps this manager on it.
+				this.#refuseSwitchWhileHeld();
+			} catch (error) {
+				loaded.coldStore?.close();
+				throw error;
 			}
-			// A write in the session left that the gap drains were the first to see refused can stop the session too.
-			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
-			// A writer a write opened since then is the session left's too: its appends go there.
-			if (this.#writer) this.#closeWriterEventually();
-			if (reprobed) {
-				const workspace = SessionManager.#openWorkspace(
-					recordedCwd,
-					headerCwdEnterable,
-					requestedFile,
-					reprobed.sessionDir,
-					reprobed.initialCwd,
-					this.#storage,
-				);
-				this.#cwd = workspace.cwd;
-				this.#sessionDir = path.resolve(workspace.sessionDir);
-			}
-			// `SessionManager.open` derived the session dir from the archive path.
-			// Follow the transcript home, or /new and /branch would write there.
-			if (resolvedSessionFile !== requestedFile && this.#sessionDir === path.dirname(requestedFile)) {
-				this.#sessionDir = path.dirname(resolvedSessionFile);
-			}
-			this.#sessionFile = resolvedSessionFile;
-			// A move owed off the file it had is the session left's: the load below is judged afresh.
-			this.#moveOffOwed = undefined;
-			if (switching) {
-				this.#switchGeneration++;
-				this.#heldAdoptionFile = undefined;
-			}
-		} catch (error) {
-			// A load this switch does not adopt closes the store of older entry bodies it opened, now, not at a collection.
-			loaded?.coldStore?.close();
-			throw error;
 		} finally {
-			if (switching) {
-				this.#activeSwitch = undefined;
-			}
+			if (switching) this.#activeSwitch = undefined;
+		}
+		// Only a target that loaded with a valid header clears the outgoing session's latched failure.
+		this.#clearDiskError();
+		this.#draftOnlySessionCleanupArmed = false;
+		const archiveNotice: SessionArchiveRestoreNotice | undefined =
+			restored && restored.notRestored.length > 0
+				? {
+						reason: "archive-recovery",
+						sessionFile: restored.sessionPath,
+						archiveFile: restored.archivePath,
+						unrestoredArtifacts: restored.unrestoredArtifacts.sort(),
+						notRestored: restored.notRestored,
+						restoreCommand: archiveRestoreCommand(restored.archivePath),
+					}
+				: undefined;
+		if (reprobedWorkspace) {
+			this.#cwd = reprobedWorkspace.cwd;
+			this.#sessionDir = path.resolve(reprobedWorkspace.sessionDir);
+		}
+		// `SessionManager.open` derived the session dir from the archive path.
+		// Follow the transcript home, or /new and /branch would write there.
+		if (restored && this.#sessionDir === path.dirname(requestedFile)) {
+			this.#sessionDir = path.dirname(resolvedSessionFile);
 		}
 		const sourceSize = loaded.sourceSize;
-		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-
 		const { header, titleSlot } = loaded;
+		// A write during the last storage drain or confirmation wait still opened
+		// the outgoing file's writer. Never reuse it after adopting the new file.
+		if (this.#writer) this.#closeWriterEventually();
+		if (!options?.keepClaim) {
+			SessionManager.#releaseClaimRef(this.#sessionClaim);
+			this.#sessionClaim = undefined;
+			this.#forgetMoveOffs();
+		}
+		this.#sessionFile = resolvedSessionFile;
+		// A move owed off the file it had is the session left's: the load below is judged afresh.
+		this.#moveOffOwed = undefined;
+		this.#archiveLineage = archiveLineage;
+		this.#durable = undefined;
+		// An adopted file starts with no refusal, its old path included: the load replaces what a refused write
+		// carried, and a refusal of a later write sets it again.
+		this.#parentLeaseRefusedFile = undefined;
+		if (switching) {
+			this.#switchGeneration++;
+			this.#heldAdoptionFile = undefined;
+		}
+		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 		if (!header) {
 			if (options?.throwIfMissing) {
 				throw new Error(
@@ -6989,6 +8356,7 @@ export class SessionManager {
 			this.#resetToNewSession(options?.newSession, resolvedSessionFile);
 			this.#expectedDiskSize = sourceSize;
 			if (await this.#writeNewSessionFile()) this.#fileIsCurrent = true;
+			this.#setArchiveRestoreNotice(archiveNotice);
 			return;
 		}
 
@@ -7000,7 +8368,7 @@ export class SessionManager {
 		// (extension UI, RPC) would otherwise track a directory the process
 		// cannot enter. Keep the current cwd so the session stays where the
 		// user already is.
-		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && headerCwdEnterable) {
+		if (headerCwdEnterable && headerCwd && headerCwd !== path.resolve(this.#cwd)) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
 			this.#fallbackRuntimeOnly = false;
@@ -7010,6 +8378,7 @@ export class SessionManager {
 			// so workspace changes stay runtime-only until the transcript
 			// is relocated.
 			this.#fallbackRuntimeOnly = true;
+			this.#fallbackSessionDir = undefined;
 		} else {
 			this.#fallbackRuntimeOnly = false;
 		}
@@ -7032,18 +8401,18 @@ export class SessionManager {
 				cell.activePatches === 0 &&
 				cell.wholeRevision === retainedRead.wholeRevision &&
 				cell.patchRevision === retainedRead.patchRevision;
-			this.#resetJournalProvenance(cell, !quiescentAcrossRead);
-			// A reload of this journal keeps the identity it had before the load; one reclaimed from the clone it was
-			// handed to takes the clone's.
-			this.#journal = retainedRead.journal;
+			this.#resetJournalProvenance(cell, !quiescentAcrossRead, retainedRead.journal);
 		} else if (lateReclaimedClone) {
-			this.#resetJournalProvenance(lateReclaimedClone.#journalProvenance, true);
-			this.#journal = lateReclaimedClone.#journal;
+			this.#resetJournalProvenance(lateReclaimedClone.#journalProvenance, true, lateReclaimedClone.#journal);
 		} else {
 			this.#resetJournalProvenance();
-			this.#journal = {};
 		}
 		this.#adoptLoadedTranscript(header, loaded);
+		this.#storedEntries = {
+			file: resolvedSessionFile,
+			generation: this.#entriesGeneration,
+			count: this.#entries.length,
+		};
 		SessionManager.transcriptLoads[loaded.history ? "partial" : "full"]++;
 		this.#expectedDiskSize = sourceSize;
 		this.#oversizedLines = loaded.oversizedLines;
@@ -7058,41 +8427,42 @@ export class SessionManager {
 			loaded.migrated || loaded.malformedRecords > 0 || sourceSize === null
 				? undefined
 				: durableFrontier(this.#entriesGeneration, this.#entries.length, sourceSize);
-		// Storage holds every entry just read, whether or not the frontier can prove it (see #stopLeftEntriesUnsaved).
-		this.#loadedEntries = {
-			file: resolvedSessionFile,
-			generation: this.#entriesGeneration,
-			count: this.#entries.length,
-		};
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
-		if (loaded.sanitized) this.#bodyRevision++;
+		this.#artifactManagerLocalRoot = null;
+		if (loaded.sanitized) this.#noteBodyChanged();
+		// Before the claim adoption below: a move off a session another process holds clears the notice.
+		this.#setArchiveRestoreNotice(archiveNotice);
+		// What the load changed in memory is derived from the stored rows: it is no edit that the file lacks.
+		this.#editsUnpublished = false;
 		// Adopt a lease taken before the load with the id, before any await:
 		// nothing observes the id without its claim, or a held id at all.
 		const claimed = options?.claimed;
 		if (claimed && claimed.sessionId === this.#sessionId) {
 			claimed.adopted = true;
-			// A write while the switch loaded landed in the session left and claimed it again, or a move off it then
-			// claimed the sibling it made: that claim is another id's, not the adopted one. Let it go, or nothing does.
 			const prior = this.#sessionClaim;
 			if (options?.keepClaim && prior?.sessionId === claimed.sessionId && prior.release && claimed.release) {
-				// A reload kept the manager's own claim through the load: the switch's slot duplicates it.
 				claimed.release();
 			} else {
-				if (prior && prior.sessionId !== claimed.sessionId) prior.release?.();
-				this.#sessionClaim = { sessionId: claimed.sessionId, release: claimed.release ?? undefined };
+				SessionManager.#releaseClaimRef(prior);
+				this.#sessionClaim = {
+					sessionId: claimed.sessionId,
+					file: resolvedSessionFile,
+					release: claimed.release ?? undefined,
+					refs: 1,
+				};
 			}
-			// The held session (or a subagent transcript under a held parent) was never this manager's: the switch leaves
-			// the one it had (setSessionFile), so neither the follow's fork nor the move-off records it as left, and a
-			// switch away before the follow forks or moves the transcript does not either.
 			if (!claimed.release) {
 				if (this.#followParentMove({ recordLeft: false })) this.#heldAdoptionFile = this.#sessionFile;
 				else {
 					this.#moveOffSessionFile(
 						"open-elsewhere",
-						{ holder: claimed.holder, why: "another omp process holds its lease" },
+						{
+							holder: claimed.holder,
+							why: "another omp process holds its lease",
+							refusedClaim: { lockedOut: claimed.lockedOut },
+						},
 						undefined,
 						{ recordLeft: false },
 					);
@@ -7101,8 +8471,55 @@ export class SessionManager {
 		}
 		// The agent loop that owns this manager now writes this journal: claim it
 		// here rather than at its first append, so a roster scan cannot offer the
-		// adopted transcript as revivable in between.
+		// adopted transcript as revivable in between. A changed header leaves the
+		// pre-load claim unadopted, not this writer unclaimed.
 		if (this.#writerOwned) this.#claimSession();
+	}
+
+	/**
+	 * Settle outgoing writes, a whole rewrite that waits for the entries before the newest compaction's cut
+	 * ({@link #rewriteWithHistory}), also one a write during the drain starts, and their bounded conflict recoveries,
+	 * without releasing a stopped session's claim. At most {@link MAX_WRITE_CONFLICT_RECOVERIES} further passes.
+	 */
+	async #drainBeforeSwitch(): Promise<void> {
+		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+		for (let pass = 0; pass <= MAX_WRITE_CONFLICT_RECOVERIES; pass++) {
+			// A whole rewrite queued for the session left belongs to it: let it land before the switch.
+			await this.#pendingWholeRewrite;
+			try {
+				await this.#drainAndCloseWriter();
+				await this.#storage.drain(this.#sessionFile);
+			} catch (error) {
+				if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+				if (!this.#queuedConflictRecovery) throw error;
+			}
+			await Promise.all(this.#pendingAppendConfirmations);
+			await this.#queuedConflictRecovery;
+			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+			// A write during the waits above adds its own confirmation, and the claim it was made under goes next.
+			const unconfirmed = this.#pendingAppendConfirmations.size > 0;
+			if (!unconfirmed && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) return;
+		}
+	}
+
+	/**
+	 * {@link #drainAndCloseWriter} once a whole rewrite queued for the outgoing session
+	 * ({@link #pendingWholeRewrite}) has settled, its queued-conflict recovery included, and
+	 * again while the drain queued another. That recovery publishes to whatever file the
+	 * manager holds when it runs, so it must end before the caller replaces the identity.
+	 * Rejects with the first drain failure, after the loop.
+	 */
+	async #drainAfterQueuedWholeRewrite(): Promise<void> {
+		let failure: unknown;
+		do {
+			await this.#pendingWholeRewrite;
+			try {
+				await this.#drainAndCloseWriter();
+			} catch (error) {
+				failure ??= error;
+			}
+		} while (this.#pendingWholeRewrite);
+		if (failure !== undefined) throw failure;
 	}
 
 	/** Make a {@link LoadedTranscript} this manager's entries, under `header`. */
@@ -7111,9 +8528,11 @@ export class SessionManager {
 		this.#history = loaded.history;
 		this.#historyLoad = undefined;
 		this.#entries = loaded.entries;
+		this.#reducerReads = openReducerReads();
 		this.#loadRevision++;
 		this.#readRevision++;
 		this.#index = loaded.index;
+		this.#entryIndexes = loaded.entryIndexes;
 		// The load built the index unfenced, to place the cold boundary on the entries it read; walks now meet the cut.
 		if (loaded.history) this.#index.setFence(this.#pathFence);
 		this.#resetColdCut(loaded.coldStore, false);
@@ -7442,7 +8861,7 @@ export class SessionManager {
 
 	/**
 	 * Put `older`, the entries before the cut, before the entries from the cut on that this manager holds: every count
-	 * of the entries ({@link #durable}, {@link #loadedEntries}, a refused switch) now counts from the file's first
+	 * of the entries ({@link #durable}, {@link #storedEntries}, a refused switch) now counts from the file's first
 	 * entry, the index is built again without its fence and keeps its leaf, and the prune and patch records of the
 	 * whole session apply to the older entries as a load applies them.
 	 */
@@ -7462,13 +8881,13 @@ export class SessionManager {
 				durable.confirmedAhead.set(start + shift, { end: confirmed.end + shift, bytes: confirmed.bytes });
 			}
 		}
-		const loaded = this.#loadedEntries;
-		if (loaded?.generation === generation) {
-			this.#loadedEntries = { file: loaded.file, generation: this.#entriesGeneration, count: loaded.count + shift };
+		const stored = this.#storedEntries;
+		if (stored?.generation === generation) {
+			this.#storedEntries = { file: stored.file, generation: this.#entriesGeneration, count: stored.count + shift };
 		}
 		const refused = this.#refusedSessionSwitch;
 		if (refused?.generation === generation) {
-			this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: refused.count + shift };
+			this.#refusedSessionSwitch = { ...refused, generation: this.#entriesGeneration, count: refused.count + shift };
 		}
 		for (const id of older.oversizedLines) this.#oversizedLines.add(id);
 		this.#history = undefined;
@@ -7478,25 +8897,33 @@ export class SessionManager {
 		if (leaf !== null && this.#index.has(leaf)) this.#index.setLeaf(leaf);
 		this.#loadRevision++;
 		const hydrated: SessionEntry[] = [];
-		const targets = wholeTargetsOf(new Map(older.entries.map(entry => [entry.id, entry])), hydrated);
+		const replayed = new Set<SessionEntry>();
+		const targets = targetsNoting(
+			wholeTargetsOf(new Map(older.entries.map(entry => [entry.id, entry])), hydrated),
+			replayed,
+		);
 		const pruned = applyToolResultPrunes(this.#entries, targets);
 		const patched = applyEntryPatches(this.#entries, targets);
 		let sanitized = false;
 		for (const entry of older.unsanitized) {
 			if (hydrateColdEntry(entry, { resolveBlobs: false })) hydrated.push(entry);
-			if (SessionManager.#sanitizeLoadedEntry(entry)) sanitized = true;
+			if (SessionManager.#sanitizeLoadedEntry(entry)) {
+				sanitized = true;
+				replayed.add(entry);
+			}
 		}
+		this.#noteChanged(replayed);
 		if (this.#coldStoreEnabled) {
 			for (const entry of hydrated) convertToColdEntry(entry, () => this.#openColdStore());
 		}
-		if (pruned || patched) this.#bodyRevision++;
+		if (pruned || patched) this.#noteBodyChanged();
 		this.#loadedMalformedRecords += older.malformedRecords;
 		// As on a full open, migrations and malformed records invalidate the append frontier; sanitization also
 		// requires the next write to republish, but does not change which stored entries the frontier accounts for.
 		const republish = older.migrated || older.malformedRecords > 0;
 		if (republish) this.#durable = undefined;
 		if (republish || sanitized) {
-			this.#bodyRevision++;
+			this.#noteBodyChanged();
 			this.#rewriteRequired = true;
 		}
 		warnRepairedUsage(older.repairedUsage);
@@ -7547,6 +8974,7 @@ export class SessionManager {
 		if (options.preloaded) return visitLoadedSession(options.preloaded, visit);
 		return visitSessionFile(filePath, this.#storage, visit, {
 			throwIfMissing: options.throwIfMissing,
+			contentSnapshotBytes: options.contentSnapshotBytes,
 			refresh: options.refresh,
 		});
 	}
@@ -7554,7 +8982,11 @@ export class SessionManager {
 	/** Whether `filePath` has non-header entries and none of them has an id. */
 	async #transcriptIsUnindexed(filePath: string, options: TranscriptLoadOptions): Promise<boolean> {
 		const count = new UnindexedCount();
-		await this.#visitTranscript(filePath, options, entry => !count.add(entry));
+		await this.#visitTranscript(
+			filePath,
+			{ ...options, contentSnapshotBytes: undefined },
+			entry => !count.add(entry),
+		);
 		return count.unindexed;
 	}
 
@@ -7602,6 +9034,8 @@ export class SessionManager {
 		const named = this.#blobs.tier ? new Map<string, string | undefined>() : undefined;
 		const entries: SessionEntry[] = [];
 		const index = new SessionEntryIndex();
+		// Fresh entry indexes, noted in this pass and adopted with the entries.
+		const indexes = freshEntryIndexes(entries);
 		const intake: {
 			store: ColdEntryStore | undefined;
 			/** Entries before this index were offered to the store by a compaction's kept start. */
@@ -7654,7 +9088,7 @@ export class SessionManager {
 				}
 				migration.migrate(raw);
 				if (raw.type === "session" && fork) return;
-				let entry = raw as SessionEntry;
+				const entry = raw as SessionEntry;
 				if (
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
@@ -7663,15 +9097,10 @@ export class SessionManager {
 					repairedUsage++;
 				}
 				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
-				// A resume record holds the source's spend and copies of its entries as the source holds them, which
-				// these forks change: the copy goes without it, and a resume of it reads its entries in whole.
-				if ((fork?.resetInheritedCost || fork?.seance) && entry.type === "compaction") delete entry.resume;
-				if (fork?.seance && entry.type === "session_init") entry = SessionManager.#neutralizedSessionInit(entry);
-				// The source's list candidates belong to its requested model, not to the consult, whose own model list
-				// alone gives it candidates: an inert copy keeps the tree position, and no restore reads it.
-				if (fork?.seance && entry.type === "custom" && entry.customType === MODEL_CANDIDATES_ENTRY_TYPE) {
-					entry = { ...entry, customType: `source_${MODEL_CANDIDATES_ENTRY_TYPE}` };
-				}
+				// A resume record holds the source's spend and copies of its entries as the source holds them, which a
+				// fork that resets the inherited cost changes: the copy goes without it, and a resume of it reads its
+				// entries in whole.
+				if (fork?.resetInheritedCost && entry.type === "compaction") delete entry.resume;
 				if (
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
@@ -7681,6 +9110,7 @@ export class SessionManager {
 				}
 				entries.push(entry);
 				index.insert(entry);
+				noteEntry(indexes, entry, entries.length - 1);
 				// Before the entry can go cold: the blobs it names, which the open writes back and references.
 				if (named) collectBlobRefNames(entry, named);
 				if (this.#coldStoreEnabled && entry.type === "compaction") {
@@ -7709,12 +9139,15 @@ export class SessionManager {
 			}
 			if (header && !migration) migration = startMigration(header);
 			index.settleLeaf(entries);
-			const boundary = this.#coldStoreEnabled ? coldBoundary(entries, index.branchView(), undefined) : undefined;
+			const boundary = this.#coldStoreEnabled
+				? coldBoundary(entries, index.branchView(), undefined, index.branchFacts())
+				: undefined;
 			if (boundary) hydrateKeptEntries(entries, boundary, { resolveBlobs: false });
 			// Prune records, then patch records, apply after migration, to targets
 			// made whole without their images (wholeTargetsOf); convertColdEntries
 			// below returns those to the store.
-			const targets = wholeTargetsOf(index);
+			const replayed = new Set<SessionEntry>();
+			const targets = targetsNoting(wholeTargetsOf(index), replayed);
 			applyToolResultPrunes(entries, targets);
 			applyEntryPatches(entries, targets);
 			// Sanitize after the load-time passes, as a load of the whole transcript
@@ -7722,14 +9155,20 @@ export class SessionManager {
 			// and each entry the stream found replay metadata on, made whole for it.
 			for (const entry of intake.unsanitized) hydrateColdEntry(entry, { resolveBlobs: false });
 			for (const entry of entries) {
-				if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) sanitized = true;
+				if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) {
+					sanitized = true;
+					replayed.add(entry);
+				}
 			}
+			noteChanged(indexes, replayed);
 			// Put in the store every entry the boundary leaves cold that the load
 			// holds whole: one the stream kept whole after the newest compaction's
 			// kept start that the leaf's path leaves, and one a load-time pass
 			// (writing through an accessor) or the replay-metadata stripping made
 			// whole, which goes back with the values it now holds.
 			if (boundary) convertColdEntries(entries, boundary, openStore, { paced: true });
+			// The load decided every entry against the boundary: what it made whole is no write for a re-cool to take.
+			intake.store?.takeHydrated(entry => index.get((entry as SessionEntry).id) === entry);
 			// The blobs this session names get its reference rows, so another session's delete keeps them: those
 			// of every entry the stream read (`named`), the ones now cold included. A fork's come with its own write.
 			// The active snapcompact compaction is looked up among every entry, since a cold entry (a patch record)
@@ -7749,6 +9188,7 @@ export class SessionManager {
 				header: visited.invalidHeader ? undefined : header,
 				entries,
 				index,
+				entryIndexes: indexes,
 				coldStore: intake.store,
 				migrated: migration?.needed ?? false,
 				sanitized,
@@ -7760,6 +9200,45 @@ export class SessionManager {
 			intake.store?.close();
 			throw error;
 		}
+	}
+
+	/**
+	 * Reserve a caller-chosen persistent id before a live agent disconnects or clears its context.
+	 * The outgoing session and its claim stay untouched. Pass the handle to {@link newSession}, or
+	 * dispose it when the transition does not commit. Uses the same ownership claims as session writes:
+	 * the reserved claim is the new session's writer claim once {@link newSession} consumes it.
+	 */
+	reserveNewSessionId(options?: NewSessionOptions): NewSessionClaim | undefined {
+		const sessionId = options?.sessionId;
+		if (!this.#persist || sessionId === undefined || !this.#storage.claimSession) return undefined;
+		const sessionDir =
+			options?.sessionDir ?? (this.#fallbackRuntimeOnly ? this.#newSessionDirInFallback() : this.#sessionDir);
+		const timestamp = nowIso();
+		const sessionFile = path.join(path.resolve(sessionDir), `${fileSafeTimestamp(timestamp)}_${sessionId}.jsonl`);
+		const workspace = normalizeSessionWorkspace({
+			cwd: this.#cwd,
+			directories: options?.additionalDirectories ?? [],
+		});
+		const release = this.#storage.claimSession(sessionId, sessionFile, {
+			draftCwd: this.#cwd,
+			draftDirectories: additionalWorkspaceDirectories(workspace),
+			writer: true,
+			onLost: () => this.#onSessionClaimLost(sessionId),
+		});
+		if (release === null) throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+		const handle: NewSessionClaim = {
+			sessionId,
+			sessionFile,
+			timestamp,
+			[Symbol.dispose]: () => {
+				const claim = this.#switchClaims.get(handle);
+				if (!claim) return;
+				this.#switchClaims.delete(handle);
+				SessionManager.#releaseClaimRef(claim);
+			},
+		};
+		this.#switchClaims.set(handle, { sessionId, file: sessionFile, release, refs: 1 });
+		return handle;
 	}
 
 	/**
@@ -7777,13 +9256,125 @@ export class SessionManager {
 	 *
 	 * Entries the previous session's file is missing are appended first, and
 	 * entries that wait for the store to load that file are written once the
-	 * load lands (see {@link #writeEntriesWaitingForLoad}). When that fails,
-	 * this rejects with the failure and switches nothing; calling again for the
-	 * same unsaved entries switches anyway, abandoning them.
+	 * load lands (see {@link #writeEntriesWaitingForLoad}). An in-place edit a
+	 * store refused is written whole, except for a `drop`. When any of that
+	 * fails, this rejects with the failure and switches nothing; calling again
+	 * for the same unsaved state switches anyway, abandoning it.
+	 * An explicit persistent id is reserved before draining or resetting the outgoing session.
+	 * A caller that must tear down a live agent first can supply a claim from {@link reserveNewSessionId}.
 	 */
-	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+	async newSession(options?: NewSessionOptions, reservation?: NewSessionClaim): Promise<string | undefined> {
+		using nextClaim =
+			reservation ?? (options?.sessionId === undefined ? undefined : this.reserveNewSessionId(options));
+		// An automatic fork that kept nothing went back to the start of the conversation it leaves.
+		const origin =
+			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
+				? await this.resolveBranchOrigin(null)
+				: undefined;
+		if (options?.drop === true) await this.#saveOrRefuse(options);
+		else if (!this.isSavedForNewSession()) await this.#saveToLeave();
+		if (options?.drop !== true && !this.isSavedForNewSession()) throw new SessionStillWrittenError();
+		if (options?.drop !== true) this.#logLostEdit();
+		this.#refusedSessionSwitch = undefined;
+		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
+		const sessionFile = this.#resetToNewSession(options, undefined, origin, nextClaim);
+		if (options?.drop !== true) await this.ensureOnDisk();
+		return sessionFile;
+	}
+
+	/**
+	 * What {@link newSession} asks first, for a caller that ends other parts of the session for the switch: it asks before
+	 * it does, and again until {@link isSavedForNewSession}. {@link newSession} then leaves in the step that calls it.
+	 */
+	async saveBeforeNewSession(): Promise<void> {
+		try {
+			await this.#flushForLeaving();
+		} catch (error) {
+			if (!this.#abandonsUnsaved()) {
+				this.#refusedSessionSwitch = this.#unsavedState();
+				throw error;
+			}
+		}
+		await this.#saveToLeave();
+	}
+
+	/** Whether nothing was recorded or changed since {@link saveBeforeNewSession} resolved. */
+	isSavedForNewSession(): boolean {
+		const saved = this.#savedToLeave;
+		return (
+			!this.#pendingWholeRewrite &&
+			saved?.generation === this.#entriesGeneration &&
+			saved.count === this.#entries.length &&
+			saved.revision === this.#bodyRevision
+		);
+	}
+
+	/**
+	 * {@link #saveOrRefuse}, until the store has confirmed what was recorded while it answered too: what it has not
+	 * confirmed it can still refuse.
+	 */
+	async #saveToLeave(): Promise<void> {
+		await this.#saveOrRefuse();
+		for (let pass = 0; this.#lacksSave(); pass++) {
+			if (pass === LEAVE_PASSES) throw new SessionStillWrittenError();
+			await Promise.all(this.#pendingAppendConfirmations);
+			await this.#saveOrRefuse();
+		}
+		this.#savedToLeave = this.#unsavedState();
+	}
+
+	/**
+	 * {@link flush}, for a caller that leaves the session for another one. flush() only appends to a file it knows. Where
+	 * it knows none (the whole write was refused, or the load owes one) and storage is not proven to hold every entry,
+	 * this writes the session whole.
+	 */
+	async #flushForLeaving(): Promise<void> {
+		let failure: unknown;
+		try {
+			await this.flush();
+		} catch (error) {
+			failure = error;
+		}
+		if (!this.#exclusiveStop && this.#durable?.generation !== this.#entriesGeneration && this.#lacksEntries()) {
+			await this.#rewriteAtomically();
+			return this.flush();
+		}
+		if (failure !== undefined) throw failure;
+	}
+
+	/**
+	 * Whether the store lacks something of the session that is left, beyond what an earlier refusal gives up: an edit, or
+	 * an entry it has not confirmed. A journal awaiting a republish switches as before.
+	 */
+	#lacksSave(): boolean {
+		if (this.#abandonsUnsaved()) return false;
+		if (this.#owesEdit()) return !(this.#refusedForTheseEdits() && this.#holdsEveryEntry());
+		return (
+			this.#durable?.generation === this.#entriesGeneration &&
+			this.#shouldHaveSessionFile() &&
+			!this.#holdsEveryEntry()
+		);
+	}
+
+	/** Whether a way out was refused for the unsaved state as it is now: the next call leaves it behind. */
+	#abandonsUnsaved(): boolean {
+		return this.#refusedSessionSwitch?.count === this.#entries.length && this.#refusedForTheseEdits();
+	}
+
+	/** Whether a way out was refused with the in-place edits as they are now, whatever entries came since. */
+	#refusedForTheseEdits(): boolean {
 		const refused = this.#refusedSessionSwitch;
-		const abandoning = refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
+		return (
+			refused?.generation === this.#entriesGeneration &&
+			(refused.revision ?? this.#bodyRevision) === this.#bodyRevision
+		);
+	}
+
+	/** Save what this session has not stored, or refuse to leave it; the second call for the same leaves it behind. */
+	async #saveOrRefuse(options?: NewSessionOptions): Promise<void> {
+		// The outgoing session's queued whole rewrite settles before its state is read for the checks below.
+		await this.#pendingWholeRewrite;
+		const abandoning = this.#abandonsUnsaved();
 		// A load still running writes what waited for it when it lands: let it land in the session it belongs to. An
 		// abandoning call loads nothing again.
 		let loadFailure: Error | undefined;
@@ -7800,10 +9391,11 @@ export class SessionManager {
 		if (unsaved) await this.#healMissingEntriesAndSettle();
 		let failure: unknown;
 		try {
-			await this.#drainAndCloseWriter();
+			await this.#drainAfterQueuedWholeRewrite();
 		} catch (error) {
 			failure = error;
 		}
+		this.#refuseSwitchWhileHeld();
 		const unsavedAfterDrain =
 			!abandoning &&
 			this.#persist &&
@@ -7811,7 +9403,7 @@ export class SessionManager {
 			this.#durable?.generation === this.#entriesGeneration &&
 			this.#hasUnsavedEntries();
 		if ((loadFailure || unsaved || unsavedAfterDrain) && this.#hasUnsavedEntries()) {
-			this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: this.#entries.length };
+			this.#refusedSessionSwitch = this.#unsavedState();
 			throw (
 				loadFailure ??
 				failure ??
@@ -7820,11 +9412,7 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
-		this.#refusedSessionSwitch = undefined;
-		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
-		const sessionFile = this.#resetToNewSession(options);
-		if (options?.drop !== true) await this.ensureOnDisk();
-		return sessionFile;
+		if (options?.drop !== true) await this.#writeOwedEdit();
 	}
 
 	/**
@@ -7864,6 +9452,9 @@ export class SessionManager {
 	 *   The next
 	 *   {@link newSession} for the same entries switches without appending
 	 *   the ones the file is missing, so it writes nothing to it.
+	 *
+	 * Storage also purges this session's history.db rows, including a recap
+	 * journal set through {@link setRecapJournalPath}, once the transcript is gone.
 	 */
 	async dropSession(sessionPath: string): Promise<void> {
 		const sessionFile = this.#sessionFile;
@@ -7871,7 +9462,9 @@ export class SessionManager {
 		if (sessionFile === undefined || !sameSessionKey(this.#storage, sessionFile, sessionPath)) {
 			await this.#drainAndCloseWriter();
 			try {
-				await SessionManager.deleteSessionFile(sessionPath, this.#storage);
+				await SessionManager.deleteSessionFile(sessionPath, this.#storage, {
+					recapJournalPath: this.#recapJournalPath,
+				});
 			} catch (err) {
 				if (!isEnoent(err)) throw err;
 			}
@@ -7903,7 +9496,9 @@ export class SessionManager {
 			}
 			let failure: unknown;
 			try {
-				await this.#storage.deleteSessionWithArtifacts(sessionPath);
+				await SessionManager.deleteSessionFile(sessionPath, this.#storage, {
+					recapJournalPath: this.#recapJournalPath,
+				});
 			} catch (err) {
 				if (!isEnoent(err)) failure = err;
 			}
@@ -7965,8 +9560,10 @@ export class SessionManager {
 	/** End the persistence of `sessionFile`, which {@link dropSession} deleted, when it is still the current file. */
 	#endDroppedSessionFile(sessionFile: string): void {
 		if (this.#sessionFile !== sessionFile) return;
+		this.#droppedSessionFile = sessionFile;
 		this.#sessionFile = undefined;
 		this.#durable = undefined;
+		this.#parentLeaseRefusedFile = undefined;
 		this.#refusedSessionSwitch = undefined;
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
@@ -7975,9 +9572,8 @@ export class SessionManager {
 		this.#rewriteRequired = false;
 		this.#draftOnlySessionCleanupArmed = false;
 		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
-		this.#sessionClaim?.release?.();
-		this.#sessionClaim = undefined;
+		this.#artifactManagerLocalRoot = null;
+		this.giveUpSessionClaim(this.#sessionId);
 	}
 
 	/** The pending {@link dropSession} deleting the current session file, if one is running. */
@@ -8031,8 +9627,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * Load `file` by key before resuming writes that depend on the index.
-	 * After a seal those writes belong to close. A failure is latched with the failed scope.
+	 * Start the load of `file` by its key as {@link #scopeLoad}. When it lands, the entries that waited are written
+	 * as an append would write them, or, after a {@link seal}, left to {@link close} ({@link #closeOwesPublish}); a
+	 * failed load is reported as a failed write is, and kept as {@link #failedScopeLoad}.
 	 */
 	#startScopeLoad(file: string): void {
 		const load: Promise<void> = (async () => {
@@ -8080,11 +9677,12 @@ export class SessionManager {
 	 * taken before anything is deleted and held until the delete has run, so
 	 * the delete meets the write fence like any other write; a claim this
 	 * process holds already is shared. Other storages delete as before. ENOENT
-	 * propagates.
+	 * propagates. `options` selects the history, stats and recap stores to purge.
 	 */
 	static async deleteSessionFile(
 		sessionPath: string,
 		storage: SessionStorage = defaultSessionStorage(),
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
 		let release = (): void => {};
 		if (storage.acquireSessionClaim) {
@@ -8100,20 +9698,95 @@ export class SessionManager {
 			}
 		}
 		try {
-			await storage.deleteSessionWithArtifacts(sessionPath);
+			await storage.deleteSessionWithArtifacts(sessionPath, options);
 		} finally {
 			release();
 		}
 	}
 
 	/**
-	 * Fork the current session into a new file with the same entries.
-	 * Entries that wait for a key-indexed store to load the current file are
-	 * written to it first; when that load fails, the fork rejects with the
-	 * failure and changes nothing.
-	 * @returns the old and new session file paths, or undefined when not persisting.
+	 * Where a rewind, edit or retry of this session keeping the conversation through `leafId` (null: nothing)
+	 * branches off: the nearest session up this one's `branchOf` chain whose own turns, not the prefix it
+	 * copied, hold `leafId`. Each step up reads that session's header from the session directory; one that
+	 * cannot be read ends the walk at its id. Pass the result to {@link createBranchedSession} as `origin`.
 	 */
-	async fork(): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
+	async resolveBranchOrigin(leafId: string | null): Promise<SessionBranchOrigin> {
+		const target = this.#entryPosition(leafId);
+		let id = this.#sessionId;
+		let header: SessionHeader | undefined = this.#header;
+		const seen = new Set<string>([id]);
+		for (;;) {
+			const up = header && this.#branchesPast(header, leafId, target);
+			if (!up || seen.has(up)) break;
+			id = up;
+			seen.add(id);
+			header = await this.#readSessionHeader(id);
+		}
+		return { forkedAt: leafId, branchOf: id };
+	}
+
+	/** Position of `leafId` in this session's entries (-1: none). */
+	#entryPosition(leafId: string | null): number {
+		return leafId === null ? -1 : this.#entries.findIndex(entry => entry.id === leafId);
+	}
+
+	/**
+	 * The session `header` branches off when `leafId` (at `target` in this file) lies in the prefix `header`'s
+	 * session copied, else undefined. A copied prefix is written first, so an entry at or before a session's
+	 * `forkedAt` in file order is its parent's turn; a `forkedAt` this file lacks lies past its prefix.
+	 */
+	#branchesPast(header: SessionHeader, leafId: string | null, target: number): string | undefined {
+		const { forkedAt, branchOf } = header;
+		if (!isAutomaticForkTrigger(header.forkTrigger) || !branchOf || forkedAt === undefined) return undefined;
+		const end = forkedAt === null ? -1 : this.#entryPosition(forkedAt);
+		const copied = leafId === null || (forkedAt !== null && (end < 0 || target <= end));
+		return copied ? branchOf : undefined;
+	}
+
+	/**
+	 * The header of session `id` in this session's directory, read from its file's stored prefix; undefined if
+	 * absent. A session file is named `<time>_<id>.jsonl`, except one a resume by path kept writing
+	 * (`current.jsonl`): files with other names are read only when that name misses. A key-indexed store lists only
+	 * a directory it loaded, so the directory is loaded first.
+	 */
+	async #readSessionHeader(id: string): Promise<SessionHeader | undefined> {
+		if (!this.#persist) return undefined;
+		await this.#storage.load?.({ dirs: [this.#sessionDir] });
+		const files = this.#storage.listFilesSync(this.#sessionDir, "*.jsonl");
+		const named = files.filter(file => parseSessionFileName(file)?.id === id);
+		const others = files.filter(file => !parseSessionFileName(file));
+		for (const file of [...named, ...others]) {
+			try {
+				const [prefix] = await readStoredSlices(this.#storage, file, SESSION_HEADER_PEEK_BYTES, 0);
+				const header = sessionHeaderFromPrefix(Buffer.from(prefix))?.header;
+				if (header?.id === id) return header;
+			} catch {
+				// An unreadable file is not the one.
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * Fork the current session into a new file with the same entries. With `subagentTree`, the spend of the
+	 * session's subagent tree, the fork records what the copy already holds as its {@link SessionHeader.forkBaseline}.
+	 * Entries that wait for a key-indexed store to load the current file are written to it first; when that load
+	 * fails, the fork rejects with the failure and changes nothing.
+	 * With `copyArtifacts`, the old session's artifacts are copied into the new one's once its file is written; a
+	 * reader of them waits from before the write until the copy ends.
+	 * `expectedSource` binds a caller's hydrated tree to the source after every preparation await; a mismatch throws
+	 * {@link SessionForkSourceChangedError} before replacement. `beforeCommit` synchronously supplies `subagentTree`
+	 * at that boundary, so caller admission checks and the tree's spend cannot become stale across another await.
+	 * @returns the old and new session file paths, and that copy (`artifactsCopied`), or undefined when not persisting.
+	 */
+	async fork(
+		subagentTree?: SubagentTreeSpend,
+		options?: {
+			copyArtifacts?: boolean;
+			expectedSource?: { sessionFile: string | undefined; sessionId: string };
+			beforeCommit?: () => SubagentTreeSpend;
+		},
+	): Promise<{ oldSessionFile: string; newSessionFile: string; artifactsCopied?: Promise<void> } | undefined> {
 		if (!this.#persist || !this.#sessionFile) return undefined;
 		// The fork's file holds every entry: those before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
@@ -8122,23 +9795,33 @@ export class SessionManager {
 		// fails, the fork rejects with the failure, as flush() does, and changes nothing.
 		const loadFailure = await this.#writeEntriesWaitingForLoad();
 		if (loadFailure) throw loadFailure;
-		await this.#drainAndCloseWriter();
-		this.#clearDiskError();
-		this.#reconcileSessionDirForFallback();
+		await this.#drainAfterQueuedWholeRewrite();
+		this.#refuseSwitchWhileHeld();
 		// Read once the drain is over: a write it ran can move the session to a sibling, which is the session
 		// this fork leaves and copies.
 		const oldSessionFile = this.#sessionFile;
-		if (!oldSessionFile) return undefined;
 		const parentSessionId = this.#sessionId;
+		const expected = options?.expectedSource;
+		if (expected && (expected.sessionFile !== oldSessionFile || expected.sessionId !== parentSessionId)) {
+			throw new SessionForkSourceChangedError();
+		}
+		if (oldSessionFile && options?.beforeCommit) subagentTree = options.beforeCommit();
+		this.#clearDiskError();
+		this.#reconcileSessionDirForFallback();
+		if (!oldSessionFile) return undefined;
 		this.#recordLeftSession(parentSessionId, oldSessionFile);
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		this.#archiveLineage = undefined;
+		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
+		this.#durable = undefined;
 		this.#expectedDiskSize = null;
 		this.#oversizedLines = new Set();
 		this.#durable = undefined;
+		this.#parentLeaseRefusedFile = undefined;
 		this.#header = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
@@ -8147,10 +9830,14 @@ export class SessionManager {
 			titleSource: this.#header.titleSource ?? this.#titleSource,
 			timestamp,
 			cwd: this.#cwd,
+			origin: this.#origin,
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 			parentSession: parentSessionId,
+			forkTrigger: "fork",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			taskPromptCacheKey: this.#header.taskPromptCacheKey,
+			inheritedThroughEntryId: inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
+			forkBaseline: subagentTree && this.#forkBaseline(subagentTree),
 		};
 		this.#sessionName = this.#header.title;
 		this.#titleSource = this.#header.titleSource;
@@ -8161,15 +9848,29 @@ export class SessionManager {
 		this.#forceFileCreation = true;
 		this.#draftOnlySessionCleanupArmed = false;
 		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
+		this.#artifactManagerLocalRoot = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
-		this.#resetJournalProvenance();
-		// The fork is another journal that holds the same entries under the same ids.
-		this.#journal = { copiedFrom: this.#journal };
+		this.#resetJournalProvenance(undefined, undefined, { copiedFrom: this.#journal });
 
-		await this.#rewriteAtomically();
+		const reservedCopy = options?.copyArtifacts ? reserveArtifactCopy(this.#sessionFile) : undefined;
+		if (reservedCopy) this.#pendingArtifactCopy = reservedCopy;
+		try {
+			await this.#rewriteAtomically();
+		} catch (error) {
+			reservedCopy?.settle();
+			if (reservedCopy && this.#pendingArtifactCopy === reservedCopy) {
+				this.#pendingArtifactCopy = undefined;
+				this.#artifactManager = null;
+				this.#artifactManagerLocalRoot = null;
+			}
+			throw error;
+		}
+		if (reservedCopy) {
+			reservedCopy.settle(copySessionArtifacts(oldSessionFile, this.#sessionFile, this.#storage));
+		}
+		const artifactsCopied = reservedCopy?.done;
 		this.#notifySessionFileChanged(oldSessionFile);
-		return { oldSessionFile, newSessionFile: this.#sessionFile };
+		return { oldSessionFile, newSessionFile: this.#sessionFile, artifactsCopied };
 	}
 
 	/**
@@ -8210,7 +9911,38 @@ export class SessionManager {
 	 * at the source on refusal or successful rollback.
 	 */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
-		await this.#moveTo(newCwd, targetSessionDir, undefined);
+		// Resolve a provable no-op without the migrating directory resolver or
+		// gc.lock. Real moves resolve again under the lock after any wait. A store
+		// that keeps keys as given holds a relative key and the absolute key it
+		// resolves to as two sessions, so only the session directory's own key is
+		// one already in place.
+		if (
+			path.resolve(newCwd) === path.resolve(this.#cwd) &&
+			!this.#fallbackRuntimeOnly &&
+			(!this.#sessionFile ||
+				sameSessionKey(
+					this.#storage,
+					this.#sessionFile,
+					path.join(path.resolve(this.#sessionDir), path.basename(this.#sessionFile)),
+				))
+		) {
+			const target = targetSessionDir ? path.resolve(targetSessionDir) : undefined;
+			const managedRoot = target ? undefined : resolveManagedSessionRoot(this.#sessionDir, this.#cwd);
+			if (
+				target === path.resolve(this.#sessionDir) ||
+				(!target &&
+					managedRoot !== undefined &&
+					path.resolve(sessionDirForCwd(this.#cwd, managedRoot)) === path.resolve(this.#sessionDir))
+			) {
+				if (target) this.#rememberSessionStorageDir(target);
+				return;
+			}
+		}
+		if (this.#storage instanceof FileSessionStorage && this.#persist && this.#sessionFile) {
+			await withGcLock(getAgentDir(), () => this.#moveTo(newCwd, targetSessionDir, undefined), { waitMs: 30_000 });
+		} else {
+			await this.#moveTo(newCwd, targetSessionDir, undefined);
+		}
 	}
 
 	/**
@@ -8246,6 +9978,7 @@ export class SessionManager {
 			(!resolvedTargetDir || resolvedTargetDir === path.resolve(this.#sessionDir)) &&
 			(!expectedSessionFile || sameSessionKey(this.#storage, this.#sessionFile!, expectedSessionFile))
 		) {
+			if (resolvedTargetDir) this.#rememberSessionStorageDir(resolvedTargetDir);
 			return;
 		}
 
@@ -8305,6 +10038,21 @@ export class SessionManager {
 					`Cannot move session "${file}": the file now holds a different session. Nothing was moved.`,
 				);
 			}
+		};
+		// A sealed session is being closed, and a held one sends its transcript where it is: a move would change the
+		// file under that close or that send.
+		if (this.#released || this.#heldBasis !== undefined) {
+			throw new SessionMoveRefusedError(
+				`Cannot move session "${this.#sessionFile}": it is closing, or its refused close holds the transcript for a later send. Nothing was moved.`,
+			);
+		}
+		const relocation = Promise.withResolvers<void>();
+		this.#relocation = relocation.promise;
+		using _relocationSettles = {
+			[Symbol.dispose]: () => {
+				if (this.#relocation === relocation.promise) this.#relocation = undefined;
+				relocation.resolve();
+			},
 		};
 		if (this.#persist && this.#sessionFile && this.#storage.claimSession) {
 			// Every persisted move rewrites the journal (at least its header cwd),
@@ -8376,6 +10124,9 @@ export class SessionManager {
 						// sessions we checked.
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
+						if (this.#storage instanceof FileSessionStorage) {
+							await recordSessionRestoreMove(this.#sessionId, oldSessionFile, newSessionFile);
+						}
 						// Until the store confirms the rename, a write waits for it (see #liveRelocationWritePath).
 						if (relocating) relocating.phase = "renaming";
 						try {
@@ -8395,6 +10146,7 @@ export class SessionManager {
 						// one a session here is running, not as a copy of it.
 						if (this.#sessionClaim?.release) {
 							this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, newSessionFile);
+							this.#sessionClaim.file = newSessionFile;
 						}
 					}
 
@@ -8452,6 +10204,10 @@ export class SessionManager {
 						if (relocating) relocating.phase = "renaming";
 						try {
 							await this.#moveSessionFile(newSessionFile, oldSessionFile, "rollback");
+							if (this.#sessionClaim?.release) {
+								this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, oldSessionFile);
+								this.#sessionClaim.file = oldSessionFile;
+							}
 						} catch (rollbackErr) {
 							if (relocating) relocating.phase = "dest";
 							throw new Error(
@@ -8471,6 +10227,7 @@ export class SessionManager {
 				}
 
 				this.#sessionFile = newSessionFile;
+				this.#durable = undefined;
 				// The freshness expectation must describe the NEW path. A successful
 				// rename carried this manager's tracked bytes to `newSessionFile`, so
 				// #expectedDiskSize still applies; without a rename the destination
@@ -8481,20 +10238,25 @@ export class SessionManager {
 					this.#oversizedLines = new Set();
 					this.#durable = undefined;
 				}
+				if (sessionPathChanged) this.#parentLeaseRefusedFile = undefined;
 				this.#artifactManager = null;
-				this.#artifactManagerSessionFile = null;
+				this.#artifactManagerLocalRoot = null;
 				// Idempotent with the retarget above, which runs as the journal is
 				// renamed; this one also covers a path change with no rename to do
 				// (a session with nothing on disk yet).
 				if (this.#sessionClaim?.release) {
 					this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, newSessionFile);
+					this.#sessionClaim.file = newSessionFile;
 				}
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
 				this.#sessionFileRelocating = null;
+				const notice = this.#archiveRestoreNotice();
+				if (notice) this.#setArchiveRestoreNotice({ ...notice, sessionFile: newSessionFile });
 			}
 
 			this.#cwd = resolvedCwd;
 			this.#sessionDir = nextSessionDir;
+			this.#rememberSessionStorageDir(nextSessionDir);
 			this.#header.cwd = resolvedCwd;
 			// The stash is scoped to the conversation's pre-move state: a completed
 			// move must not let a later opted-in request promote it. Refusals and
@@ -8571,6 +10333,16 @@ export class SessionManager {
 			// notifies nothing.
 			this.#notifySessionFileChanged(previousSessionFile);
 		}
+		if (this.#sessionFile === previousSessionFile) this.#notifyLocationListeners();
+	}
+
+	/**
+	 * Delete the session file on `close()` when it still holds only startup
+	 * metadata. The close-time check re-reads the file under its lock, so a
+	 * session that gained conversation or extension state stays.
+	 */
+	dropOnCloseIfEmpty(): void {
+		if (this.#persist && this.#sessionFile) this.#draftOnlySessionCleanupArmed = true;
 	}
 
 	/**
@@ -8592,9 +10364,9 @@ export class SessionManager {
 		// The copy holds every entry: those before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
-		// An in-memory source holds every entry, and the copy persists: it moves older ones to a store.
 		const coldStore = this.#persist ? this.#coldStoreEnabled : true;
-		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, coldStore);
+		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs, coldStore);
+		manager.#rememberSessionStorageDir(manager.#sessionDir);
 		manager.#storeMasking = this.#storeMasking;
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
@@ -8606,8 +10378,8 @@ export class SessionManager {
 		manager.#additionalDirectories = [...this.#additionalDirectories];
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
-		// A whole entry is copied as `structuredClone` copies it (a `Date` or `Map` in a custom entry stays one), as
-		// deep as a transcript line holds; a cold one is copied as a new cold entry over the same record.
+		manager.#header.inheritedThroughEntryId = inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries);
+		// Preserve structured values in custom entries as well as deeply nested JSON trees.
 		manager.#entries = this.#entries.map(entry =>
 			isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(entry),
 		);
@@ -8759,13 +10531,17 @@ export class SessionManager {
 	 * the current file, this waits for the delete to settle first. After an
 	 * `OMP_SESSION_EXCLUSIVE=1` stop it rejects with the stop
 	 * ({@link SessionExclusiveStopError}) while storage does not hold every entry.
-	 * A queued whole rewrite settles first along with any sibling's artifact copy.
+	 * A whole rewrite that waits for the entries before the newest compaction's
+	 * cut (see {@link #rewriteWithHistory}) lands first, its move to a sibling
+	 * and that sibling's artifact copy included, and so does a whole rewrite an
+	 * append queued (see {@link #owesLeaseFenceRewrite}).
 	 */
 	async flush(): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#exclusiveStop) return this.#rejectIfStopLeftEntriesUnsaved();
 		// A refused write found while draining may start a parent follow (see
 		// #followParentMove); its publish in the parent's sibling is flushed too.
 		for (let pass = 0; pass < 4; pass++) {
@@ -8790,15 +10566,85 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
+		if (this.#diskFailure && !this.#allEntriesHandedToStorage() && !this.#holdsEveryEntry()) throw this.#diskFailure;
+	}
+
+	/** Whether the session file lacks an in-place edit, which only a whole write carries ({@link #editsUnpublished}). */
+	#owesEdit(): boolean {
+		return (
+			this.#editsUnpublished &&
+			this.#persist &&
+			this.#sessionFile !== undefined &&
+			!this.#entriesReleased &&
+			!this.#exclusiveStop &&
+			this.#shouldHaveSessionFile()
+		);
+	}
+
+	/**
+	 * Write the session whole when it owes an in-place edit, before it is left for another session: nothing writes it
+	 * afterwards. Rejects while storage still lacks the edit, once for the same state: the next call tries the write
+	 * again and lets the session be left without the edit, so that no store can keep a person in it.
+	 */
+	async #writeOwedEdit(): Promise<void> {
+		if (!this.#owesEdit()) return;
+		let failure: unknown;
+		try {
+			await this.#rewriteAtomically();
+		} catch (error) {
+			failure = error;
+		}
+		if (!this.#owesEdit()) return;
+		const reason = toError(failure ?? this.#diskFailure ?? "the write was skipped").message;
+		// An entry that a refused call added itself, as plan and goal mode do, is no loss once it is stored.
+		if (this.#abandonsUnsaved() || (this.#refusedForTheseEdits() && this.#holdsEveryEntry())) return;
+		this.#refusedSessionSwitch = this.#unsavedState();
+		throw new Error(
+			`This session was not left, because a change to it could not be saved (${reason}). Repeat the command: it tries to save the change once more, and then leaves either way.`,
+			{ cause: failure },
+		);
+	}
+
+	/** What a refusal to leave this session names, for {@link #refusedSessionSwitch}. */
+	#unsavedState(): { generation: number; count: number; revision: number } {
+		return { generation: this.#entriesGeneration, count: this.#entries.length, revision: this.#bodyRevision };
+	}
+
+	/** Names an edit that the session is left without, after its refusal was answered by a second call. */
+	#logLostEdit(): void {
+		const refused = this.#refusedSessionSwitch;
+		if (refused?.logged || !this.#owesEdit()) return;
+		if (refused) refused.logged = true;
+		logger.warn("Left a session without an edit its storage refused", {
+			sessionId: this.#sessionId,
+			sessionFile: this.#sessionFile,
+			error: this.#diskFailure?.message,
+		});
+	}
+
+	/** Store the entries and an edit the session owes, for a caller that leaves it for another session. */
+	async flushBeforeLeaving(): Promise<void> {
+		await this.#flushForLeaving();
+		if (this.#owesEdit()) {
+			await this.#writeOwedEdit();
+			// An entry recorded during that write follows it as an append, which the store can still refuse.
+			await this.#flushForLeaving();
+		}
+		this.#logLostEdit();
 	}
 
 	/**
 	 * Synchronously makes the current append-only session durable. Avoid rewriting
 	 * an already-current file: large restored sessions can contain GiB of compacted
 	 * history, and Ctrl+C must not rebuild the whole JSONL string just to flush.
+	 *
+	 * On a store that defers its publishes (`defersSyncPublish`) nothing is
+	 * durable when this returns: its writer has no `flushSync`, and a rewrite only
+	 * queues. There it reports the failures known so far. Queued appends, and
+	 * entries that wait for a fenced rewrite to land (`#appendToCurrentSessionFile`),
+	 * reach the store while the process runs on; {@link flush} and {@link close}
+	 * wait for them.
 	 * Throws the latched failure only while storage is not proven to hold every entry.
-	 * After an `OMP_SESSION_EXCLUSIVE=1` stop that left an entry unsaved it throws the stop.
 	 *
 	 * While a {@link dropSession} deletes the current file this returns without
 	 * touching it and without throwing: the entries it would write are either
@@ -8810,7 +10656,10 @@ export class SessionManager {
 		if (this.#pendingDropOfSessionFile()) return;
 		if (this.#atomicEntryBatch) throw new Error("Cannot synchronously flush during an atomic session batch.");
 		const stop = this.#exclusiveStop;
-		if (stop && this.#stopLeftEntriesUnsaved(stop)) throw stop.error;
+		if (stop) {
+			if (this.#stopLeftEntriesUnsaved(stop)) throw stop.error;
+			return;
+		}
 		if (this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
 		else {
 			const writer = this.#writer;
@@ -8836,11 +10685,13 @@ export class SessionManager {
 	 * {@link SessionStorage.drain}) instead of the size-check conflict the
 	 * flush still holds.
 	 *
-	 * A write the lease fence refused latches no failure: the loss moves the
-	 * session to a sibling, whose publish carries the refused entries. Under
-	 * `OMP_SESSION_EXCLUSIVE=1` the loss stops the session instead, and writes
-	 * them nowhere. So the promise also rejects when the session stopped, or
-	 * when storage still lacks an entry once the flush has settled.
+	 * A completed fence that confirms ownership loss follows the sibling-or-stop
+	 * path: the loss moves the session to a sibling, whose publish carries the
+	 * refused entries, or under `OMP_SESSION_EXCLUSIVE=1` stops the session,
+	 * which writes them nowhere. A PostgreSQL fence timeout instead latches a
+	 * temporary store refusal and keeps the session ID. So the promise also
+	 * rejects when the session stopped, or when storage still lacks an entry
+	 * once the flush has settled.
 	 *
 	 * A session read from its newest compaction's cut on whose write needs a
 	 * whole rewrite is not made durable synchronously: that rewrite reads the
@@ -8879,8 +10730,8 @@ export class SessionManager {
 
 	/**
 	 * The storage's {@link SessionStorage.waitForAppendAdmission}: settles once the storage may queue more
-	 * transcript appends, or at once when `signal` fires. `undefined` when there is nothing to wait for: the
-	 * storage admits more now, or never makes turns wait on queued appends.
+	 * transcript appends, or at once when `signal` fires. `undefined` when there is nothing to await:
+	 * the storage admits more now, or never makes turns wait on queued appends.
 	 */
 	waitForAppendAdmission(signal?: AbortSignal): Promise<void> | undefined {
 		return this.#storage.waitForAppendAdmission?.(signal);
@@ -8888,10 +10739,13 @@ export class SessionManager {
 
 	/**
 	 * Drop only session files that this manager saw materialized for a draft and
-	 * that still contain no durable conversation or extension state. Explicit
-	 * ensureOnDisk() records (ACP session/new, handoff) stay resumable.
+	 * that still contain no durable conversation or extension state, or that
+	 * dropOnCloseIfEmpty() marked (ACP session/close). Other explicit
+	 * ensureOnDisk() records (an ACP session/new until its session/close,
+	 * handoff) stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
+		if (this.#exclusiveStop) return;
 		if (!this.#draftOnlySessionCleanupArmed) return;
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile || !(await this.#storage.exists(sessionFile))) {
@@ -8940,21 +10794,28 @@ export class SessionManager {
 	}
 
 	/**
-	 * Write the entries storage is missing, then close the append writer and,
-	 * unless a clone still holds it, the store of older entry bodies, so its
-	 * descriptor and disk are freed now rather than at a collection. A manager
-	 * that does not persist only lets go of the store. Close a
-	 * manager last: an older entry of it cannot be read once its store is
-	 * closed. Rejects only while storage is still not proven to hold every
-	 * entry, and after an `OMP_SESSION_EXCLUSIVE=1` stop with the stop
-	 * ({@link SessionExclusiveStopError}) while it does not. While a
-	 * {@link dropSession} deletes the current file, this waits for the delete
-	 * to settle first. A close that rejects while the store refuses this
-	 * session's writes keeps the transcript (see {@link #hold}); a close that
-	 * lands sends the sessions the same store refused and waits for those
-	 * sends (see {@link #sendRefusedSessions}).
+	 * Write the entries storage is missing, then close the append writer.
+	 * Rejects while entries or a seal-superseded indexed rewrite remain unproven
+	 * durable. While a {@link dropSession} deletes the current file, this waits
+	 * for the delete to settle first. A send of this session that the store's
+	 * queue already started settles before the close writes anything, and
+	 * while the close runs no landed write starts another (see
+	 * {@link #storeAccepted}). A close that rejects while the store refuses
+	 * this session's writes keeps the transcript (see {@link #hold}). A close
+	 * that lands takes this session out of that store's queue of refused
+	 * sessions, so a content change it still owes is dropped, then sends the
+	 * sessions the same store refused and waits for those sends (see
+	 * {@link #sendRefusedSessions}). Waits until the store has no write queued
+	 * for this session or for a session this manager left
+	 * ({@link getLeftSessions}), their subagents' transcripts included, since
+	 * the process may exit next; {@link flush} waits for this session alone.
 	 */
-	async close(): Promise<void> {
+	close(): Promise<void> {
+		return this.#close();
+	}
+
+	/** A temporary appender returns its borrowed reference; an owning close still revokes its claims. */
+	async #close(borrowedClaim?: OwnedSessionClaim): Promise<void> {
 		this.#closes++;
 		await this.#pendingDrop?.settled.promise;
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -8964,53 +10825,106 @@ export class SessionManager {
 			this.#releaseHeldPaths();
 			return;
 		}
-		let failed = false;
+		// A move admitted before this close renames the file before it adopts the new path: the close writes, and a
+		// refused close holds, the transcript where the move leaves it once it has landed or rolled back.
+		await this.#relocation;
+		// A send chosen before the close (and the recovery it hands off) lands first, and none starts while the
+		// close runs: so nothing writes this session once its close has landed.
+		this.#runningCloses++;
 		try {
-			await this.#closeLocked();
-		} catch (error) {
-			failed = true;
-			// The rejection can be a repair failure that wraps the refusal
-			// (SessionPersistenceIndeterminateError); the queue is where the
-			// refusal itself was admitted (see #noteDiskFailure).
-			if (
-				this.#waitsForStore() &&
-				this.#sessionFile &&
-				!this.#entriesReleased &&
-				!this.#exclusiveStop &&
-				this.#shouldHaveSessionFile()
-			)
-				await this.#hold();
-			throw error;
+			let failed = false;
+			try {
+				await this.#storeSend;
+				await this.#closeLocked();
+				// No later write on the store sends a session whose close landed, and none spends its one send on it.
+				if (!this.#heldBasis) this.#leaveStoreQueue();
+			} catch (error) {
+				failed = true;
+				// The rejection can be a repair failure that wraps the refusal
+				// (SessionPersistenceIndeterminateError); the queue is where the
+				// refusal itself was admitted (see #noteDiskFailure). A session that
+				// stopped under OMP_SESSION_EXCLUSIVE=1 writes nothing more, so it holds nothing.
+				if (
+					(this.#waitsForStore() || (error instanceof SessionWriteConflictError && this.#keepsStored())) &&
+					this.#sessionFile &&
+					!this.#entriesReleased &&
+					!this.#exclusiveStop &&
+					this.#shouldHaveSessionFile()
+				)
+					await this.#hold();
+				throw error;
+			} finally {
+				// The close's writes read older entries from the store; nothing reads them after close, also when the
+				// close fails early. A failed close whose transcript stays (held for a later send, see #hold, or kept
+				// for an owner that stays open, see seal's `keepEntries`) still reads them: the store then goes when
+				// the hold ends (see #unhold), or when the entries are released (see releaseRetainedEntries).
+				if (!failed || (!this.#heldBasis && !this.#keepsEntries)) this.#releaseColdStore();
+				else this.#closeLeftColdStore = true;
+				// Owner closes revoke claims, including in-flight switches, after the final
+				// publish. An internal appender returns only its valid loan; it does not
+				// close the originating switch. Lost or stopped claims still fail closed.
+				// A later write reclaims the session. An owner's held transcript keeps the
+				// session's claim until it is sent (see #unhold), so no other writer takes
+				// the session before that send: a switch handle that shares that claim
+				// (see #shareDetachedSessionClaim) drops only its own reference.
+				if (
+					borrowedClaim &&
+					this.#sessionClaim === borrowedClaim &&
+					!this.#exclusiveStop &&
+					!this.#storage.sessionClaimLost?.(this.#leaseId())
+				) {
+					SessionManager.#releaseClaimRef(borrowedClaim);
+					this.#sessionClaim = undefined;
+				} else if (borrowedClaim || !this.#heldBasis) {
+					SessionManager.#giveUpClaim(this.#sessionClaim);
+					this.#sessionClaim = undefined;
+				}
+				const releasing = new Set([this.#closingPath()]);
+				for (const claim of this.#switchClaims.values()) {
+					releasing.add(claim.file);
+					if (claim === this.#sessionClaim) SessionManager.#releaseClaimRef(claim);
+					else SessionManager.#giveUpClaim(claim);
+				}
+				this.#switchClaims.clear();
+				// SQL storage deletes its lease row after the release, giving up after
+				// 2 s; waiting for it lets a clean exit free the session at once. The
+				// release reports its own failure, and every write settled above.
+				for (const file of releasing) await this.#storage.drain(file).catch(() => undefined);
+				// The transcripts of this session's subagents land too: the process may exit once its owner closed. So
+				// do those of each session this manager left, whose subagents may still write. On SQL such a write has
+				// no claim of its own, so once the left session's claim has gone nothing else at exit waits for it.
+				// All of them are looked at together, again after each wait, until nothing is queued on any: a write
+				// queued on one while this close waits for another counts. A store that cannot look at them alone is
+				// drained as a whole. A failure that reports can be another session's, so the close does not fail; the
+				// drain has taken every failure stored, so no later drain reports it, and it is logged here.
+				if (!borrowedClaim) {
+					const closed = [...releasing].filter(file => file !== undefined);
+					if (this.#storage.drainSessions)
+						await this.#storage.drainSessions(() => [
+							...closed,
+							...this.getLeftSessions().map(left => left.file),
+						]);
+					else
+						await this.#storage.drain().catch(error =>
+							logger.warn(
+								"The session store refused a write, maybe another session's, before a session closed",
+								{
+									closed,
+									error: toError(error).message,
+								},
+							),
+						);
+				}
+				this.#forgetMoveOffs();
+			}
 		} finally {
-			// The close's writes read older entries from the store; nothing reads them after close, also when the
-			// close fails early (a marker unlink that throws). A failed close whose transcript stays (held for a
-			// later send, see #hold, or kept for an owner that stays open, see seal's `keepEntries`) still reads
-			// them: the store then goes when the hold ends (see #unhold), or when the entries are released (see
-			// releaseRetainedEntries).
-			if (!failed || (!this.#heldBasis && !this.#keepsEntries)) this.#releaseColdStore();
-			else this.#closeLeftColdStore = true;
-			// Closing gives up this process's ownership claim; a later write
-			// reclaims it. It goes last: until the final publish has run, the
-			// claim keeps the session's write fence in place, so no write of this
-			// close can land after another process claimed the session. A held
-			// transcript keeps the claim until it is sent (see #unhold), so its
-			// send is fenced the same way.
-			if (!this.#heldBasis) this.#releaseSessionClaim();
-			// SQL storage deletes its lease row after the release, giving up after
-			// 2 s; waiting for it lets a clean exit free the session at once. The
-			// release reports its own failure, and every write settled above.
-			await this.#storage.drain(this.#sessionFile).catch(() => undefined);
-			this.#forgetMoveOffs();
+			// Also when the teardown throws (a storage's claim release, or its call to drain): the queue's selectors
+			// skip a manager whose close counts as running, so a transcript it holds would never be sent.
+			this.#runningCloses--;
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
 		this.#releaseHeldPaths();
 		await SessionManager.#sendRefusedSessions(this.#storage, this);
-	}
-
-	#releaseSessionClaim(): void {
-		const claim = this.#sessionClaim;
-		claim?.release?.();
-		if (claim) claim.release = undefined;
 	}
 
 	/** Hold a file at most once for this manager, including a newly created session. */
@@ -9025,7 +10939,6 @@ export class SessionManager {
 		for (const file of this.#heldPaths) this.#storage.releasePath?.(file);
 		this.#heldPaths.clear();
 	}
-
 	/** Sessions whose writes a store refused, oldest first, by store (see {@link #storeAccepted}). */
 	static readonly #refusedSessions = new WeakMap<object, Set<SessionManager>>();
 
@@ -9058,9 +10971,15 @@ export class SessionManager {
 		return SessionManager.#refusedSessions.get(SessionManager.#storeKey(this.#storage))?.has(this) ?? false;
 	}
 
-	/** A whole body edit may still be pending even when every entry has a stored line. */
+	/**
+	 * Whether content changes no full rewrite has published wait while the latest failure is a
+	 * PostgreSQL lease fence timeout: only a whole rewrite carries edits to stored entries, so the
+	 * next append queues one even when every entry has a stored line.
+	 */
 	#owesLeaseFenceRewrite(): boolean {
-		return this.#rewriteRequired && this.#waitsForStore() && isPostgresLeaseFenceTimeout(this.#diskFailure);
+		return (
+			this.#rewriteRequired && this.#waitsForStore() && this.#diskFailure instanceof SessionLeaseFenceTimeoutError
+		);
 	}
 
 	/**
@@ -9070,13 +10989,14 @@ export class SessionManager {
 	 * queue, so the next landed write sends the next one. A send that lands is
 	 * itself a landed write, so once the store accepts writes again the queue
 	 * drains one session after another. A session leaves the queue when its
-	 * write lands, or when its held transcript is dropped.
+	 * write lands, when its close lands, or when its held transcript is dropped.
+	 * A session whose close is running is never sent (see {@link close}).
 	 */
 	static #storeAccepted(storage: SessionStorage, sender: SessionManager): void {
 		const queue = SessionManager.#refusedSessions.get(SessionManager.#storeKey(storage));
 		if (!queue) return;
 		for (const manager of queue) {
-			if (manager === sender || manager.#storeSend) continue;
+			if (manager === sender || manager.#storeSend || manager.#runningCloses > 0) continue;
 			queue.delete(manager);
 			queue.add(manager);
 			void manager.#sendOnce();
@@ -9095,13 +11015,20 @@ export class SessionManager {
 		if (!queue) return;
 		// A snapshot: sends change the queue as they go.
 		for (const manager of Array.from(queue)) {
-			if (manager !== sender && queue.has(manager)) await manager.#sendOnce();
+			if (manager !== sender && queue.has(manager) && manager.#runningCloses === 0) await manager.#sendOnce();
 		}
 	}
 
-	/** One send of this session, started after the caller returns; a send already running is joined. */
+	/**
+	 * One send of this session, started after the caller returns; a send already running is joined. A copy that the
+	 * joined send left held is sent once more, for all who joined it: the last writes of the host that waits here can
+	 * have crossed that send, and none can cross the next, which starts after them.
+	 */
 	#sendOnce(): Promise<void> {
-		if (this.#storeSend) return this.#storeSend;
+		if (this.#storeSend)
+			return this.#storeSend.then(() =>
+				this.#heldBasis && this.#keepsStored() ? (this.#storeSend ?? this.#sendOnce()) : undefined,
+			);
 		const send = Promise.resolve()
 			.then(() => (this.#heldBasis ? this.#sendHeld() : this.#resendRefusedEntries()))
 			.finally(() => {
@@ -9112,14 +11039,24 @@ export class SessionManager {
 	}
 
 	/**
-	 * Retry a live session's refused write under its atomic persistence lock.
-	 * A PostgreSQL lease fence timeout can leave a whole body edit pending even when no entry is missing.
-	 * Otherwise send the missing entries as the next append would.
+	 * One more write of this live session's entries after the store refused
+	 * them: the write its next append would make (the missing tail, or the
+	 * whole body where the durable frontier is lost), under its atomic
+	 * persistence lock so it never overlaps a repair, and settled before this
+	 * resolves. A session that wrote meanwhile, or is closing, is left alone.
+	 * Never rejects: a refusal is latched and keeps the session queued.
 	 */
 	async #resendRefusedEntries(): Promise<void> {
 		try {
 			await this.#withAtomicPersistenceLock(async () => {
+				// A recovery in flight reads the stored size again and publishes this transcript itself: a write
+				// now would extend the view that recovery replaces.
+				if (this.#queuedConflictRecovery) await this.#queuedConflictRecovery;
+				// A whole rewrite an append queued publishes first, and may leave nothing to send.
+				await this.#pendingWholeRewrite;
 				if (this.#released || this.#atomicEntryBatch || !this.#sessionFile) return;
+				// A rewrite a PostgreSQL lease fence timeout refused can be owed with no entry missing: the append
+				// queues it (see #owesLeaseFenceRewrite), and this waits for it.
 				const rewrite = this.#owesLeaseFenceRewrite();
 				if (!rewrite && !this.#hasUnsavedEntries()) return;
 				if (!rewrite || !this.#pendingWholeRewrite) this.#appendToCurrentSessionFile();
@@ -9135,17 +11072,17 @@ export class SessionManager {
 	}
 
 	/**
-	 * Keep this closed transcript in memory, with its session claim, as a
-	 * live session keeps the entries a store refused, and wait with the other
-	 * sessions the store refused (see {@link #storeAccepted}). The stored
-	 * transcript the close left is read first, before the close rejects, so a
-	 * send never replaces another one (see {@link #sendHeld}). Nothing limits
-	 * how long or how many: held transcripts stay in memory until the store
-	 * accepts them, and a process that exits while the store still refuses
-	 * loses them, as it loses a live session's unsaved entries. Once the send
-	 * lands, or the hold ends because another writer owns the file, a sealed
-	 * session drops its transcript as {@link releaseRetainedEntries} does,
-	 * unless it was sealed with `keepEntries` (see {@link seal}).
+	 * Keep this closed transcript in memory, as a live session keeps the
+	 * entries a store refused, and wait with the other sessions the store
+	 * refused (see {@link #storeAccepted}). The stored transcript the close
+	 * left is read first, before the close rejects, so a send never replaces
+	 * another one (see {@link #sendHeld}). Nothing limits how long or how
+	 * many: held transcripts stay in memory until the store accepts them, and
+	 * a process that exits while the store still refuses loses them, as it
+	 * loses a live session's unsaved entries. Once the send lands, or the
+	 * hold ends because another writer owns the file, a sealed session drops
+	 * its transcript as {@link releaseRetainedEntries} does, unless it was
+	 * sealed with `keepEntries` (see {@link seal}).
 	 */
 	async #hold(): Promise<void> {
 		this.#heldBasis = (await this.#readStoredTranscript()).state;
@@ -9163,6 +11100,18 @@ export class SessionManager {
 	}
 
 	/**
+	 * Refuse to leave this session while a close the store refused holds its transcript (see {@link #hold}): the hold
+	 * sends that transcript to this file under this session's claim, so the manager opens no other session and adopts no
+	 * other file until the hold ends. The switch that meets this rolls back, as one on a disposed session does.
+	 */
+	#refuseSwitchWhileHeld(): void {
+		if (this.#heldBasis === undefined) return;
+		throw new Error(
+			`Session ${this.#sessionId} holds the transcript its refused close left for a later send; it opens no other session.`,
+		);
+	}
+
+	/**
 	 * End the hold; a sealed session has nothing left to write, so it drops its
 	 * transcript too, unless its owner sealed it with `keepEntries`.
 	 */
@@ -9170,11 +11119,15 @@ export class SessionManager {
 		const held = this.#heldBasis !== undefined;
 		this.#heldBasis = undefined;
 		this.#leaveStoreQueue();
-		if (held) this.#releaseSessionClaim();
 		if (held) this.#releaseHeldPaths();
 		// The held transcript was the store's last reader on this closed manager, unless its owner keeps the entries.
 		if (held && !this.#keepsEntries) this.#releaseColdStore();
 		if (this.#released && !this.#keepsEntries && !this.#entriesReleased) this.releaseRetainedEntries();
+		// The claim close kept for the held send goes with the hold.
+		if (held) {
+			SessionManager.#giveUpClaim(this.#sessionClaim);
+			this.#sessionClaim = undefined;
+		}
 	}
 
 	/**
@@ -9215,8 +11168,10 @@ export class SessionManager {
 	 * close left (see {@link #storedAsLeft}). The store holding exactly this
 	 * transcript already counts as sent. Any other stored state is another
 	 * writer's and is never replaced: the hold ends with a warning. A stored
-	 * file that cannot be read keeps the hold without a write. Never rejects:
-	 * a refusal is latched and keeps the hold.
+	 * file that cannot be read keeps the hold without a write. A copy appends
+	 * what the file lacks instead, whatever the host changed there
+	 * ({@link #appendHeld}). Never rejects: a refusal is latched and keeps the
+	 * hold.
 	 */
 	async #sendHeld(): Promise<void> {
 		const sessionFile = this.#sessionFile;
@@ -9225,7 +11180,18 @@ export class SessionManager {
 			this.#unhold();
 			return;
 		}
+		let release: (() => void) | null | undefined;
 		try {
+			// A close that kept no claim (an internal appender returns its loan) takes one
+			// again for the send, and leaves the transcript to a session that holds it now.
+			if (!this.#sessionClaim?.release) {
+				release = this.#storage.claimSession?.(this.#sessionId, sessionFile);
+				if (release === null) return this.#dropHeld(sessionFile, "another session owns the file");
+			}
+			if (this.#keepsStored() && (await this.#storage.exists(sessionFile))) {
+				await this.#appendHeld(sessionFile);
+				return;
+			}
 			// When the close could not read the store, the stored header says whose transcript it holds now.
 			const now = await this.#readStoredTranscript(left.kind === "unread");
 			if (now.state.kind === "unread") return;
@@ -9248,7 +11214,9 @@ export class SessionManager {
 				}
 				if (!this.#storedAsLeft(left, now.state, now.first))
 					return this.#dropHeld(sessionFile, "another writer changed the file");
-				const options = { expectedSize: now.state.kind === "present" ? now.state.size : null };
+				const options = {
+					expectedSize: this.#replacedSize(sessionFile, now.state.kind === "present" ? now.state.size : null),
+				};
 				try {
 					await (this.#storage.writeLinesAtomic
 						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
@@ -9256,6 +11224,8 @@ export class SessionManager {
 					await this.#storage.drain(sessionFile);
 				} catch (error) {
 					if (!(error instanceof SessionWriteConflictError)) throw error;
+					// A file is there after all, which a copy appends to.
+					if (this.#keepsStored()) return await this.#appendHeld(sessionFile);
 					if (storedIsBody((await this.#readStoredTranscript()).state)) {
 						this.#heldSent(body, writeToken);
 						published = true;
@@ -9272,11 +11242,40 @@ export class SessionManager {
 		} catch (error) {
 			this.#noteDiskFailure(error);
 			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
+		} finally {
+			release?.();
 		}
+	}
+
+	/**
+	 * Append the entries of a held copy that the stored file lacks, as its close does ({@link #publishAuthoritativeBody}).
+	 * Rejects with what refused them. Host's writes that cross every read of the file refuse nothing: the copy stays
+	 * held, and the next write that lands on the store sends it again.
+	 */
+	async #appendHeld(sessionFile: string): Promise<void> {
+		const refusal = this.#diskFailure;
+		// Unlatched while it sends: an indeterminate refusal would hide what this send meets.
+		this.#diskFailure = undefined;
+		const lacking = new Error("The store lacks entries of a held session.");
+		try {
+			await this.#publishAuthoritativeBody(sessionFile, lacking);
+		} catch (error) {
+			await this.#queuedConflictRecovery;
+			if (this.#durable?.confirmed !== this.#entries.length) {
+				const met: unknown = this.#diskFailure ?? error;
+				this.#diskFailure = refusal;
+				if (met === lacking || met instanceof SessionWriteConflictError) return;
+				throw met;
+			}
+		}
+		this.#clearDiskError();
+		this.#unhold();
 	}
 
 	#heldSent(body: SessionFileBody, writeToken: WholeWriteToken): void {
 		this.#clearDiskError();
+		this.#fileIsCurrent = true;
+		this.#rewriteRequired = false;
 		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
 		this.#materializeOwnFreshBreadcrumb();
 		this.#unhold();
@@ -9294,11 +11293,16 @@ export class SessionManager {
 	}
 
 	async #closeLocked(): Promise<void> {
+		if (this.#exclusiveStop) {
+			await this.#closeWriterHandle().catch(() => undefined);
+			await this.#rejectIfStopLeftEntriesUnsaved();
+			return;
+		}
 		// Failures below are reported through the latch; whether they cost an
 		// entry is decided once everything has settled, as in flush(). A prior
 		// `flushSync` can self-conflict with this manager's own unconfirmed
 		// deferred publish, so the drain still runs and that publish can confirm.
-		// Settle any queued rewrite before healing the tail or closing the writer.
+		// Settle any queued whole rewrite before healing the tail or closing the writer.
 		await this.#pendingWholeRewrite;
 		if (this.#sessionFile && this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle(true);
 		await this.#scheduleDiskWork(async () => {
@@ -9315,7 +11319,7 @@ export class SessionManager {
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
 		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
+			await this.#storage.drain(this.#closingPath());
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		// A parent follow publishes this transcript in the parent's sibling before the claim goes.
@@ -9328,7 +11332,7 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 			await this.#pendingWholeRewrite;
 			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
+				await this.#storage.drain(this.#closingPath());
 			}).catch(() => undefined);
 		}
 		// A deferring backend rejected an append while closing: append the
@@ -9339,8 +11343,7 @@ export class SessionManager {
 				() => undefined,
 			);
 		}
-		const owesTerminalWrite =
-			((this.#diskFailure || this.#closeOwesPublish) && this.#storage.defersSyncPublish) || this.#owesMoveOff();
+		const owesTerminalWrite = this.#storage.defersSyncPublish || this.#owesMoveOff();
 		if (
 			owesTerminalWrite &&
 			this.#sessionFile &&
@@ -9348,14 +11351,20 @@ export class SessionManager {
 			// A session that stopped under OMP_SESSION_EXCLUSIVE=1 writes nothing more: another process holds its
 			// file, and a signal's teardown may close it during the stop's wait.
 			!this.#exclusiveStop &&
-			this.#hasUnsavedEntries()
+			// A subagent transcript whose write the parent's lease fence refused publishes nothing more: the
+			// parent's lease is another holder's, and the transcript neither moves off nor stops (see
+			// #noteDiskFailure).
+			this.#parentLeaseRefusedFile !== this.#sessionFile &&
+			(this.#hasUnsavedEntries() || this.#sealSupersededRewrite || this.#closeOwesPublish)
 		) {
 			// Deferred-publish only: a synchronous backend's drain() is a
 			// no-op, so any failure there is a genuine external conflict or a
 			// permanent write failure, not a self-race this retry can catch
-			// up on. seal() disabled the ordinary mid-life repair path and the
-			// re-issue a late confirmation owes, so close() issues the
-			// terminal write directly instead. The one write a synchronous
+			// up on. seal() disabled the ordinary mid-life repair path, so
+			// close() issues the terminal write directly instead, also for a
+			// late confirmation whose body the transcript outgrew. A superseded
+			// rewrite can also owe a title slot/header after its entries have
+			// been recovered by append alone. The one write a synchronous
 			// backend gets here is a move owed off another writer's file
 			// (#moveOffOwed) that a seal kept its rewrite from making: the
 			// publish reads the entries before the cut, then moves to the
@@ -9368,19 +11377,27 @@ export class SessionManager {
 				this.#closeOwesPublish = false;
 			}).catch(() => undefined);
 		}
-		// A move the terminal publish made copies the artifacts to the sibling in the background: let it land.
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		// After a terminal release the entries are gone, so a latched failure
-		// cannot be shown harmless.
-		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
+		// Missing content from a seal-superseded rewrite is not settled by its
+		// entries' appends. Released entries cannot prove a failure harmless either.
+		if (
+			this.#diskFailure &&
+			!this.#exclusiveStop &&
+			(this.#entriesReleased || !this.#allEntriesHandedToStorage() || this.#sealSupersededRewrite)
+		) {
+			throw this.#diskFailure;
+		}
 	}
 
-	/** Drop this manager's hold on its cold store, closing the store when no other manager holds it. */
+	/** Drop this manager's hold, closing the cold store once its last manager releases it. */
 	#releaseColdStore(): void {
 		this.#coldStore?.release(true);
 		this.#coldStore = undefined;
 		this.#closeLeftColdStore = false;
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
+		this.#uncheckedChanges.clear();
 	}
 
 	/**
@@ -9406,6 +11423,10 @@ export class SessionManager {
 	seal(options: { keepEntries?: boolean } = {}): void {
 		if (options.keepEntries) this.#keepsEntries = true;
 		if (this.#released) return;
+		this.#sealSupersededRewrite =
+			this.#storage.defersSyncPublish === true &&
+			this.#atomicRewriteFenceEpoch === this.#diskEpoch &&
+			this.#rewriteRequired;
 		this.#released = true;
 		this.#diskEpoch++;
 	}
@@ -9429,16 +11450,17 @@ export class SessionManager {
 	releaseRetainedEntries(): void {
 		this.seal();
 		this.#entries = [];
+		this.#entryIndexes = freshEntryIndexes(this.#entries);
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
+		this.#storedEntries = undefined;
 		this.#durable = undefined;
 		this.#refusedSessionSwitch = undefined;
 		this.#history = undefined;
 		this.#historyLoad = undefined;
 		this.#index.clear();
-		// A clone or a snapshot taken for a rollback can still read the store; it closes once collected. The
-		// store a failed close left open for these entries closes now, as that close would have.
 		if (this.#closeLeftColdStore) this.#releaseColdStore();
 		this.#resetColdCut(undefined, false);
-		this.#inMemoryArtifacts = null;
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
 		// With its entries gone there is nothing left to send.
@@ -9450,13 +11472,24 @@ export class SessionManager {
 		return this.#cwd;
 	}
 
+	/** True while the session runs where its opener stayed, not where its file records ({@link setCwdWithoutRelocation}). */
+	get keptCwd(): boolean {
+		return this.#fallbackRuntimeOnly && this.#fallbackSessionDir !== undefined;
+	}
+
 	/** Recorded cwd from the session header (original project), may differ from runtime {@link getCwd} when fallback retained launch cwd. */
 	getRecordedCwd(): string | undefined {
 		return this.#header?.cwd;
 	}
 
-	setCwdWithoutRelocation(newCwd: string): void {
+	/**
+	 * `newSessionDir`: the session directory from here on, where a new session goes and a lookup starts. Without it a
+	 * new session goes to the default directory of `newCwd`, and a lookup starts where the open session is stored.
+	 */
+	setCwdWithoutRelocation(newCwd: string, newSessionDir?: string): void {
 		const resolvedCwd = path.resolve(newCwd);
+		this.#fallbackSessionDir = newSessionDir;
+		if (newSessionDir) this.#sessionDir = newSessionDir;
 		if (resolvedCwd === path.resolve(this.#cwd)) {
 			this.#fallbackRuntimeOnly = true;
 			return;
@@ -9466,6 +11499,7 @@ export class SessionManager {
 		if (this.#sessionFile) {
 			this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 		}
+		this.#notifyLocationListeners();
 	}
 	adoptRecordedCwd(): void {
 		const recordedCwd = this.#header.cwd;
@@ -9474,6 +11508,7 @@ export class SessionManager {
 		if (this.#sessionFile) this.#sessionDir = path.dirname(this.#sessionFile);
 		this.#fallbackRuntimeOnly = false;
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+		this.#notifyLocationListeners();
 	}
 
 	/**
@@ -9485,9 +11520,13 @@ export class SessionManager {
 	 */
 	#reconcileSessionDirForFallback(): void {
 		if (this.#fallbackRuntimeOnly) {
-			this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage);
+			this.#sessionDir = this.#newSessionDirInFallback();
 			this.#fallbackRuntimeOnly = false;
 		}
+	}
+
+	#newSessionDirInFallback(): string {
+		return this.#fallbackSessionDir ?? computeDefaultSessionDir(this.#cwd, this.#storage);
 	}
 
 	/** Additional workspace directories beyond cwd (multi-root), absolute and normalized. */
@@ -9618,7 +11657,12 @@ export class SessionManager {
 		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
 		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().
 		const records = this.storeMask() === null ? true : (this.#history?.compactionId ?? false);
-		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${records}`;
+		// The read compares the declaration/settings digest itself, so the revision leaves it out: one digest per read.
+		// A prune moves only the body revision, which the core reducers leave out ({@link notifyPruned}); any other
+		// reducer, whose contract does not promise that a prune reaches it as its record alone, folds again.
+		const revision = isCoreReducer(reducer)
+			? `${this.#coreFoldRevision}:${this.#loadRevision}:${records}`
+			: `${this.#bodyRevision}:${this.#coreFoldRevision}:${this.#loadRevision}:${records}`;
 		const branch = this.#index.branchView(false);
 		try {
 			const record = this.#history?.record;
@@ -9955,8 +11999,9 @@ export class SessionManager {
 
 	/**
 	 * The first Hindsight full-session retain is a deliberate exception to the memory-window byte bound: its upsert needs
-	 * every message. Other whole reads use {@link readReducerWindow} or {@link readReducerBranchFallback}. Read the prefix
-	 * once into this operation's own map, never into the manager, then use its cache.
+	 * every message and each /tan fork boundary. Other whole reads use {@link readReducerWindow} or
+	 * {@link readReducerBranchFallback}. Read the prefix once into this operation's own map, never into the manager,
+	 * then use its cache.
 	 * With the messages come the entries the manager holds (`residentTail`, from a partial open's cut on), the file
 	 * order of the first of them (`residentFrom`: the count of entries before the cut, which the history load checks)
 	 * and their messages' estimate versions (`messageVersions`), all taken before the read awaits, for the cache to
@@ -9972,12 +12017,20 @@ export class SessionManager {
 		const residentVersions = messageVersions(residentTail, 0, residentTail.length - 1);
 		const history = this.#history;
 		if (!history) {
-			const messages = residentTail.filter(entry => entry.type === "message");
+			const messages = residentTail.filter(
+				entry =>
+					entry.type === "message" ||
+					(entry.type === "custom" && entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE),
+			);
 			return { messages, residentTail, residentFrom: 0, residentVersions };
 		}
 		const tail = structuredCloneDeep(residentTail);
 		return {
-			messages: (await this.#memoryOperationEntries(history, tail)).filter(entry => entry.type === "message"),
+			messages: (await this.#memoryOperationEntries(history, tail)).filter(
+				entry =>
+					entry.type === "message" ||
+					(entry.type === "custom" && entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE),
+			),
 			residentTail,
 			residentFrom: history.entryCount,
 			residentVersions,
@@ -10092,6 +12145,22 @@ export class SessionManager {
 		return fullReadSessionReducer(reducer, entries, leaf ? branchPath(leaf, byId) : [], now, query);
 	}
 
+	/** Spend this session held when it was forked; its counters start from zero above it. */
+	getForkBaseline(): SessionSpend | undefined {
+		return this.#header.forkBaseline;
+	}
+
+	/**
+	 * What the indexed entries and `subagentTree` spent: a fork's starting point. Undefined when they spent nothing,
+	 * so a fork of a free session keeps the cost segment hidden.
+	 */
+	#forkBaseline(subagentTree: SubagentTreeSpend): SessionSpend | undefined {
+		const usage = this.#index.usageSnapshot();
+		const aiu = sessionAiu({ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }, subagentTree.aiu);
+		const spend = sessionSpend(usage.cost, usage.subagentCost, subagentTree.cost, aiu);
+		return spend.own || spend.subagents || spend.aiu?.nano || spend.aiu?.unknownCalls ? spend : undefined;
+	}
+
 	/**
 	 * Open a new per-turn budget window: snapshot the cumulative output baseline,
 	 * reset the eval-subagent counter, and set the (optional) ceiling.
@@ -10121,6 +12190,17 @@ export class SessionManager {
 		return this.#sessionDir;
 	}
 
+	/** Designated session storage roots, excluding the incidental parent of an opened file. */
+	getSessionStorageDirs(): readonly string[] {
+		return this.#sessionStorageDirs;
+	}
+
+	#rememberSessionStorageDir(dir: string): void {
+		if (this.#persist && !this.#sessionStorageDirs.includes(dir)) {
+			this.#sessionStorageDirs = [...this.#sessionStorageDirs, dir];
+		}
+	}
+
 	getSessionId(): string {
 		return this.#sessionId;
 	}
@@ -10134,6 +12214,18 @@ export class SessionManager {
 	 */
 	getJournal(): Journal {
 		return this.#journal;
+	}
+
+	/**
+	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
+	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
+	 */
+	async assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
+		await resolveExplicitSessionId(
+			sessionId,
+			{ sessionDir: this.#persist ? (sessionDir ?? this.#sessionDir) : undefined, resume: "never" },
+			this.#storage,
+		);
 	}
 
 	/**
@@ -10254,6 +12346,17 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether another live omp process owns this session, so this process's
+	 * next write would move it to a sibling (`"open-elsewhere"`) instead of
+	 * appending. Claims the session when it is free, as a write would.
+	 * `AgentSession` checks it before writing its exit record: a process that
+	 * only loaded a session it does not own has nothing of its own to save.
+	 */
+	isOwnedElsewhere(): boolean {
+		return this.#sessionOwnedElsewhere();
+	}
+
+	/**
 	 * `answer` from the store's synchronous calls on `sessionFile`, once they answer for it. While this manager holds
 	 * the file and a key-indexed store has not loaded it, this manager's writes there wait for that load
 	 * ({@link #scopeLoad}): none of them is on disk, so the answer is `false`, and nothing reads the store, also after
@@ -10283,51 +12386,32 @@ export class SessionManager {
 	}
 
 	getArtifactsDir(): string | null {
-		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.dir;
+		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.sessionDir;
 		return artifactsDirectoryFor(this.#sessionFile);
-	}
-
-	/** Source artifacts a seance fork reads in place; null for ordinary sessions. */
-	getSeanceSourceArtifactsDir(): string | null {
-		return artifactsDirectoryFor(this.#header?.seanceSource);
 	}
 
 	adoptArtifactManager(manager: ArtifactManagerApi): void {
 		this.#adoptedArtifactManager = manager;
 	}
 
-	getArtifactManager(): ArtifactManagerApi | null {
+	getArtifactManager(): ArtifactManagerApi {
 		return this.#artifactManagerForSession();
 	}
 
-	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
+	/** Claim a spill id and file (`local://<id>.log`) without writing it. */
+	async allocateArtifactPath(): Promise<{ id?: string; path?: string }> {
 		if (this.#released) return {};
-		return (await this.#artifactManagerForSession()?.allocatePath(toolType)) ?? {};
+		return this.#artifactManagerForSession().allocatePath();
 	}
 
-	async saveArtifact(content: string, toolType: string): Promise<string | undefined> {
+	/** Save `content` as a spill read back at `spillUrl(id)`; undefined once released. */
+	async saveArtifact(content: string): Promise<string | undefined> {
 		if (this.#released) return undefined;
-		const manager = this.#artifactManagerForSession();
-		if (manager) return manager.save(content, toolType);
-
-		// Non-persistent session: keep an in-memory copy so spill truncation works.
-		this.#inMemoryArtifacts ??= new Map();
-		const id = String(this.#inMemoryArtifactCounter++);
-		this.#inMemoryArtifacts.set(id, content);
-		return id;
+		return this.#artifactManagerForSession().save(content);
 	}
 
 	async getArtifactPath(id: string): Promise<string | null> {
-		return (await this.#artifactManagerForSession()?.getPath(id)) ?? null;
-	}
-
-	/**
-	 * Content of a spill artifact kept in memory by a non-persistent session.
-	 * Null for unknown ids and for file-backed sessions, whose artifacts resolve
-	 * through {@link getArtifactPath}.
-	 */
-	getArtifactContent(id: string): string | null {
-		return this.#inMemoryArtifacts?.get(id) ?? null;
+		return this.#artifactManagerForSession().getPath(id);
 	}
 
 	/**
@@ -10394,7 +12478,10 @@ export class SessionManager {
 		return this.#titleSource;
 	}
 
-	/** Bumped when entries change in place (`rewriteEntries`, `patchEntries`, replay sanitizing); appends do not bump it. */
+	/**
+	 * Bumped when entries change in place (`notifyBodyMutated`, `notifyPruned`, `rewriteEntries`, `patchEntries`,
+	 * replay sanitizing); appends do not bump it.
+	 */
 	get bodyRevision(): number {
 		return this.#bodyRevision;
 	}
@@ -10448,6 +12535,14 @@ export class SessionManager {
 		};
 	}
 
+	/** Subscribe to runtime cwd changes and every session-file switch, branch, relocation or rollback. */
+	onLocationChanged(cb: () => void): () => void {
+		this.#locationChangedCallbacks.add(cb);
+		return () => {
+			this.#locationChangedCallbacks.delete(cb);
+		};
+	}
+
 	/**
 	 * The persistence failure latched for the current session file, or
 	 * `undefined`: the one a rejecting flush()/close() throws.
@@ -10474,17 +12569,30 @@ export class SessionManager {
 	}
 
 	/**
-	 * Subscribe to {@link SessionPersistenceNotice}s: this session moved to a new
-	 * file and keeps saving there, which the user should hear about but which is
-	 * not a failure. Every notice raised before this call is replayed to the new
-	 * subscriber, as {@link onPersistenceError} replays a latched failure, so each
-	 * subscriber sees each notice once however late it subscribed.
+	 * Subscribe to session moves: the session now saves to a new file, not a
+	 * failed write. Each subscriber receives every earlier move notice once.
+	 * Pass `{ includeArchive: true }` to also receive the current incomplete
+	 * archive-recovery notice. It is replayed once to late subscribers, not
+	 * delivered again for an identical retry, and cleared by successful
+	 * recovery or a successful session switch.
 	 */
-	onPersistenceNotice(cb: (notice: SessionPersistenceNotice) => void): () => void {
-		for (const notice of this.#persistenceNotices) this.#invokePersistenceObserver(cb, notice);
-		this.#persistenceNoticeCallbacks.add(cb);
+	onPersistenceNotice(cb: (notice: SessionPersistenceNotice) => void): () => void;
+	onPersistenceNotice(cb: (notice: SessionStorageNotice) => void, options: { includeArchive: true }): () => void;
+	onPersistenceNotice(
+		cb: (notice: SessionPersistenceNotice) => void,
+		options?: { includeArchive?: boolean },
+	): () => void {
+		// The opt-in overload requires the wider callback; default subscribers
+		// receive only move notices, preserving their existing typed contract.
+		const observer = cb as (notice: SessionStorageNotice) => void;
+		for (const notice of this.#persistenceNotices) {
+			if (notice.reason !== "archive-recovery" || options?.includeArchive) {
+				this.#invokePersistenceObserver(observer, notice);
+			}
+		}
+		this.#persistenceNoticeCallbacks.set(observer, options?.includeArchive === true);
 		return () => {
-			this.#persistenceNoticeCallbacks.delete(cb);
+			this.#persistenceNoticeCallbacks.delete(observer);
 		};
 	}
 
@@ -10529,12 +12637,14 @@ export class SessionManager {
 		if (previousTitle) entry.previousTitle = previousTitle;
 		if (trigger) entry.trigger = trigger;
 		this.#entries.push(entry);
+		noteEntry(this.#entryIndexes, entry, this.#entries.length - 1);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
 		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
 		// Keep the recent-sessions title index current so welcome-screen lookups
-		// never have to content-scan this session's file.
-		if (this.#persist && this.#storage instanceof FileSessionStorage) {
+		// never have to content-scan this session's file. Another client's session
+		// stays out: the picker lists indexed titles without reading the header.
+		if (this.#persist && this.#storage instanceof FileSessionStorage && !this.#header.origin) {
 			recordMaskedHistory(this, title, "title", stored => recordSessionTitle(this.#sessionId, stored));
 		}
 
@@ -10592,13 +12702,7 @@ export class SessionManager {
 		}
 	}
 
-	/**
-	 * Append custom entries to the session `sessionId` journaled at `sessionPath`, through this
-	 * manager's storage, when this manager does not write it now: a session a work pool's spawn
-	 * records are in, after its owner went on in another one. See {@link appendCustomEntriesToFile}.
-	 * Resolves "refused", and writes nothing, once this session stopped under
-	 * `OMP_SESSION_EXCLUSIVE=1`: the process ends, and nothing of this session writes after the stop.
-	 */
+	/** Append to an earlier session through this store, but write nothing after an exclusive stop. */
 	appendCustomEntriesToSession(
 		sessionId: string,
 		sessionPath: string,
@@ -10606,28 +12710,33 @@ export class SessionManager {
 		options?: { holding?: readonly string[] },
 	): Promise<CustomEntriesAppend> {
 		if (this.#exclusiveStop) return Promise.resolve("refused");
+		// A switch still holds the outgoing writer until it commits. Only this
+		// manager's recorded journal in this storage can borrow that counted claim.
+		// The append checks its loaded header and the claim's release generation too.
+		const left = this.#leftSessions.get(sessionId);
+		if (left && isSameJournalFile(left.file, sessionPath)) {
+			if (this.#storage.sessionClaimLost?.(sessionLeaseId(sessionPath) || sessionId)) {
+				this.giveUpSessionClaim(sessionId);
+				return Promise.resolve("refused");
+			}
+			for (const claim of this.#switchClaims.values()) {
+				if (claim.sessionId !== sessionId || !claim.release || !isSameJournalFile(claim.file, sessionPath))
+					continue;
+				claim.refs++;
+				return SessionManager.#appendCustomEntriesToFile(
+					sessionId,
+					sessionPath,
+					entries,
+					this.#storage,
+					options,
+					claim,
+				);
+			}
+		}
 		return SessionManager.appendCustomEntriesToFile(sessionId, sessionPath, entries, this.#storage, options);
 	}
 
-	/**
-	 * Append custom entries to the session `sessionId` journaled at `sessionPath` in `storage`, a
-	 * session no manager of this process writes now. Modelled on {@link renameSessionTitle}: the
-	 * ownership lease (when `storage` has one, as the session's own writes take it) is claimed
-	 * before the transcript is loaded and held until the entries are written, so they parent to the
-	 * session's current leaf.
-	 *
-	 * Resolves "refused", and writes nothing, when another live process owns the session or the
-	 * path now holds another session: the lease refuses a header naming another id, and the loaded
-	 * session's id is checked again, for a storage without a lease. Resolves "no-records", and
-	 * writes nothing, when `holding` is given and the session holds none of those entries.
-	 * Rejects when the file is gone: the open runs with `throwIfMissing`, so no session is made at
-	 * the path.
-	 *
-	 * Until the append settles, a load of the same path in this process waits for it
-	 * ({@link #setSessionFile}, {@link open}), so a session that goes back to the file at once (a
-	 * quick `/resume` back) loads the entries and parents its next entry to them, instead of
-	 * putting them on a side branch.
-	 */
+	/** Claim before loading so custom records follow the current leaf, and serialize appends to one path. */
 	static appendCustomEntriesToFile(
 		sessionId: string,
 		sessionPath: string,
@@ -10635,42 +12744,78 @@ export class SessionManager {
 		storage: SessionStorage = defaultSessionStorage(),
 		options?: { holding?: readonly string[] },
 	): Promise<CustomEntriesAppend> {
+		return SessionManager.#appendCustomEntriesToFile(sessionId, sessionPath, entries, storage, options);
+	}
+
+	static #appendCustomEntriesToFile(
+		sessionId: string,
+		sessionPath: string,
+		entries: ReadonlyArray<{ customType: string; data: unknown }>,
+		storage: SessionStorage,
+		options: { holding?: readonly string[] } | undefined,
+		switchClaim?: OwnedSessionClaim,
+	): Promise<CustomEntriesAppend> {
 		const resolvedPath = path.resolve(sessionPath);
+		const switchRelease = switchClaim?.release;
+		const switchFile = switchClaim?.file;
 		const append = async (): Promise<CustomEntriesAppend> => {
 			// The claim and the load both take the key the store keeps the session under (#sessionKey), never another
 			// session's absolute key.
 			const key = await SessionManager.#sessionKey(sessionPath, storage);
 			// As {@link renameSessionTitle}: SQL storage answers a claim only once the database has.
-			const release = storage.acquireSessionClaim
-				? await storage.acquireSessionClaim(sessionId, key)
-				: storage.claimSession
-					? storage.claimSession(sessionId, key)
-					: () => {};
+			const release = switchClaim
+				? () => SessionManager.#releaseClaimRef(switchClaim)
+				: storage.acquireSessionClaim
+					? await storage.acquireSessionClaim(sessionId, key)
+					: storage.claimSession
+						? storage.claimSession(sessionId, key)
+						: () => {};
 			if (!release) return "refused";
 			let manager: SessionManager | undefined;
 			try {
+				if (switchClaim && storage.sessionClaimLost?.(sessionLeaseId(resolvedPath) || sessionId)) {
+					SessionManager.#giveUpClaim(switchClaim);
+					return "refused";
+				}
+				if (
+					switchClaim &&
+					(!switchRelease ||
+						switchClaim.release !== switchRelease ||
+						switchClaim.file !== switchFile ||
+						!isSameJournalFile(switchClaim.file, resolvedPath))
+				)
+					return "refused";
 				manager = await SessionManager.#open(
 					key,
 					undefined,
 					storage,
 					{ suppressBreadcrumb: true, throwIfMissing: true },
-					{ awaitPendingAppends: false },
+					false,
 				);
+				if (switchClaim && storage.sessionClaimLost?.(sessionLeaseId(resolvedPath) || sessionId)) {
+					SessionManager.#giveUpClaim(switchClaim);
+					return "refused";
+				}
+				if (switchClaim && (switchClaim.release !== switchRelease || switchClaim.file !== switchFile))
+					return "refused";
 				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== key) return "refused";
 				const holding = options?.holding;
 				if (holding && !holding.some(entryId => manager?.getEntry(entryId) !== undefined)) return "no-records";
+				if (switchClaim) {
+					switchClaim.refs++;
+					manager.#sessionClaim = switchClaim;
+				}
 				for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);
 				await manager.flush();
 				return "appended";
 			} finally {
 				try {
-					await manager?.close();
+					if (manager) await manager.#close(switchClaim);
 				} finally {
 					release();
 				}
 			}
 		};
-		// Appends to one path run one after another, and a load of the path waits for them all.
 		const appended = (SessionManager.#pendingAppends.get(resolvedPath) ?? Promise.resolve()).then(append);
 		const settled = appended.then(
 			() => {},
@@ -10684,20 +12829,54 @@ export class SessionManager {
 		return appended;
 	}
 
-	/** The appends of {@link appendCustomEntriesToFile} not yet settled, by resolved session path. */
 	static readonly #pendingAppends = new Map<string, Promise<void>>();
 
 	/**
-	 * Journal an idle recap for this session in history.db. Recaps never enter
-	 * the session file or LLM context; in-memory sessions are not journaled.
-	 * Every other store journals them, `session.storage: sql` as files do: the
-	 * archive's recap views and a resumed session's recap line read only this
-	 * journal, so a store left out would show no recap at all.
+	 * Journal an idle recap for this session in its recap journal
+	 * ({@link getRecapJournalPath}). Recaps never enter the session file or
+	 * LLM context; in-memory sessions are not journaled. Every other store
+	 * journals them, a `SqlSessionStorage` or `RedisSessionStorage` as files
+	 * do: the archive's recap views and a resumed session's recap line read
+	 * only this journal, so a store left out would show no recap at all.
 	 */
 	recordRecap(recap: string): void {
 		if (this.#persist && !(this.#storage instanceof MemorySessionStorage)) {
-			recordMaskedHistory(this, recap, "recap", stored => recordSessionRecap(this.#sessionId, this.#cwd, stored));
+			recordMaskedHistory(this, recap, "recap", stored =>
+				recordSessionRecap(this.#sessionId, this.#cwd, stored, this.#recapJournalPath),
+			);
 		}
+	}
+
+	/**
+	 * Keep this session's idle recaps in the history.db at `dbPath` instead of
+	 * the process agent dir's; `undefined` goes back to the process agent dir's.
+	 * `createAgentSession` sets it for a session rooted in an agent dir of its
+	 * own, so that session's recaps stay out of the default journal and archive.
+	 */
+	setRecapJournalPath(dbPath: string | undefined): void {
+		this.#recapJournalPath = dbPath;
+	}
+
+	/** history.db holding this session's recap journal; undefined: the process agent dir's. */
+	getRecapJournalPath(): string | undefined {
+		return this.#recapJournalPath;
+	}
+
+	/**
+	 * Journal alternatives offered for the turn at `leafId`, returning the history IDs in rank order.
+	 * In-memory sessions leave no prediction history.
+	 */
+	recordPredictionOffers(leafId: string, choices: readonly string[]): readonly number[] | undefined {
+		if (!this.#persist || !this.#sessionFile || this.#storage instanceof MemorySessionStorage) return undefined;
+		const turnId = this.#index.predictionTurnId(leafId);
+		return turnId === undefined
+			? undefined
+			: recordPredictionOffers(this.#sessionFile, this.#sessionId, turnId, choices);
+	}
+
+	/** Record that the user inserted the composer prediction identified by `offerId`. */
+	recordPredictionAcceptance(offerId: number): void {
+		recordPredictionAcceptance(offerId);
 	}
 
 	/**
@@ -10706,6 +12885,25 @@ export class SessionManager {
 	 */
 	ingestReplicatedEntry(entry: SessionEntry): void {
 		this.#recordEntry(entry);
+	}
+
+	/**
+	 * Apply the patches of a replicated `entry_patch` record, ingested before ({@link ingestReplicatedEntry}), to the
+	 * entries this session holds, and announce each target it changed as {@link patchEntries} does: the body and core
+	 * fold revisions move and the entry indexes are told (no field a patch sets is a branch-fact input). A cold target
+	 * is made whole for the patch and goes back to the store with the values it now holds. Whether any changed.
+	 */
+	applyReplicatedPatches(record: SessionEntry): boolean {
+		const hydrated: SessionEntry[] = [];
+		const replayed = new Set<SessionEntry>();
+		const patched = applyEntryPatches([record], targetsNoting(wholeTargetsOf(this.#index, hydrated), replayed));
+		this.#noteChanged(replayed);
+		for (const target of hydrated) {
+			if (!convertToColdEntry(target, () => this.#openColdStore()))
+				resolveBlobRefsInEntriesSync([target], this.#blobs);
+		}
+		if (patched) this.#noteBodyChanged();
+		return patched;
 	}
 
 	/**
@@ -10770,39 +12968,42 @@ export class SessionManager {
 			message,
 			...(options?.preserveActiveLeaf === false ? {} : { activeLeafId }),
 		};
-		// The entry never joins the active branch; keep it out of any branch view
-		// already handed out. Recording `activeLeafId` leaves the index's leaf on
-		// the active branch, as the in-memory contract requires.
-		this.#index.detachBranchView();
+		// Recording `activeLeafId` leaves the index's leaf on the active branch, as the in-memory contract requires,
+		// and a branch view already handed out stays the active branch. An entry selected as the leaf instead starts a
+		// new view: it never grows one handed out for the branch it leaves.
+		if (options?.preserveActiveLeaf === false) this.#index.detachBranchView();
 		this.#recordEntry(entry);
 		if (options?.preserveActiveLeaf === false) this.#branchSelectionVersion++;
 		return entry.id;
 	}
 
-	/** Record usage on its initiating branch without moving a successor branch or session. */
+	/**
+	 * Record usage on its initiating branch without moving a successor branch or session.
+	 * `preserveActiveLeaf` also leaves an unchanged initiating leaf in place; `timestamp` can
+	 * retain the provider reply's time when a later conversation row represents the same call.
+	 */
 	appendModelUsage(
-		usage: Pick<
-			ModelUsageEntry,
-			"purpose" | "role" | "api" | "provider" | "model" | "usage" | "stopReason" | "errorMessage" | "cacheRefresh"
-		>,
+		usage: ModelUsageRecord,
 		owner: { sessionId: string; parentId: string | null },
+		options?: { preserveActiveLeaf?: boolean; timestamp?: string },
 	): string | undefined {
 		if (this.#sessionId !== owner.sessionId || (owner.parentId !== null && !this.#index.has(owner.parentId))) {
 			return undefined;
 		}
 		const activeLeafId = this.#index.leafId();
+		const preserveActiveLeaf = options?.preserveActiveLeaf === true || activeLeafId !== owner.parentId;
 		const entry: ModelUsageEntry = {
 			type: "model_usage",
 			id: generateId(this.#takenIds()),
 			parentId: owner.parentId,
-			timestamp: nowIso(),
+			timestamp: options?.timestamp ?? nowIso(),
 			runtime: currentRuntimeIdentity(),
 			...usage,
-			...(activeLeafId !== owner.parentId ? { activeLeafId } : {}),
+			...(preserveActiveLeaf ? { activeLeafId } : {}),
 		};
 		this.#recordEntry(entry);
 		// Through #setLeaf so an in-flight atomic batch restores this leaf, not the usage entry, on rollback.
-		if (activeLeafId !== owner.parentId) this.#setLeaf(activeLeafId);
+		if (preserveActiveLeaf) this.#setLeaf(activeLeafId);
 		return entry.id;
 	}
 
@@ -10824,6 +13025,21 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/** Read the latest sampling snapshot, even after moving to another conversation branch. */
+	getSamplingOverrides(): SamplingOverrides | undefined {
+		return this.readReducer(samplingOverridesReducer);
+	}
+
+	#latestSamplingChange(): SamplingChangeEntry | undefined {
+		return this.#entries.findLast(entry => entry.type === "sampling_change");
+	}
+
+	/** Journal session sampling overrides without changing the active conversation branch. */
+	appendSamplingChange(sampling: SamplingOverrides): void {
+		const fields = this.#freshEntryFields();
+		this.#recordEntry({ type: "sampling_change", ...fields, sampling, activeLeafId: fields.parentId });
+	}
+
 	appendModeChange(mode: string, data?: Record<string, unknown>): string {
 		const entry: ModeChangeEntry = { type: "mode_change", ...this.#freshEntryFields(), mode, data };
 		this.#recordEntry(entry);
@@ -10834,47 +13050,31 @@ export class SessionManager {
 	 * Append a model change as a child of the current leaf, then advance the leaf.
 	 * @param model Model in "provider/modelId" format
 	 * @param role Optional role (default: "default")
-	 * @param resolvedModelIsFallback Whether this transition selected a retry-fallback model
+	 * @param options.fallback Why a retry fallback selected this model; it marks the entry `resolvedModelIsFallback`
+	 * @param options.fallbackReturn The router's return to the requested model after a recorded move (`fallbackReturn`)
+	 * @param options.fallbackOf The selector `model` serves in place of (`ModelChangeEntry.fallbackOf`); it marks the
+	 * entry `resolvedModelIsFallback` too
 	 */
-	appendModelChange(model: string, role?: string, resolvedModelIsFallback = false): string {
+	appendModelChange(
+		model: string,
+		role?: string,
+		options?: { fallback?: ModelFallbackCause; fallbackReturn?: true; fallbackOf?: ModelFallbackOf },
+	): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
 			...this.#freshEntryFields(),
 			model,
 			role,
-			resolvedModelIsFallback,
+			resolvedModelIsFallback: options?.fallback !== undefined || options?.fallbackOf !== undefined,
+			fallback: options?.fallback,
+			...(options?.fallbackReturn ? { fallbackReturn: true as const } : {}),
+			...(options?.fallbackOf ? { fallbackOf: options.fallbackOf } : {}),
 		};
 		this.#recordEntry(entry);
 		return entry.id;
 	}
 
-	appendSessionInit(init: {
-		systemPrompt: string[];
-		task: string;
-		tools: string[];
-		mountedTools?: string[];
-		agent?: string;
-		modelRole?: string;
-		resolvedModel?: string;
-		perCallModel?: boolean;
-		perCallModelIdentity?: string;
-		perCallThinkingLevel?: ConfiguredThinkingLevel | null;
-		retryFallback?: RetryFallbackRole;
-		readOnly?: boolean;
-		outputSchema?: unknown;
-		outputSchemaMode?: StructuredSubagentSchemaMode;
-		restrictToolNames?: boolean;
-		spawns?: string;
-		readSummarize?: boolean;
-		advisor?: string;
-		compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
-		isolated?: boolean;
-		workPoolYieldItems?: WorkPoolYieldItem[];
-		spawnSpec?: SubagentSpawnSpec;
-		spawnCallId?: string;
-		heldChangeBase?: HeldChangeBase;
-		livePromptBuild?: LivePromptBuild;
-	}): string {
+	appendSessionInit(init: PersistedSessionInit): string {
 		const entry: SessionInitEntry = { type: "session_init", ...this.#freshEntryFields(), ...init };
 		this.#recordEntry(entry);
 		return entry.id;
@@ -11009,18 +13209,107 @@ export class SessionManager {
 	}
 
 	/**
-	 * Rewrite the session file after in-place entry updates such as pruning tool output.
-	 * Entry parents must stay the same. Use {@link patchEntries} for changes it can describe.
-	 * After a PostgreSQL lease fence timeout, the next append or a successful write
-	 * by another session on the same store retries the rewrite. After other failures,
-	 * appends stay incremental until the next full rewrite carries the edits.
+	 * Announce in-place entry updates whose persistence is handled separately. A prune announces itself through
+	 * {@link notifyPruned} instead. The changed entries are not named, so the branch facts are found again, the cut is
+	 * computed again and the next re-cool decides every entry.
+	 */
+	notifyBodyMutated(): void {
+		this.#noteBodyChanged();
+		// The indexes hear first: the facts found again read what they keep of the entries.
+		this.#renoteEntries();
+		this.#index.refreshBranchFacts();
+		this.#coldCutStale = true;
+		this.#recooled = undefined;
+		this.#recoolCandidates.clear();
+		this.#uncheckedChanges.clear();
+	}
+
+	/**
+	 * The current instance of the registered entry index `kind` over this session's entries. A replacement of the
+	 * entries (a load, a reload, a fork copy, a splice of another writer's lines) or an in-place change that names no
+	 * entry replaces it, so read it where it is used.
+	 */
+	entryIndex<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T {
+		const index = this.#entryIndexes.get(kind);
+		if (!index) throw new Error(`Session entry index "${kind.id}" is not registered`);
+		return index as T;
+	}
+
+	/**
+	 * Fresh entry indexes over every entry, for a change of the entries that names none of them: the current
+	 * instances hear of it first ({@link SessionEntryIndexHooks.unknownChange}).
+	 */
+	#renoteEntries(): void {
+		for (const index of this.#entryIndexes.values()) index.unknownChange?.();
+		const indexes = freshEntryIndexes(this.#entries);
+		for (let position = 0; position < this.#entries.length; position++) {
+			noteEntry(indexes, this.#entries[position]!, position);
+		}
+		this.#entryIndexes = indexes;
+	}
+
+	/**
+	 * Tell the entry indexes that `changed` changed in place, and take each as a re-cool candidate: the re-cool
+	 * decides again every entry the indexes hear about. The next build or re-cool checks whether the change moved what
+	 * the applied cut keeps whole ({@link #coldRulesMoved}).
+	 */
+	#noteChanged(changed: Iterable<SessionEntry>): void {
+		for (const entry of changed) {
+			this.#recoolCandidates.add(entry);
+			this.#uncheckedChanges.add(entry);
+			for (const index of this.#entryIndexes.values()) index.changed?.(entry);
+		}
+	}
+
+	/**
+	 * {@link #noteChanged} for a change a write's publication makes (a patch record emptied, a compaction's resume
+	 * record set): it leaves the values the cold rules read as they were, so the cut holds.
+	 */
+	#notePublished(changed: SessionEntry): void {
+		this.#recoolCandidates.add(changed);
+		for (const index of this.#entryIndexes.values()) index.changed?.(changed);
+	}
+
+	/**
+	 * Announce tool results a prune blanked in place (their `content` and `prunedAt`), each named by its entry id,
+	 * ahead of the `tool_result_prune` record that persists it. Worker mirrors, body stamps, snapshot checks,
+	 * every reducer outside the core set and the entry indexes see the change; the core reducers fold the record and
+	 * read neither field, so their states carry on over it.
+	 */
+	notifyPruned(pruned: readonly { readonly entryId: string }[]): void {
+		this.#bodyRevision++;
+		const changed: SessionEntry[] = [];
+		for (const { entryId } of pruned) {
+			const entry = this.#index.get(entryId);
+			if (entry) changed.push(entry);
+		}
+		this.#noteChanged(changed);
+	}
+
+	#noteBodyChanged(): void {
+		this.#bodyRevision++;
+		this.#coreFoldRevision++;
+	}
+
+	/**
+	 * Rewrite the whole session file after in-place entry updates that have no
+	 * append-only record. Costs the full transcript in bytes; use sparingly. It
+	 * persists content changes only; re-parenting entries in place is not
+	 * supported. After a PostgreSQL lease fence timeout, the next append or a
+	 * successful write by another session on the same store retries the
+	 * rewrite. It rejects with the store's refusal; the in-memory edit stays
+	 * and is retried as above. After other failures appends stay incremental,
+	 * and the edits reach the file with the next full rewrite. Field updates
+	 * that {@link patchEntries} can describe go through it instead.
 	 */
 	async rewriteEntries(): Promise<void> {
-		this.#bodyRevision++;
+		this.notifyBodyMutated();
+		this.#editsUnpublished = true;
 		if (!this.#persist || !this.#sessionFile) return;
 		// The file is written whole: the entries before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
 		this.#rewriteRequired = true;
+		this.#askedWhole = true;
 		await this.#rewriteAtomically();
 	}
 
@@ -11103,8 +13392,9 @@ export class SessionManager {
 		let writeSucceeded = false;
 		try {
 			for (const { target, patch } of changes) setPatchedFields(target, patch);
+			this.#noteChanged(changes.map(change => change.target));
 			if (!rewrite) {
-				this.#bodyRevision++;
+				this.#noteBodyChanged();
 				const record: CustomEntry = {
 					type: "custom",
 					customType: ENTRY_PATCH_CUSTOM_TYPE,
@@ -11135,6 +13425,8 @@ export class SessionManager {
 	 * @param display Whether to show in TUI (true = styled display, false = hidden)
 	 * @param details Optional extension-specific metadata (not sent to LLM)
 	 * @param attribution Who initiated this message for billing/attribution semantics
+	 * @param timestamp The message's own timestamp; defaults to now
+	 * @param excludeFromContext Render and save the message but never send it to the model
 	 * @param tag Caller correlation id of the input the message came from
 	 */
 	appendCustomMessageEntry<T = unknown>(
@@ -11144,10 +13436,18 @@ export class SessionManager {
 		details?: T,
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
+		excludeFromContext?: boolean,
 		tag?: string,
 		startedTurn?: boolean,
 	): string {
-		const normalized = normalizeCustomMessagePayload<T>({ customType, content, display, details, attribution });
+		const normalized = normalizeCustomMessagePayload<T>({
+			customType,
+			content,
+			display,
+			details,
+			attribution,
+			excludeFromContext,
+		});
 		const fresh = this.#freshEntryFields();
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
@@ -11157,6 +13457,7 @@ export class SessionManager {
 			// Drop AgentSession-internal transient fields before disk persistence.
 			details: stripInternalDetailsFields(normalized.details),
 			attribution: normalized.attribution,
+			excludeFromContext: normalized.excludeFromContext,
 			...(tag !== undefined && { tag }),
 			...(startedTurn ? { startedTurn: true } : {}),
 			...fresh,
@@ -11182,6 +13483,9 @@ export class SessionManager {
 			message.details,
 			message.attribution,
 			message.timestamp,
+			message.excludeFromContext,
+			message.tag,
+			message.startedTurn,
 		);
 	}
 
@@ -11227,6 +13531,11 @@ export class SessionManager {
 		return this.readReducer(branchFactsReducer).credentialPins;
 	}
 
+	/** Explicit branch selections, independent of ordinary journal appends. */
+	get branchNavigationRevision(): number {
+		return this.#branchNavigationRevision;
+	}
+
 	getLeafId(): string | null {
 		return this.#index.leafId();
 	}
@@ -11244,17 +13553,41 @@ export class SessionManager {
 	 * The most recent model role on the current branch, or undefined when no
 	 * model change has been recorded. `skipEphemeral` passes over temporary
 	 * switches (retry fallback hops, prewalk, context promotion), returning the
-	 * role the session was last assigned.
+	 * role the session was last assigned. `skipRouterMoves` passes over only the
+	 * router's move to a fallback and its return ({@link lastModelChangeRole}).
 	 */
-	getLastModelChangeRole(options?: { skipEphemeral?: boolean }): string | undefined {
+	getLastModelChangeRole(options?: { skipEphemeral?: boolean; skipRouterMoves?: boolean }): string | undefined {
+		if (options?.skipRouterMoves && !options.skipEphemeral) return this.readReducer(requestedModelRoleReducer);
 		const facts = this.readReducer(branchFactsReducer);
 		return options?.skipEphemeral ? facts.assignedRole : facts.lastModelChangeRole;
 	}
 
 	/**
+	 * The newest model change on the current branch, of any role; undefined when none was recorded. The router's move
+	 * to a fallback and its return ({@link isRouterModelChange}) are passed over: the route serving the session is not
+	 * its choice of model.
+	 */
+	getLastModelChange(): ModelChangeEntry | undefined {
+		return this.readReducer(branchFactsReducer).lastModelChange;
+	}
+
+	/**
+	 * What the current branch records after {@link getLastModelChange}'s change: `served`, the selector fallback that
+	 * change recorded gave its first answer (a `selector-fallback-served` entry names the change; a reply after the
+	 * change from a run that started before it is the earlier route's, and records nothing); `noticed`, a
+	 * `model-fallback-notice` follows the change (a notice the session delivered to the model). Both false while the
+	 * branch holds no model change.
+	 */
+	getAfterLastModelChange(): { served: boolean; noticed: boolean } {
+		return this.readReducer(branchFactsReducer).afterLastModelChange;
+	}
+
+	/**
 	 * The newest model change on the current branch when it selected a model for
 	 * this session only (`temporary`, or a prewalk handoff); undefined when the
-	 * newest change assigned a role, was a retry fallback hop, or none was recorded.
+	 * newest change assigned a role, was a context promotion, or none was recorded.
+	 * The router's move to a fallback and its return ({@link isRouterModelChange}) are
+	 * passed over: the route serving the session is not its choice.
 	 */
 	getSessionLocalModelChange(): ModelChangeEntry | undefined {
 		return this.readReducer(branchFactsReducer).sessionLocalModelChange;
@@ -11269,6 +13602,20 @@ export class SessionManager {
 		const entry = this.#index.get(id);
 		if (!entry && this.#history?.mayHoldId(id)) this.#fence("read an entry before the newest compaction's cut");
 		return entry;
+	}
+
+	/**
+	 * The active leaf's place in the session tree ({@link SessionEntryIndex.treePosition}). Of a session read from its
+	 * newest compaction on, the walk of the branch meets the fence at the cut ({@link SessionHistoryNotLoadedError})
+	 * until {@link loadHistory} has read the entries before it: a fork before the cut can be the deepest one.
+	 */
+	getTreePosition(): SessionTreePosition | undefined {
+		return this.#index.treePosition();
+	}
+
+	/** How many times the active branch's context was compacted (the status line's `1M ×2`). */
+	getCompactionCount(): number {
+		return this.readReducer(compactionCountReducer);
 	}
 
 	/** All direct children of an entry. */
@@ -11302,6 +13649,18 @@ export class SessionManager {
 	}
 
 	/**
+	 * All session entries (excludes header) without the defensive copy. The
+	 * array is live and owned by the manager: never mutate it, and use
+	 * `getEntries()` when you need a snapshot that survives appends. Of a
+	 * session read from its newest compaction on, only the entries from the
+	 * cut's first entry on, until {@link loadHistory}: never read it as every
+	 * entry then. It never meets the fence.
+	 */
+	getEntriesView(): readonly SessionEntry[] {
+		return this.#entries;
+	}
+
+	/**
 	 * The active-leaf branch (same entries as `getBranch()`) without the
 	 * defensive copy. The array is the manager's memo: never mutate it. It is
 	 * live — an entry appended to the current leaf is pushed onto it — so use
@@ -11329,8 +13688,9 @@ export class SessionManager {
 	getBranchFromCut(): readonly SessionEntry[] {
 		if (this.#history) this.readReducer(modelContextReducer, { model: this.#coldCutModel });
 		const branch = this.#index.branchView(false);
-		const compactions = readCompactions(branch, this.#coldCutModel);
-		return this.#index.branchViewFrom(coldCutPathIndex(branch, compactions), compactions, this.#bodyRevision);
+		const facts = this.#index.branchFacts();
+		const compactions = readCompactions(branch, this.#coldCutModel, facts);
+		return this.#index.branchViewFrom(coldCutPathIndex(branch, compactions, facts), compactions, this.#bodyRevision);
 	}
 
 	/**
@@ -11348,6 +13708,15 @@ export class SessionManager {
 	}
 
 	/**
+	 * What the manager keeps of {@link getLoadedBranch} ({@link BranchFacts}): indices in that array, its compactions
+	 * and each entry's by id among them. Live and read-only: an append at the leaf extends it, any other change of the
+	 * branch or its facts replaces it, so read it at the call and never hold it.
+	 */
+	getLoadedBranchFacts(): BranchFacts {
+		return this.#index.branchFacts();
+	}
+
+	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path. Of a
 	 * session read from its newest compaction on, a build that needs history
@@ -11358,11 +13727,15 @@ export class SessionManager {
 	buildSessionContext(options?: SessionContextBuildOptions): SessionContext {
 		// Entries the new cut keeps become whole before the build reads them;
 		// the ones it leaves behind go cold once the context no longer holds them.
-		const boundary = this.#staleColdBoundary(options);
-		if (boundary) this.#applyColdBoundary(boundary, "hydrate");
+		const stale = this.#staleColdBoundary(options);
+		if (stale) {
+			this.#applyColdBoundary(stale.boundary, "hydrate");
+			// The entries the cut keeps, made whole just now: no write made them whole.
+			this.#coldStore?.takeHydrated(this.#owns);
+		}
 		const buildOptions = {
 			resolveFrameData: (data: string) => this.resolveFrameData(data),
-			journal: this.getJournal(),
+			journal: this.#journal,
 			...options,
 		};
 		const context = options?.transcript
@@ -11371,12 +13744,24 @@ export class SessionManager {
 					fence: this.#index.fence(),
 				})
 			: this.readReducer(modelContextReducer, buildOptions);
-		if (boundary) {
+		if (stale) {
 			// Applied: a hydration or a build that throws leaves the cut stale, so
 			// the next build applies it again instead of reading the entries it
 			// keeps through their accessors.
 			this.#coldCutStale = false;
-			if (this.#coldStoreTakesRecords()) this.#applyColdBoundary(boundary, "convert");
+			this.#appliedCut = { cut: stale.rules.cut, firstReadCompaction: stale.rules.firstReadCompaction };
+			this.#uncheckedChanges.clear();
+			if (this.#coldStoreTakesRecords()) {
+				// Every entry is decided here; one whose record could not be made stays a candidate for the next re-cool.
+				const entries = this.#entries;
+				const failed: SessionEntry[] = [];
+				for (let index = 0; index < entries.length; index++) {
+					if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!)) failed.push(entries[index]!);
+				}
+				this.#recoolCandidates.clear();
+				for (const entry of failed) this.#recoolCandidates.add(entry);
+				this.#recooled = { entries, length: entries.length, kept: stale.rules.kept };
+			}
 		}
 		return context;
 	}
@@ -11414,14 +13799,16 @@ export class SessionManager {
 		let changed = false;
 		// A cold entry was sanitized when it was loaded, before it went cold.
 		for (const entry of this.#entries) {
-			if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) changed = true;
+			if (isColdEntry(entry) || !SessionManager.#sanitizeLoadedEntry(entry)) continue;
+			changed = true;
+			this.#noteChanged([entry]);
 		}
-		if (changed) this.#bodyRevision++;
+		if (changed) this.#noteBodyChanged();
 		return changed;
 	}
 
 	/** {@link sanitizeLoadedOpenAIResponsesReplayMetadata} for one entry; whether it changed. */
-	static #sanitizeLoadedEntry(entry: SessionEntry): boolean {
+	static #sanitizeLoadedEntry(entry: WritableEntry): boolean {
 		if (entry.type !== "message" || entry.message.role !== "assistant") return false;
 		const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
 		if (sanitized === entry.message) return false;
@@ -11534,14 +13921,23 @@ export class SessionManager {
 	/**
 	 * Change nested values of the entry `id` in place: a cold entry's values
 	 * read back frozen, so it is made whole first, `update` runs on it, and it
-	 * goes back to the store with its new body. Persist with
-	 * {@link rewriteEntries} afterwards, as for any in-place update.
+	 * goes back to the store with its new body. The change is announced as an
+	 * in-place update ({@link notifyBodyMutated}), also when `update` throws
+	 * after changing some values. Persist with {@link rewriteEntries}
+	 * afterwards, as for any in-place update.
 	 */
-	updateEntryBody<T>(id: string, update: (entry: SessionEntry) => T): T {
+	updateEntryBody<T>(id: string, update: (entry: WritableEntry) => T): T {
 		const entry = this.#index.get(id);
 		if (!entry) throw new Error(`Entry ${id} not found`);
 		const wasCold = hydrateColdEntry(entry);
-		const result = update(entry);
+		let result: T;
+		try {
+			result = update(entry);
+		} finally {
+			this.#noteBodyChanged();
+			this.#noteChanged([entry]);
+			this.#index.recheckBranchFacts([entry]);
+		}
 		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
 		return result;
 	}
@@ -11552,13 +13948,70 @@ export class SessionManager {
 	 * field of a cold entry makes it whole: a prune pass blanking a result
 	 * before the cut, or a failed persist restoring the previous values; this
 	 * returns the entry to the store, to its former record when the values are
-	 * unchanged.
+	 * unchanged. Since the last re-cool or applied cut, only these can belong in
+	 * the store while whole: the entries a write made whole (the cold store
+	 * names them), the entries appended since (off the branch, or records past
+	 * the cut), the entries the cut no longer keeps whole by position, and the
+	 * ones whose record could not be made then; each is decided as the full
+	 * boundary decides it. With the cut stale, the entry list replaced or no
+	 * such baseline, every entry is decided.
 	 */
 	recoolEntries(): void {
 		if (!this.#coldStoreEnabled || !this.#coldStoreTakesRecords()) return;
 		// A session read from its newest compaction on holds no entry before the cut for a write to have made whole.
 		if (this.#history) return;
-		this.#applyColdBoundary(coldBoundary(this.#entries, this.#index.branchView(), this.#coldCutModel), "convert");
+		this.#takeHydrated();
+		const last = this.#recooled;
+		const entries = this.#entries;
+		const path = this.#index.branchView(false);
+		const facts = this.#index.branchFacts();
+		const rules = coldRules(path, this.#coldCutModel, facts);
+		if (!this.#coldCutStale && this.#uncheckedChanges.size > 0 && this.#coldRulesMoved(path, rules)) {
+			this.#coldCutStale = true;
+		}
+		if (this.#coldCutStale || last === undefined || last.entries !== entries || last.length > entries.length) {
+			this.#recoolEverything(path, rules);
+			return;
+		}
+		const candidates = this.#recoolCandidates;
+		for (let index = last.length; index < entries.length; index++) candidates.add(entries[index]!);
+		for (const entry of last.kept) if (!rules.kept.has(entry)) candidates.add(entry);
+		const failed: SessionEntry[] = [];
+		for (const entry of candidates) {
+			if (isColdEntry(entry) || this.#index.get(entry.id) !== entry) continue;
+			const position = facts.positions.get(entry.id);
+			if (!belongsColdUnder(rules, entry, position !== undefined && path[position] === entry ? position : undefined))
+				continue;
+			if (!this.#recool(entry)) failed.push(entry);
+		}
+		candidates.clear();
+		for (const entry of failed) candidates.add(entry);
+		this.#recooled = { entries, length: entries.length, kept: rules.kept };
+	}
+
+	/**
+	 * {@link recoolEntries} deciding every entry, as the published build's re-cool does on every call: after a change
+	 * of the cut, of the entry list or of the cold store. A record that could not be made leaves no baseline, so the
+	 * next re-cool decides every entry again.
+	 */
+	#recoolEverything(path: readonly SessionEntry[], rules: ColdRules): void {
+		const entries = this.#entries;
+		const failures = this.#coldStore?.recordFailures ?? 0;
+		this.#recoolCandidates.clear();
+		this.#applyColdBoundary(coldBoundaryUnder(entries, path, rules), "convert");
+		this.#appliedCut = { cut: rules.cut, firstReadCompaction: rules.firstReadCompaction };
+		this.#uncheckedChanges.clear();
+		this.#recooled =
+			(this.#coldStore?.recordFailures ?? 0) === failures
+				? { entries, length: entries.length, kept: rules.kept }
+				: undefined;
+	}
+
+	/** Put `entry` in the store; false when it stays whole because its record could not be made. */
+	#recool(entry: SessionEntry): boolean {
+		const failures = this.#coldStore?.recordFailures ?? 0;
+		if (convertToColdEntry(entry, () => this.#openColdStore())) return true;
+		return (this.#coldStore?.recordFailures ?? 0) === failures;
 	}
 
 	/** {@link conversationTip} of the session at its active leaf. */
@@ -11583,12 +14036,14 @@ export class SessionManager {
 	 */
 	branch(branchFromId: string): void {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
+		this.#branchNavigationRevision++;
 		if (this.#index.leafId() !== branchFromId) this.#branchSelectionVersion++;
 		this.#setLeaf(branchFromId);
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
 	resetLeaf(): void {
+		this.#branchNavigationRevision++;
 		if (this.#index.leafId() !== null) this.#branchSelectionVersion++;
 		this.#setLeaf(null);
 	}
@@ -11601,17 +14056,15 @@ export class SessionManager {
 	 * metadata-only branch marker under the discarded entry's parent moves the
 	 * leaf, followed by fresh copies ({@link appendEntryCopies}) of `rowsAfter`,
 	 * the rows the active branch held after the entry that the branch keeps, or,
-	 * without them, of the entry's children when they are all
-	 * `service_tier_change` entries; any other subtree stays off-branch as it is.
-	 * The discard only appends, so it survives a restart while full rewrites fail.
+	 * without them, of its children when they are all service tier or sampling
+	 * changes. Any other subtree stays off-branch. The discard only appends, so
+	 * it survives while full rewrites fail.
 	 *
-	 * The discarded entry stays in the journal off-branch, so a discarded
-	 * assistant turn keeps its billed usage: session totals and `omp stats`
-	 * count every entry. Its line on disk is the one written when it was
-	 * appended, so the marker also records the turn's `errorMessage`: a retry
-	 * cap sets it on the in-memory message after that append. A caller that
-	 * keeps every part of the turn off the branch (a refused reply's text)
-	 * passes `recordErrorMessage: false`.
+	 * The discarded entry stays off-branch, preserving its billed usage. Its
+	 * marker records the final `errorMessage`, which a retry cap may set after
+	 * the original entry was written. A caller that keeps every part of the
+	 * turn off the branch (a refused reply's text) passes
+	 * `recordErrorMessage: false`.
 	 */
 	async discardEntryDurably(
 		entryId: string,
@@ -11632,24 +14085,25 @@ export class SessionManager {
 		});
 		if (rowsAfter.length > 0) {
 			this.appendEntryCopies(rowsAfter);
-		} else if (children.every((child): child is ServiceTierChangeEntry => child.type === "service_tier_change")) {
-			for (const child of children) this.appendServiceTierChange(child.serviceTier);
+		} else if (children.every(child => child.type === "service_tier_change" || child.type === "sampling_change")) {
+			for (const child of children) {
+				if (child.type === "service_tier_change") this.appendServiceTierChange(child.serviceTier);
+				else if (child.type === "sampling_change") this.appendSamplingChange(child.sampling);
+			}
 		}
 		await this.flush();
 	}
 
 	/**
-	 * Appends a copy of each of `entries` to the current leaf, in order, and advances the leaf: a fresh id,
-	 * parent and runtime, every other field (the timestamp included) as the original has it. Keeps entries
-	 * on the branch when the leaf moves back past an entry before them (a dropped turn), which a reload
-	 * would otherwise leave off the branch it builds. A copy that names another entry names what the branch
-	 * holds after the copy: a copied label whose target is copied too marks that target's copy, and a copied
-	 * compaction keeps the region it kept (`compactionKeptStart`). Its `firstKeptEntryId` names the copy of a
-	 * copied entry, and the first copy in place of an entry left off the branch (the dropped turn); its
-	 * `providerReplayThroughEntryId` names the copy of a copied entry, and the entry the copies follow in
-	 * place of one left off the branch, and it goes without its resume record. `copyOf` names the original
-	 * entry, even for a copy of a copy. Usage stays intact for branch readers; journal-wide totals count the
-	 * first row for each origin.
+	 * Append copies to the current leaf in order, with fresh ids, parents and runtimes; keep timestamps,
+	 * usage and cache-refresh state. `copyOf` always names the first original, so journal-wide totals
+	 * count a logical call once while branch readers retain its active copy.
+	 *
+	 * References follow the copied branch: labels mark their target's copy, and compactions keep the
+	 * region they kept (`compactionKeptStart`). A copied boundary names its copy; a boundary left off
+	 * the branch names the first copy (`firstKeptEntryId`) or the leaf before copying
+	 * (`providerReplayThroughEntryId`).
+	 * A copied compaction goes without its resume record.
 	 */
 	appendEntryCopies(entries: readonly SessionEntry[]): void {
 		const leafBefore = this.#index.leafId();
@@ -11681,10 +14135,8 @@ export class SessionManager {
 
 	/** Like branch(), but also records a branch_summary of the abandoned path. */
 	branchWithSummary(branchFromId: string | null, summary: string, details?: unknown, fromExtension?: boolean): string {
-		if (branchFromId !== null && !this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
-
-		if (this.#index.leafId() !== branchFromId) this.#branchSelectionVersion++;
-		this.#setLeaf(branchFromId);
+		if (branchFromId === null) this.resetLeaf();
+		else this.branch(branchFromId);
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: generateId(this.#takenIds()),
@@ -11702,16 +14154,20 @@ export class SessionManager {
 
 	/**
 	 * Create a new session file containing only the path from root to `leafId`.
-	 * Label entries and pending Hindsight records are left out, and the labels of kept
-	 * entries re-created after the last one under new ids; an entry that followed a
-	 * left-out entry hangs from that entry's parent, so every kept entry points at one
-	 * the copy holds ({@link newestCopiedEntryId} names the newest entry kept under its
-	 * own id). The retain position of each Hindsight scope is carried after the path, as
-	 * the labels are, and so is a window the bank refused that the path holds part of:
-	 * the pending records stay with the parent, and their positions are carried.
+	 * Label entries are left out and the labels of kept entries re-created after the
+	 * last one under new ids; an entry that followed a left-out label hangs from that
+	 * label's parent, so every kept entry points at one the copy holds
+	 * ({@link newestCopiedEntryId} names the newest entry kept under its own id).
+	 * The retain position of each Hindsight scope is carried after the path, as the labels are,
+	 * and so is a window the bank refused that the path holds part of.
+	 * Pending Hindsight records stay with the parent, left out like labels, and their positions are carried.
+	 * The blocks of each prompt a kept `system-prompt-digest` record names that only a record off the path stores
+	 * follow as a journal-only `system-prompt` record off the copied branch ({@link journalOnlyCopiesForPath}).
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
-	 * the new artifact manager waits for it before allocating ids or resolving
-	 * `artifact://`, so kept references stay valid and new ids cannot collide.
+	 * the new spill manager waits for it before allocating ids or resolving
+	 * spills, so kept references stay valid and new ids cannot collide.
+	 * `trigger` records what made the branch ({@link SessionHeader.forkTrigger}); without it the
+	 * branch records none, as branches did before triggers were recorded.
 	 * Returns the new file path, or undefined when not persisting.
 	 *
 	 * Callers `flush()` first. On a store that defers sync publishes, the
@@ -11720,9 +14176,21 @@ export class SessionManager {
 	 * While entries of the source wait for a key-indexed store to load its
 	 * file ({@link #scopeLoad}), it throws and changes nothing: the load's
 	 * failure when that load failed, else an error that asks for the flush.
+	 * `onTranscriptReplaced` closes a caller's rollback scope at the in-memory replacement, even if publishing fails
+	 * afterward. Persistence moves do not reach that boundary.
 	 */
-	createBranchedSession(leafId: string, options?: { copyArtifacts?: boolean }): string | undefined {
+	createBranchedSession(
+		leafId: string,
+		options?: {
+			trigger?: SessionForkTrigger;
+			origin?: SessionBranchOrigin;
+			copyArtifacts?: boolean;
+			subagentTree?: SubagentTreeSpend;
+			onTranscriptReplaced?: () => void;
+		},
+	): string | undefined {
 		this.#assertHistoryLoaded("copy a branch to a new session");
+		const trigger = options?.trigger;
 		const sourceSessionFile = this.#sessionFile;
 		const sourceEntries = this.getEntries();
 		// Entries the source file waits for the store to load it to write would land in the branch once that load
@@ -11737,11 +14205,14 @@ export class SessionManager {
 			}
 		}
 		const branchPath = this.getBranch(leafId);
+		const samplingChange = this.#latestSamplingChange();
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
+		this.#refuseSwitchWhileHeld();
 
-		// Drop label entries and pending Hindsight records from the path; recreate the labels
-		// fresh from the resolved map, and carryRetainPosition writes the records' positions
-		// below. An entry after a dropped entry takes that entry's own (kept) parent.
+		// Drop label entries from the path; recreate them fresh from the resolved map.
+		// Pending Hindsight records stay with the parent; carryRetainPosition writes
+		// their positions below. An entry after a dropped label or pending record
+		// takes that entry's own (kept) parent, so the copied branch stays linked.
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
 		// marker no longer applies.
 		const entriesToKeep: SessionEntry[] = [];
@@ -11785,10 +14256,27 @@ export class SessionManager {
 			id: newSessionId,
 			timestamp,
 			cwd: this.#cwd,
+			origin: this.#origin,
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
+			...(this.#persist && trigger ? { forkTrigger: trigger } : {}),
+			// Without a resolved origin, branch off this session or the one it copied `leafId` from, reading no files.
+			...(this.#persist && isAutomaticForkTrigger(trigger)
+				? (options?.origin ?? {
+						forkedAt: leafId,
+						branchOf: this.#branchesPast(this.#header, leafId, this.#entryPosition(leafId)) ?? this.#sessionId,
+					})
+				: {}),
+			// Keep the source's cache affinity, as full forks do; a Task sibling candidate is
+			// discarded on partial sessions (see the catalog rules README).
+			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
+			inheritedThroughEntryId: inheritedMarkerWithin(
+				entriesToKeep,
+				this.#entries,
+				inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
+			),
 		};
 
 		const labels: LabelEntry[] = [];
@@ -11806,23 +14294,49 @@ export class SessionManager {
 			labels.push(labelEntry);
 			parentId = labelEntry.id;
 		}
+		// The journal holds each prompt's blocks once per file, so the blocks a kept reply's digest names can lie on a
+		// branch the copy leaves. They follow as journal-only records off the copied branch, which no replay reads.
+		const takenIds = new Set([...keptIds, ...labels.map(entry => entry.id)]);
+		if (samplingChange) takenIds.add(samplingChange.id);
+		const promptCopies: CustomEntry[] = [];
+		for (const data of journalOnlyCopiesForPath(entriesToKeep, sourceEntries)) {
+			const id = generateId(takenIds);
+			takenIds.add(id);
+			promptCopies.push({
+				type: "custom",
+				customType: SYSTEM_PROMPT_CUSTOM_TYPE,
+				data,
+				id,
+				parentId,
+				timestamp: nowIso(),
+				runtime: currentRuntimeIdentity(),
+				activeLeafId: parentId,
+			});
+		}
 
 		this.#header = header;
-		this.#entries = [...entriesToKeep, ...labels];
+		this.#entries = [...entriesToKeep, ...labels, ...promptCopies];
+		options?.onTranscriptReplaced?.();
+		this.#reducerReads = openReducerReads();
+		if (samplingChange && !keptIds.has(samplingChange.id)) {
+			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
+		}
 		this.#recordLeftSession(this.#sessionId, sourceSessionFile);
 		this.#sessionId = newSessionId;
+		this.#archiveLineage = undefined;
+		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
 		this.#reindexEntries();
-		this.#resetJournalProvenance();
-		// The branch is another journal that holds entries of this one under the same ids.
-		this.#journal = { copiedFrom: this.#journal };
+		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
+		this.#resetJournalProvenance(undefined, undefined, { copiedFrom: this.#journal });
 		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
+		this.#artifactManagerLocalRoot = null;
 		this.#forceFileCreation = this.#persist;
+		this.#parentLeaseRefusedFile = undefined;
 
 		if (!this.#persist) {
 			this.#sessionFile = undefined;
@@ -11834,6 +14348,7 @@ export class SessionManager {
 		}
 
 		this.#sessionFile = newSessionFile;
+		this.#durable = undefined;
 		if (options?.copyArtifacts && sourceSessionFile) {
 			this.#pendingArtifactCopy = {
 				sessionFile: newSessionFile,
@@ -11858,20 +14373,29 @@ export class SessionManager {
 		return computeDefaultSessionDir(cwd, storage, getSessionsDir(agentDir));
 	}
 
+	/** Resolve and migrate the default directory without blocking on directory enumeration. */
+	static getDefaultSessionDirAsync(
+		cwd: string,
+		agentDir?: string,
+		storage: SessionStorage = defaultSessionStorage(),
+	): Promise<string> {
+		return computeDefaultSessionDirAsync(cwd, storage, getSessionsDir(agentDir));
+	}
+
 	/**
 	 * Create a new session.
 	 * On a key-indexed store that has not loaded the new session file, its key starts loading now, and its
 	 * synchronous writes wait for that load ({@link loadSessionScope}).
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
-	 * @param options New-session options; `sessionId` names the session instead of a minted id, and
-	 *   `suppressBreadcrumb` keeps the terminal's last-session record untouched.
+	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
+	 * @param options.suppressBreadcrumb Record no terminal breadcrumb for the new session.
 	 */
 	static create(
 		cwd: string,
 		sessionDir?: string,
 		storage: SessionStorage = defaultSessionStorage(),
-		options?: NewSessionOptions & { suppressBreadcrumb?: boolean },
+		options?: Pick<NewSessionOptions, "sessionId"> & { suppressBreadcrumb?: boolean },
 	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
@@ -11883,23 +14407,13 @@ export class SessionManager {
 	}
 
 	/**
-	 * Create a new session under a launcher-chosen id, reserved for this process. The session claims
-	 * the id's ownership lease first, then asks `isHeld` whether a stored session already holds it,
-	 * and only then writes its header and records itself as the terminal's last session. So a second
-	 * launch under the id, in another live process, finds it taken, and a later one finds it stored.
-	 * Writes nothing when another live process owns the id or `isHeld` answers `true`.
-	 *
-	 * On a storage that confirms claims (`acquireSessionClaim`, SQL storage) the claim is the one the
-	 * database confirmed, so two launches on PostgreSQL or MySQL cannot both pass it.
-	 *
-	 * The header is first published on the condition that its file does not exist yet, so a launch
-	 * that drew the same file name (the same id at the same millisecond) loses there instead of
-	 * taking the other launch's identical bytes for its own. A store with no ownership lease (a SQL
-	 * store built without `claims`) still cannot make the `isHeld` check atomic for two different file
-	 * names: there each launch looks again once its own header is durable in the shared store, and
-	 * withdraws (deleting what it wrote) when another session is named for the id, so at most one
-	 * goes on; two that each see the other both withdraw. A launch that loses either way reports
-	 * `owned-elsewhere`: the other launch is creating the session now, so this one must not resume it.
+	 * Reserve a launcher-chosen id with a confirmed claim before creating its manager or breadcrumb.
+	 * Recheck the store under the claim: a launch that stored the id during the first lookup is resumed.
+	 * File sessions keep their normal lazy persistence. An indexed store is then checked, before anything
+	 * is published, for another stored session of the id that the lookup does not open (a copy under
+	 * another machine's sessions root): it refuses the id, where a new, empty session under it would
+	 * leave that conversation behind. Indexed stores then publish the header conditionally, so another
+	 * machine finds it; stores without claims also check for a competing named header.
 	 */
 	static async createWithSessionId(
 		cwd: string,
@@ -11907,64 +14421,70 @@ export class SessionManager {
 		sessionId: string,
 		isHeld: () => Promise<boolean>,
 	): Promise<SessionIdCreation> {
-		const manager = SessionManager.create(cwd, sessionDir, undefined, { sessionId, suppressBreadcrumb: true });
-		// SQL storage answers a claim only once the database has; wait for it, as an opened session does.
-		const ownedElsewhere = manager.#storage.acquireSessionClaim
-			? (await manager.#holdClaim()) !== "held"
-			: manager.#sessionOwnedElsewhere();
-		if (ownedElsewhere) {
-			await manager.close();
-			return { status: "owned-elsewhere" };
-		}
-		if (await isHeld()) {
-			await manager.close();
-			return { status: "held" };
-		}
-		const sessionFile = manager.#sessionFile;
-		if (sessionFile) {
-			const body = manager.#serializeBody();
-			try {
-				await manager.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), {
-					expectedSize: null,
-				});
-			} catch (error) {
-				if (!(error instanceof SessionWriteConflictError)) throw error;
-				await manager.close();
-				return { status: "owned-elsewhere" };
+		const storage = defaultSessionStorage();
+		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
+		const file = path.join(path.resolve(dir), `${fileSafeTimestamp(nowIso())}_${sessionId}.jsonl`);
+		// Claim before reset: SQL's synchronous write-path claim is optimistic and can report a loss later.
+		const release = storage.acquireSessionClaim
+			? await storage.acquireSessionClaim(sessionId, file)
+			: storage.claimSession
+				? storage.claimSession(sessionId, file, { draftCwd: cwd })
+				: () => {};
+		if (!release) return { status: "owned-elsewhere" };
+		let manager: SessionManager | undefined;
+		try {
+			if (await isHeld()) return { status: "held" };
+			// Nothing is written yet, so a refusal deletes nothing, and a read that fails fails the start before a second
+			// copy of the session exists. A claim excludes a launch racing for the id, so with one the session found is a
+			// stored copy; without one it can be that launch.
+			if (
+				storage.defersSyncPublish &&
+				(await SessionManager.#storedSessionNamesId(storage, sessionId, undefined, dir))
+			)
+				return { status: storage.claimSession ? "stored-elsewhere" : "owned-elsewhere" };
+			manager = new SessionManager(cwd, dir, true, storage);
+			manager.#suppressBreadcrumb = true;
+			manager.#resetToNewSession({ sessionId }, file);
+			if (storage.defersSyncPublish) {
+				const writeToken = manager.#beginWholeWrite();
+				let published = false;
+				try {
+					const body = manager.#serializeBody(writeToken);
+					await (storage.writeLinesAtomic
+						? storage.writeLinesAtomic(file, body.lines, { expectedSize: null })
+						: storage.writeTextAtomic(file, Array.from(body.lines).join(""), { expectedSize: null }));
+					manager.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+					published = true;
+				} catch (error) {
+					if (!(error instanceof SessionWriteConflictError)) throw error;
+				} finally {
+					manager.#settleWholeWrite(writeToken, published);
+				}
+				if (!published) {
+					await manager.close();
+					return { status: "owned-elsewhere" };
+				}
+				manager.#fileIsCurrent = true;
+				manager.#forceFileCreation = true;
+				if (!storage.claimSession && (await manager.#anotherSessionNamesThisId())) {
+					await manager.close();
+					await storage.deleteSessionWithArtifacts(file);
+					await storage.drain();
+					return { status: "owned-elsewhere" };
+				}
 			}
-			manager.#expectedDiskSize = body.bytes;
-			manager.#oversizedLines = new Set(body.oversizedLines);
+			manager.#suppressBreadcrumb = false;
+			manager.#rememberBreadcrumb(manager.#cwd, file, !manager.#fileIsCurrent);
+			return { status: "created", manager };
+		} catch (error) {
+			await manager?.close();
+			throw error;
+		} finally {
+			release();
 		}
-		await manager.ensureOnDisk();
-		if (!manager.#storage.claimSession && (await manager.#anotherSessionNamesThisId())) {
-			const written = manager.#sessionFile;
-			await manager.close();
-			if (written) {
-				await manager.#storage.deleteSessionWithArtifacts(written);
-				// Durable before the refusal, so the launch that goes on never sees this one again.
-				await manager.#storage.drain();
-			}
-			return { status: "owned-elsewhere" };
-		}
-		manager.#suppressBreadcrumb = false;
-		if (manager.#sessionFile) manager.#rememberBreadcrumb(manager.#cwd, manager.#sessionFile);
-		return { status: "created", manager };
 	}
 
-	/**
-	 * Claim this process's ownership of the stored session `sessionId` at `sessionPath` before
-	 * opening it, as {@link renameSessionTitle} does, so a caller can refuse a session another
-	 * live omp process owns before opening it changes anything. Resolves to the release callback, or
-	 * `null` while another live process owns the session. The claim is not a writer's, so the
-	 * manager that opens the session takes its own writer claim beside it
-	 * ({@link claimOpenedSession}, {@link isOwnedElsewhere}); release this one after that. A storage
-	 * that claims nothing answers with a no-op release.
-	 *
-	 * It waits for a holder as {@link claimOpenedSession} does: SQL storage answers only once the
-	 * database has, after waiting up to `waitMs` for the holder's lease to go or expire; file storage
-	 * waits only under `OMP_SESSION_EXCLUSIVE=1`, trying the lease again every
-	 * {@link OPEN_FILE_CLAIM_RETRY_MS} until `waitMs` runs out. `onWait` hears once that it waits.
-	 */
+	/** Claim a stored session before opening it can change the terminal's last-session record. */
 	static async claimStoredSession(
 		sessionPath: string,
 		sessionId: string,
@@ -11989,29 +14509,46 @@ export class SessionManager {
 
 	/**
 	 * Whether a stored session other than this one holds this session's id, read from the shared
-	 * store once this manager's own writes are durable there. A store with an id table reads the
-	 * files it names for the id and matches the id each file's header names (a row is a hint, so
-	 * each header is read before it counts), with no load of every path; any other store matches
-	 * the files named for the id among every path it holds, from a whole load.
+	 * store once this manager's own writes are durable there ({@link #storedSessionNamesId}).
 	 */
 	async #anotherSessionNamesThisId(): Promise<boolean> {
 		await this.#storage.drain(this.#sessionFile);
-		const own = this.#sessionFile ? path.resolve(this.#sessionFile) : undefined;
-		const id = sessionIdRowKey(this.#sessionId);
-		const rows = id === undefined ? undefined : await this.#storage.findPathsById?.(id);
+		return await SessionManager.#storedSessionNamesId(
+			this.#storage,
+			this.#sessionId,
+			this.#sessionFile,
+			this.#sessionDir,
+		);
+	}
+
+	/**
+	 * Whether a session stored at a path other than `own` holds `sessionId`. A store with an id table
+	 * reads the files it names for the id and matches the id each file's header names (a row is a hint,
+	 * so each header is read before it counts), with no load of every path; any other store matches the
+	 * files named for the id among every path it holds, from a whole load.
+	 */
+	static async #storedSessionNamesId(
+		storage: SessionStorage,
+		sessionId: string,
+		own: string | undefined,
+		sessionDir: string,
+	): Promise<boolean> {
+		const ownPath = own ? path.resolve(own) : undefined;
+		const id = sessionIdRowKey(sessionId);
+		const rows = id === undefined ? undefined : await storage.findPathsById?.(id);
 		if (rows) {
 			for (const row of rows) {
-				if (path.resolve(row.path) === own) continue;
-				const held = await readSessionHeaderId(row.path, this.#storage);
+				if (path.resolve(row.path) === ownPath) continue;
+				const held = await readSessionHeaderId(row.path, storage);
 				if (held !== undefined && sessionIdRowKey(held) === id) return true;
 			}
 			return false;
 		}
-		await this.#storage.refresh?.();
-		const suffix = `_${this.#sessionId}.jsonl`;
+		await storage.refresh?.();
+		const suffix = `_${sessionId}.jsonl`;
 		// Key-indexed stores match only `*`, `*.ext` and exact names, so the id is matched here.
-		const files = this.#storage.listAllSync?.() ?? this.#storage.listFilesSync(this.#sessionDir, "*.jsonl");
-		return files.some(file => file.endsWith(suffix) && path.resolve(file) !== own);
+		const files = storage.listAllSync?.() ?? storage.listFilesSync(sessionDir, "*.jsonl");
+		return files.some(file => file.endsWith(suffix) && path.resolve(file) !== ownPath);
 	}
 
 	/**
@@ -12045,13 +14582,6 @@ export class SessionManager {
 	 * recursively by default; nested agents that deliberately share their parent's
 	 * artifact root may disable this with `copyArtifacts: false`.
 	 *
-	 * `seance` creates a read-only consult fork instead: artifacts stay in the
-	 * source (the header's `seanceSource` points lookups at them), inherited
-	 * workspace roots are dropped, the source's `session_init` contracts
-	 * become inert `source_session_init` custom entries so revival never
-	 * mistakes them for the fork's own, and its list candidates
-	 * (`model-candidates`) inert `source_model-candidates` entries.
-	 *
 	 * `storeMasking` is the binding of the session that owns the fork ({@link setStoreMasking}).
 	 * The fork is written here, before any session binds the new manager, so it masks by its
 	 * owner's `secrets.maskSessionStore` and agent dir; without it, as an unbound manager does.
@@ -12062,19 +14592,22 @@ export class SessionManager {
 		sessionDir?: string,
 		storage: SessionStorage = defaultSessionStorage(),
 		options?: {
+			/** What made the copy (see {@link SessionHeader.forkTrigger}); default `fork`. */
+			trigger?: SessionForkTrigger;
 			copyArtifacts?: boolean;
 			suppressBreadcrumb?: boolean;
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
-			seance?: boolean;
-			/** @internal `false` holds every entry in memory instead of moving older ones to a cold store. */
+			/** Id of the fork in place of a minted one (see `NewSessionOptions.sessionId`). */
+			sessionId?: string;
+			/** @internal `false` keeps every entry whole in memory. */
 			coldStore?: boolean;
 			storeMasking?: StoreMaskingBinding;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
-		const manager = new SessionManager(cwd, dir, true, storage, options?.coldStore);
+		const manager = new SessionManager(cwd, dir, true, storage, undefined, options?.coldStore);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		if (options?.storeMasking) manager.setStoreMasking(options.storeMasking);
 
@@ -12084,7 +14617,7 @@ export class SessionManager {
 		try {
 			loaded = await manager.#loadTranscript(sourcePath, {
 				throwIfMissing: true,
-				fork: { resetInheritedCost: options?.resetInheritedCost, seance: options?.seance },
+				fork: { resetInheritedCost: options?.resetInheritedCost },
 			});
 		} catch (err) {
 			if (isEnoent(err) || isEnotdir(err)) throw new ForkSourceNotFoundError(sourcePath);
@@ -12092,62 +14625,62 @@ export class SessionManager {
 		}
 
 		const sourceHeader = loaded.header;
+		const history = loaded.entries;
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,
+				forkTrigger: options?.trigger ?? "fork",
 				providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
 				taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
+				sessionId: options?.sessionId,
 			},
 			options?.sessionFile,
 		);
 		manager.#header.title = sourceHeader?.title;
 		manager.#header.titleSource = sourceHeader?.titleSource;
-		manager.#additionalDirectories = options?.seance
-			? []
-			: (sourceHeader?.additionalDirectories ?? []).filter(d => d !== path.resolve(cwd));
+		// A reset makes everything copied the parent's; a plain copy keeps the source's own inherited prefix.
+		manager.#header.inheritedThroughEntryId = options?.resetInheritedCost
+			? history.at(-1)?.id
+			: inheritedPrefixEnd(sourceHeader?.inheritedThroughEntryId, history);
+		manager.#additionalDirectories = (sourceHeader?.additionalDirectories ?? []).filter(d => d !== path.resolve(cwd));
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? manager.#additionalDirectories : undefined;
-		if (options?.seance) manager.#header.seanceSource = path.resolve(sourcePath);
 		manager.#sessionName = manager.#header.title;
 		manager.#titleSource = manager.#header.titleSource;
 		manager.#titleUpdatedAt = nowIso();
 		manager.#hasTitleSlot = true;
-		const history = loaded.entries;
 		manager.#entries = history;
 		manager.#loadRevision++;
+		if (loaded.sanitized) manager.#noteBodyChanged();
 		manager.#readRevision++;
 		manager.#index = loaded.index;
+		manager.#entryIndexes = loaded.entryIndexes;
 		manager.#resetColdCut(loaded.coldStore, false);
-		// Stripped replay metadata changed loaded entries in place, as a resume counts it.
-		if (loaded.sanitized) manager.#bodyRevision++;
 		if (options?.repairInterruptedTail) {
 			const repairedFrom = history.length;
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
-			for (const entry of history.slice(repairedFrom)) manager.#index.insert(entry);
+			for (let position = repairedFrom; position < history.length; position++) {
+				const entry = history[position]!;
+				manager.#index.insert(entry);
+				noteEntry(manager.#entryIndexes, entry, position);
+			}
 		}
+		// A reader of the fork's artifacts waits from before its file is written until they are copied in.
+		const reservedCopy = options?.copyArtifacts !== false ? reserveArtifactCopy(manager.#sessionFile!) : undefined;
 		try {
 			await manager.#writeNewSessionFile();
-			if (!options?.seance && options?.copyArtifacts !== false) {
-				await copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
+			if (reservedCopy) {
+				const copied = copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
+				reservedCopy.settle(copied);
+				await copied;
 			}
 		} catch (error) {
+			reservedCopy?.settle();
 			// No caller gets the fork to close, so the store its load opened closes now, not at a collection.
 			manager.#releaseColdStore();
 			throw error;
 		}
 		return manager;
-	}
-
-	/** An inherited `session_init` entry as an inert custom entry keeping the same tree position. */
-	static #neutralizedSessionInit(entry: SessionInitEntry): CustomEntry {
-		return {
-			type: "custom",
-			customType: "source_session_init",
-			id: entry.id,
-			parentId: entry.parentId,
-			timestamp: entry.timestamp,
-			data: entry,
-		};
 	}
 
 	/**
@@ -12220,18 +14753,16 @@ export class SessionManager {
 		options?: {
 			initialCwd?: string;
 			parentSession?: string;
+			/** What created a new session at a missing path from `parentSession`. */
+			forkTrigger?: SessionForkTrigger;
 			suppressBreadcrumb?: boolean;
 			throwIfMissing?: boolean;
 			coldStore?: boolean;
 		},
 	): Promise<SessionManager> {
-		return SessionManager.#open(filePath, sessionDir, storage, options, { awaitPendingAppends: true });
+		return SessionManager.#open(filePath, sessionDir, storage, options, true);
 	}
 
-	/**
-	 * {@link open}; `awaitPendingAppends` waits for the file's pending
-	 * {@link appendCustomEntriesToFile} writes first, which that writer's own load must not do.
-	 */
 	static async #open(
 		filePath: string,
 		sessionDir: string | undefined,
@@ -12240,41 +14771,66 @@ export class SessionManager {
 			| {
 					initialCwd?: string;
 					parentSession?: string;
+					forkTrigger?: SessionForkTrigger;
 					suppressBreadcrumb?: boolean;
 					throwIfMissing?: boolean;
 					coldStore?: boolean;
 			  }
 			| undefined,
-		internal: { awaitPendingAppends: boolean },
+		awaitPendingAppends: boolean,
 	): Promise<SessionManager> {
-		if (internal.awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
+		if (awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
 		// The probe, the freshness check and the load all read the key the load adopts (#sessionKey).
 		const key = await SessionManager.#sessionKey(filePath, storage, options?.parentSession);
-		// Redis reads the header, transcript and point metadata together at #setSessionFile's fresh-read stage.
-		// The constructor below only records the provisional workspace and makes its flat directory; loading uses
-		// the global blob store, not cwd. `opened` then selects the final workspace from the header actually loaded.
-		// Other stores retain the earlier probe and snapshot check: a streamed transcript, and one the load may read
-		// from its newest compaction on, yields only its header here (its first 4 KiB); its entries are read below.
-		// Such a transcript under 8 MiB whose header those bytes do not give is read whole here instead, once
-		// (probeSessionFile).
-		const probed =
-			readsRefreshing(storage) && !isArchivedSessionPath(key)
-				? { header: undefined, loaded: undefined, head: undefined }
-				: await probeSessionFile(key, storage, {
-						throwIfMissing: options?.throwIfMissing,
-						digest: options?.throwIfMissing,
-						tail: true,
-					});
+		// Restore through bounded streams before loading. In particular, a moved
+		// readable session must not first require allocating/reading its old gzip.
+		const recovery = await SessionManager.#resolveSessionRecovery(key, storage);
+		const loadPath = recovery.kind === "restored" ? recovery.restored.sessionPath : key;
+		// A recovered transcript's probe serves only its header, which chooses the workspace: #setSessionFile reads
+		// the file again, fresh, with the content snapshot that proves its archive lineage. Redis reads the header,
+		// transcript and point metadata together at #setSessionFile's fresh-read stage: the constructor below only
+		// records the provisional workspace and makes its flat directory, and `opened` then selects the final
+		// workspace from the header actually loaded. Other stores retain the earlier probe and snapshot check: a
+		// streamed transcript, and one the load may read from its newest compaction on, yields only its header here
+		// (its first 4 KiB); its entries are read below. Such a transcript under 8 MiB whose header those bytes do
+		// not give is read whole here instead, once (probeSessionFile).
+		let probed: { header: SessionHeader | undefined; loaded: SessionLoadResult | undefined; head?: SessionHead };
+		if (recovery.kind !== "none") {
+			probed = await probeSessionFile(loadPath, storage, { throwIfMissing: true }).catch(error => {
+				throw SessionManager.#recoveryLoadError(key, recovery, error);
+			});
+			if (probed.loaded) {
+				// Recovery always loads again after workspace selection, even for a plain open: neither a valid
+				// probe nor the header checked before an availability warning certifies the later file.
+				probed.loaded.entries = [];
+				probed.loaded = undefined;
+			}
+		} else if (readsRefreshing(storage) && !isArchivedSessionPath(key)) {
+			probed = { header: undefined, loaded: undefined };
+		} else {
+			probed = await probeSessionFile(key, storage, {
+				throwIfMissing: options?.throwIfMissing,
+				digest: options?.throwIfMissing,
+				tail: true,
+			});
+		}
 		const probedCwd = probed.header?.cwd;
-		const workspace = SessionManager.#openWorkspace(
+		const workspace = await SessionManager.#openWorkspace(
 			probedCwd,
 			!!probedCwd && (await directoryIsEnterable(probedCwd)),
-			key,
+			loadPath,
 			sessionDir,
 			options?.initialCwd,
 			storage,
 		);
-		const manager = new SessionManager(workspace.cwd, workspace.sessionDir, true, storage, options?.coldStore);
+		const manager = new SessionManager(
+			workspace.cwd,
+			workspace.sessionDir,
+			true,
+			storage,
+			sessionDir === undefined ? [] : undefined,
+			options?.coldStore,
+		);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Fail-closed callers yield while probing the recorded cwd. Before
 		// adoption, fingerprint the current stored bytes and title, and parse
@@ -12283,16 +14839,18 @@ export class SessionManager {
 		// under a title slot that shows the same display bytes, then still fails
 		// closed, and a stable session is read once more but parsed only once. A
 		// streamed transcript was not parsed above: it streams in after the probe.
-		// A transcript read from its newest compaction on reads its stored head
+		// Recovery never reuses the probe, with or without `throwIfMissing`. A
+		// transcript read from its newest compaction on reads its stored head
 		// again once its windows hold the cut, and adopts the header stored then.
 		const preloaded =
-			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, key, probed.loaded))
+			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, loadPath, probed.loaded))
 				? undefined
 				: probed.loaded;
 		try {
 			await manager.#setSessionFile(key, {
 				throwIfMissing: options?.throwIfMissing,
-				newSession: { parentSession: options?.parentSession },
+				recovery,
+				newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
 				preloaded,
 				appendsAwaited: true,
 				opened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },
@@ -12306,49 +14864,54 @@ export class SessionManager {
 	}
 
 	/**
-	 * The cwd and session dir {@link open} resumes a session in whose header
-	 * records `recordedCwd`: that cwd only when `recordedCwdUsable`, the
-	 * caller's check that it is verifiably accessible. A deleted or
-	 * permission-blocked (macOS TCC denial) project dir would make the
-	 * constructor's #cwd — and the `setProjectDir` chdir interactive mode runs
-	 * next — fail, so fall back to `initialCwd` (the launch cwd by default) and
-	 * anchor /new and /branch there too, keeping the resumed session where the
-	 * user already is. `sessionDir` when given, else the file's parent.
+	 * The cwd and session dir {@link open} resumes a session in whose header records `recordedCwd`: that
+	 * cwd only when `recordedCwdUsable`, the caller's check that it is verifiably accessible. A deleted
+	 * or permission-blocked (macOS TCC denial) project dir would make the constructor's #cwd — and the
+	 * `setProjectDir` chdir interactive mode runs next — fail, so fall back to `initialCwd` (the launch
+	 * cwd by default) and anchor /new and /branch there too, keeping the resumed session where the user
+	 * already is. `sessionDir` when given, else the parent of `loadPath`, the file the session loads from.
 	 */
-	static #openWorkspace(
+	static async #openWorkspace(
 		recordedCwd: string | undefined,
 		recordedCwdUsable: boolean,
-		filePath: string,
+		loadPath: string,
 		sessionDir: string | undefined,
 		initialCwd: string | undefined,
 		storage: SessionStorage,
-	): { cwd: string; sessionDir: string } {
+	): Promise<{ cwd: string; sessionDir: string }> {
 		const cwd = recordedCwd && recordedCwdUsable ? recordedCwd : (initialCwd ?? getProjectDir());
 		return {
 			cwd,
 			sessionDir:
 				sessionDir ??
 				(recordedCwd && !recordedCwdUsable
-					? SessionManager.getDefaultSessionDir(cwd, undefined, storage)
-					: path.dirname(path.resolve(filePath))),
+					? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
+					: path.dirname(path.resolve(loadPath))),
 		};
 	}
 
 	/**
-	 * Whether `session` was recorded in a worktree of `cwd`'s repository that no
-	 * longer exists, e.g. a `/wt` worktree removed since. Resume such a session
-	 * through {@link openRelocated} into `cwd`: its own directory cannot be entered.
+	 * Whether `session` is filed under `cwd` (its cwd-derived session directory,
+	 * or a worktree sibling's) while the directory it recorded no longer exists:
+	 * a `/wt` worktree removed since, or the project folder moved or renamed.
+	 * Such a session belongs to `cwd`; resume it through {@link openRelocated},
+	 * its own directory cannot be entered. A custom `--session-dir` is shared
+	 * across projects, so filing there proves nothing.
 	 * @param sessionDir `cwd`'s session directory; defaults to the cwd-derived one.
 	 */
-	static async isFromRemovedWorktree(
+	static async isStrandedIn(
 		session: Pick<SessionInfo, "path" | "cwd">,
 		cwd: string,
 		sessionDir?: string,
+		settings?: Settings,
 	): Promise<boolean> {
 		if (!session.cwd || !(await directoryIsMissing(session.cwd))) return false;
-		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd);
+		const dir = path.resolve(sessionDir ?? SessionManager.getDefaultSessionDir(cwd));
 		const home = path.resolve(path.dirname(session.path));
-		return (await worktreeSessionDirs(cwd, dir)).some(sibling => path.resolve(sibling) === home);
+		if (home === dir) return resolveManagedSessionRoot(dir, cwd) !== undefined;
+		return (await worktreeSessionDirs(cwd, dir, { settings, stranded: true })).some(
+			sibling => path.resolve(sibling) === home,
+		);
 	}
 
 	/**
@@ -12391,7 +14954,8 @@ export class SessionManager {
 	): Promise<{
 		cwd: string;
 		init: PersistedSessionInit | null;
-		seanceSource?: string;
+		/** Legacy consults remain readable but cannot be revived by a host without that capability. */
+		retiredConsult?: true;
 	} | null> {
 		let header: SessionHeader | undefined;
 		const initEntries: FileEntry[] = [];
@@ -12418,11 +14982,15 @@ export class SessionManager {
 		return {
 			cwd: header.cwd ?? getProjectDir(),
 			init: extractSessionInit(initEntries),
-			seanceSource: header.seanceSource,
+			...(header.seanceSource === undefined ? {} : { retiredConsult: true as const }),
 		};
 	}
 	/**
 	 * Continue the most recent session, or create a new one if none exists.
+	 * A session another live omp process writes
+	 * ({@link SessionStorage.isSessionOwnedElsewhere}) is passed over for the
+	 * newest one in the directory nobody else writes; resuming it would
+	 * duplicate the running conversation into a sibling on the first write.
 	 *
 	 * When the chosen session's conversation went on in another file (it moved
 	 * off its file; see `findSessionContinuation`), this opens the copy to
@@ -12432,7 +15000,10 @@ export class SessionManager {
 	 * ({@link findSessionContinuation}). Without that record the pick goes by
 	 * file time, and a process writes its exit record or an idle cache refresh
 	 * long after its last turn, so the pick can be any copy
-	 * ({@link findRecentSessionContinuation}).
+	 * ({@link findRecentSessionContinuation}). Either way, a newer stored
+	 * copy of the conversation elsewhere (another machine's or project's path
+	 * in a shared store) opens in place of the copy chosen
+	 * ({@link findNewestSessionContinuation}).
 	 */
 	static async continueRecent(
 		cwd: string,
@@ -12442,29 +15013,30 @@ export class SessionManager {
 			onSessionContinuation?: (continuation: SessionContinuation) => void;
 		} = {},
 	): Promise<SessionManager> {
-		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
+		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
 		const resolvedCwd = path.resolve(cwd);
 		const breadcrumb = await readTerminalBreadcrumbEntry();
 		let chosenSession: string | null | undefined;
 		let recentSelection: RecentSessionSelection | undefined;
 
-		if (breadcrumb) {
+		if (breadcrumb?.fresh && !breadcrumb.exists) {
 			// A lazy fresh-session boundary whose JSONL was never materialized
 			// (for example, initial creation followed by exit before any assistant
-			// output). Honor the boundary rather than falling back to
-			// findMostRecentSession(), which would resurrect an older transcript.
+			// output). In its own cwd, honor the boundary rather than falling back to
+			// findMostRecentNonEmptySession(), which would resurrect an older
+			// transcript. From another cwd it names no transcript to resume or
+			// relocate, so this cwd's newest session wins.
 			// Explicit newSession() boundaries are materialized before it returns so
 			// this remains correct even when the relaunch has a different terminal id.
 			if (
-				breadcrumb.fresh &&
-				!breadcrumb.exists &&
+				path.resolve(breadcrumb.cwd) === resolvedCwd &&
 				(!sessionDir || pathIsWithin(dir, path.dirname(breadcrumb.sessionFile)))
 			) {
 				const manager = new SessionManager(cwd, dir, true, storage);
 				manager.#resetToNewSession();
 				return manager;
 			}
-
+		} else if (breadcrumb) {
 			// Recover stale crumbs: a subagent open (pre-fix) may have pointed this
 			// terminal's breadcrumb at an artifact child; resume the parent instead.
 			breadcrumb.sessionFile = await resolveBreadcrumbToInteractiveRoot(breadcrumb.sessionFile, storage);
@@ -12515,7 +15087,8 @@ export class SessionManager {
 					// Anchor at the gone breadcrumb cwd so the moveTo below relocates the
 					// session: open() now falls back to the launch cwd for a missing
 					// recorded cwd, which would no-op moveTo when it equals `cwd`.
-					// The breadcrumb names this session, as a file named to `--resume` is named.
+					// The breadcrumb names this session, as a file named to `--resume` is named. Only this
+					// directory's copies count: the move re-roots a local file, never a copy another machine stored.
 					const continuation = await findSessionContinuation(breadcrumb.sessionFile, storage);
 					const manager = await SessionManager.open(
 						continuation?.session.path ?? breadcrumb.sessionFile,
@@ -12549,36 +15122,57 @@ export class SessionManager {
 			}
 		}
 
+		/** The copy of `picked` to resume, or undefined while another omp process writes it. */
+		const resumableCopy = async (picked: string): Promise<string | undefined> => {
+			const fromBreadcrumb = !!breadcrumb && path.resolve(picked) === path.resolve(breadcrumb.sessionFile);
+			const continuation = fromBreadcrumb
+				? await findNewestSessionContinuation(picked, storage)
+				: picked === recentSelection?.path
+					? recentSelection.continuation
+					: await findRecentSessionContinuation(picked, storage);
+			const resumable = continuation?.session.path ?? picked;
+			if (storage.isSessionOwnedElsewhere?.(resumable)) {
+				logger.debug("Not continuing a session another omp process writes", { sessionFile: resumable });
+				return undefined;
+			}
+			if (continuation) options.onSessionContinuation?.(continuation);
+			return resumable;
+		};
+
 		if (chosenSession === undefined) {
+			// A fresh read of the directory: a store that cannot read it fails `--continue` rather than starting a new
+			// conversation, and a header another writer changed since a listing is judged by the bytes stored now.
 			recentSelection = await findMostRecentSessionWithContinuation(dir, storage);
 			chosenSession = recentSelection?.path ?? null;
 		}
-		if (chosenSession) {
-			const fromBreadcrumb = !!breadcrumb && path.resolve(chosenSession) === path.resolve(breadcrumb.sessionFile);
-			const continuation = fromBreadcrumb
-				? await findSessionContinuation(chosenSession, storage)
-				: chosenSession === recentSelection?.path
-					? recentSelection.continuation
-					: await findRecentSessionContinuation(chosenSession, storage);
-			if (continuation) {
-				options.onSessionContinuation?.(continuation);
-				chosenSession = continuation.session.path;
+		let resumed = chosenSession ? await resumableCopy(chosenSession) : undefined;
+		// Another process writes the pick: the newest session nobody else writes.
+		if (resumed === undefined && chosenSession) {
+			const skipped = path.resolve(chosenSession);
+			for (const session of await listSessions(dir, storage)) {
+				if (isEmptySession(session) || path.resolve(session.path) === skipped) continue;
+				resumed = await resumableCopy(session.path);
+				if (resumed !== undefined) break;
 			}
 		}
 
 		const manager = new SessionManager(cwd, dir, true, storage);
-		if (chosenSession) await manager.setSessionFile(chosenSession);
+		if (resumed) await manager.setSessionFile(resumed);
 		else manager.#resetToNewSession();
 		return manager;
 	}
 
-	/** Create an in-memory session (no file persistence). */
+	/**
+	 * Create an in-memory session (no file persistence).
+	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
+	 */
 	static inMemory(
 		cwd: string = getProjectDir(),
 		storage: SessionStorage = new MemorySessionStorage(),
+		options?: Pick<NewSessionOptions, "sessionId">,
 	): SessionManager {
 		const manager = new SessionManager(cwd, "", false, storage);
-		manager.#resetToNewSession();
+		manager.#resetToNewSession(options);
 		return manager;
 	}
 
@@ -12591,7 +15185,7 @@ export class SessionManager {
 		sessionDir?: string,
 		storage: SessionStorage = defaultSessionStorage(),
 	): Promise<SessionInfo[]> {
-		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
+		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
 		const sessions = await listSessions(dir, storage);
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
@@ -12605,9 +15199,9 @@ export class SessionManager {
 	/**
 	 * Picker-facing project listing in recency order (the picker floats pins),
 	 * untitled empties dropped. Titled empties stay — a title is user intent worth resuming.
-	 * Arrives in two passes: current-header-validated indexed candidates first,
-	 * then the full scan in `complete` (see {@link listSessionsForPicker}).
-	 * By default includes the same folder in the repository's other git worktrees,
+	 * Arrives in two passes: cached, title-indexed, or freshly scanned recent
+	 * rows first, the full listing in `complete` (see {@link listSessionsForPicker}).
+	 * By default includes the same folder in the repository's Git and ovnfs worktrees,
 	 * so a session `/wt` moved stays reachable from the checkout it left.
 	 * The directory scope limits the picker to its own session bucket.
 	 */
@@ -12616,11 +15210,12 @@ export class SessionManager {
 		sessionDir?: string,
 		storage: SessionStorage = defaultSessionStorage(),
 		worktreeScope: "directory" | "repo" = "repo",
+		settings?: Settings,
 	): Promise<PickerListing> {
-		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
+		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
 		const [pinned, siblingDirs] = await Promise.all([
 			loadPinnedSessionIds(),
-			worktreeScope === "repo" ? worktreeSessionDirs(cwd, dir, storage) : [],
+			worktreeScope === "repo" ? worktreeSessionDirs(cwd, dir, { settings, storage }) : [],
 		]);
 		return listSessionsForPicker(dir, storage, pinned, siblingDirs);
 	}
@@ -12637,42 +15232,6 @@ export function hasConversationalHistory(entries: readonly FileEntry[]): boolean
 }
 
 /**
- * The persisted `session_init` contract a cold revive rebuilds a subagent from:
- * the {@link SessionInitEntry} payload without its tree bookkeeping fields.
- */
-export interface PersistedSessionInit {
-	systemPrompt: string[];
-	task: string;
-	tools: string[];
-	mountedTools?: string[];
-	agent?: string;
-	modelRole?: string;
-	resolvedModel?: string;
-	perCallModel?: boolean;
-	perCallModelIdentity?: string;
-	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
-	retryFallback?: RetryFallbackRole;
-	readOnly?: boolean;
-	outputSchema?: unknown;
-	outputSchemaMode?: StructuredSubagentSchemaMode;
-	restrictToolNames?: boolean;
-	spawns?: string;
-	readSummarize?: boolean;
-	advisor?: string;
-	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
-	isolated?: boolean;
-	workPoolYieldItems?: WorkPoolYieldItem[];
-	/** The inputs the subagent was spawned with; absent on older files, a seance consult and a `/tan` clone. */
-	spawnSpec?: SubagentSpawnSpec;
-	/** The parent's top-level call the spawn was requested under ({@link SessionInitEntry.spawnCallId}). */
-	spawnCallId?: string;
-	/** {@link SessionInitEntry.heldChangeBase}. */
-	heldChangeBase?: HeldChangeBase;
-	/** {@link SessionInitEntry.livePromptBuild}. */
-	livePromptBuild?: LivePromptBuild;
-}
-
-/**
  * Latest persisted `session_init` contract among already-loaded entries, or
  * null when the transcript carries none.
  */
@@ -12682,6 +15241,12 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 		if (entry.type !== "session_init") continue;
 		init = {
 			systemPrompt: typeof entry.systemPrompt === "string" ? [entry.systemPrompt] : entry.systemPrompt,
+			...(entry.systemPromptRequestSwitches &&
+			typeof entry.systemPromptRequestSwitches.pruneToolDescriptions === "boolean" &&
+			typeof entry.systemPromptRequestSwitches.intentTracing === "boolean"
+				? { systemPromptRequestSwitches: entry.systemPromptRequestSwitches }
+				: undefined),
+			...(entry.systemPromptSources ? { systemPromptSources: entry.systemPromptSources } : undefined),
 			task: entry.task,
 			tools: entry.tools,
 			mountedTools: entry.mountedTools,
@@ -12691,21 +15256,26 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			...(entry.perCallModel ? { perCallModel: true } : undefined),
 			perCallModelIdentity: entry.perCallModelIdentity,
 			perCallThinkingLevel: entry.perCallThinkingLevel,
+			...(entry.taskEffortCeiling ? { taskEffortCeiling: true } : undefined),
 			retryFallback: entry.retryFallback,
 			readOnly: entry.readOnly,
 			outputSchema: entry.outputSchema,
 			outputSchemaMode: entry.outputSchemaMode,
 			restrictToolNames: entry.restrictToolNames,
 			readSummarize: entry.readSummarize,
+			memory: entry.memory,
+			skills: entry.skills,
+			hiddenSkills: entry.hiddenSkills,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
 			isolated: entry.isolated,
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),
 			...(entry.workPoolYieldItems !== undefined ? { workPoolYieldItems: entry.workPoolYieldItems } : undefined),
+			...(entry.parentToolCallId !== undefined ? { parentToolCallId: entry.parentToolCallId } : undefined),
 			...(entry.spawnSpec !== undefined ? { spawnSpec: entry.spawnSpec } : undefined),
-			...(entry.spawnCallId !== undefined ? { spawnCallId: entry.spawnCallId } : undefined),
-			...(entry.heldChangeBase !== undefined ? { heldChangeBase: entry.heldChangeBase } : undefined),
 			...(entry.livePromptBuild !== undefined ? { livePromptBuild: entry.livePromptBuild } : undefined),
+			...(entry.heldChangeBase !== undefined ? { heldChangeBase: entry.heldChangeBase } : undefined),
+			...(entry.spawnCallId !== undefined ? { spawnCallId: entry.spawnCallId } : undefined),
 		};
 	}
 	return init;

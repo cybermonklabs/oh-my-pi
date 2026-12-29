@@ -1,43 +1,40 @@
-import type { AstGrepToolDetails } from "@oh-my-pi/pi-tui/tools/ast-grep";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ToolExample } from "@oh-my-pi/pi-ai";
-import { type AstFindMatch, astGrep, type ShellFilesystem } from "@oh-my-pi/pi-natives";
-
-import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import { getEditStore } from "../edit/store";
-
+import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
+import { countNewlines, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import { getEditStore, NO_FULL_LINE } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
 import { sessionDelegationBias } from "../task/prompt-policy";
+import { cfgTaskDisabledAgents } from "../task/settings";
 import { isScoutSpawnable } from "../task/spawn-policy";
-
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { ensureGrammar, missingGrammarsNote, rerunWithGrammars } from "../utils/grammars";
+import { capParseErrors, formatCodeFrameLine, formatParseErrors, toPathList } from "../utils/render-utils";
+import { singleLine } from "../utils/text-width";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
+import type { AstGrepToolDetails } from "./details/ast-grep";
 import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
-import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
-import { type FileMatchSection, formatFileMatches } from "@oh-my-pi/pi-tui/tools/grouped-file-output";
-import { formatMatchLine } from "@oh-my-pi/pi-tui/tools/match-line-format";
-
+import { formatResultPath, resultSnapshotPath } from "./file-recorder";
+import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
+import { formatMatchLine } from "./match-line-format";
 import {
 	parseSearchPath,
 	relativeSearchResultPath,
-	resolveSearchResultPath,
+	resolveTargetResultPath,
 	resolveToolSearchScope,
 	searchPathTier,
 } from "./path-utils";
-import { searchApprovalCacheTargets } from "./search-approval-targets";
-import { toPathList } from "@oh-my-pi/pi-tui/render/render-utils";
 import { isRawSelector } from "./read-selector";
-import { capParseErrors, formatCodeFrameLine, formatParseErrors } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { singleLine } from "@oh-my-pi/pi-tui/utils";
+import { searchApprovalCacheTargets } from "./search-approval-targets";
+import { truncateHead } from "./streaming-output";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
-
-import { cfgTaskDisabledAgents } from "../task/settings";
+import { resolveArtifactSpillThreshold } from "./output-meta";
 
 const astGrepSchema = type({
 	pat: type("string").describe("ast pattern"),
@@ -48,15 +45,18 @@ const astGrepSchema = type({
 	"skip?": type("number").describe("matches to skip"),
 });
 
+const DEFAULT_AST_LIMIT = 50;
+
 function compareAstFindMatch(left: AstFindMatch, right: AstFindMatch): number {
-	const pathCmp = left.path.localeCompare(right.path);
-	if (pathCmp !== 0) return pathCmp;
-	if (left.startLine !== right.startLine) return left.startLine - right.startLine;
-	if (left.startColumn !== right.startColumn) return left.startColumn - right.startColumn;
-	if (left.endLine !== right.endLine) return left.endLine - right.endLine;
-	if (left.endColumn !== right.endColumn) return left.endColumn - right.endColumn;
-	if (left.byteStart !== right.byteStart) return left.byteStart - right.byteStart;
-	return left.byteEnd - right.byteEnd;
+	return (
+		left.path.localeCompare(right.path) ||
+		left.startLine - right.startLine ||
+		left.startColumn - right.startColumn ||
+		left.endLine - right.endLine ||
+		left.endColumn - right.endColumn ||
+		left.byteStart - right.byteStart ||
+		left.byteEnd - right.byteEnd
+	);
 }
 
 function retainAstFindMatch(matches: AstFindMatch[], capacity: number, candidate: AstFindMatch): void {
@@ -66,37 +66,20 @@ function retainAstFindMatch(matches: AstFindMatch[], capacity: number, candidate
 	}
 	let worstIndex = 0;
 	for (let index = 1; index < matches.length; index++) {
-		if (compareAstFindMatch(matches[index]!, matches[worstIndex]!) > 0) {
-			worstIndex = index;
-		}
+		if (compareAstFindMatch(matches[index]!, matches[worstIndex]!) > 0) worstIndex = index;
 	}
-	if (compareAstFindMatch(candidate, matches[worstIndex]!) < 0) {
-		matches[worstIndex] = candidate;
-	}
+	if (compareAstFindMatch(candidate, matches[worstIndex]!) < 0) matches[worstIndex] = candidate;
 }
 
+/** Searches each target with `base`, then pages the merged, re-sorted matches as one search would. */
 async function runMultiTargetAstGrep(
-	targets: Array<{ basePath: string; glob?: string }>,
-	options: {
-		patterns: string[];
-		commonBasePath: string;
-		lang?: string;
-		skip: number;
-		limit: number;
-		signal?: AbortSignal;
-		filesystem: ShellFilesystem;
-	},
-): Promise<{
-	matches: AstFindMatch[];
-	totalMatches: number;
-	filesWithMatches: number;
-	filesSearched: number;
-	limitReached: boolean;
-	parseErrors?: string[];
-	missingGrammars?: string[];
-}> {
-	const retainedMatches: AstFindMatch[] = [];
-	const retainedCapacity = options.skip + options.limit + 1;
+	targets: Array<{ basePath: string; glob?: string; isDirectory: boolean }>,
+	base: AstFindOptions,
+	commonBasePath: string,
+	skip: number,
+): Promise<AstFindResult> {
+	const collected: AstFindMatch[] = [];
+	const capacity = skip + DEFAULT_AST_LIMIT + 1;
 	const parseErrors: string[] = [];
 	const missingGrammars = new Set<string>();
 	let totalMatches = 0;
@@ -105,37 +88,30 @@ async function runMultiTargetAstGrep(
 	let limitReached = false;
 	for (const target of targets) {
 		const targetResult = await astGrep({
-			patterns: options.patterns,
-			lang: options.lang,
+			...base,
 			path: target.basePath,
 			glob: target.glob,
 			offset: 0,
-			limit: options.skip + options.limit + 1,
-			includeMeta: true,
-			signal: options.signal,
-			filesystem: options.filesystem,
+			limit: capacity,
 		});
 		totalMatches += targetResult.totalMatches;
 		filesWithMatches += targetResult.filesWithMatches;
 		filesSearched += targetResult.filesSearched;
-		limitReached = limitReached || targetResult.limitReached;
+		limitReached ||= targetResult.limitReached;
 		if (targetResult.parseErrors) parseErrors.push(...targetResult.parseErrors);
 		for (const language of targetResult.missingGrammars ?? []) missingGrammars.add(language);
 		for (const match of targetResult.matches) {
-			const absolute = resolveSearchResultPath(target.basePath, match.path);
-			const rebased = relativeSearchResultPath(options.commonBasePath, absolute);
-			retainAstFindMatch(retainedMatches, retainedCapacity, { ...match, path: rebased });
+			const rebased = relativeSearchResultPath(commonBasePath, resolveTargetResultPath(target, match.path));
+			retainAstFindMatch(collected, capacity, { ...match, path: rebased });
 		}
 	}
-	retainedMatches.sort(compareAstFindMatch);
-	const visible = retainedMatches.slice(options.skip);
-	const paged = visible.slice(0, options.limit);
+	const visible = collected.sort(compareAstFindMatch).slice(skip);
 	return {
-		matches: paged,
+		matches: visible.slice(0, DEFAULT_AST_LIMIT),
 		totalMatches,
 		filesWithMatches,
 		filesSearched,
-		limitReached: limitReached || visible.length > options.limit,
+		limitReached: limitReached || visible.length > DEFAULT_AST_LIMIT,
 		parseErrors: parseErrors.length > 0 ? parseErrors : undefined,
 		missingGrammars: missingGrammars.size > 0 ? [...missingGrammars] : undefined,
 	};
@@ -152,7 +128,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			entry => parseSearchPath(entry).basePath,
 		);
 	readonly label = "AST Grep";
-	readonly summary = "Search code with AST patterns (structural grep)";
+	readonly summary = "Search code with AST patterns (SHOULD be preferred for structural search)";
 	get description(): string {
 		const eagerDelegation = sessionDelegationBias(this.session) === "eager";
 		const scoutAvailable = isScoutSpawnable(
@@ -171,10 +147,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 	readonly strict = true;
 
 	readonly examples: readonly ToolExample<typeof astGrepSchema.inferIn>[] = [
-		{
-			caption: "Search TypeScript files under src",
-			call: { pat: "console.log($$$)", path: "src/**/*.ts" },
-		},
+		{ caption: "Search TypeScript files under src", call: { pat: "console.log($$$)", path: "src/**/*.ts" } },
 		{
 			caption: "Named imports from a specific package",
 			call: { pat: 'import { $$$IMPORTS } from "react"', path: "src/**/*.ts" },
@@ -203,20 +176,16 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 		params: typeof astGrepSchema.infer,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AstGrepToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstGrepToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		return untilAborted(signal, async () => {
 			const pattern = params.pat.trim();
-			if (pattern.length === 0) {
-				throw new ToolError("`pat` must be a non-empty pattern");
-			}
-			const patterns = [pattern];
+			if (pattern.length === 0) throw new ToolError("`pat` must be a non-empty pattern");
 			const skip = params.skip === undefined ? 0 : Math.floor(params.skip);
-			if (!Number.isFinite(skip) || skip < 0) {
-				throw new ToolError("skip must be a non-negative number");
-			}
+			if (!Number.isFinite(skip) || skip < 0) throw new ToolError("skip must be a non-negative number");
 			const scopedPaths = toPathList(params.path);
-			const rawPaths = scopedPaths.length > 0 ? scopedPaths : ["."];
 			const resolveContext = sessionResolveContext(this.session, { signal });
 			// Internal URLs resolve inside the native search, bounded by the tier this call was approved at.
 			const urlFilesystem = new InternalUrlFilesystem({
@@ -224,8 +193,8 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				tier: resolveToolTier(this, params),
 			});
 			const filesystem = urlFilesystem.shellFilesystem();
-			const scope = await resolveToolSearchScope({
-				rawPaths,
+			const { searchPath, scopePath, isDirectory, multiTargets, globFilter } = await resolveToolSearchScope({
+				rawPaths: scopedPaths.length > 0 ? scopedPaths : ["."],
 				cwd: this.session.cwd,
 				internalUrlAction: "search",
 				filesystem: urlFilesystem,
@@ -240,83 +209,58 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					return { sourcePath: materialized.path, immutable: true };
 				},
 			});
-			const { searchPath: resolvedSearchPath, scopePath, isDirectory, multiTargets, globFilter } = scope;
 
-			const DEFAULT_AST_LIMIT = 50;
 			if (params.lang) await ensureGrammar({ lang: params.lang });
+			const base: AstFindOptions = { patterns: [pattern], lang: params.lang, includeMeta: true, signal, filesystem };
 			const result = await rerunWithGrammars(() =>
 				multiTargets
-					? runMultiTargetAstGrep(multiTargets, {
-							patterns,
-							lang: params.lang,
-							commonBasePath: resolvedSearchPath,
-							skip,
-							limit: DEFAULT_AST_LIMIT,
-							signal,
-							filesystem,
-						})
-					: astGrep({
-							patterns,
-							lang: params.lang,
-							path: resolvedSearchPath,
-							glob: globFilter,
-							offset: skip,
-							includeMeta: true,
-							signal,
-							filesystem,
-						}),
+					? runMultiTargetAstGrep(multiTargets, base, searchPath, skip)
+					: astGrep({ ...base, path: searchPath, glob: globFilter, offset: skip }),
 			);
-			const grammarNote = result.missingGrammars?.length ? missingGrammarsNote(result.missingGrammars) : undefined;
 
-			const normalizedParseErrors = (result.parseErrors ?? []).map(error => {
-				const parseError = error.match(/^.+: (.+: parse error \(syntax tree contains error nodes\))$/);
-				return parseError?.[1] ?? error;
-			});
+			const normalizedParseErrors = (result.parseErrors ?? []).map(
+				error => error.match(/^.+: (.+: parse error \(syntax tree contains error nodes\))$/)?.[1] ?? error,
+			);
 			const { errors: cappedParseErrors, total: parseErrorsTotal } = capParseErrors(normalizedParseErrors);
-			const formatPath = (filePath: string): string =>
-				formatResultPath(filePath, isDirectory, resolvedSearchPath, this.session.cwd);
+			const matchesByFile = Map.groupBy(result.matches, match =>
+				formatResultPath(match.path, isDirectory, searchPath, this.session.cwd),
+			);
+			const fileList = [...matchesByFile.keys()];
 
-			const { record: recordFile, list: fileList } = createFileRecorder();
-			const fileMatchCounts = new Map<string, number>();
-			const matchesByFile = new Map<string, AstFindMatch[]>();
-			for (const match of result.matches) {
-				const relativePath = formatPath(match.path);
-				recordFile(relativePath);
-				if (!matchesByFile.has(relativePath)) {
-					matchesByFile.set(relativePath, []);
-				}
-				matchesByFile.get(relativePath)!.push(match);
-			}
-
-			const baseDetails: AstGrepToolDetails = {
+			const details: AstGrepToolDetails = {
 				matchCount: result.totalMatches,
 				fileCount: result.filesWithMatches,
 				filesSearched: result.filesSearched,
 				limitReached: result.limitReached,
 				...(cappedParseErrors.length > 0 ? { parseErrors: cappedParseErrors, parseErrorsTotal } : {}),
 				scopePath,
-				searchPath: resolvedSearchPath,
+				searchPath,
 				cwd: this.session.cwd,
 				files: fileList,
 				fileMatches: [],
 			};
+			const notes: string[] = [];
+			if (cappedParseErrors.length) notes.push(formatParseErrors(cappedParseErrors, parseErrorsTotal).join("\n"));
+			if (result.missingGrammars?.length) notes.push(missingGrammarsNote(result.missingGrammars));
 
 			if (result.matches.length === 0) {
 				const noMatchMessage = cappedParseErrors.length
 					? "No matches found. Parse issues mean the query may be mis-scoped; narrow `path` before concluding absence."
 					: "No matches found";
-				const parseMessage = cappedParseErrors.length
-					? `\n${formatParseErrors(cappedParseErrors, parseErrorsTotal).join("\n")}`
-					: "";
-				const grammarMessage = grammarNote ? `\n${grammarNote}` : "";
 				// Zero matches is useless even with parse issues: the follow-up
 				// call has already corrected course by the time compaction runs.
-				return toolResult(baseDetails).text(`${noMatchMessage}${parseMessage}${grammarMessage}`).useless().done();
+				return toolResult(details)
+					.text([noMatchMessage, ...notes].join("\n"))
+					.useless()
+					.done();
 			}
 
-			const useHashLines = resolveFileDisplayMode(this.session).hashLines;
 			const hashContexts = new Map<string, { tag: string; path: string }>();
-			if (useHashLines) {
+			// The text of each tagged snapshot as lines, to tell a printed line that is a whole source
+			// line from one that is only part of it: a match's first line starts at its match, and its
+			// last line ends there. The seen lines belong to that snapshot, so it is the one compared.
+			const sourceLines = new Map<string, string[]>();
+			if (resolveFileDisplayMode(this.session).hashLines) {
 				// Immutable schemes get no host file; mutable URLs (`local://`) bind to their backing file.
 				const snapshotPaths = await Promise.all(
 					fileList.map(relativePath => resultSnapshotPath(relativePath, this.session.cwd, resolveContext)),
@@ -328,77 +272,137 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					// Whole-file content tag: any anchor validates while the file is
 					// unchanged; over-cap / unreadable files get no tag (plain output).
 					const tag = store.recordSnapshotFile(snapshotPath);
-					if (tag) hashContexts.set(fileList[index], { tag, path: snapshotPath });
+					if (!tag) continue;
+					hashContexts.set(fileList[index], { tag, path: snapshotPath });
+					const text = store.byHashText(snapshotPath, tag);
+					if (text !== null) sourceLines.set(fileList[index], text.split("\n"));
 				}
 			}
-			const outputLines: string[] = [];
-			const displayLines: string[] = [];
+			// The snapshot is stored with LF line ends; a printed line keeps the CR of a CRLF file.
+			const isWholeLine = (relativePath: string, lineNumber: number, printed: string): boolean => {
+				const source = sourceLines.get(relativePath)?.[lineNumber - 1];
+				return source !== undefined && source === printed.replace(/\r$/, "");
+			};
+			// Each file's rows, judged only once the byte cap below has decided which of them the model
+			// gets: a row the cap leaves out was never shown.
+			const renderedFiles: Array<{
+				relativePath: string;
+				hashContext: { tag: string; path: string };
+				// The source line of each row printed whole; undefined for a partial line or a meta row.
+				wholeLines: Array<number | undefined>;
+				anyPartial: boolean;
+			}> = [];
 			const renderMatchesForFile = (relativePath: string): FileMatchSection => {
-				const modelOut: string[] = [];
-				const displayOut: string[] = [];
+				const model: string[] = [];
+				const display: string[] = [];
+				const wholeLines: Array<number | undefined> = [];
+				let anyPartial = false;
 				const fileMatches = matchesByFile.get(relativePath) ?? [];
 				const hashContext = hashContexts.get(relativePath);
-				const lineNumberWidth = fileMatches.reduce((width, match) => {
-					const lineCount = match.text.split("\n").length;
-					const endLine = match.startLine + lineCount - 1;
-					return Math.max(width, String(match.startLine).length, String(endLine).length);
-				}, 0);
+				const lineNumberWidth = fileMatches.reduce(
+					(width, match) => Math.max(width, String(match.startLine + match.text.split("\n").length - 1).length),
+					0,
+				);
 				for (const match of fileMatches) {
-					const matchLines = match.text.split("\n");
-					for (let index = 0; index < matchLines.length; index++) {
+					match.text.split("\n").forEach((line, index) => {
 						const lineNumber = match.startLine + index;
 						const isMatch = index === 0;
-						const line = matchLines[index] ?? "";
-						modelOut.push(
-							formatMatchLine(lineNumber, line, isMatch, { useHashLines: hashContext !== undefined }),
-						);
-						displayOut.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
-					}
+						// Seen lines come from each row's own number, never from the output text: a capture
+						// after `meta:` keeps its newlines, and a capture line such as `7: x` has no gutter.
+						const whole = hashContext !== undefined && isWholeLine(relativePath, lineNumber, line);
+						wholeLines.push(whole ? lineNumber : undefined);
+						if (!whole) anyPartial = true;
+						model.push(formatMatchLine(lineNumber, line, isMatch, { useHashLines: hashContext !== undefined }));
+						display.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
+					});
 					if (match.metaVariables && Object.keys(match.metaVariables).length > 0) {
 						const serializedMeta = Object.entries(match.metaVariables)
 							.sort(([left], [right]) => left.localeCompare(right))
 							.map(([key, value]) => `${key}=${value}`)
 							.join(", ");
-						modelOut.push(`  meta: ${serializedMeta}`);
+						model.push(`  meta: ${serializedMeta}`);
+						wholeLines.push(undefined);
 						// A capture can span lines; its display row stays one row, so the
 						// renderer can tell it from the match's code frames and file headers.
-						displayOut.push(`  meta: ${singleLine(serializedMeta)}`);
+						display.push(`  meta: ${singleLine(serializedMeta)}`);
 					}
-					fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
 				}
-				if (hashContext?.tag) {
-					getEditStore(this.session).recordSeenLinesFromBody(
-						hashContext.path,
-						hashContext.tag,
-						modelOut.join("\n"),
-					);
+				if (hashContext) {
+					renderedFiles.push({ relativePath, hashContext, wholeLines, anyPartial });
 				}
-				return { model: modelOut, display: displayOut, tag: hashContext?.tag };
+				return { model, display, tag: hashContext?.tag };
 			};
 
 			const matchOutput = formatFileMatches(fileList, isDirectory, renderMatchesForFile);
-			outputLines.push(...matchOutput.model);
-			displayLines.push(...matchOutput.display);
+			const trailing: string[] = [];
+			const nextSkip = result.limitReached ? skip + result.matches.length : undefined;
+			if (nextSkip !== undefined) {
+				details.nextSkip = nextSkip;
+				trailing.push("", `Result limit reached; narrow path or use skip=${nextSkip} for the next page.`);
+			}
+			details.fileMatches = fileList.map(path => ({ path, count: matchesByFile.get(path)!.length }));
+			details.displayContent = matchOutput.display.join("\n");
+			for (const note of notes) trailing.push("", note);
+			const suffix = trailing.length > 0 ? `\n${trailing.join("\n")}` : "";
+			const body = matchOutput.model.join("\n");
+			// Where the session spills a long result to an artifact, ast_grep caps its view at the spill
+			// threshold itself and saves the full text as the spill would, so the spill never cuts out
+			// rows already recorded as seen and the view still links the whole result.
+			const sessionManager = context?.sessionManager;
+			const capBytes = sessionManager
+				? Math.max(0, resolveArtifactSpillThreshold(context.settings) - Buffer.byteLength(suffix))
+				: undefined;
+			const truncation =
+				capBytes === undefined
+					? undefined
+					: truncateHead(body, { maxLines: Number.MAX_SAFE_INTEGER, maxBytes: capBytes });
+			let artifactId: string | undefined;
+			if (sessionManager && truncation?.truncated) {
+				try {
+					artifactId = await sessionManager.saveArtifact(body + suffix);
+				} catch (error) {
+					logger.warn("Failed to save the full ast_grep result as an artifact", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+			// The cap keeps whole physical lines, and a meta row can hold several: `rowEnds[i]` is the
+			// number of physical lines up to and including row `i`.
+			const rowEnds: number[] = [];
+			let physicalLines = 0;
+			for (const row of matchOutput.model) {
+				physicalLines += countNewlines(row) + 1;
+				rowEnds.push(physicalLines);
+			}
+			const keptPhysical = truncation?.truncated ? (truncation.outputLines ?? 0) : physicalLines;
+			for (const { relativePath, hashContext, wholeLines, anyPartial } of renderedFiles) {
+				const end = matchOutput.modelEnds.get(relativePath);
+				if (end === undefined) continue;
+				const first = end - wholeLines.length;
+				const seenLines: number[] = [];
+				let anyUnseen = anyPartial;
+				for (let index = 0; index < wholeLines.length; index++) {
+					const lineNumber = wholeLines[index];
+					if (lineNumber === undefined) continue;
+					if ((rowEnds[first + index] ?? Number.POSITIVE_INFINITY) <= keptPhysical) seenLines.push(lineNumber);
+					else anyUnseen = true;
+				}
+				// An empty seen set would mean unrestricted provenance.
+				if (anyUnseen) seenLines.push(NO_FULL_LINE);
+				getEditStore(this.session).recordSeenLines(hashContext.path, hashContext.tag, seenLines);
+			}
 
-			const details: AstGrepToolDetails = {
-				...baseDetails,
-				fileMatches: fileList.map(filePath => ({
-					path: filePath,
-					count: fileMatchCounts.get(filePath) ?? 0,
-				})),
-				displayContent: displayLines.join("\n"),
-			};
-			if (result.limitReached) {
-				outputLines.push("", "Result limit reached; narrow path or use skip to page through results.");
+			const resultBuilder = toolResult(details).text((truncation?.content ?? body) + suffix);
+			// The artifact is the continuation; a `:N` line selector would name nothing ast_grep reads.
+			if (truncation?.truncated) {
+				resultBuilder.truncation(truncation, {
+					direction: "head",
+					artifactId,
+					maxBytes: capBytes,
+					nextOffset: null,
+				});
 			}
-			if (cappedParseErrors.length) {
-				outputLines.push("", ...formatParseErrors(cappedParseErrors, parseErrorsTotal));
-			}
-			if (grammarNote) {
-				outputLines.push("", grammarNote);
-			}
-
-			return toolResult(details).text(outputLines.join("\n")).done();
+			return resultBuilder.done();
 		});
 	}
 }

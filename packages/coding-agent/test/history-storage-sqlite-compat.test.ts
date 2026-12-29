@@ -168,6 +168,9 @@ function makeStoreBeforeTrigram(dbPath: string, prompts: Array<[string, string]>
 		CREATE TRIGGER history_ai AFTER INSERT ON history BEGIN
 			INSERT INTO history_fts(rowid, prompt) VALUES (new.id, new.prompt);
 		END;
+		CREATE TRIGGER history_ad AFTER DELETE ON history BEGIN
+			INSERT INTO history_fts(history_fts, rowid, prompt) VALUES ('delete', old.id, old.prompt);
+		END;
 		PRAGMA user_version = 1;
 	`);
 	const insert = previous.prepare("INSERT INTO history (prompt, created_at, cwd) VALUES (?, ?, ?)");
@@ -221,8 +224,10 @@ it("builds the trigram index of a store made before it in the background, with t
 			prompts: ["recommit the patch", "run git commit later"],
 			trigram: false,
 		});
-		// Written during the build, so the insert trigger indexes it rather than the build.
-		storage.add("commit the release", "/repo");
+		// Written during the build, so the insert trigger indexes it rather than the build. `add` queues the
+		// prompt; `flush` writes it now.
+		void storage.add("commit the release", "/repo");
+		void storage.flush();
 
 		storage.finishTrigramBuild();
 		expect(reader.query("SELECT 1 FROM sqlite_master WHERE name = 'history_trigram_build'").get()).toBeNull();
@@ -544,6 +549,199 @@ it("indexes at most one step's rows, in id order, in each trigram build step", a
 	checkTrigramIndex(dbPath);
 });
 
+/** The id of the stored prompt `prompt` in `storage`. */
+function storedId(storage: HistoryStorage, prompt: string): number {
+	const entry = storage.getRecent(1000).find(candidate => candidate.prompt === prompt);
+	if (!entry) throw new Error(`no stored prompt ${prompt}`);
+	return entry.id;
+}
+
+// If this regresses, deleting a prompt while the trigram index is built corrupts the index: a prompt the build has
+// not reached yet is removed from an index that never held it, or one the insert trigger indexed stays in it.
+it("keeps the trigram index exact when prompts are deleted during and after its build", () => {
+	tempDir = TempDir.createSync("@omp-history-storage-trigram-delete-");
+	const dbPath = tempDir.join("history.db");
+	makeStoreBeforeTrigram(dbPath, [
+		["deploy step 0", "/repo"],
+		["deploy step 1", "/repo"],
+		["deploy step 2", "/repo"],
+	]);
+	const storage = HistoryStorage.open(dbPath);
+	void storage.add("deploy step 3", "/repo");
+	void storage.flush();
+
+	// Step 3 was indexed by the insert trigger; step 0 is in the range the build has not reached.
+	storage.delete(storedId(storage, "deploy step 3"));
+	storage.delete(storedId(storage, "deploy step 0"));
+	storage.finishTrigramBuild();
+	checkTrigramIndex(dbPath);
+
+	storage.delete(storedId(storage, "deploy step 1"));
+	checkTrigramIndex(dbPath);
+	expect(searchReadingTrigram(() => storage.search("ploy", 10))).toEqual({
+		prompts: ["deploy step 2"],
+		trigram: true,
+	});
+});
+
+/** Gives the store at `dbPath` a built trigram index with no delete trigger, as a writer that never deletes does. */
+function addTrigramWithoutDeleteTrigger(dbPath: string): void {
+	const writer = new Database(dbPath);
+	writer.exec(`
+		BEGIN;
+		CREATE VIRTUAL TABLE history_trigram USING fts5(prompt, content='history', content_rowid='id', tokenize='trigram', detail='none');
+		CREATE TRIGGER history_trigram_ai AFTER INSERT ON history BEGIN
+			INSERT INTO history_trigram(rowid, prompt) VALUES (new.id, new.prompt);
+		END;
+		INSERT INTO history_trigram(history_trigram) VALUES('rebuild');
+		COMMIT;
+	`);
+	writer.close();
+}
+
+/** Whether the store at `dbPath` holds the trigram index's delete trigger. */
+function hasTrigramDeleteTrigger(dbPath: string): boolean {
+	const reader = new Database(dbPath, { readonly: true });
+	try {
+		return (
+			reader.query("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'history_trigram_ad'").get() !==
+			null
+		);
+	} finally {
+		reader.close();
+	}
+}
+
+/** Deletes `prompt` through a connection of its own, as another process does: only the store's triggers see it. */
+function deleteAsAnotherProcess(dbPath: string, prompt: string): void {
+	const other = new Database(dbPath);
+	other.run("DELETE FROM history WHERE prompt = ?", [prompt]);
+	other.close();
+}
+
+// If this regresses, search reads a trigram index another writer made without a delete trigger, which another
+// process's delete leaves holding the deleted prompt, or this store keeps that index once it could replace it.
+it("does not read a trigram index made without a delete trigger and replaces it at a write after a locked open", () => {
+	tempDir = TempDir.createSync("@omp-history-storage-trigram-untrusted-locked-");
+	const dbPath = tempDir.join("history.db");
+	makeStoreBeforeTrigram(dbPath, [
+		["deploy step 0", "/repo"],
+		["deploy step 1", "/repo"],
+	]);
+	addTrigramWithoutDeleteTrigger(dbPath);
+	const writer = new Database(dbPath);
+	writer.exec("BEGIN IMMEDIATE");
+	let storage: HistoryStorage;
+	try {
+		storage = HistoryStorage.open(dbPath);
+	} finally {
+		writer.exec("ROLLBACK");
+		writer.close();
+	}
+	// The open found the lock held, so the index is still the other writer's.
+	expect(hasTrigramDeleteTrigger(dbPath)).toBe(false);
+	deleteAsAnotherProcess(dbPath, "deploy step 0");
+	expect(searchReadingTrigram(() => storage.search("ploy", 10))).toEqual({
+		prompts: ["deploy step 1"],
+		trigram: false,
+	});
+
+	void storage.add("deploy step 2", "/repo");
+	void storage.flush();
+	expect(committedTrigramState(dbPath)).toEqual({ indexed: 0, pending: true });
+	storage.finishTrigramBuild();
+
+	checkTrigramIndex(dbPath);
+	expect(searchReadingTrigram(() => storage.search("ploy", 10))).toEqual({
+		prompts: ["deploy step 2", "deploy step 1"],
+		trigram: true,
+	});
+});
+
+// If this regresses, the first open after the upgrade keeps a trigram index another writer made without a delete
+// trigger, which still holds the prompts other processes deleted.
+it("replaces at open a trigram index made without a delete trigger with one that matches the stored prompts", () => {
+	tempDir = TempDir.createSync("@omp-history-storage-trigram-untrusted-open-");
+	const dbPath = tempDir.join("history.db");
+	makeStoreBeforeTrigram(dbPath, [
+		["deploy step 0", "/repo"],
+		["deploy step 1", "/repo"],
+	]);
+	addTrigramWithoutDeleteTrigger(dbPath);
+	deleteAsAnotherProcess(dbPath, "deploy step 0");
+
+	const storage = HistoryStorage.open(dbPath);
+	expect(committedTrigramState(dbPath)).toEqual({ indexed: 0, pending: true });
+	storage.finishTrigramBuild();
+
+	checkTrigramIndex(dbPath);
+	expect(searchReadingTrigram(() => storage.search("ploy", 10))).toEqual({
+		prompts: ["deploy step 1"],
+		trigram: true,
+	});
+});
+
+/** The trigram index's size and whether its build is pending, as a connection other than the writer's sees them. */
+function committedTrigramState(dbPath: string): { indexed: number; pending: boolean } {
+	const reader = new Database(dbPath, { readonly: true });
+	try {
+		const { indexed } = reader.query("SELECT count(*) AS indexed FROM history_trigram_docsize").get() as {
+			indexed: number;
+		};
+		const pending = reader.query("SELECT 1 FROM sqlite_master WHERE name = 'history_trigram_build'").get() !== null;
+		return { indexed, pending };
+	} finally {
+		reader.close();
+	}
+}
+
+// If this regresses, repairing a store whose trigram index is still being built leaves the build to index its prompts
+// a second time, or commits the rebuilt index apart from the end of the build, so a crash between them does the same.
+it("ends a pending trigram build in the transaction in which a repair rebuilds the index", async () => {
+	tempDir = TempDir.createSync("@omp-history-storage-trigram-repair-");
+	const dbPath = tempDir.join("history.db");
+	makeStoreBeforeTrigram(
+		dbPath,
+		Array.from({ length: 30 }, (_, i): [string, string] => [`alpha prompt ${i}`, "/project"]),
+	);
+	// The close stops the build before its first step, so the store keeps the whole range to index.
+	HistoryStorage.open(dbPath);
+	HistoryStorage.close();
+	hideFtsAveragesRecord(dbPath);
+
+	const storage = HistoryStorage.open(dbPath);
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	// Just before the repair ends the build, another connection sees what the repair has committed so far.
+	const run = Database.prototype.run;
+	let atBuildEnd: { inTransaction: boolean; indexed: number; pending: boolean } | undefined;
+	const spy = spyOn(Database.prototype, "run").mockImplementation(function (
+		this: Database,
+		...args: Parameters<typeof run>
+	) {
+		if (String(args[0]).includes("DROP TABLE history_trigram_build")) {
+			atBuildEnd = { inTransaction: this.inTransaction, ...committedTrigramState(dbPath) };
+		}
+		return run.apply(this, args);
+	} as typeof run);
+	try {
+		// Written before the build's first step runs, so the repair this write needs finds the build pending.
+		const written = storage.add("beta prompt after damage", "/project", "session-b");
+		void storage.flush();
+		await written;
+	} finally {
+		spy.mockRestore();
+	}
+
+	expect(failures).toEqual([]);
+	expect(atBuildEnd).toEqual({ inTransaction: true, indexed: 0, pending: true });
+	expect(committedTrigramState(dbPath)).toEqual({ indexed: 31, pending: false });
+	checkTrigramIndex(dbPath);
+	const found = searchReadingTrigram(() => storage.search("lpha", 100));
+	expect(found.trigram).toBe(true);
+	expect(found.prompts).toHaveLength(30);
+});
+
 // If this regresses, a search by a one- or two-letter word part with a small limit reads and sorts
 // every stored prompt instead of walking the newest ones.
 it("reads a short word part newest first by the created_at index at a small limit", () => {
@@ -666,18 +864,21 @@ it("recalls and searches only text prompts when a row decodes as a BLOB", async 
 	await HistoryStorage.open(dbPath).add("readable prompt", "/project", "session");
 	HistoryStorage.close();
 	const raw = new Database(dbPath);
-	raw.run("INSERT INTO history (prompt, created_at) VALUES (x'72656164', 4102444800)");
-	raw.run("INSERT INTO history (prompt, created_at, use_count) VALUES ('readable counter', 4102444800, x'01')");
+	raw.run("INSERT INTO history (prompt, created_at, session_id) VALUES (x'72656164', 4102444800, 'bad-prompt')");
+	raw.run(
+		"INSERT INTO history (prompt, created_at, use_count, session_id) VALUES ('readable counter', 4102444800, x'01', 'bad-count')",
+	);
 	raw.close();
 
 	const storage = HistoryStorage.open(dbPath);
 	expect(storage.getRecent(10).map(entry => entry.prompt)).toEqual(["readable prompt"]);
 	expect(storage.search("read", 10).map(entry => entry.prompt)).toEqual(["readable prompt"]);
+	expect([...storage.matchingSessionExcerpts("read")]).toEqual([["session", "readable prompt"]]);
 	// An intact store with odd values is filtered, not quarantined.
 	expect(fs.readdirSync(tempDir.path()).filter(name => name.includes(".corrupt-"))).toEqual([]);
 });
 
-it("quarantines a store whose newest rows are unreadable and keeps every readable prompt, title, and recap", async () => {
+it("quarantines a store whose newest rows are unreadable and preserves readable history and acceptance links", async () => {
 	tempDir = TempDir.createSync("@omp-history-storage-salvage-");
 	const dbPath = tempDir.join("history.db");
 	HistoryStorage.open(dbPath);
@@ -691,6 +892,14 @@ CREATE TABLE session_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL, u
 CREATE TABLE session_recaps (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, cwd TEXT NOT NULL, recap TEXT NOT NULL, created_at INTEGER NOT NULL);
 INSERT INTO session_titles VALUES ('session-a', 'Title A', 1700000000);
 INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES ('session-a', '/project', 'Recap A', 1700000000);
+CREATE TABLE composer_prediction_offers (
+	id INTEGER PRIMARY KEY, session_path TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL, text TEXT NOT NULL
+);
+CREATE TABLE composer_prediction_accepts (offer_id INTEGER PRIMARY KEY);
+INSERT INTO composer_prediction_offers VALUES
+	(47, '/project/session.jsonl', 'session-a', 'turn-a', 'run the tests'),
+	(48, '/project/session.jsonl', 'session-a', 'turn-a', 'show the diff');
+INSERT INTO composer_prediction_accepts VALUES (48);
 	`);
 	const insert = seed.prepare("INSERT INTO history (id, prompt, created_at, cwd, session_id) VALUES (?, ?, ?, ?, ?)");
 	seed.transaction(() => {
@@ -741,8 +950,210 @@ INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES ('session
 		expect(db.query("SELECT session_id, cwd, recap FROM session_recaps").all()).toEqual([
 			{ session_id: "session-a", cwd: "/project", recap: "Recap A" },
 		]);
+		expect(
+			db
+				.query(`
+			SELECT id, text, offer_id
+			FROM composer_prediction_offers LEFT JOIN composer_prediction_accepts ON offer_id = id
+			ORDER BY id
+		`)
+				.all(),
+		).toEqual([
+			{ id: 47, text: "run the tests", offer_id: null },
+			{ id: 48, text: "show the diff", offer_id: 48 },
+		]);
 		expect(db.query<{ quick_check: string }, []>("PRAGMA quick_check").get()?.quick_check).toBe("ok");
 	} finally {
 		db.close();
 	}
 });
+
+/**
+ * Zeroes the root page of the FTS index of the store at `dbPath`; opening the store reads none of it.
+ * The TRUNCATE checkpoint from this second connection resets the WAL, so a store already open on
+ * `dbPath` drops its cached pages at its next read transaction and reads the damaged page from disk.
+ */
+function zeroFtsRootPage(dbPath: string): void {
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'history_fts_data'")
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const bytes = fs.readFileSync(dbPath);
+	bytes.fill(0, (rootpage - 1) * page_size, rootpage * page_size);
+	fs.writeFileSync(dbPath, bytes);
+}
+
+/**
+ * Loses the FTS5 averages record (`history_fts_data` rowid 1) of the store at `dbPath` by renumbering
+ * its cell to rowid 0, which keeps the leaf page ordered: `quick_check` still passes while every insert
+ * fails with SQLITE_CORRUPT_VTAB. SQLite's defensive mode refuses to edit the shadow table through SQL.
+ */
+function hideFtsAveragesRecord(dbPath: string): void {
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'history_fts_data'")
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const bytes = fs.readFileSync(dbPath);
+	const page = (rootpage - 1) * page_size;
+	// A small index fits one table-leaf page (type 13): cell count at +3, cell pointers from +8.
+	expect(bytes[page]).toBe(13);
+	for (let cell = 0; cell < bytes.readUInt16BE(page + 3); cell++) {
+		let at = page + bytes.readUInt16BE(page + 8 + 2 * cell);
+		while (bytes[at]! & 0x80) at++; // payload length varint
+		at++;
+		if (bytes[at] === 1) bytes[at] = 0; // one-byte rowid varint
+	}
+	fs.writeFileSync(dbPath, bytes);
+}
+
+/** A quarantined store, counted once: its `-wal`/`-shm` copies exist only where SQLite left those files. */
+function isQuarantinedStore(name: string): boolean {
+	return name.startsWith("history.db.corrupt-") && !name.endsWith("-wal") && !name.endsWith("-shm");
+}
+
+it("repairs a full-text index damaged under an open store on the next write, keeping every prompt", async () => {
+	tempDir = TempDir.createSync("@omp-history-fts-damage-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+
+	zeroFtsRootPage(dbPath);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	await storage.add("beta prompt after damage", "/project", "session-b");
+
+	expect(failures).toEqual([]);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(storage.search("beta", 10)).toMatchObject([
+		{ prompt: "beta prompt after damage", cwd: "/project", sessionId: "session-b" },
+	]);
+	const backups = fs.readdirSync(tempDir.path()).filter(isQuarantinedStore);
+	expect(backups).toHaveLength(1);
+});
+
+it("rebuilds a full-text index whose damage passes quick_check, so writes resume", async () => {
+	tempDir = TempDir.createSync("@omp-history-fts-averages-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	hideFtsAveragesRecord(dbPath);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	await storage.add("beta prompt after damage", "/project", "session-b");
+
+	expect(failures).toEqual([]);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(storage.search("beta", 10)).toMatchObject([{ prompt: "beta prompt after damage" }]);
+});
+
+// Windows cannot move a store aside while a handle holds it, so no handle outlives its file there.
+it.skipIf(process.platform === "win32")(
+	"writes to the store at its path after another process replaced the file",
+	async () => {
+		tempDir = TempDir.createSync("@omp-history-replaced-");
+		const dbPath = tempDir.join("history.db");
+		const storage = HistoryStorage.open(dbPath);
+		await storage.add("before the move", "/project", "session-a");
+		for (const suffix of ["", "-wal", "-shm"]) {
+			if (fs.existsSync(dbPath + suffix)) fs.renameSync(dbPath + suffix, `${dbPath}.moved${suffix}`);
+		}
+
+		await storage.add("after the move", "/project", "session-a");
+
+		const db = new Database(dbPath, { readonly: true });
+		try {
+			expect(db.query("SELECT prompt FROM history").all()).toEqual([{ prompt: "after the move" }]);
+		} finally {
+			db.close();
+		}
+	},
+);
+
+it("keeps recall working when a damaged store cannot be moved aside, and repairs it on a later write", async () => {
+	tempDir = TempDir.createSync("@omp-history-fts-damage-held-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+
+	zeroFtsRootPage(dbPath);
+
+	holdStoreFiles(dbPath);
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	const dir = tempDir.path();
+	const backups = () => fs.readdirSync(dir).filter(isQuarantinedStore);
+	try {
+		// Each held write retries the repair; a failed attempt keeps no copy of the store.
+		for (const prompt of ["beta one while held", "beta two while held", "beta three while held"]) {
+			await storage.add(prompt, "/project", "session-b");
+		}
+	} finally {
+		vi.restoreAllMocks();
+	}
+
+	// The outage is reported once, and recall keeps working on the store left in place.
+	expect(failures).toHaveLength(1);
+	expect(backups()).toEqual([]);
+	expect(storage.getRecent(100)).toHaveLength(30);
+
+	await storage.add("gamma prompt after release", "/project", "session-c");
+	expect(storage.search("gamma", 10)).toMatchObject([
+		{ prompt: "gamma prompt after release", cwd: "/project", sessionId: "session-c" },
+	]);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(backups()).toHaveLength(1);
+});
+
+it("skips a delete while a damaged store cannot be reopened, and repairs it on a later write", async () => {
+	tempDir = TempDir.createSync("@omp-history-damage-unreachable-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	// An undecodable row atop the recent window makes reopening the damaged store as it is fail too.
+	const peer = new Database(dbPath);
+	peer.run("INSERT INTO history (prompt, created_at) VALUES ('undecodable', 'not a time')");
+	peer.close();
+
+	zeroFtsRootPage(dbPath);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	holdStoreFiles(dbPath);
+	try {
+		// The picker lists a still-queued prompt; deleting an entry writes that prompt first, which
+		// finds the damage and, unable to repair or reopen the store, leaves it closed.
+		void storage.add("beta prompt while held", "/project", "session-b");
+		const target = storage.getRecent(100).find(entry => entry.prompt === "alpha prompt 0")!;
+		storage.delete(target.id);
+	} finally {
+		vi.restoreAllMocks();
+	}
+	expect(failures).toHaveLength(1);
+
+	await storage.add("gamma prompt after release", "/project", "session-c");
+	expect(storage.search("gamma", 10)).toMatchObject([
+		{ prompt: "gamma prompt after release", cwd: "/project", sessionId: "session-c" },
+	]);
+	// The skipped delete left its prompt in place.
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+});
+
+/** Makes unlinking the store at `dbPath` fail as on Windows while another process holds its files open. */
+function holdStoreFiles(dbPath: string): void {
+	const held = new Set(["", "-wal", "-shm", "-journal"].map(suffix => `${dbPath}${suffix}`));
+	const unlink = fs.unlinkSync.bind(fs);
+	vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+		if (held.has(file.toString())) {
+			throw Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${file}'`), { code: "EBUSY" });
+		}
+		return unlink(file);
+	});
+}

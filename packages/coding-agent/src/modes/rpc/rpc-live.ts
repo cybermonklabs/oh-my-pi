@@ -6,7 +6,7 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { toError } from "@oh-my-pi/pi-utils";
 import { LiveSessionController, type LiveSessionControllerOptions } from "../../live/controller";
-import { cfgLiveProvider, resolveLiveVoice } from "../../live/settings";
+import { liveCallRouteName, resolveLiveVoice } from "../../live/settings";
 import type { AgentSession } from "../../session/agent-session";
 import type { LiveCallStatus, SlashCommandLiveHost } from "../../slash-commands/types";
 import type { RpcLiveFrame } from "./rpc-types";
@@ -70,7 +70,7 @@ export class RpcLiveBridge implements SlashCommandLiveHost {
 
 	/** Set from construction until the controller has fully stopped (connecting, active, closing). */
 	#controller: RpcLiveSession | undefined;
-	/** The current session's provider, voice and start, and whether it has connected. */
+	/** The current session's route, voice and start, and whether it has connected. */
 	#call: { provider: string; voice: string | undefined; since: Date; open: boolean } | undefined;
 	#closing: Promise<void> | undefined;
 	#pendingLevels: { input: number; output: number } | undefined;
@@ -128,7 +128,7 @@ export class RpcLiveBridge implements SlashCommandLiveHost {
 			},
 		});
 		this.#controller = controller;
-		const call = { provider: cfgLiveProvider.get(this.#session.settings), voice, since: new Date(), open: false };
+		const call = { provider: liveCallRouteName(this.#session.settings), voice, since: new Date(), open: false };
 		this.#call = call;
 		try {
 			await controller.start();

@@ -1,5 +1,4 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
 import {
@@ -8,6 +7,7 @@ import {
 	startedWithNativesDirHandoff,
 } from "@oh-my-pi/pi-natives/natives-dir";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -78,7 +78,7 @@ export function filterProcessEnv(env: Record<string, string | undefined>): Recor
  * so forwarding them to a child shell makes `git` ignore the command's `cwd`
  * and mutate the wrong worktree or index. Stripped from child shell envs so git
  * rediscovers the repository from the working directory. Mirrors the
- * `env_remove` list in `crates/pi-vcs/src/git/cli.rs`.
+ * `env_remove` list in `crates/vcs/src/git/cli.rs`.
  */
 const GIT_REPO_LOCATION_ENV_NAMES = [
 	"GIT_DIR",
@@ -181,7 +181,7 @@ export function setLaunchNativesDir(env: Record<string, string | undefined>): vo
  * directory is fixed before `.env` files are read, so such a value could only mislead the
  * programs omp starts, and a handoff from a `.env` file would replace the empty one commands
  * get. (Bun's own loading, in a non-compiled omp, runs before this module, and the workers and
- * the broker omp starts run with it off.)
+ * shared daemon omp starts run with it off.)
  */
 function isNativesDirEnvName(name: string): boolean {
 	const upper = process.platform === "win32" ? name.toUpperCase() : name;
@@ -214,7 +214,7 @@ function filterChildShellEnvInternal(
 	// Before the dotenv merge below, which still removes a value the project's `.env` set.
 	if (env === Bun.env || env === process.env) setLaunchNativesDir(result);
 	// omp's own handoff to a child that is omp; a command is no such child. In a process started
-	// with one (a worker, the broker, a daemon), empty, not absent: the native shell starts from
+	// with one (a worker or the shared daemon), empty, not absent: the native shell starts from
 	// the process's own C environment, where it remains, and this value replaces it there (an
 	// empty handoff is none). Elsewhere a command gets none, as before handoffs existed.
 	if (startedWithNativesDirHandoff()) result[NATIVES_DIR_HANDOFF_ENV_KEY] = "";
@@ -346,15 +346,13 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
-// Eagerly parse the user's $HOME/.env, the config root's .env, the agent dir's .env and the
-// current project's .env (from cwd). A test process reads neither of the first two: they are
-// the developer's own (an auth broker and its token, provider keys, a telemetry collector) and
-// would refill every name the test preload removed. Its agent dir and project are its own.
+// Test processes must not refill the names the preload scrubbed from home dotenv files.
+// Their agent directory and launch project are still read, preserving explicit test fixtures.
 const readsHomeDotenv = !isBunTestRuntime();
-const homeEnv = readsHomeDotenv ? parseEnvFile(path.join(os.homedir(), ".env")) : {};
+const homeEnv = readsHomeDotenv ? parseEnvFile(path.join(homeDir, ".env")) : {};
 const piEnv = readsHomeDotenv ? parseEnvFile(path.join(getConfigRootDir(), ".env")) : {};
 const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
-const projectEnv = parseEnvFile(path.join(getProjectDir(), ".env"));
+const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
 
 for (const key of Object.keys(Bun.env)) {
 	const value = Bun.env[key];

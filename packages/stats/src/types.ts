@@ -36,6 +36,16 @@ export interface MessageStats {
 	/** Which agent produced this message (main agent, task subagent, advisor) */
 	agentType: AgentType;
 	/**
+	 * Raw `purpose` of the `model_usage` entry this row was journaled from (a
+	 * model call that is not a conversation turn: title generation, judge
+	 * queries, …), `:detail` suffix included; `null` for an assistant message.
+	 * Non-null is what marks a row as off-transcript, so the parser always gives
+	 * such a row a value. Always written by `rowToMessageStats`; optional because
+	 * the parser omits it for assistant messages and session fixtures that stand
+	 * in for ingest input are typed as `MessageStats` too.
+	 */
+	purpose?: string | null;
+	/**
 	 * Service tier the provider reported serving this turn, or `null` when the
 	 * provider reported none. Lets consumers separate a fast serving path's
 	 * throughput and premium traffic from standard-tier traffic. Always written by
@@ -73,7 +83,11 @@ export interface MessageStatsInput extends Omit<MessageStats, "usage" | "costUnp
 export interface RequestDetails extends MessageStats {
 	/** The full conversation history or just the last turn. */
 	messages: unknown[];
-	/** The model's response; `null` for `model_usage` entries, which journal no payload. */
+	/**
+	 * The model's response. For a `model_usage` entry, the payload it journaled:
+	 * the reply text of a completion, else a judgment's answers by question id,
+	 * else `null`.
+	 */
 	output: unknown;
 }
 
@@ -87,6 +101,10 @@ export interface SessionHeader {
 	timestamp: string;
 	cwd: string;
 	title?: string;
+	/** The session this one was forked or branched from: its id, or its file for a branch. */
+	parentSession?: string;
+	/** Last entry a reset fork copied from its parent; model calls at or before it are the parent's. */
+	inheritedThroughEntryId?: string;
 }
 
 export interface SessionMessageEntry {
@@ -95,7 +113,7 @@ export interface SessionMessageEntry {
 	parentId: string | null;
 	timestamp: string;
 	message: AssistantMessage | { role: "user" | "toolResult" };
-	/** Id of the entry this one copies (coding-agent's `SessionEntryBase.copyOf`): the same model call. */
+	/** Original entry id for a copy of the same logical model call. */
 	copyOf?: string;
 }
 
@@ -120,8 +138,16 @@ export interface SessionModelUsageEntry {
 	usage: Usage;
 	stopReason?: StopReason;
 	errorMessage?: string;
-	/** Id of the entry this one copies (coding-agent's `SessionEntryBase.copyOf`): the same model call. */
+	/** Original entry id for a copy of the same logical model call. */
 	copyOf?: string;
+	/** Wall time of the request in milliseconds; absent on older entries. */
+	duration?: number;
+	/** Milliseconds until the first token; absent on older entries. */
+	ttft?: number;
+	/** What a native judge query answered, by question id; absent on older entries. */
+	judgment?: { state: string; answers: Record<string, number | [string | number, number]>; cached?: number };
+	/** What a text side channel (title generation) was sent and replied; absent on older entries. */
+	completion?: { prompt?: string; reply?: string };
 }
 
 /**
@@ -196,27 +222,19 @@ export interface UserMessageStats {
 }
 
 /**
- * Pair emitted by the parser when it sees the reply to a user message (the first assistant message below it,
- * through the non-message entries between them), which may land in a later incremental sync than the prompt,
- * or a retraction when a discard marker names that reply. The aggregator applies it to the persisted
- * `user_messages` row, so a prompt stops showing up in the "unknown" model bucket and credits the model whose
- * retry answered it.
+ * Pair emitted by the parser for the first assistant reply below a user message through non-message
+ * entries, or a retraction when a discard marker names that reply. The aggregator updates the stored
+ * user message so it credits the model whose retry answered it, even across incremental syncs.
  */
 export interface UserMessageLink {
 	sessionFile: string;
 	entryId: string;
-	/** The reply's model; null with `provider` for a retraction, which clears the stored link. */
+	/** Null with provider for a retraction, which clears the stored link. */
 	model: string | null;
 	provider: string | null;
 }
 
-/**
- * The final error of an assistant message that the session discarded, which the
- * discard marker records. The session wrote the message before a retry cap set
- * the error, so the message's own entry does not carry it.
- * `applySessionParseResults` in `db.ts` writes it to the stored request row of
- * that message.
- */
+/** The final error recorded by a discard marker after its assistant message was stored. */
 export interface MessageErrorUpdate {
 	sessionFile: string;
 	entryId: string;
@@ -269,4 +287,36 @@ export interface ToolResultLink {
 	/** Text characters fed back into context */
 	resultChars: number;
 	isError: boolean;
+}
+
+/** One snapcompact compaction entry: the context size the session's estimate measured before and after it. */
+export interface SnapcompactCompactionStats {
+	sessionFile: string;
+	/** Compaction entry ID */
+	entryId: string;
+	/** Folder/project path (extracted from session filename) */
+	folder: string;
+	/** Compaction timestamp (Unix ms) */
+	timestamp: number;
+	tokensBefore: number;
+	tokensAfter: number;
+}
+
+/**
+ * Tool approval prompt lifecycle extracted from `tool_approval_requested` and
+ * `tool_approval_resolved` custom journal entries. Request and resolution can
+ * land in different incremental sync passes and are merged by `(sessionFile, toolCallId)`.
+ */
+export interface ToolApprovalStats {
+	sessionFile: string;
+	toolCallId: string;
+	parentToolCallId?: string;
+	folder: string;
+	toolName: string;
+	approvalMode?: string;
+	requestedAt?: number;
+	requestReason?: string;
+	approved?: boolean;
+	resolvedAt?: number;
+	resolveReason?: string;
 }

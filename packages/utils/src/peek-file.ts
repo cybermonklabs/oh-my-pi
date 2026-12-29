@@ -66,10 +66,8 @@ export async function peekFile<T>(filePath: string, maxBytes: number, op: (heade
 }
 
 /**
- * Bytes `start` to `end` of the file `handle` holds open, fewer when the file
- * ends first. Each read is positioned, so the handle's own position stays
- * where it was, and every read sees the body the handle opened even when
- * another file is renamed over its path between them.
+ * Read positioned bytes from a held descriptor, handling short reads without
+ * changing its position or reopening a path that may have been replaced.
  */
 export async function readFileRange(
 	handle: fs.promises.FileHandle,

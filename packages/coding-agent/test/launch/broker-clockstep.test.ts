@@ -1,20 +1,12 @@
-// Integration test of the real in-process daemon broker after a step of the wall clock (an NTP
-// step after a resume, a VM restore, `date -s`). The step is a seam on the broker's wall clock:
-// `Date.now` reads ahead (or behind) from the step on. After a forward step, a running daemon
-// must stay running in `list`, a `stop` must stop it, and a broker that recovers it after the
-// step must recover it as running: the broker tells the daemon from a process that reused its pid
-// by the kernel's start mark, never by comparing a process age with the wall clock. After a
-// backward step, the broker's waits, a daemon's uptime and the client's wait for its broker are
-// timed on the monotonic clock. Each wait is for its event; the test runner's timeout is the
-// bound.
+// Real platform-clock integration tests: fake timers cannot reproduce a wall-clock
+// step while native processes, daemon IPC and monotonic deadlines keep running.
 import { describe, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
-import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
-import type { DaemonRpcResult } from "../../src/launch/protocol";
-import { startBroker } from "./helpers";
+import * as natives from "@oh-my-pi/pi-natives";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { daemonClient, probeDaemon } from "../../src/daemon/client";
+import type { DaemonClient, UnitSnapshot } from "../../src/daemon/protocol";
+import { startDaemonFromEnvironment } from "../../src/daemon/server";
+import { daemonLockHeld, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const NAME = "clockstep";
 const STEP_MS = 5_000;
@@ -28,249 +20,262 @@ function signalReaches(pid: number): boolean {
 	}
 }
 
-/** Until signal 0 no longer reaches `pid`: the daemon ended and was reaped. */
+/** Until the child ended and was reaped; the test runner bounds the wait. */
 async function ended(pid: number): Promise<void> {
 	while (signalReaches(pid)) await Bun.sleep(20);
 }
 
-async function snapshotOf(client: DaemonBrokerClient): Promise<DaemonSnapshot | undefined> {
-	const listed = await client.request({ op: "list" });
-	if (listed.op !== "list") throw new Error(`unexpected result: ${listed.op}`);
-	return listed.daemons.find(daemon => daemon.name === NAME);
+async function startDaemon(): Promise<{ client: DaemonClient; finished: Promise<void> }> {
+	const finished = startDaemonFromEnvironment();
+	let ended = false;
+	let failure: unknown;
+	void finished.then(
+		() => {
+			ended = true;
+		},
+		error => {
+			ended = true;
+			failure = error;
+		},
+	);
+	const client = await waitFor(async () => {
+		// A probe never spawns or reconnects to a replacement daemon.
+		const client = await probeDaemon();
+		if (!ended && client?.welcome.daemon.pid === process.pid) return client;
+		// A holder may have acquired the lock before its listener is ready.
+		if (!client && (!ended || daemonLockHeld())) return undefined;
+		const holder = client?.welcome.daemon.pid;
+		const other = holder !== undefined && holder !== process.pid ? natives.Process.fromPid(holder) : null;
+		try {
+			if (holder !== undefined && holder !== process.pid) {
+				await client?.request({ op: "shutdown" }).catch(() => undefined);
+			}
+		} finally {
+			client?.close();
+		}
+		await waitFor(
+			() => !daemonLockHeld() && other?.status() !== natives.ProcessStatus.Running,
+			`refused daemon's scope and process ${holder ?? "none"} to end`,
+			5_000,
+		);
+		throw failure ?? new Error(`In-process daemon did not claim its scope: process ${holder ?? "none"} held it`);
+	}, "in-process daemon to listen");
+	return { client, finished };
 }
 
-/** Starts `sleep 600` (found on `PATH`) as a daemon; its pid. */
-async function startSleep(client: DaemonBrokerClient, projectDir: string, detached: boolean): Promise<number> {
-	const started = await client.request({
-		op: "start",
-		spec: {
-			name: NAME,
-			application: "sleep",
-			args: ["600"],
+async function withDaemon(body: (client: DaemonClient, projectDir: string) => Promise<void>): Promise<void> {
+	const isolated = await IsolatedDaemon.create();
+	const previousTitle = process.title;
+	try {
+		const { client, finished } = await startDaemon();
+		try {
+			await body(client, isolated.dir);
+		} finally {
+			await client.request({ op: "stop", unit: NAME, timeoutMs: 1_000 }).catch(() => undefined);
+			await client.request({ op: "shutdown" }).catch(() => undefined);
+			client.close();
+			await finished;
+		}
+	} finally {
+		process.title = previousTitle;
+		await isolated.dispose();
+	}
+}
+
+async function snapshotOf(client: DaemonClient): Promise<UnitSnapshot | undefined> {
+	const { units } = await client.request({ op: "list" });
+	return units.find(unit => unit.key === NAME);
+}
+
+async function startSleep(client: DaemonClient, projectDir: string, detached: boolean): Promise<number> {
+	const started = await client.open({
+		kind: "proc",
+		scope: { kind: "project", dir: projectDir },
+		key: NAME,
+		proc: {
+			application: process.execPath,
+			args: ["-e", "setInterval(() => {}, 60_000);"],
 			env: {},
 			cwd: projectDir,
 			pty: false,
-			restart: "no",
-			persist: true,
-			detached,
 		},
+		policy: { hold: "persist", restart: "no", survive: detached ? "detached" : "exec" },
 	});
-	if (started.op !== "start") throw new Error(`unexpected result: ${started.op}`);
-	const pid = started.daemon.pid;
-	if (pid === undefined) throw new Error("the daemon has no pid");
+	const pid = started.unit.pids[0];
+	if (pid === undefined) throw new Error("the service has no pid");
 	return pid;
 }
 
-/** The wall clock as the broker reads it, `byMs` ahead (behind when negative), until the step is undone. */
 function stepTheWallClock(byMs = STEP_MS): { undo(): void } {
 	const realNow = Date.now.bind(Date);
 	const spy = spyOn(Date, "now").mockImplementation(() => realNow() + byMs);
 	return { undo: () => spy.mockRestore() };
 }
 
-function dirs(root: string): { projectDir: string; runtimeDir: string } {
-	return { projectDir: path.join(root, "project"), runtimeDir: path.join(root, "runtime") };
-}
-
-describe("daemon broker after a forward step of the wall clock", () => {
+describe("daemon after a forward step of the wall clock", () => {
 	for (const detached of [true, false]) {
-		it(`lists and stops a ${detached ? "detached" : "pipe"} daemon started before the step`, async () => {
-			using tempDir = TempDir.createSync("@omp-launch-clockstep-");
-			const projectDir = path.join(tempDir.path(), "project");
-			const runtimeDir = path.join(tempDir.path(), "runtime");
-			await fs.mkdir(projectDir);
-			const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-			const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
-			let pid: number | undefined;
-			try {
-				pid = await startSleep(client, projectDir, detached);
+		it(`lists and stops a ${detached ? "detached" : "pipe"} service started before the step`, async () => {
+			await withDaemon(async (client, projectDir) => {
+				const pid = await startSleep(client, projectDir, detached);
 				const before = (await snapshotOf(client))?.state;
 				const stepped = stepTheWallClock();
 				try {
 					const after = (await snapshotOf(client))?.state;
 					const aliveAfterList = signalReaches(pid);
-					const stopped = await client.request({ op: "stop", name: NAME, timeoutMs: 1_000 });
-					// A stop that reached the daemon ends it; one that did not leaves it running,
-					// and this wait for its end is then failed by the runner.
+					const stopped = await client.request({ op: "stop", unit: NAME, timeoutMs: 1_000 });
 					await ended(pid);
-					expect({ before, after, aliveAfterList, stopped: stopped.op }).toEqual({
+					expect({ before, after, aliveAfterList }).toEqual({
 						before: "running",
 						after: "running",
 						aliveAfterList: true,
-						stopped: "stop",
 					});
+					// Windows reports TerminateProcess's exit code, not a Unix signal exit.
+					if (process.platform === "win32") expect(["exited", "failed"]).toContain(stopped.unit.state);
+					else expect(stopped.unit.state).toBe("exited");
 				} finally {
 					stepped.undo();
+					if (signalReaches(pid)) process.kill(pid, "SIGKILL");
 				}
-			} finally {
-				if (pid !== undefined && signalReaches(pid)) process.kill(pid, "SIGKILL");
-				await client.request({ op: "shutdown" }).catch(() => undefined);
-				client.close();
-				await broker;
-			}
+			});
 		}, 30_000);
 	}
 
-	it("recovers a detached daemon that runs on across the step as running", async () => {
-		using tempDir = TempDir.createSync("@omp-launch-clockstep-recovery-");
-		const projectDir = path.join(tempDir.path(), "project");
-		const runtimeDir = path.join(tempDir.path(), "runtime");
-		await fs.mkdir(projectDir);
+	it("recovers a detached service that runs on across the step as running", async () => {
+		const isolated = await IsolatedDaemon.create();
+		const previousTitle = process.title;
 		let pid: number | undefined;
-		const first = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-		const { finished: firstBroker } = await startBroker(first, projectDir, runtimeDir);
 		try {
-			pid = await startSleep(first, projectDir, true);
+			const first = await startDaemon();
+			try {
+				pid = await startSleep(first.client, isolated.dir, true);
+			} finally {
+				await first.client.request({ op: "shutdown" });
+				first.client.close();
+				await first.finished;
+			}
+			const stepped = stepTheWallClock();
+			let second: { client: DaemonClient; finished: Promise<void> } | undefined;
+			try {
+				second = await startDaemon();
+				const recovered = (await snapshotOf(second.client))?.state;
+				const aliveAfterRecovery = signalReaches(pid);
+				await second.client.request({ op: "stop", unit: NAME, timeoutMs: 1_000 });
+				await ended(pid);
+				expect({ recovered, aliveAfterRecovery }).toEqual({ recovered: "running", aliveAfterRecovery: true });
+			} finally {
+				stepped.undo();
+				if (second) {
+					await second.client.request({ op: "shutdown" }).catch(() => undefined);
+					second.client.close();
+					await second.finished;
+				}
+			}
 		} finally {
-			await first.request({ op: "shutdown" }).catch(() => undefined);
-			first.close();
-			await firstBroker;
-		}
-		const stepped = stepTheWallClock();
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-		const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
-		try {
-			const recovered = (await snapshotOf(client))?.state;
-			const aliveAfterRecovery = signalReaches(pid);
-			await client.request({ op: "stop", name: NAME, timeoutMs: 1_000 });
-			await ended(pid);
-			expect({ recovered, aliveAfterRecovery }).toEqual({ recovered: "running", aliveAfterRecovery: true });
-		} finally {
-			stepped.undo();
-			if (signalReaches(pid)) process.kill(pid, "SIGKILL");
-			await client.request({ op: "shutdown" }).catch(() => undefined);
-			client.close();
-			await broker;
+			if (pid !== undefined && signalReaches(pid)) process.kill(pid, "SIGKILL");
+			process.title = previousTitle;
+			await isolated.dispose();
 		}
 	}, 30_000);
 });
 
-describe("daemon broker and client after a backward step of the wall clock", () => {
+describe("daemon and client after a backward step of the wall clock", () => {
 	it("times a wait on the monotonic clock: the step does not hold it past its timeout", async () => {
-		using tempDir = TempDir.createSync("@omp-launch-clockstep-wait-");
-		const { projectDir, runtimeDir } = dirs(tempDir.path());
-		await fs.mkdir(projectDir);
-		const previousTitle = process.title;
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-		const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
-		let stepped: { undo(): void } | undefined;
-		let pid: number | undefined;
-		try {
-			pid = await startSleep(client, projectDir, false);
-			const waiting = client.request({ op: "wait", name: NAME, for: "exit", timeoutMs: 1_000 });
+		await withDaemon(async (client, projectDir) => {
+			const pid = await startSleep(client, projectDir, false);
+			const waiting = client.request({ op: "wait", unit: NAME, for: "exit", timeoutMs: 1_000 });
+			// Let the real server enter its wait before moving only the wall clock.
 			await Bun.sleep(200);
-			// The wall clock steps back 60 s while the broker waits.
-			stepped = stepTheWallClock(-60_000);
-			// The wait ends at its 1 s timeout; one timed on the wall clock would wait 60 s more (and
-			// the client gives up on it at 6 s). The bound is timed on the monotonic clock.
-			const held = Bun.sleep(15_000).then(() => "held" as const);
-			const waited = await Promise.race([waiting, held]);
-			if (waited === "held" || waited.op !== "wait") throw new Error(`the wait did not end: ${String(waited)}`);
-			expect({ timedOut: waited.timedOut, state: waited.daemon.state }).toEqual({
-				timedOut: true,
-				state: "running",
-			});
-		} finally {
-			stepped?.undo();
-			if (pid !== undefined && signalReaches(pid)) process.kill(pid, "SIGKILL");
-			await client.request({ op: "shutdown" }).catch(() => undefined);
-			client.close();
-			await broker;
-			process.title = previousTitle;
-		}
+			const stepped = stepTheWallClock(-60_000);
+			try {
+				const waited = await withTimeout(waiting, 15_000, "the wait did not end");
+				expect({ timedOut: !waited.matched, state: waited.unit.state }).toEqual({
+					timedOut: true,
+					state: "running",
+				});
+			} finally {
+				stepped.undo();
+				if (signalReaches(pid)) process.kill(pid, "SIGKILL");
+			}
+		});
 	}, 30_000);
 
-	it("times a daemon's uptime on the monotonic clock: a quick crash after the step is corrected is a crash", async () => {
-		const BACKOFF_BASE_MS = 100;
-		using tempDir = TempDir.createSync("@omp-launch-clockstep-uptime-");
-		const { projectDir, runtimeDir } = dirs(tempDir.path());
-		await fs.mkdir(projectDir);
-		const previousTitle = process.title;
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-		const { finished: broker } = await startBroker(client, projectDir, runtimeDir, {
-			restartBackoffBaseMs: BACKOFF_BASE_MS,
-		});
-		try {
-			// The wall clock reads 60 s behind while the daemon starts (a VM restored from a
-			// snapshot), and is right again before it exits (NTP steps it forward).
+	it("times a service's uptime on the monotonic clock: a quick crash after the step is corrected is a crash", async () => {
+		await withDaemon(async (client, projectDir) => {
 			const stepped = stepTheWallClock(-60_000);
-			let started: DaemonRpcResult;
 			try {
-				started = await client.request({
-					op: "start",
-					spec: {
-						name: NAME,
-						// Exits 1 when told to, on its standard input.
+				await client.open({
+					kind: "proc",
+					scope: { kind: "project", dir: projectDir },
+					key: NAME,
+					proc: {
 						application: process.execPath,
 						args: ["-e", "process.stdin.once('data', () => process.exit(1)); setInterval(() => {}, 60_000);"],
 						env: {},
 						cwd: projectDir,
 						pty: false,
-						restart: "on-failure",
-						persist: false,
-						detached: false,
 					},
+					policy: { hold: "persist", restart: "on-failure", survive: "exec" },
 				});
 			} finally {
 				stepped.undo();
 			}
-			if (started.op !== "start") throw new Error(`unexpected result: ${started.op}`);
-			await client.request({ op: "send", name: NAME, data: "exit\n" });
-			// It ran for well under the 30 s that reset the crash count, so this first crash counts:
-			// the restart waits twice the backoff base. An uptime from the wall clock (60 s more)
-			// resets the count and waits the base alone.
+			await client.request({ op: "send", unit: NAME, data: "exit\n" });
 			let restart: RegExpMatchArray | null = null;
 			while (restart === null) {
 				const logs = await client.request({
 					op: "logs",
-					name: NAME,
+					unit: NAME,
 					lines: 50,
 					head: false,
 					follow: false,
 					timeoutMs: 1_000,
 				});
-				if (logs.op !== "logs") throw new Error(`unexpected result: ${logs.op}`);
 				restart = logs.text.match(/restarting in (\d+)ms/);
 				if (restart === null) await Bun.sleep(20);
 			}
-			expect(Number(restart[1])).toBe(BACKOFF_BASE_MS * 2);
-		} finally {
-			await client.request({ op: "stop", name: NAME, timeoutMs: 1_000 }).catch(() => undefined);
-			await client.request({ op: "shutdown" }).catch(() => undefined);
-			client.close();
-			await broker;
-			process.title = previousTitle;
-		}
+			// The unified daemon's base is 1 s. A wall-clock uptime resets the
+			// crash count and incorrectly reports 1 s rather than twice that base.
+			expect(Number(restart[1])).toBe(1_000 * 2);
+		});
 	}, 30_000);
 
-	it("times the client's wait for the broker it started on the monotonic clock: the step does not hold it", async () => {
-		using tempDir = TempDir.createSync("@omp-launch-clockstep-connect-");
-		const { projectDir, runtimeDir } = dirs(tempDir.path());
-		await fs.mkdir(projectDir);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+	it("times the client's wait for the daemon it started on the monotonic clock: the step does not hold it", async () => {
+		const isolated = await IsolatedDaemon.create();
 		const realSpawn = Bun.spawn;
+		const realBreakaway = natives.spawnBreakaway;
 		let stepped: { undo(): void } | undefined;
-		// What the client spawns as its broker binds no socket, so the client waits for one until
-		// its 10 s timeout; the wall clock steps back 60 s while it waits.
-		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
-			setTimeout(() => {
+		let stepTimer: NodeJS.Timeout | undefined;
+		const scheduleStep = (): void => {
+			if (stepTimer) return;
+			stepTimer = setTimeout(() => {
 				stepped = stepTheWallClock(-60_000);
 			}, 200);
-			return realSpawn(["true"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		};
+		// Windows uses the native breakaway seam; Unix uses Bun.spawn.
+		// Both replacements bind no endpoint and keep the real 10 s dial deadline.
+		const breakawaySpy = spyOn(natives, "spawnBreakaway").mockImplementation(options => {
+			scheduleStep();
+			return realBreakaway({ ...options, application: process.execPath, args: ["-e", ""] });
+		});
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
+			scheduleStep();
+			return realSpawn([process.execPath, "-e", ""], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
 		}) as unknown as typeof Bun.spawn);
 		try {
-			// The client gives up at its 10 s timeout; one timed on the wall clock would wait 60 s
-			// more. The bound is timed on the monotonic clock.
-			const failed = client.request({ op: "list" }).then(
-				() => "connected",
+			const failed = daemonClient("startup-only").then(
+				client => {
+					client.close();
+					return "connected";
+				},
 				(error: Error) => error.message,
 			);
-			const held = Bun.sleep(25_000).then(() => "held");
-			expect(await Promise.race([failed, held])).toStartWith("Failed to start daemon broker");
+			expect(await withTimeout(failed, 25_000, "held")).toStartWith("The omp daemon did not answer");
 		} finally {
 			spawnSpy.mockRestore();
+			breakawaySpy.mockRestore();
+			clearTimeout(stepTimer);
 			stepped?.undo();
-			client.close();
+			await isolated.dispose();
 		}
 	}, 40_000);
 });

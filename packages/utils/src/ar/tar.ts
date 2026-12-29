@@ -5,7 +5,7 @@ import { ArchiveError } from "./error";
 import { writeChunksToFile } from "./file-sink";
 import {
 	type ArchiveLimits,
-	assertArchiveMemberSize,
+	assertArchiveMemberSizeField,
 	assertEntryCount,
 	assertIndexSize,
 	assertInMemorySize,
@@ -773,7 +773,7 @@ async function readTarEntries(
 			continue;
 		}
 		if (typeFlag !== "0" && typeFlag !== "\0" && typeFlag !== "7" && typeFlag !== "S") continue;
-		assertArchiveMemberSize(displaySize, normalizedPath, limits);
+		assertArchiveMemberSizeField(displaySize, normalizedPath);
 		addEntry({
 			path: normalizedPath,
 			isDirectory: false,
@@ -1045,8 +1045,6 @@ export async function writeTarFile(
 	destPath: string,
 	members: Iterable<TarFileMember> | AsyncIterable<TarFileMember>,
 ): Promise<void> {
-	// Bun.write creates the parent directories and truncates an existing file; a file sink does neither.
-	await Bun.write(destPath, "");
 	await writeChunksToFile(destPath, tarFileChunks(members));
 }
 

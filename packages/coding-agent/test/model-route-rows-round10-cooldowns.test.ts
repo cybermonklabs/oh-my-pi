@@ -1,5 +1,5 @@
 /**
- * The row of LINUX-2309's `c-member-tests` for finding 1 of GPT-6.1 Sol's review of the member (d1e04905): a worker
+ * Model-route regression tests (round 10, cooldowns): a worker
  * thread's mirror that got a walk-only cooldown of a route from its owner keeps it when an older owner batch arrives
  * with an ordinary cooldown of that route that has already ended. The row joins a worker's mirror registry to the
  * file's registry (`joinWorker`), holds the owner's batches on the link, delivers the older one alone, and asserts
@@ -13,7 +13,7 @@ const rows = useRouteRows({ name: "model-route-rows-round10-cooldowns" });
 
 const SECOND_MS = 1_000;
 
-describe("c-member-tests rows: review round 10 of the member (d1e04905), cooldowns", () => {
+describe("model-route rows: review round 10, cooldowns", () => {
 	it("round 10, Sol finding 1 (an ended cooldown in an older owner batch): a worker that got Sol's walk-only cooldown until T+302s from its owner at T+2s, then receives the owner's older batch holding an ordinary Sol cooldown that ended at T+1s, still reports T+302s walk-only, as the owner does", async () => {
 		const t = Date.now();
 		clockAt(t);

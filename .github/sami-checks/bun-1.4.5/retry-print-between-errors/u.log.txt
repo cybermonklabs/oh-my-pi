@@ -1,0 +1,27 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | import {test, expect} from "bun:test";
+2 | let n = 0;
+3 | test("reads the device", () => {
+4 | 	n++;
+5 | 	if (n === 1) throw new Error("first attempt");
+                                                 ^
+error: first attempt
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfx.B2oskB/retry-print-between-errors/case.test.ts:5:46)
+UNKNOWN: no device
+2 | let n = 0;
+3 | test("reads the device", () => {
+4 | 	n++;
+5 | 	if (n === 1) throw new Error("first attempt");
+6 | 	console.log("UNKNOWN: no device");
+7 | 	console.error(new Error("handled fallback"));
+                       ^
+error: handled fallback
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfx.B2oskB/retry-print-between-errors/case.test.ts:7:20)
+
+(pass) reads the device (attempt 2) [0.86ms]
+
+ 1 pass
+ 0 fail
+Ran 1 test across 1 file. [177.00ms]

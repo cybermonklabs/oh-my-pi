@@ -14,10 +14,6 @@ export default class Gc extends Command {
 		json: Flags.boolean({ description: "Output JSON" }),
 		"agent-dir": Flags.string({ description: "Agent directory to maintain" }),
 		blobs: Flags.boolean({ description: `Sweep unreferenced blobs. ${GC_BLOBS_WARNING}` }),
-		"backfill-refs": Flags.boolean({
-			description:
-				"With --blobs under SQL session storage: write the blob references of every stored session, then mark them complete, so later sweeps read references instead of every transcript (writes them without --apply too)",
-		}),
 		archive: Flags.boolean({ description: "Archive cold sessions" }),
 		wal: Flags.boolean({ description: "Checkpoint history/model database WAL files" }),
 		stale: Flags.boolean({
@@ -52,7 +48,6 @@ export default class Gc extends Command {
 				json: flags.json,
 				agentDir: flags["agent-dir"],
 				blobs: flags.blobs,
-				backfillRefs: flags["backfill-refs"],
 				archive: flags.archive,
 				wal: flags.wal,
 				stale: flags.stale,

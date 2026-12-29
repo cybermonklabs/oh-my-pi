@@ -1,11 +1,11 @@
 /**
  * A per-call message rebuilt equal to the one the previous request sent at the same position goes out as history, and
- * "previous" must mean a request that reached the provider. The loop takes that record in the dispatch hook it gives
- * the stream function, but the provider dispatch layer calls that hook first, before the provider builds and hands off
- * its request: the provider still awaits its payload hook (an extension's `before_provider_request`), image
+ * "previous" must mean a request that reached the provider. The loop once took that record in the dispatch hook it
+ * gives the stream function, but the provider dispatch layer calls that hook first, before the provider builds and
+ * hands off its request: the provider still awaits its payload hook (an extension's `before_provider_request`), image
  * preparation and its SDK, and only then does the transport call the hook again and send. A stop that lands in those
- * awaits (the user aborts while a payload hook runs) keeps the request from going out, yet its per-call messages are
- * already the record, so the next request sends the changed note as history although no request carried it.
+ * awaits (the user aborts while a payload hook runs) keeps the request from going out. Only the provider's response
+ * may make its per-call messages the record, or the next request sends a changed note as history that none carried.
  */
 import { describe, expect, it } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";

@@ -2,12 +2,13 @@
  * The store of cold entries' records (see `cold-entries.ts`): a temporary
  * file the account owns alone, or zstd-compressed blocks in memory, with the
  * records read back parsed and frozen through a small cache, and the pacing of
- * full collections that record reads and a load's writes share.
+ * the collections that record reads and a load's writes share.
  */
+import * as jsc from "bun:jsc";
 import * as fs from "node:fs";
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
+import { openPrivateTempFile, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { BlobStore } from "./blob-store";
 import type { SessionEntry } from "./session-entries";
@@ -33,7 +34,7 @@ const CACHE_BYTES = 16 * 1024 * 1024;
  */
 const WRITE_BATCH_BYTES = 1024 * 1024;
 /**
- * Record bytes read back, or written by a load, between two full collections.
+ * Record bytes read back, or written by a load, between two paced collections.
  * One synchronous loop over many cold entries (an extension reading every
  * message's content at a session start) would otherwise pile up the parse
  * garbage of every record it reads before the engine collects any of it, and
@@ -43,15 +44,44 @@ const WRITE_BATCH_BYTES = 1024 * 1024;
  * about two; 32 and 64 MiB peaked higher.
  */
 const COLLECT_AFTER_RECORD_BYTES = 16 * 1024 * 1024;
+/**
+ * A full collection waits until the records read since the last one reach the heap in use after it, divided by this,
+ * and at least {@link COLLECT_AFTER_RECORD_BYTES}; the paced collections between are eden collections. A full
+ * collection marks the whole live heap: with 1.3 GiB live it took about 330 ms, an eden one 8-16 ms. At one full
+ * collection per 16 MiB, a resume-record build that read 3.9 GB of records in a session holding about 3 GiB spent more
+ * than half of a 127 s block in them. Measured on the 344 MiB transcript above: eden collections alone peaked at about
+ * 830 MiB, this pacing at about 610 MiB, as full ones did; with 1.3 GiB live besides, the load and loop took about 4 s
+ * this way against 18 s with a full collection every 16 MiB.
+ */
+const FULL_COLLECTION_HEAP_DIVISOR = 4;
 /** Record bytes counted since the last collection the pacing ran, across stores. */
 let recordBytesSinceCollection = 0;
+/** Record bytes counted since the last full collection the pacing ran. */
+let recordBytesSinceFullCollection = 0;
+/** Record bytes after which the pacing runs its next full collection ({@link FULL_COLLECTION_HEAP_DIVISOR}). */
+let fullCollectionAfterBytes = COLLECT_AFTER_RECORD_BYTES;
 
-/** Count `bytes` of records; past {@link COLLECT_AFTER_RECORD_BYTES}, run a full collection and count again. */
+/**
+ * Count `bytes` of records; past {@link COLLECT_AFTER_RECORD_BYTES}, collect and count again: a full collection once
+ * the bytes since the last full one reach {@link fullCollectionAfterBytes}, else an eden collection, which takes the
+ * young garbage a record read leaves at a cost that follows that garbage rather than the live heap. The eden
+ * collection is asked for by name: `Bun.gc(false)` lets the engine choose the scope, and it may choose a full one.
+ */
 export function paceCollection(bytes: number): void {
 	recordBytesSinceCollection += bytes;
+	recordBytesSinceFullCollection += bytes;
 	if (recordBytesSinceCollection < COLLECT_AFTER_RECORD_BYTES) return;
 	recordBytesSinceCollection = 0;
+	if (recordBytesSinceFullCollection < fullCollectionAfterBytes) {
+		jsc.edenGC();
+		return;
+	}
+	recordBytesSinceFullCollection = 0;
 	Bun.gc(true);
+	fullCollectionAfterBytes = Math.max(
+		COLLECT_AFTER_RECORD_BYTES,
+		process.memoryUsage().heapUsed / FULL_COLLECTION_HEAP_DIVISOR,
+	);
 }
 
 /** Where one entry's record lives, read from the entry's hidden slots. */
@@ -68,7 +98,7 @@ export interface ColdRecord {
  * to the base64 data its blob reference stands for; a snapcompact frame
  * counts as the blob reference it stays.
  */
-function freezeAndMeasure(value: unknown): number {
+export function freezeAndMeasure(value: unknown): number {
 	let units = 0;
 	const pending: unknown[] = [value];
 	while (pending.length > 0) {
@@ -182,10 +212,17 @@ export class ColdEntryStore {
 	});
 	#materializations = 0;
 	#hydrations = 0;
+	/**
+	 * The entries made whole and not yet taken by their manager ({@link takeHydrated}), held weakly: a store can
+	 * outlive the manager that took its entries (a snapshot taken to roll a switch back still reads it), and must not
+	 * keep them.
+	 */
+	#hydrated: WeakRef<object>[] = [];
+	#recordFailures = 0;
 
 	/**
 	 * A new store: over a file under `os.tmpdir()/omp-cold-<uid>/`, a directory
-	 * that account `uid` owns alone (`openPrivateTempFileSync`), or in memory where
+	 * that account `uid` owns alone (`openPrivateTempFile`), or in memory where
 	 * the account id cannot be read (Windows) and where its file cannot be made
 	 * (`os.tmpdir()` read-only, under a regular file, full, out of descriptors,
 	 * or its directory not one the account owns alone), which last is logged
@@ -198,10 +235,7 @@ export class ColdEntryStore {
 		const uid = process.getuid?.();
 		if (uid === undefined) return new ColdEntryStore(blobs, undefined);
 		try {
-			return new ColdEntryStore(
-				blobs,
-				openPrivateTempFileSync("omp-cold", uid, "Older session entry store directory"),
-			);
+			return new ColdEntryStore(blobs, openPrivateTempFile("cold", uid, "Older session entry store directory"));
 		} catch (error) {
 			if (!openFailureLogged) {
 				openFailureLogged = true;
@@ -254,6 +288,11 @@ export class ColdEntryStore {
 		return this.#hydrations;
 	}
 
+	/** Records that could not be made ({@link noteRecordFailure}). */
+	get recordFailures(): number {
+		return this.#recordFailures;
+	}
+
 	/** The blob store image data of this store's records live in. */
 	get blobs(): BlobStore {
 		return this.#blobs;
@@ -261,7 +300,7 @@ export class ColdEntryStore {
 
 	/**
 	 * The record parsed fresh and unfrozen, its blob references resolved when
-	 * `resolveBlobs`. Its bytes count toward the next full collection
+	 * `resolveBlobs`. Its bytes count toward the next paced collection
 	 * ({@link COLLECT_AFTER_RECORD_BYTES}). With `onRestored`, a blob the
 	 * store's tier restores later is not resolved into the parsed record:
 	 * `onRestored` runs instead ({@link resolveBlobRefsInEntriesSync}).
@@ -290,13 +329,43 @@ export class ColdEntryStore {
 		return entry;
 	}
 
-	/** Count a hydration of one of this store's entries. */
-	noteHydration(): void {
-		this.#hydrations++;
+	/** Whether the materialized record is among those kept for the next field read ({@link materialize}). */
+	keepsMaterialized(record: ColdRecord): boolean {
+		return this.#cache.has(record.offset);
 	}
 
-	/** Report an entry that stays whole because its record could not be made; once per store. */
+	/** Stop keeping the materialized record for the next field read: no field read follows the read that parsed it. */
+	forgetMaterialized(record: ColdRecord): void {
+		this.#cache.delete(record.offset);
+	}
+
+	/** Count a hydration of one of this store's entries, and keep `entry` for {@link takeHydrated}. */
+	noteHydration(entry: object): void {
+		this.#hydrations++;
+		this.#hydrated.push(new WeakRef(entry));
+	}
+
+	/**
+	 * The entries made whole that `owns` claims and that are still alive: the ones a write can have left whole. The
+	 * managers that share this store (a persistent copy, a snapshot) each take only their own; the others stay for
+	 * their manager.
+	 */
+	takeHydrated(owns: (entry: object) => boolean): ReadonlySet<object> {
+		const taken = new Set<object>();
+		const others: WeakRef<object>[] = [];
+		for (const ref of this.#hydrated) {
+			const entry = ref.deref();
+			if (!entry) continue;
+			if (owns(entry)) taken.add(entry);
+			else others.push(ref);
+		}
+		this.#hydrated = others;
+		return taken;
+	}
+
+	/** Report an entry that stays whole because its record could not be made; logged once per store. */
 	noteRecordFailure(error: unknown): void {
+		this.#recordFailures++;
 		if (this.#recordFailureLogged) return;
 		this.#recordFailureLogged = true;
 		logger.warn("An older session entry stays in memory: its record could not be made", {
@@ -324,6 +393,7 @@ export class ColdEntryStore {
 	close(): void {
 		this.#closed = true;
 		this.#cache.clear();
+		this.#hydrated = [];
 		this.#pending = [];
 		this.#pendingBytes = 0;
 		this.#blocks.length = 0;

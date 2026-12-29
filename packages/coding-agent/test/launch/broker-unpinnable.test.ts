@@ -1,29 +1,35 @@
-// Integration test of the real cross-process daemon broker and real daemon processes whose pin
-// (`Process.fromPid`) fails, as with no descriptor left: each `list` refreshes the daemons
-// (deterministically, no timer), and exits are awaited through the broker's own exit wait.
+// Real unified daemon and real child processes whose native pin (`Process.fromPid`)
+// fails or cannot read a start mark. Each `list` refreshes the unit table deterministically,
+// and real timers/processes are required because native pidfd/startMark seams are exercised.
 import { describe, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
-import { type DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
-import { startBroker } from "./helpers";
+import * as children from "../../src/daemon/children";
+import type { ManagedChild } from "../../src/daemon/module";
+import { probeDaemon } from "../../src/daemon/client";
+import { daemonDbPath } from "../../src/daemon/paths";
+import type { DaemonClient, UnitPolicy, UnitSnapshot } from "../../src/daemon/protocol";
+import { startDaemonFromEnvironment } from "../../src/daemon/server";
+import { DaemonStore, readStoredUnits, type StoredUnit } from "../../src/daemon/store";
+import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const NAME = "unpinnable";
 
-async function snapshotOf(client: DaemonBrokerClient): Promise<DaemonSnapshot> {
-	const listed = await client.request({ op: "list" });
-	if (listed.op !== "list") throw new Error(`unexpected result: ${listed.op}`);
-	const daemon = listed.daemons.find(entry => entry.name === NAME);
-	if (!daemon) throw new Error(`daemon ${NAME} not listed`);
-	return daemon;
+async function startDaemon(): Promise<{ client: DaemonClient; finished: Promise<void> }> {
+	const finished = startDaemonFromEnvironment();
+	const client = await waitFor(probeDaemon, "in-process daemon to listen");
+	return { client, finished };
 }
 
-async function waitForExit(client: DaemonBrokerClient): Promise<DaemonSnapshot> {
-	const waited = await client.request({ op: "wait", name: NAME, for: "exit", timeoutMs: 5_000 });
-	if (waited.op !== "wait") throw new Error(`unexpected result: ${waited.op}`);
-	expect(waited.timedOut).toBe(false);
+async function snapshotOf(client: DaemonClient): Promise<UnitSnapshot> {
+	const { units } = await client.request({ op: "list" });
+	const unit = units.find(entry => entry.key === NAME);
+	if (!unit) throw new Error(`service ${NAME} not listed`);
+	return unit;
+}
+
+async function waitForExit(client: DaemonClient): Promise<UnitSnapshot> {
+	const waited = await client.request({ op: "wait", unit: NAME, for: "exit", timeoutMs: 5_000 });
+	expect(waited.matched).toBe(true);
 	return snapshotOf(client);
 }
 
@@ -66,8 +72,8 @@ function spyOnPin(pid: () => number | undefined) {
 	return { pinnable, spy };
 }
 
-interface Broker {
-	client: DaemonBrokerClient;
+interface DaemonFixture {
+	client: DaemonClient;
 	pinnable: { now: boolean; failures: number; markless: boolean };
 }
 
@@ -77,349 +83,355 @@ async function untilNotRunning(pid: number): Promise<void> {
 }
 
 /**
- * Starts a detached daemon under a first broker, shuts that broker down, and starts a second
+ * Starts a detached service under a first daemon, shuts that daemon down, and starts a second
  * one, which recovers the record. `unpinnableFrom` says when `Process.fromPid` starts failing
- * for the daemon: from the second broker's recovery on, or only once it has recovered it.
+ * for the service: from the second daemon's recovery on, or only once it has recovered it.
  */
 async function withRecoveredDetachedDaemon(
 	unpinnableFrom: "recovery" | "refresh",
-	body: (broker: Broker, pid: number) => Promise<void>,
+	body: (daemon: DaemonFixture, pid: number) => Promise<void>,
 ): Promise<void> {
-	using tempDir = TempDir.createSync("@omp-launch-unpinnable-");
-	const projectDir = path.join(tempDir.path(), "project");
-	const runtimeDir = path.join(tempDir.path(), "runtime");
-	await fs.mkdir(projectDir);
+	const isolated = await IsolatedDaemon.create();
 	const previousTitle = process.title;
 	let pid: number | undefined;
 
-	const firstClient = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-	const { finished: firstBroker } = await startBroker(firstClient, projectDir, runtimeDir);
+	const first = await startDaemon();
 	try {
-		const started = await firstClient.request({
-			op: "start",
-			spec: {
-				name: NAME,
+		const started = await first.client.open({
+			kind: "proc",
+			scope: { kind: "project", dir: isolated.dir },
+			key: NAME,
+			proc: {
 				application: process.execPath,
 				args: ["-e", 'Bun.serve({ port: 0, fetch() { return new Response("ok"); } })'],
 				env: {},
-				cwd: projectDir,
+				cwd: isolated.dir,
 				pty: false,
-				restart: "no",
-				persist: true,
-				detached: true,
 			},
+			policy: { hold: "detached", restart: "no", survive: "detached" },
 		});
-		if (started.op !== "start") throw new Error(`unexpected result: ${started.op}`);
-		pid = started.daemon.pid;
-		if (pid === undefined) throw new Error("detached daemon has no pid");
+		pid = started.unit.pids[0];
+		if (pid === undefined) throw new Error("detached service has no pid");
 	} finally {
-		await firstClient.request({ op: "shutdown" }).catch(() => undefined);
-		firstClient.close();
-		await firstBroker;
+		await first.client.request({ op: "shutdown" }).catch(() => undefined);
+		first.client.close();
+		await first.finished;
 	}
 
 	const daemonPid = pid;
 	const { pinnable, spy } = spyOnPin(() => daemonPid);
 	pinnable.now = unpinnableFrom !== "recovery";
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-	const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
+	const second = await startDaemon();
 	try {
-		const recovered = await snapshotOf(client);
-		expect({ state: recovered.state, pid: recovered.pid }).toEqual({ state: "running", pid: daemonPid });
+		const recovered = await snapshotOf(second.client);
+		expect({ state: recovered.state, pid: recovered.pids[0] }).toEqual({ state: "running", pid: daemonPid });
 		pinnable.now = false;
-		await body({ client, pinnable }, daemonPid);
+		await body({ client: second.client, pinnable }, daemonPid);
 	} finally {
 		spy.mockRestore();
-		await client.request({ op: "stop", name: NAME, timeoutMs: 2_000 }).catch(() => undefined);
-		await client.request({ op: "shutdown" }).catch(() => undefined);
-		client.close();
-		await broker;
+		await second.client.request({ op: "stop", unit: NAME, timeoutMs: 2_000 }).catch(() => undefined);
+		await second.client.request({ op: "shutdown" }).catch(() => undefined);
+		second.client.close();
+		await second.finished;
 		const processRef = Process.fromPid(daemonPid);
 		if (processRef?.status() === "running") {
 			await processRef.terminate({ group: true, gracefulMs: 0, timeoutMs: 2_000 });
 		}
 		process.title = previousTitle;
+		await isolated.dispose();
 	}
 }
 
-/** Five refreshes (each `list`) that leave the daemon `pid` running, with as many failed pins. */
+/** Five refreshes (each `list`) that leave the service `pid` running, with as many failed pins. */
 async function expectRunningUnpinned(
-	{ client, pinnable }: Broker,
+	{ client, pinnable }: DaemonFixture,
 	pid: number,
-	state: DaemonSnapshot["state"] = "running",
+	state: UnitSnapshot["state"] = "running",
 ): Promise<void> {
 	const failuresBefore = pinnable.failures;
 	for (let refresh = 0; refresh < 5; refresh++) {
-		const daemon = await snapshotOf(client);
-		expect({ state: daemon.state, pid: daemon.pid }).toEqual({ state, pid });
+		const unit = await snapshotOf(client);
+		expect({ state: unit.state, pid: unit.pids[0] }).toEqual({ state, pid });
 		expect(signalReaches(pid)).toBe(true);
 	}
 	expect(pinnable.failures - failuresBefore).toBeGreaterThanOrEqual(5);
 }
 
 /**
- * The daemon stays running across the broker's refreshes while it cannot be pinned; once it is
- * killed, signal 0 no longer reaches it and the record settles — the control that the probe is
- * no constant.
+ * The service stays running across refreshes while it cannot be pinned; once it is killed,
+ * signal 0 no longer reaches it and the record settles — the control that the probe is no constant.
  */
-async function expectRunningUntilKilled(broker: Broker, pid: number): Promise<void> {
-	await expectRunningUnpinned(broker, pid);
+async function expectRunningUntilKilled(daemon: DaemonFixture, pid: number): Promise<void> {
+	await expectRunningUnpinned(daemon, pid);
 	process.kill(pid, "SIGKILL");
-	expect(["exited", "failed"]).toContain((await waitForExit(broker.client)).state);
+	expect(["exited", "failed"]).toContain((await waitForExit(daemon.client)).state);
 }
 
-describe("daemon broker with a detached daemon it cannot pin", () => {
-	it("recovers a detached daemon that cannot be pinned but still runs", async () => {
+describe("daemon with a detached service it cannot pin", () => {
+	it("recovers a detached service that cannot be pinned but still runs", async () => {
 		await withRecoveredDetachedDaemon("recovery", expectRunningUntilKilled);
 	}, 20_000);
 
-	it("keeps a recovered detached daemon running when it can no longer be pinned", async () => {
+	it("keeps a recovered detached service running when it can no longer be pinned", async () => {
 		await withRecoveredDetachedDaemon("refresh", expectRunningUntilKilled);
 	}, 20_000);
 
-	it("stops a detached daemon it cannot pin through a later pin, never by its pid", async () => {
-		await withRecoveredDetachedDaemon("refresh", async (broker, pid) => {
-			const stopped = await broker.client.request({ op: "stop", name: NAME, timeoutMs: 200 });
-			if (stopped.op !== "stop") throw new Error(`unexpected result: ${stopped.op}`);
-			// The stop could not pin the daemon: nothing was signalled, and it stays stopping.
-			await expectRunningUnpinned(broker, pid, "stopping");
-			broker.pinnable.now = true;
-			const settled = await waitForExit(broker.client);
-			expect({ state: settled.state, pid: settled.pid }).toEqual({ state: "exited", pid: undefined });
+	it("stops a detached service it cannot pin through a later pin, never by its pid", async () => {
+		await withRecoveredDetachedDaemon("refresh", async (daemon, pid) => {
+			await daemon.client.request({ op: "stop", unit: NAME, timeoutMs: 200 });
+			// The stop could not pin the process: nothing was signalled, and it stays stopping.
+			await expectRunningUnpinned(daemon, pid, "stopping");
+			daemon.pinnable.now = true;
+			const settled = await waitForExit(daemon.client);
+			expect({ state: settled.state, pid: settled.pids.at(0) }).toEqual({ state: "exited", pid: undefined });
 			// Killed: it no longer runs (a zombie not yet reaped counts as ended).
 			await untilNotRunning(pid);
 		});
 	}, 20_000);
 
-	it("stops a detached daemon whose mark cannot be read through a later pin, never taking it for gone", async () => {
-		await withRecoveredDetachedDaemon("refresh", async (broker, pid) => {
-			// The daemon pins, but its mark cannot be read (the boot id unreadable): no mark
+	it("stops a detached service whose mark cannot be read through a later pin, never taking it for gone", async () => {
+		await withRecoveredDetachedDaemon("refresh", async (daemon, pid) => {
+			// The process pins, but its mark cannot be read (the boot id unreadable): no mark
 			// to compare, so the stop kills nothing and the record stays.
-			broker.pinnable.now = true;
-			broker.pinnable.markless = true;
-			const stopped = await broker.client.request({ op: "stop", name: NAME, timeoutMs: 200 });
-			if (stopped.op !== "stop") throw new Error(`unexpected result: ${stopped.op}`);
-			await expectRunningUnpinned(broker, pid, "stopping");
-			// Once the mark reads again, a refresh pins the daemon and kills it.
-			broker.pinnable.markless = false;
-			const settled = await waitForExit(broker.client);
-			expect({ state: settled.state, pid: settled.pid }).toEqual({ state: "exited", pid: undefined });
+			daemon.pinnable.now = true;
+			daemon.pinnable.markless = true;
+			await daemon.client.request({ op: "stop", unit: NAME, timeoutMs: 200 });
+			await expectRunningUnpinned(daemon, pid, "stopping");
+			// Once the mark reads again, a refresh pins the process and kills it.
+			daemon.pinnable.markless = false;
+			const settled = await waitForExit(daemon.client);
+			expect({ state: settled.state, pid: settled.pids.at(0) }).toEqual({ state: "exited", pid: undefined });
 			await untilNotRunning(pid);
 		});
 	}, 20_000);
 });
 
 /**
- * Starts a `sleep` daemon (detached or not) under a fresh broker while every pin fails (as with
+ * Starts a long-lived Bun service (detached or pipe) under a fresh daemon while every pin fails (as with
  * no descriptor left), so its record has no mark; then pins work again, and `body` runs with the
- * daemon's pid, its real mark, and its record's directory. The daemon is stopped afterwards.
+ * service's pid, its real mark, and a store-write switch. The service is stopped afterwards.
  */
 async function withMarklessDaemon(
 	detached: boolean,
-	body: (client: DaemonBrokerClient, pid: number, mark: string | null | undefined, dir: string) => Promise<void>,
+	body: (
+		client: DaemonClient,
+		pid: number,
+		mark: string | null | undefined,
+		io: { writable: boolean },
+		failing: { now: boolean; onFailure?: () => void },
+	) => Promise<void>,
 ): Promise<void> {
-	using tempDir = TempDir.createSync("@omp-launch-nomark-");
-	const projectDir = path.join(tempDir.path(), "project");
-	const runtimeDir = path.join(tempDir.path(), "runtime");
-	await fs.mkdir(projectDir);
+	const isolated = await IsolatedDaemon.create();
 	const previousTitle = process.title;
-	// Every pin fails while `failing.now` (as with no descriptor left) but the test's own.
+	// Every pin fails while `failing.now` (as with no descriptor left) except the test's own.
 	const realFromPid = Process.fromPid.bind(Process);
-	const failing = { now: true };
-	const spy = spyOn(Process, "fromPid").mockImplementation(candidate =>
-		failing.now && candidate !== process.pid ? null : realFromPid(candidate),
-	);
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-	const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
-	const dir = path.join(runtimeDir, "daemons", NAME);
+	const failing: { now: boolean; onFailure?: () => void } = { now: true };
+	const pinSpy = spyOn(Process, "fromPid").mockImplementation(candidate => {
+		if (failing.now && candidate !== process.pid) {
+			failing.onFailure?.();
+			return null;
+		}
+		return realFromPid(candidate);
+	});
+	const io = { writable: true };
+	const realSave = DaemonStore.prototype.saveUnit;
+	const saveSpy = spyOn(DaemonStore.prototype, "saveUnit").mockImplementation(function (
+		this: DaemonStore,
+		unit: StoredUnit,
+	) {
+		if (unit.key === NAME && !io.writable) throw new Error("attempt to write a readonly database");
+		realSave.call(this, unit);
+	});
+	const active = await startDaemon();
 	try {
-		const started = await client.request({
-			op: "start",
-			spec: {
-				name: NAME,
-				application: "sleep",
-				args: ["600"],
+		const started = await active.client.open({
+			kind: "proc",
+			scope: { kind: "project", dir: isolated.dir },
+			key: NAME,
+			proc: {
+				application: process.execPath,
+				args: ["-e", "process.stdin.once('data', () => process.exit(0)); setInterval(() => {}, 60_000);"],
 				env: {},
-				cwd: projectDir,
+				cwd: isolated.dir,
 				pty: false,
-				restart: "no",
-				persist: true,
-				detached,
 			},
+			policy: { hold: "persist", restart: "no", survive: detached ? "detached" : "exec" },
 		});
-		if (started.op !== "start") throw new Error(`unexpected result: ${started.op}`);
-		const pid = started.daemon.pid;
-		if (pid === undefined) throw new Error("the daemon has no pid");
-		expect(started.daemon.processStart).toBeUndefined();
+		const pid = started.unit.pids[0];
+		if (pid === undefined) throw new Error("the service has no pid");
+		expect(started.unit.processStart).toBeUndefined();
 		failing.now = false;
-		await body(client, pid, realFromPid(pid)?.startMark, dir);
-		// And the daemon stops through its pin.
-		const stopped = await client.request({ op: "stop", name: NAME, timeoutMs: 2_000 });
-		if (stopped.op !== "stop") throw new Error(`unexpected result: ${stopped.op}`);
-		expect(["exited", "failed"]).toContain(stopped.daemon.state);
+		await body(active.client, pid, realFromPid(pid)?.startMark, io, failing);
+		// And the service stops through its pin.
+		const stopped = await active.client.request({ op: "stop", unit: NAME, timeoutMs: 2_000 });
+		expect(["exited", "failed"]).toContain(stopped.unit.state);
 		await untilNotRunning(pid);
 	} finally {
-		spy.mockRestore();
-		await fs.chmod(dir, 0o755).catch(() => undefined);
-		await client.request({ op: "shutdown" }).catch(() => undefined);
-		client.close();
-		await broker;
+		io.writable = true;
+		saveSpy.mockRestore();
+		pinSpy.mockRestore();
+		await active.client.request({ op: "shutdown" }).catch(() => undefined);
+		active.client.close();
+		await active.finished;
 		process.title = previousTitle;
+		await isolated.dispose();
 	}
 }
 
-/** The mark `meta.json` in `dir` holds, `null` for none. */
-async function persistedMark(dir: string): Promise<string | null> {
-	const meta = JSON.parse(await Bun.file(path.join(dir, "meta.json")).text());
-	return meta.daemon.processStart ?? null;
+/** The mark the SQLite store holds for `NAME`, `null` for none. */
+function persistedMark(): string | null {
+	return readStoredUnits(daemonDbPath()).find(unit => unit.key === NAME)?.snapshot.processStart ?? null;
 }
 
-describe("daemon broker with a daemon whose mark could not be read at spawn", () => {
+describe("daemon with a service whose mark could not be read at spawn", () => {
 	for (const detached of [true, false]) {
 		const kind = detached ? "detached" : "pipe";
-		it(`reads the mark of its own ${kind} daemon at a later refresh`, async () => {
-			await withMarklessDaemon(detached, async (client, _pid, mark, dir) => {
-				// The broker still holds its child, which has not exited: the refresh reads
+		it(`reads the mark of its own ${kind} service at a later refresh`, async () => {
+			await withMarklessDaemon(detached, async (client, _pid, mark) => {
+				// The daemon still holds its child, which has not exited: the refresh reads
 				// the mark, and the `list` replies once its write is done.
 				expect((await snapshotOf(client)).processStart).toBe(mark ?? "no mark");
-				expect(await persistedMark(dir)).toBe(mark ?? "no mark");
+				expect(persistedMark()).toBe(mark ?? "no mark");
 			});
 		}, 20_000);
 
-		it(`writes the mark of its own ${kind} daemon again after a write that failed`, async () => {
-			await withMarklessDaemon(detached, async (client, _pid, mark, dir) => {
-				// The record's directory refuses writes for one refresh, as a full or read-only
-				// disk does: the mark is read, but its write fails (and is logged).
-				await fs.chmod(dir, 0o555);
-				const writable = await fs.writeFile(path.join(dir, "probe"), "").then(
-					() => true,
-					() => false,
-				);
-				if (writable) {
-					console.log("skipped: this user can write into a read-only directory (root)");
-					await fs.chmod(dir, 0o755);
-					return;
-				}
+		it(`writes the mark of its own ${kind} service again after a write that failed`, async () => {
+			await withMarklessDaemon(detached, async (client, _pid, mark, io) => {
+				// The store refuses writes for one refresh, as a full or read-only disk does:
+				// the mark is read into memory, while the failed write leaves disk unchanged.
+				io.writable = false;
 				expect((await snapshotOf(client)).processStart).toBe(mark ?? "no mark");
-				expect(await persistedMark(dir)).toBeNull();
-				// The first refresh after the directory is writable again writes it.
-				await fs.chmod(dir, 0o755);
+				expect(persistedMark()).toBeNull();
+				// The first refresh after the store takes writes again writes it.
+				io.writable = true;
 				expect((await snapshotOf(client)).processStart).toBe(mark ?? "no mark");
-				expect(await persistedMark(dir)).toBe(mark ?? "no mark");
+				expect(persistedMark()).toBe(mark ?? "no mark");
 			});
 		}, 20_000);
 	}
 });
 
 /**
- * The non-detached daemon of a previous broker that died without stopping it, recorded as running
+ * The non-detached service of a previous daemon that died without stopping it, recorded as running
  * with the start mark `recordedStart` gives for it (its own, another process's, or none, as a
- * broker from before marks wrote it): here a process of its own session (as the broker spawns
- * daemons) that the test starts now, recovered under a fresh broker whose pin of it fails while
- * `pinnable.now` is false (when the broker recovers, `pinnable.now` is `pinnableAtRecovery`). It
- * sleeps past the test runner's bound.
+ * daemon from before marks wrote it): here a process of its own session that the test starts now,
+ * recovered under a fresh daemon whose pin of it fails while `pinnable.now` is false (when the
+ * daemon recovers, `pinnable.now` is `pinnableAtRecovery`). It sleeps past the test runner's bound.
  */
 async function withRecoveredOrphan(
 	recordedStart: (orphanMark: string) => string | undefined,
 	pinnableAtRecovery: boolean,
-	body: (broker: Broker, orphan: Bun.Subprocess) => Promise<void>,
+	body: (daemon: DaemonFixture, orphan: Bun.Subprocess) => Promise<void>,
 ): Promise<void> {
-	using tempDir = TempDir.createSync("@omp-launch-unpinnable-orphan-");
-	const projectDir = path.join(tempDir.path(), "project");
-	const runtimeDir = path.join(tempDir.path(), "runtime");
-	await fs.mkdir(projectDir);
+	const isolated = await IsolatedDaemon.create();
 	const previousTitle = process.title;
 	const now = Date.now();
-	const orphan = Bun.spawn(["sleep", "600"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+	const orphan = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000);"], {
+		detached: true,
+		stdio: ["ignore", "ignore", "ignore"],
+	});
 	const orphanMark = Process.fromPid(orphan.pid)?.startMark;
 	if (orphanMark == null) throw new Error("the orphan cannot be pinned");
-	const dir = path.join(runtimeDir, "daemons", NAME);
-	await Bun.write(
-		path.join(dir, "spec.json"),
-		JSON.stringify({
-			name: NAME,
-			application: "sleep",
-			args: ["600"],
-			env: {},
-			cwd: projectDir,
-			pty: false,
-			restart: "no",
-			persist: true,
-			detached: false,
-		}),
-	);
-	await Bun.write(
-		path.join(dir, "meta.json"),
-		JSON.stringify({
-			daemon: {
-				name: NAME,
-				id: NAME,
+	const scope = { kind: "project" as const, dir: isolated.dir };
+	const policy: UnitPolicy = { hold: "persist", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" };
+	const id = crypto.randomUUID();
+	const store = DaemonStore.open(daemonDbPath());
+	try {
+		store.saveUnit({
+			id,
+			kind: "proc",
+			scope,
+			key: NAME,
+			label: NAME,
+			policy,
+			proc: {
+				application: process.execPath,
+				args: ["-e", "setInterval(() => {}, 60_000);"],
+				env: {},
+				cwd: isolated.dir,
+				pty: false,
+			},
+			snapshot: {
+				id,
+				kind: "proc",
+				scope,
+				key: NAME,
+				label: NAME,
+				generation: crypto.randomUUID(),
 				state: "running",
-				pid: orphan.pid,
+				pids: [orphan.pid],
 				processStart: recordedStart(orphanMark),
 				createdAt: now,
 				startedAt: now,
 				restartCount: 0,
 				outputBytes: 0,
-				persist: true,
-				detached: false,
+				leases: 0,
+				policy,
+				supervised: true,
 			},
-		}),
-	);
+			pid: orphan.pid,
+			outputOffset: 0,
+			completion: { capable: false },
+			pendingCompletions: [],
+		});
+	} finally {
+		store.close();
+	}
 	const { pinnable, spy } = spyOnPin(() => orphan.pid);
 	pinnable.now = pinnableAtRecovery;
-	const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
-	const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
+	const active = await startDaemon();
 	try {
-		await body({ client, pinnable }, orphan);
+		await body({ client: active.client, pinnable }, orphan);
 	} finally {
 		spy.mockRestore();
-		await client.request({ op: "shutdown" }).catch(() => undefined);
-		client.close();
-		await broker;
+		await active.client.request({ op: "shutdown" }).catch(() => undefined);
+		active.client.close();
+		await active.finished;
 		orphan.kill("SIGKILL");
 		process.title = previousTitle;
+		await isolated.dispose();
 	}
 }
 
 /** The snapshot of a reaped recovered record. */
-const REAPED: { state: DaemonSnapshot["state"]; pid: number | undefined; exitReason: string | undefined } = {
+const REAPED: { state: UnitSnapshot["state"]; pid: number | undefined; exitReason: string | undefined } = {
 	state: "exited",
 	pid: undefined,
-	exitReason: "previous broker exited",
+	exitReason: "daemon exited",
 };
 
-describe("daemon broker with a non-detached daemon of a previous broker it cannot pin", () => {
-	it("keeps the record, kills nothing by pid, and kills the daemon through the pin once it pins", async () => {
+describe("daemon with a non-detached service of a previous daemon it cannot pin", () => {
+	it("keeps the record, kills nothing by pid, and kills the service through the pin once it pins", async () => {
 		await withRecoveredOrphan(
 			own => own,
 			false,
-			async (broker, orphan) => {
-				// Recovery could not pin the daemon it must kill: the record stays, running, and
-				// the daemon is neither reaped nor signalled.
-				await expectRunningUnpinned(broker, orphan.pid);
+			async (daemon, orphan) => {
+				// Recovery could not pin the process it must kill: the record stays, running, and
+				// the process is neither reaped nor signalled.
+				await expectRunningUnpinned(daemon, orphan.pid);
 				expect(orphan.exitCode).toBeNull();
 				// Once a refresh pins it, it is killed through the pin, and the record is reaped.
-				broker.pinnable.now = true;
-				const reaped = await waitForExit(broker.client);
-				expect({ state: reaped.state, pid: reaped.pid, exitReason: reaped.exitReason }).toEqual(REAPED);
+				daemon.pinnable.now = true;
+				const reaped = await waitForExit(daemon.client);
+				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
 				await orphan.exited;
-				expect(orphan.signalCode).toBe("SIGTERM");
+				if (process.platform === "win32") expect(signalReaches(orphan.pid)).toBe(false);
+				else expect(orphan.signalCode).toBe("SIGTERM");
 			},
 		);
 	}, 20_000);
 
 	it("keeps a recovered record with no mark, and kills nothing by its pid", async () => {
-		// A broker from before marks recorded no mark: whatever process holds the pid now is not
-		// known to be the daemon, so recovery kills nothing; the record stays, running, until the
+		// A daemon from before marks recorded no mark: whatever process holds the pid now is not
+		// known to be the service, so recovery kills nothing; the record stays, running, until the
 		// process at its pid is gone.
 		await withRecoveredOrphan(
 			() => undefined,
 			true,
-			async (broker, orphan) => {
+			async (daemon, orphan) => {
 				for (let refresh = 0; refresh < 5; refresh++) {
-					const daemon = await snapshotOf(broker.client);
-					expect({ state: daemon.state, pid: daemon.pid, mark: daemon.processStart }).toEqual({
+					const unit = await snapshotOf(daemon.client);
+					expect({ state: unit.state, pid: unit.pids[0], mark: unit.processStart }).toEqual({
 						state: "running",
 						pid: orphan.pid,
 						mark: undefined,
@@ -432,15 +444,15 @@ describe("daemon broker with a non-detached daemon of a previous broker it canno
 				// Once the process at its pid ends, the record is reaped.
 				orphan.kill("SIGKILL");
 				await orphan.exited;
-				const reaped = await waitForExit(broker.client);
-				expect({ state: reaped.state, pid: reaped.pid, exitReason: reaped.exitReason }).toEqual(REAPED);
+				const reaped = await waitForExit(daemon.client);
+				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
 			},
 		);
 	}, 20_000);
 
-	it("kills no process that took the pid after the recorded daemon", async () => {
+	it("kills no process that took the pid after the recorded service", async () => {
 		// The record names the start mark of another process (the test's own) than the one now
-		// holding its pid, so that one reused the pid: the daemon is gone, and its record is
+		// holding its pid, so that one reused the pid: the service is gone, and its record is
 		// reaped without a kill, whether recovery pins the process or a later refresh does.
 		const another = Process.fromPid(process.pid)?.startMark;
 		if (another == null) throw new Error("the test process cannot be pinned");
@@ -449,14 +461,14 @@ describe("daemon broker with a non-detached daemon of a previous broker it canno
 			await withRecoveredOrphan(
 				() => another,
 				pinnableAtRecovery,
-				async (broker, orphan) => {
-					broker.pinnable.now = true;
-					const reaped = await snapshotOf(broker.client);
+				async (daemon, orphan) => {
+					daemon.pinnable.now = true;
+					const reaped = await snapshotOf(daemon.client);
 					// A kill would end the test's own child, which Bun then reaps: signal 0 would
 					// no longer reach it.
 					outcomes.push({
 						pinnableAtRecovery,
-						record: { state: reaped.state, pid: reaped.pid, exitReason: reaped.exitReason },
+						record: { state: reaped.state, pid: reaped.pids[0], exitReason: reaped.exitReason },
 						alive: signalReaches(orphan.pid),
 					});
 				},
@@ -468,3 +480,67 @@ describe("daemon broker with a non-detached daemon of a previous broker it canno
 		]);
 	}, 20_000);
 });
+
+it("recovers its own pipe child's missing mark while an exit wait is pending without another request", async () => {
+	await withMarklessDaemon(false, async (client, _pid, mark, _io, failing) => {
+		const attempted = Promise.withResolvers<void>();
+		failing.now = true;
+		failing.onFailure = attempted.resolve;
+		const controller = new AbortController();
+		const waiting = client.request({ op: "wait", unit: NAME, for: "exit", timeoutMs: 60_000 }, controller.signal);
+		void waiting.catch(() => undefined);
+		try {
+			await attempted.promise;
+			failing.onFailure = undefined;
+			failing.now = false;
+			while (persistedMark() === null) await Bun.sleep(20);
+			expect(mark).not.toBeNull();
+			expect(mark).not.toBeUndefined();
+			expect(persistedMark()).toBe(mark ?? "no mark");
+		} finally {
+			failing.now = false;
+			failing.onFailure = undefined;
+			controller.abort();
+			await expect(waiting).rejects.toThrow(/abort|cancel/i);
+		}
+	});
+}, 20_000);
+
+it("retries an unpinned stop after the previous unpinned launch exited and was restarted", async () => {
+	const realSpawn = children.spawnManagedChild;
+	let child: ManagedChild | undefined;
+	const spawnSpy = spyOn(children, "spawnManagedChild").mockImplementation(spec => {
+		child = realSpawn(spec);
+		return child;
+	});
+	try {
+		await withMarklessDaemon(false, async (client, _pid, _mark, _io, failing) => {
+			failing.now = true;
+			try {
+				const firstStop = await client.request({ op: "stop", unit: NAME, timeoutMs: 200 });
+				expect(firstStop.unit.state).toBe("stopping");
+				if (!child) throw new Error("the pipe child was not spawned");
+				expect(child.write("exit\n")).toBe(true);
+				expect((await waitForExit(client)).state).toBe("exited");
+
+				const restarted = await client.request({ op: "restart", unit: NAME });
+				const nextPid = restarted.unit.pids[0];
+				if (nextPid === undefined) throw new Error("the restarted service has no pid");
+				expect(restarted.unit.generation).not.toBe(firstStop.unit.generation);
+				const secondStop = await client.request({ op: "stop", unit: NAME, timeoutMs: 200 });
+				expect(secondStop.unit.state).toBe("stopping");
+				expect(signalReaches(nextPid)).toBe(true);
+
+				failing.now = false;
+				const settled = await waitForExit(client);
+				expect(["exited", "failed"]).toContain(settled.state);
+				expect(settled.pids).toEqual([]);
+				await untilNotRunning(nextPid);
+			} finally {
+				failing.now = false;
+			}
+		});
+	} finally {
+		spawnSpy.mockRestore();
+	}
+}, 20_000);

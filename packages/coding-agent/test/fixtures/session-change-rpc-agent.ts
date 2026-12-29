@@ -13,9 +13,9 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 
-// Real RPC mode and a file-backed AgentSession with a scripted model and an extension. Each hold below
-// notifies the client and waits for a release; `abort_branch_summary`, which overtakes the serialized
-// commands, releases the oldest open hold.
+// Real RPC mode and a file-backed AgentSession (so `/session delete` has a file to drop) with a
+// scripted model and an extension. Each hold below notifies the client and waits for a release;
+// `abort_branch_summary`, which overtakes the serialized commands, releases the oldest open hold.
 // - Every `session_before_switch` holds ("change held"): it runs inside the change's session transition,
 //   before a live run is detached. With SESSION_CHANGE_HOLD=switch, every `session_switch` holds instead:
 //   it runs at the end of the transition, after the live run was detached and aborted. With
@@ -26,6 +26,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 //   ended and holds for 8 macrotasks (with SESSION_CHANGE_HOLD=setup: until released, "change held").
 // - `/wait-gate` holds while its command runs ("command held"), then returns without starting a turn.
 // - A model call whose last user message contains "long turn" stays open until aborted; others reply at once.
+// SESSION_CHANGE_PROVIDER_SESSION_ID=<id> pins AgentSession's providerSessionId.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -94,12 +95,14 @@ const agent = new Agent({
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
+const providerSessionId = Bun.env.SESSION_CHANGE_PROVIDER_SESSION_ID || undefined;
 const session = new AgentSession({
 	agent,
 	sessionManager,
 	settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
 	modelRegistry,
 	extensionRunner,
+	...(providerSessionId ? { providerSessionId } : {}),
 });
 /** The kept context's `setup` step: it runs after AgentSession's transition has ended. */
 async function setupAfterTransition(): Promise<void> {

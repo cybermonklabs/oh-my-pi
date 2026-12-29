@@ -42,10 +42,8 @@ export function AgentDrawer(props: {
 	}, [onClose]);
 
 	// Live transcript: poll the host-side session file while the drawer is
-	// open (startTranscriptPolling). `entry_patch` records apply to the
-	// entries read so far, and an entry a record changed is shown again. State
-	// resets when the agent changes; the loop and any in-flight reply are
-	// dropped on cleanup.
+	// open, replaying entry_patch records across windows. State and the replay
+	// reset when the agent changes; an in-flight reply is dropped on cleanup.
 	// Once the agent is not running, no partial JSONL line is pending, and
 	// IDLE_POLLS_BEFORE_STOP consecutive polls find the file unchanged, the
 	// loop stops; host activity for the agent resumes it (effect below).

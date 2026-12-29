@@ -19,7 +19,8 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { SessionEntry } from "./session-entries";
+import { keepsMessageObject } from "./cold-entries";
+import type { SessionEntry, SessionMessageEntry } from "./session-entries";
 import { pastReducerBound, type SessionReducer } from "./session-reducers";
 
 /**
@@ -98,13 +99,57 @@ export function sameMessageContent(left: AgentMessage, right: AgentMessage): boo
 	return (JSON.stringify(leftRaw) ?? "undefined") === (JSON.stringify(rightRaw) ?? "undefined");
 }
 
+/**
+ * The loaded window as {@link turnPersistenceReducer} reads it, in branch order: each entry's id, then, for a message
+ * entry, its message where the entry keeps that object ({@link keepsMessageObject}), else the entry itself. A cold
+ * entry runs an accessor for every read of its `message`, and one without a shell reads its whole record back; a held
+ * message is read without either, so a read touches only the entries whose message gives no object to hold.
+ */
+type PersistenceWindow = (string | AgentMessage | SessionMessageEntry)[];
+
+function windowMessage(item: AgentMessage | SessionMessageEntry): AgentMessage {
+	return "role" in item ? item : item.message;
+}
+
 interface PersistenceState {
 	/** Bloom filters have no false negatives; a possible older match requires complete history. */
 	keys: string;
 	contents: string;
-	pending: SessionEntry[];
+	pending: PersistenceWindow;
 	bounded: boolean;
 	beforeCut: number | null;
+}
+
+/**
+ * A window's id index over its first `read` items: each id with the newest finite message time before its first
+ * place.
+ */
+interface WindowIds {
+	read: number;
+	newest: number | null;
+	readonly before: Map<string, number | null>;
+}
+
+/** Kept by the window it indexes: a step only appends to a window, and a bound starts a new one. */
+const windowIds = new WeakMap<PersistenceWindow, WindowIds>();
+
+/** The id index of `window`, brought up to its length. */
+function idsOf(window: PersistenceWindow): ReadonlyMap<string, number | null> {
+	let ids = windowIds.get(window);
+	if (!ids) {
+		ids = { read: 0, newest: null, before: new Map() };
+		windowIds.set(window, ids);
+	}
+	for (; ids.read < window.length; ids.read++) {
+		const item = window[ids.read]!;
+		if (typeof item === "string") {
+			if (!ids.before.has(item)) ids.before.set(item, ids.newest);
+		} else {
+			const time = windowMessage(item).timestamp;
+			if (Number.isFinite(time)) ids.newest = Math.max(ids.newest ?? time, time);
+		}
+	}
+	return ids.before;
 }
 
 /** Two packed 4 KiB filters leave room for entry ids and other reducers; saturation only causes history fences. */
@@ -152,8 +197,8 @@ function persistenceContent(message: AgentMessage): string | undefined {
 }
 
 /**
- * The persistence reader's loaded branch and filters of earlier keys. Bodies are read only by bound (at compaction)
- * or by the same rare content comparison as the original reader, never by a forward step over cold messages.
+ * The persistence reader's loaded window and filters of earlier keys. Bodies are read only by bound (at compaction), by
+ * the rare content comparison of a key match, or from an entry the window holds in place of its message.
  */
 export const turnPersistenceReducer: SessionReducer<
 	PersistenceState,
@@ -172,18 +217,20 @@ export const turnPersistenceReducer: SessionReducer<
 		beforeCut: null,
 	}),
 	step(state, entry) {
-		state.pending.push(entry);
+		state.pending.push(entry.id);
+		if (entry.type === "message") state.pending.push(keepsMessageObject(entry) ? entry.message : entry);
 	},
 	bound(state) {
 		const keys = Buffer.from(state.keys, "base64");
 		const contents = Buffer.from(state.contents, "base64");
-		for (const entry of state.pending) {
-			if (entry.type !== "message") continue;
-			const time = entry.message.timestamp;
+		for (const item of state.pending) {
+			if (typeof item === "string") continue;
+			const message = windowMessage(item);
+			const time = message.timestamp;
 			if (Number.isFinite(time)) state.beforeCut = Math.max(state.beforeCut ?? time, time);
-			const key = sessionMessagePersistenceKey(entry.message);
+			const key = sessionMessagePersistenceKey(message);
 			if (key !== undefined) persistenceFilter(keys, key, true);
-			const content = persistenceContent(entry.message);
+			const content = persistenceContent(message);
 			if (content !== undefined) persistenceFilter(contents, content, true);
 		}
 		return {
@@ -197,28 +244,26 @@ export const turnPersistenceReducer: SessionReducer<
 	read(state, _now, query) {
 		if ("cutEntryId" in query) {
 			if (query.cutEntryId === null) return { present: false, beforeCut: null };
-			const cut = state.pending.findIndex(entry => entry.id === query.cutEntryId);
-			if (cut === -1) throw pastReducerBound(turnPersistenceReducer, "the persistence window starts before the cut");
-			let beforeCut = state.beforeCut;
-			for (let index = 0; index < cut; index++) {
-				const entry = state.pending[index]!;
-				if (entry.type === "message" && Number.isFinite(entry.message.timestamp)) {
-					beforeCut = Math.max(beforeCut ?? entry.message.timestamp, entry.message.timestamp);
-				}
+			const before = idsOf(state.pending).get(query.cutEntryId);
+			if (before === undefined) {
+				throw pastReducerBound(turnPersistenceReducer, "the persistence window starts before the cut");
 			}
-			return { present: false, beforeCut };
+			if (before === null) return { present: false, beforeCut: state.beforeCut };
+			return { present: false, beforeCut: Math.max(state.beforeCut ?? before, before) };
 		}
 		const key = "key" in query ? query.key : sessionMessagePersistenceKey(query.message);
 		if (key === undefined) return { present: false, beforeCut: null };
 		for (let index = state.pending.length - 1; index >= 0; index--) {
-			const entry = state.pending[index]!;
-			if (entry.type !== "message" || sessionMessagePersistenceKey(entry.message) !== key) continue;
+			const item = state.pending[index]!;
+			if (typeof item === "string") continue;
+			const message = windowMessage(item);
+			if (sessionMessagePersistenceKey(message) !== key) continue;
 			if (
 				"key" in query ||
-				(sameMessageContent(entry.message, query.message) &&
-					(entry.message.role !== "assistant" ||
+				(sameMessageContent(message, query.message) &&
+					(message.role !== "assistant" ||
 						query.message.role !== "assistant" ||
-						entry.message.errorMessage === query.message.errorMessage))
+						message.errorMessage === query.message.errorMessage))
 			)
 				return { present: true, beforeCut: null };
 		}
@@ -243,11 +288,11 @@ export const turnPersistenceReducer: SessionReducer<
 		(state.beforeCut === null || (typeof state.beforeCut === "number" && Number.isFinite(state.beforeCut))) &&
 		Array.isArray(state.pending) &&
 		state.pending.every(
-			entry =>
-				isRecord(entry) &&
-				typeof entry.id === "string" &&
-				typeof entry.type === "string" &&
-				(entry.type !== "message" || (isRecord(entry.message) && typeof entry.message.role === "string")),
+			(item, index, window) =>
+				typeof item === "string" ||
+				(typeof window[index - 1] === "string" &&
+					isRecord(item) &&
+					(typeof item.role === "string" || (item.type === "message" && isRecord(item.message)))),
 		) &&
 		isPersistenceFilter(state.keys) &&
 		isPersistenceFilter(state.contents),

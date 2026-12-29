@@ -1,5 +1,9 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
+	BranchSummaryEntry as CoreBranchSummaryEntry,
+	CompactionEntry as CoreCompactionEntry,
+} from "@oh-my-pi/pi-agent-core/compaction/entries";
+import type {
 	ImageContent,
 	MessageAttribution,
 	ServiceTierByFamily,
@@ -7,14 +11,17 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
-import type { StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { AiuTotals } from "./aiu-billing";
+import type { StructuredSubagentSchemaMode } from "../task/task-details";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { SystemPromptSource } from "./context-usage";
 import type { SessionReducerSnapshot } from "./session-reducers";
+import type { CommittedPromptRequestSwitches } from "./session-tools";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -23,6 +30,9 @@ export const SESSION_TITLE_SLOT_BYTES = 256;
 export const SESSION_TITLE_SLOT_ENTRY_TYPE = "title";
 
 export const TITLE_CHANGE_ENTRY_TYPE = "title_change";
+
+/** Marks the end of a `/tan` session's inherited history; data is the fork's session ID. */
+export const TAN_FORK_BOUNDARY_CUSTOM_TYPE = "tan-fork-boundary";
 
 export type SessionTitleSource = "auto" | "user";
 
@@ -41,8 +51,37 @@ export const EPHEMERAL_MODEL_CHANGE_ROLE = "fallback";
 /** A prewalk or plan-yolo handoff: restored on resume, passed over when looking up the assigned role. */
 export const PREWALK_MODEL_CHANGE_ROLE = "prewalk";
 
+/** A model picked for this session only (the model selector, `/model`), not through a configured role. */
+export const TEMPORARY_MODEL_CHANGE_ROLE = "temporary";
+
+/**
+ * The configured model role a `model_change` entry's `role` assigned; undefined for the markers of
+ * switches no role made (retry fallback, prewalk handoff, temporary pick). The Agent Hub labels rows with it.
+ */
+export function modelRoleOf(role: string | undefined): string | undefined {
+	return role === EPHEMERAL_MODEL_CHANGE_ROLE ||
+		role === PREWALK_MODEL_CHANGE_ROLE ||
+		role === TEMPORARY_MODEL_CHANGE_ROLE
+		? undefined
+		: role;
+}
+
+/** Client other than the terminal that started a session: `chrome` is the omp extension's side panel. */
+export type SessionOrigin = "chrome";
+
+/** `value` as a {@link SessionOrigin}; anything else (absent, unknown client) is the terminal's. */
+export function parseSessionOrigin(value: unknown): SessionOrigin | undefined {
+	return value === "chrome" ? value : undefined;
+}
 /** `custom` type of the entry with the candidates a list gave the session's requested model (`ModelCandidates`). */
 export const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
+
+/**
+ * `custom` type of the entry recording the first answer a selector's fallback gave (`retry_fallback_succeeded`), with
+ * `{ entryId }`, the model change that recorded the fallback: a resumed session reads it back, so it neither announces
+ * that fallback again nor takes a reply another route gave after the change for its answer.
+ */
+export const SELECTOR_FALLBACK_SERVED_ENTRY_TYPE = "selector-fallback-served";
 
 export interface SessionHeader {
 	type: "session";
@@ -56,12 +95,27 @@ export interface SessionHeader {
 	requestCaptureStop?: "credential-match" | "capture-write-uncertain";
 	requestCaptureDestination?: string;
 	/**
+	 * Set when another client started the session ({@link SessionOrigin}); only that client lists it, so the
+	 * terminal's resume picker, `--continue`, recent sessions and ACP listings skip it. An explicit
+	 * `--resume <id|path>` still opens it.
+	 */
+	origin?: SessionOrigin;
+	/**
 	 * Additional workspace directories beyond `cwd` (multi-root workspace).
 	 * Absolute, normalized, deduplicated. Absent on legacy single-cwd sessions.
 	 * See {@link SessionWorkspace} in `./session-workspace`.
 	 */
 	additionalDirectories?: string[];
 	parentSession?: string;
+	/** What created this session from `parentSession`. Absent on sessions written before it was recorded. */
+	forkTrigger?: SessionForkTrigger;
+	/** A rewind, edit or retry: the last entry it kept from `parentSession` (null: none, it went back to the start). */
+	forkedAt?: string | null;
+	/**
+	 * A rewind, edit or retry: the session whose own turns it went back into, the one it branches off in the
+	 * conversation. `parentSession` is the session it was made from, which itself may have gone back past there.
+	 */
+	branchOf?: string;
 	/**
 	 * Set, to the `parentSession` id, when this session is that same conversation
 	 * continued in a new file because it could not keep writing its own (another
@@ -75,15 +129,70 @@ export interface SessionHeader {
 	providerPromptCacheKey?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */
 	taskPromptCacheKey?: string;
+	/** Read-only legacy marker, retained only to refuse revival of the retired historical-session consult. */
+	readonly seanceSource?: string;
 	/**
-	 * Source session file of a read-only seance fork. Its artifacts stay in the
-	 * source: `history://`, `artifact://`, and `agent://` read them from there.
+	 * Last entry a fork copied from its parent with the inherited spend reset (`forkFrom` with
+	 * `resetInheritedCost`). Model calls at or before it, in file order, are the parent's: billing
+	 * readers that see both transcripts leave them to the parent. Kept by sessions derived from the fork.
 	 */
-	seanceSource?: string;
+	inheritedThroughEntryId?: string;
+	/** Spend this session already held when it was forked: its counters start from zero above it. */
+	forkBaseline?: SessionSpend;
+}
+
+/** A session's spend as the status line bills it: its own calls, its subagent tree's, and their AI credits. */
+export interface SessionSpend {
+	own: number;
+	subagents: number;
+	aiu?: AiuTotals;
+}
+
+/**
+ * What created a session from its {@link SessionHeader.parentSession}.
+ *
+ * Automatic, made by going back in a conversation:
+ * - `rewind`: Esc Esc, `/branch`, the rewind selector, or the `branch` API (extensions, RPC, ACP)
+ * - `edit`, `retry`: a turn's Edit or Retry action
+ *
+ * Deliberate:
+ * - `fork`: `/fork`, a turn's Fork, `--fork` (also Tern's fork pane), or the `fork` API (RPC, ACP)
+ * - `btw`: a `/btw` answer taken into the conversation
+ * - `tan`: a `/tan` background agent's copy of the conversation
+ * - `transfer`: an arriving session transfer that diverged from the local copy
+ * - `collab`: a collab guest's replica of the host's session
+ * - `task`: a Task subagent's session
+ * - `linked`: a fresh session naming a parent without copying it (an extension, RPC, or ACP `newSession`)
+ */
+export type SessionForkTrigger = (typeof SESSION_FORK_TRIGGERS)[number];
+
+const SESSION_FORK_TRIGGERS = [
+	"rewind",
+	"edit",
+	"retry",
+	"fork",
+	"btw",
+	"tan",
+	"transfer",
+	"collab",
+	"task",
+	"linked",
+] as const;
+
+/** Forks made by going back in a conversation (rewind, edit, retry), as opposed to deliberate ones. */
+export function isAutomaticForkTrigger(trigger: SessionForkTrigger | undefined): boolean {
+	return trigger === "rewind" || trigger === "edit" || trigger === "retry";
+}
+
+/** A header's `forkTrigger`; undefined when it is absent or names no known trigger. */
+export function parseSessionForkTrigger(value: unknown): SessionForkTrigger | undefined {
+	return SESSION_FORK_TRIGGERS.find(trigger => trigger === value);
 }
 
 export interface NewSessionOptions {
 	parentSession?: string;
+	/** What created the session from `parentSession`; defaults to `linked`. Ignored without `parentSession`. */
+	forkTrigger?: SessionForkTrigger;
 	/** Provider prompt-cache identity to seed on the new session header. */
 	providerPromptCacheKey?: string;
 	taskPromptCacheKey?: string;
@@ -97,8 +206,8 @@ export interface NewSessionOptions {
 	/** Directory for the new session file (and later `/new` sessions); defaults to the current session directory. */
 	sessionDir?: string;
 	/**
-	 * Id for the new session, in place of a minted one: for a launcher that records the id
-	 * before the session starts. The caller makes sure no stored session holds it.
+	 * Id of the new session in place of a minted one. A lowercase UUID no other session carries: callers taking it
+	 * from outside check it with `SessionManager.assertSessionIdAvailable` first.
 	 */
 	sessionId?: string;
 }
@@ -130,9 +239,63 @@ export interface SessionEntryBase {
 	copyOf?: string;
 }
 
+/**
+ * The fields of a message a cold entry's marks read. Through every session entry type these, and the entry fields
+ * the marks read, are readonly: an assignment, an added optional field or a `delete` of one fails the type check
+ * outside the announcing paths, which write through {@link WritableEntry}. Not caught: a write through another,
+ * mutable type the value is passed as (an `AgentMessage` parameter), an `as` or `any` cast, and a `defineProperty`
+ * with a computed key.
+ */
+type MarkInputMessageField = "role" | "customType" | "attribution" | "content" | "details" | "toolName" | "isError";
+type MarkInputsReadonly<M> = M extends unknown
+	? Omit<M, MarkInputMessageField> & Readonly<Pick<M, Extract<keyof M, MarkInputMessageField>>>
+	: never;
+
 export interface SessionMessageEntry extends SessionEntryBase {
-	type: "message";
-	message: AgentMessage;
+	readonly type: "message";
+	readonly message: MarkInputsReadonly<AgentMessage>;
+}
+
+/**
+ * One judgment answer as journaled: a noul's probability of yes; `[label, confidence]` for a choice;
+ * `[score, confidence]` for a score; `[top, bottom, left, right, confidence]` for a box. Full
+ * distributions stay in the judgment answer cache.
+ */
+export type JudgmentRecordAnswer =
+	| number
+	| [choice: string, confidence: number]
+	| [score: number, confidence: number]
+	| [top: number, bottom: number, left: number, right: number, confidence: number];
+
+/**
+ * A native judgment as journaled on its {@link ModelUsageEntry}. No prompt text is written: the
+ * judgment answer cache (`judgment-cache.db`) keeps the state once under `states.id` and each
+ * question's rendered instructions under `oracle(state, name)`, so `state` plus a question id
+ * recovers the whole query.
+ */
+export interface JudgmentRecord {
+	/** `sha256` of the canonical state (and image digests): the cache's `states.id`. */
+	state: string;
+	/** Answers the request produced, by question id; empty when it failed. */
+	answers: Record<string, JudgmentRecordAnswer>;
+	/** Questions of the same judgment the cache answered: not billed and not in `answers`. */
+	cached?: number;
+}
+
+/**
+ * An off-transcript text completion as journaled on its {@link ModelUsageEntry}. The entry's
+ * `purpose` names the static prompt, which is never written; text too long to journal is left out.
+ */
+export interface CompletionRecord {
+	/** User-turn text the model was sent; absent when the request read the conversation at the entry's `parentId`. */
+	prompt?: string;
+	/** Reply text as the model produced it, before parsing. */
+	reply?: string;
+	/**
+	 * Composer predictions: whether the reply was offered as the composer's suggestion. Absent on other side
+	 * channels and on records written before it existed.
+	 */
+	offered?: boolean;
 }
 
 /** Usage from a model call that does not belong in the conversation transcript. */
@@ -152,7 +315,18 @@ export interface ModelUsageEntry extends SessionEntryBase {
 	 * the cache lifetime then) and whether it read the cache. Absent on a failed, replaced or outdated refresh.
 	 */
 	cacheRefresh?: { sentAt: number; hit: boolean };
+	/** Wall time of the request in milliseconds. */
+	duration?: number;
+	/** Milliseconds until the first streamed token. */
+	ttft?: number;
+	/** What a native judge was asked and answered. */
+	judgment?: JudgmentRecord;
+	/** What a text side channel (title generation) was sent and replied. */
+	completion?: CompletionRecord;
 }
+
+/** A {@link ModelUsageEntry} as its writer supplies it; the session adds identity, position, and time. */
+export type ModelUsageRecord = Omit<ModelUsageEntry, keyof SessionEntryBase>;
 
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	type: "thinking_level_change";
@@ -165,14 +339,96 @@ export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	configured?: string | null;
 }
 
+/** Why startup or retry recovery selected a replacement model. */
+export interface ModelFallbackCause {
+	/** The replaced model selector, including any configured routing or thinking suffix. */
+	from: string;
+	/**
+	 * - `request-error`: a request to `from` failed.
+	 * - `agent-loop`: the agent loop stopped the turn itself (e.g. an unmet soft tool requirement); no request failed.
+	 * - `usage-preflight`: usage health moved the request before it was sent.
+	 * - `missing-credential`: `from`'s provider had no usable credential.
+	 * - `effort-cap`: `from` has no effort at or under the session's effort cap.
+	 * - `model-unavailable`: startup could not use the requested model.
+	 */
+	trigger:
+		| "request-error"
+		| "agent-loop"
+		| "usage-preflight"
+		| "missing-credential"
+		| "effort-cap"
+		| "model-unavailable";
+	/** The failed turn's error, or the usage, credential or effort-cap condition. */
+	reason?: string;
+}
+
+/**
+ * The selector a model change serves in place of: it named no model the session may start on (another provider's
+ * copy without credentials, or a role whose models cannot serve), so the model is an entry of its fallback chain.
+ */
+export interface ModelFallbackOf {
+	/** The selector the session was asked for, as written. */
+	selector: string;
+	/** The `retry.fallbackChains` key, or role, whose entry serves it. */
+	chainKey: string;
+	/** What the session showed when it served the entry (`chainServedNotice`). */
+	notice: string;
+}
+
 export interface ModelChangeEntry extends SessionEntryBase {
 	type: "model_change";
 	/** Model in "provider/modelId" format */
 	model: string;
 	/** Role: "default", "smol", "slow", etc. Undefined treated as "default" */
 	role?: string;
-	/** True when this transition selected a model other than the requested one: a retry-fallback model, or a model that replaced the requested one when the session started. */
+	/**
+	 * True when this transition selected a model other than the requested one: a run's route moving onto a fallback
+	 * (an older build's transcript may also flag a model that replaced the requested one at startup). The return to
+	 * the requested model is recorded unflagged under the same fallback role, with {@link fallbackReturn}.
+	 */
 	resolvedModelIsFallback?: boolean;
+	/** Why the retry fallback that wrote this entry switched models. */
+	fallback?: ModelFallbackCause;
+	/**
+	 * Set on the entry a run's route writes when it goes back to the requested model after a recorded move to a
+	 * fallback: unflagged, under the fallback role, naming the requested model. A context promotion writes the same
+	 * role unflagged without it, so restores tell the two apart by this field alone ({@link isRouterModelChange}).
+	 */
+	fallbackReturn?: true;
+	/**
+	 * The selector `model` serves in place of, while this is the session's last model change. The session's turns on
+	 * `model` are that selector's fallback, and the session asks for the selector again once it names a model.
+	 */
+	fallbackOf?: ModelFallbackOf;
+}
+
+/**
+ * Whether the router wrote `entry` for its route: under the fallback role ({@link EPHEMERAL_MODEL_CHANGE_ROLE}), a
+ * move to a fallback (flagged `resolvedModelIsFallback`) or the return to the requested model
+ * ({@link ModelChangeEntry.fallbackReturn}). Restores pass over these, so the requested model's own entry, under its
+ * own role, decides what a resumed or revived session uses. A flagged entry of another role (an older build's
+ * startup replacement under the role it was started for) is no router record: restores read it as before. Neither
+ * is an entry that names the selector its model serves for ({@link ModelChangeEntry.fallbackOf}): the router never
+ * writes one, and it is the session's own selection, flagged because it serves as that selector's fallback.
+ */
+export function isRouterModelChange(entry: ModelChangeEntry): boolean {
+	return (
+		entry.role === EPHEMERAL_MODEL_CHANGE_ROLE &&
+		entry.fallbackOf === undefined &&
+		(entry.resolvedModelIsFallback === true || entry.fallbackReturn === true)
+	);
+}
+
+/** Agent sampling knobs that users can override for one session. */
+export type SamplingParameter = "temperature" | "topP" | "topK";
+
+/** A snapshot of session sampling overrides; omitted parameters inherit settings. */
+export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>>>;
+
+/** Session-wide sampling state, recorded without moving the conversation leaf. */
+export interface SamplingChangeEntry extends SessionEntryBase {
+	type: "sampling_change";
+	sampling: SamplingOverrides;
 }
 
 export interface ServiceTierChangeEntry extends SessionEntryBase {
@@ -180,30 +436,12 @@ export interface ServiceTierChangeEntry extends SessionEntryBase {
 	serviceTier: ServiceTierByFamily | null;
 }
 
-export interface CompactionEntry<T = unknown> extends SessionEntryBase {
+export interface CompactionEntry<T = unknown> extends CoreCompactionEntry<T>, SessionEntryBase {
 	type: "compaction";
-	summary: string;
-	shortSummary?: string;
-	firstKeptEntryId: string;
-	tokensBefore: number;
 	/** Estimated context tokens after the rewrite (display metadata). */
 	tokensAfter?: number;
 	/** Method that produced this entry; absent on legacy sessions and extension-provided compactions. */
 	method?: CompactionMethod;
-	/** Last branch entry represented by provider-native replay history; later entries replay normally. */
-	providerReplayThroughEntryId?: string;
-	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
-	details?: T;
-	/** Hook-provided data to persist across compaction */
-	preserveData?: Record<string, unknown>;
-	/** True if generated by an extension, undefined/false if pi-generated (backward compatible) */
-	fromExtension?: boolean;
-	/**
-	 * Dead-end warning from the post-pass progress guard: the pass completed
-	 * but freed too little for maintenance to continue. Rendered on the
-	 * compaction divider.
-	 */
-	warning?: string;
 	/**
 	 * What the entries before this compaction's cut give a resume, written with the entry
 	 * (`resume-record.ts`). Absent on entries older builds wrote, and where the record would
@@ -289,14 +527,8 @@ export interface ResumeIdFilter {
 	bits: string;
 }
 
-export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {
+export interface BranchSummaryEntry<T = unknown> extends CoreBranchSummaryEntry<T>, SessionEntryBase {
 	type: "branch_summary";
-	fromId: string;
-	summary: string;
-	/** Extension-specific data (not sent to LLM) */
-	details?: T;
-	/** True if generated by an extension, false if pi-generated */
-	fromExtension?: boolean;
 }
 
 /**
@@ -322,9 +554,9 @@ export interface ResetBoundaryEntry extends SessionEntryBase {
  * For injecting content into context, see CustomMessageEntry.
  */
 export interface CustomEntry<T = unknown> extends SessionEntryBase {
-	type: "custom";
-	customType: string;
-	data?: T;
+	readonly type: "custom";
+	readonly customType: string;
+	readonly data?: T;
 }
 
 /** Label entry for user-defined bookmarks/markers on entries. */
@@ -348,6 +580,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		titleChange: TitleChangeEntry;
 		credentialPin: CredentialPinEntry;
 		modelUsage: ModelUsageEntry;
+		samplingChange: SamplingChangeEntry;
 	}
 }
 
@@ -377,19 +610,21 @@ export interface CredentialPinEntry extends SessionEntryBase {
 }
 
 /**
- * The base prompt a session that parks holding a settings change withholds the change from, with each setting the
- * change holds at the value that base was built with ({@link SessionInitEntry.heldChangeBase}).
+ * The base prompt a parked session withheld a settings change from, with each held setting's base value.
+ * A cold revive can replay it when every held setting has reverted.
  */
 export interface HeldChangeBase {
-	/** The base prompt's blocks: what the session's requests sent while it held the change. */
 	systemPrompt: string[];
-	/** Each setting the change holds, by id, with the value the base was built with; `value` is absent when unset. */
+	/** Exact request decisions and sources of the base; absent on older records. */
+	systemPromptRequestSwitches?: CommittedPromptRequestSwitches;
+	systemPromptSources?: readonly SystemPromptSource[];
+	/** `value` is absent when the setting was unset. Credentials are never recorded. */
 	settings: { id: string; value?: unknown }[];
 }
 
 /**
  * A session's live build of its base prompt where the base keeps other bytes in place of it, with the digest of that
- * base: where the live texts of the base's instruction sections are ({@link SessionInitEntry.livePromptBuild}).
+ * base: where the live texts of the base's instruction sections are ({@link PersistedSessionInit.livePromptBuild}).
  */
 export interface LivePromptBuild {
 	/** Digest of the base prompt the build stands beside, as a `system-prompt-digest` record gives it. */
@@ -398,16 +633,21 @@ export interface LivePromptBuild {
 	build: string[];
 }
 
-/** Session init entry - captures initial context for subagent sessions (debugging/replay). */
-export interface SessionInitEntry extends SessionEntryBase {
-	type: "session_init";
-	/** System prompt blocks exactly as sent to the model; files written before blocks were kept store one joined string. */
-	systemPrompt: string[] | string;
+/**
+ * What a subagent session was spawned with: the `session_init` payload `SessionManager.appendSessionInit`
+ * records and a cold revive rebuilds the subagent from.
+ */
+export interface PersistedSessionInit {
+	/** System prompt blocks exactly as sent to the model. */
+	systemPrompt: string[];
+	/** Exact request decisions and source locations for these blocks, absent on older records. */
+	systemPromptRequestSwitches?: CommittedPromptRequestSwitches;
+	systemPromptSources?: readonly SystemPromptSource[];
 	/** Initial task/user message */
 	task: string;
 	/** Tools available to the agent */
 	tools: string[];
-	/** Names in `tools` presented as `xd://` devices instead of top-level tools (absent from older files). */
+	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */
 	mountedTools?: string[];
 	/** Agent definition name (for example `scout` or `reviewer`). */
 	agent?: string;
@@ -421,6 +661,11 @@ export interface SessionInitEntry extends SessionEntryBase {
 	perCallModelIdentity?: string;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+	/**
+	 * True when an `effort` hint held the spawn to `task.maxEffort` / `task.maxEffortByModel`; cold revival holds
+	 * the session to the live ceiling again. Absent on per-call workers (their revival applies it) and on older files.
+	 */
+	taskEffortCeiling?: boolean;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
 	/** Whether the agent definition is read-only, allowing an exact zero-LoC attribution. */
@@ -435,6 +680,15 @@ export interface SessionInitEntry extends SessionEntryBase {
 	spawns?: string;
 	/** The agent's `readSummarize` setting (`false` = read summarization disabled); absent uses the session default. */
 	readSummarize?: boolean;
+	/** The agent's `memory` setting (`false` = memory backend and autolearn off); absent uses the session default. */
+	memory?: boolean;
+	/**
+	 * Names of the skills the subagent was given, recorded when its agent declares a `skills` allowlist; cold revival
+	 * restores exactly these instead of rediscovering every skill. Absent when the agent declares none.
+	 */
+	skills?: string[];
+	/** Names in {@link skills} the subagent kept out of its `<skills>` listing; revival keeps them unlisted. */
+	hiddenSkills?: string[];
 	/** Effective advisor for this subagent: `"on"` = advisor-role model, else an explicit model pattern; absent = unadvised. */
 	advisor?: string;
 	/** Effective thresholds for a child with an explicit compaction override. */
@@ -443,7 +697,7 @@ export interface SessionInitEntry extends SessionEntryBase {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
-	/** Plain-data inputs the subagent was spawned with; a revive builds the session from them. Absent on older files, a seance consult and a `/tan` clone. */
+	/** Plain-data inputs the subagent was spawned with; a revive builds the session from them. Absent on older files and `/tan` clones. */
 	spawnSpec?: SubagentSpawnSpec;
 	/**
 	 * The parent's top-level tool call the spawn was requested under (a `task` call, or the `eval`
@@ -452,10 +706,13 @@ export interface SessionInitEntry extends SessionEntryBase {
 	 */
 	spawnCallId?: string;
 	/**
-	 * Written as the session parks holding a settings change, whose `systemPrompt` is then the build that goes out
-	 * with the change: the base the change was withheld from. A cold revive sends that base instead when each setting
-	 * the change holds has the value the base was built with again (a sync set the change back while the session was
-	 * parked), so its prompt lists the tools and agents its settings give. Absent otherwise.
+	 * Id of the parent's `task` call that spawned this subagent. `omp --restore` reads it to tell
+	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
+	 */
+	parentToolCallId?: string;
+	/**
+	 * Written while parking with a held settings change: the base before that change, replayed only
+	 * when every held setting has reverted. A newer model-call record carries no held base.
 	 */
 	heldChangeBase?: HeldChangeBase;
 	/**
@@ -468,20 +725,27 @@ export interface SessionInitEntry extends SessionEntryBase {
 	livePromptBuild?: LivePromptBuild;
 }
 
+/** Session init entry - captures initial context for subagent sessions (debugging/replay). */
+export interface SessionInitEntry extends SessionEntryBase, Omit<PersistedSessionInit, "systemPrompt"> {
+	type: "session_init";
+	/** System prompt blocks exactly as sent to the model; files written before blocks were kept store one joined string. */
+	systemPrompt: string[] | string;
+}
+
 /** Mode change entry - tracks agent mode transitions (e.g. plan mode). */
 export interface ModeChangeEntry extends SessionEntryBase {
-	type: "mode_change";
+	readonly type: "mode_change";
 	/** Current mode name, or "none" when exiting a mode */
-	mode: string;
+	readonly mode: string;
 	/** Optional mode-specific data (e.g. plan file path) */
-	data?: Record<string, unknown>;
+	readonly data?: Record<string, unknown>;
 }
 
 /**
  * Custom message entry for extensions to inject messages into LLM context.
  * Use customType to identify your extension's entries.
  *
- * Unlike CustomEntry, this DOES participate in LLM context.
+ * Unlike CustomEntry, this DOES participate in LLM context unless `excludeFromContext` is set.
  * The content participates in LLM context through convertToLlm().
  * Use details for extension-specific metadata (not sent to LLM).
  *
@@ -490,16 +754,18 @@ export interface ModeChangeEntry extends SessionEntryBase {
  * - true: rendered with distinct styling (different from user messages)
  */
 export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
-	type: "custom_message";
-	customType: string;
-	content: string | (TextContent | ImageContent)[];
-	details?: T;
-	display: boolean;
+	readonly type: "custom_message";
+	readonly customType: string;
+	readonly content: string | (TextContent | ImageContent)[];
+	readonly details?: T;
+	readonly display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
-	attribution?: MessageAttribution;
+	readonly attribution?: MessageAttribution;
+	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
+	readonly excludeFromContext?: boolean;
 	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
-	/** True when this custom message actually initiated a model turn (distinguishes it from a `triggerTurn: false` note). */
+	/** True only when this custom message was an actual input to a model turn, not a stored note. */
 	startedTurn?: boolean;
 }
 
@@ -510,6 +776,7 @@ export type SessionEntry =
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
 	| ServiceTierChangeEntry
+	| SamplingChangeEntry
 	| CompactionEntry
 	| BranchSummaryEntry
 	| CustomEntry
@@ -521,6 +788,17 @@ export type SessionEntry =
 	| ModeChangeEntry
 	| CredentialPinEntry
 	| ResetBoundaryEntry;
+
+type Writable<T> = { -readonly [K in keyof T]: T[K] };
+
+/**
+ * `E` with its mark-input fields writable (see {@link MarkInputMessageField}). Only the paths that announce the
+ * change to the entry indexes name it (`updateEntryBody`'s callback and the session manager's own publication and
+ * sanitize writes), and the entry copies a mirror owns, which carry no cold mark (`SessionEntriesDelta`).
+ */
+export type WritableEntry<E extends SessionEntry = SessionEntry> = E extends SessionMessageEntry
+	? Writable<Omit<E, "message">> & { message: AgentMessage }
+	: Writable<E>;
 
 /** Leaf selected when replaying one entry; an off-branch entry restores the active leaf captured at append time. */
 export function sessionEntryLeafId(entry: SessionEntry): string | null {
@@ -546,53 +824,6 @@ export function resolveSessionLeafId(entries: readonly SessionEntry[]): string |
 	const leafId = sessionEntryLeafId(last);
 	if (leafId === null || leafId === last.id || entries.some(entry => entry.id === leafId)) return leafId;
 	return lastSelfSelectedLeafId(entries);
-}
-
-/**
- * The fence a path walk over a session read from a compaction's cut on meets (`SessionManager` after a resume that
- * read only the entries from the newest compaction's first kept entry on): a walk that reaches an entry whose parent
- * the session holds no entry for has reached the entries before the cut, and `crossed` throws rather than let the walk
- * end there with a shorter path.
- */
-export interface PathFence {
-	readonly crossed: (entry: SessionEntry) => never;
-}
-
-/**
- * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
- * parent cycles; the walk stops at the first repeat, so it is bounded. With `fence`, a walk that
- * reaches an entry whose parent `byId` lacks throws through the fence ({@link PathFence}).
- */
-export function branchPath(
-	leaf: SessionEntry,
-	byId: ReadonlyMap<string, SessionEntry>,
-	fence?: PathFence,
-): SessionEntry[] {
-	const path: SessionEntry[] = [];
-	const seen = new Set<string>();
-	let current: SessionEntry | undefined = leaf;
-	while (current && !seen.has(current.id)) {
-		seen.add(current.id);
-		path.push(current);
-		const parent: SessionEntry | undefined = current.parentId ? byId.get(current.parentId) : undefined;
-		if (fence && current.parentId && !parent) fence.crossed(current);
-		current = parent;
-	}
-	return path.reverse();
-}
-
-/**
- * The branch a file's replay selects: the entries from the root to its active leaf (see {@link resolveSessionLeafId}).
- * A caller that already resolved the leaf of these same entries passes it as `leafId`.
- */
-export function activeBranch(
-	entries: readonly SessionEntry[],
-	leafId: string | null = resolveSessionLeafId(entries),
-): SessionEntry[] {
-	if (leafId === null) return [];
-	const byId = new Map(entries.map(entry => [entry.id, entry]));
-	const leaf = byId.get(leafId);
-	return leaf ? branchPath(leaf, byId) : [];
 }
 
 /**
@@ -643,10 +874,55 @@ export function todoSnapshotPhases(entry: SessionEntry): unknown[] | undefined {
 }
 
 /**
- * The entries of `branch` after its latest `/clear` boundary ({@link ResetBoundaryEntry}), or `branch`
- * itself when it has none: the history after `/clear`. The prompt starts here unless a later compaction
- * kept context from before this boundary. The prune and shake passes handle that case on the whole branch.
- * A compaction or other entry before it shapes nothing in this tail.
+ * The fence a path walk over a session read from a compaction's cut on meets (`SessionManager` after a resume that
+ * read only the entries from the newest compaction's first kept entry on): a walk that reaches an entry whose parent
+ * the session holds no entry for has reached the entries before the cut, and `crossed` throws rather than let the walk
+ * end there with a shorter path.
+ */
+export interface PathFence {
+	readonly crossed: (entry: SessionEntry) => never;
+}
+
+/**
+ * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
+ * parent cycles; the walk stops at the first repeat, so it is bounded. With `fence`, a walk that
+ * reaches an entry whose parent `byId` lacks throws through the fence ({@link PathFence}).
+ */
+export function branchPath(
+	leaf: SessionEntry,
+	byId: ReadonlyMap<string, SessionEntry>,
+	fence?: PathFence,
+): SessionEntry[] {
+	const path: SessionEntry[] = [];
+	const seen = new Set<string>();
+	let current: SessionEntry | undefined = leaf;
+	while (current && !seen.has(current.id)) {
+		seen.add(current.id);
+		path.push(current);
+		const parent: SessionEntry | undefined = current.parentId ? byId.get(current.parentId) : undefined;
+		if (fence && current.parentId && !parent) fence.crossed(current);
+		current = parent;
+	}
+	return path.reverse();
+}
+
+/**
+ * The branch a file's replay selects: the entries from the root to its active leaf (see {@link resolveSessionLeafId}).
+ * A caller that already resolved the leaf of these same entries passes it as `leafId`.
+ */
+export function activeBranch(
+	entries: readonly SessionEntry[],
+	leafId: string | null = resolveSessionLeafId(entries),
+): SessionEntry[] {
+	if (leafId === null) return [];
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const leaf = byId.get(leafId);
+	return leaf ? branchPath(leaf, byId) : [];
+}
+
+/**
+ * History after the latest /clear. A later compaction can retain an earlier tail;
+ * prune and shake resolve that case against the whole branch.
  */
 export function entriesAfterLatestReset(branch: SessionEntry[]): SessionEntry[];
 export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[];
@@ -682,4 +958,8 @@ export interface UsageStatistics {
 	cost: number;
 	/** Portion of {@link cost} carried by completed `task` results (direct children's spend). */
 	subagentCost: number;
+	/** Server-reported AI credits (nano-AIU) of this session's own calls: assistant messages and `model_usage`. */
+	aiuNano: number;
+	/** Own calls whose model declares a billing frame that never arrived; positive makes `aiuNano` a lower bound. */
+	aiuUnknownCalls: number;
 }

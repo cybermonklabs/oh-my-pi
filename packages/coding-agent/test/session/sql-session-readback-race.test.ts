@@ -13,7 +13,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import type { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 /** One custom entry's fill: twelve of them make a transcript of about 3 MiB, several chunks long. */
 const PAD = "x".repeat(256 * 1024);
@@ -24,7 +25,7 @@ async function openStores() {
 	const dsn = `sqlite://${dir.join("sessions.db")}`;
 	const clients: InstanceType<typeof SQL>[] = [];
 	const open = async (): Promise<SqlSessionStorage> => {
-		const client = new SQL(dsn);
+		const client = openTestSqlClient(dsn);
 		clients.push(client);
 		// The other store may hold the SQLite write lock for a moment.
 		await client.unsafe("PRAGMA busy_timeout = 5000");
@@ -77,7 +78,7 @@ async function seededSession(storage: SessionStorage): Promise<{ manager: Sessio
 }
 
 /**
- * Make `ours`' next full rewrite land and then fail its acknowledgement, and
+ * Make `ours`' next full write land and then fail its acknowledgement, and
  * have `theirs` publish that same body again right after the first chunk of
  * the next chunked read of the path it landed at, the read-back, so that read
  * meets a session replaced under it.
@@ -87,9 +88,7 @@ function raceReadBackOfLandedPublish(ours: SqlSessionStorage, theirs: SqlSession
 	const publish = ours.writeTextAtomic.bind(ours);
 	const state = { raced: false };
 	let landed: { file: string; content: string } | undefined;
-	// The session manager hands a full rewrite its lines; the body lands joined, as one whole write.
-	spyOn(ours, "writeLinesAtomic").mockImplementationOnce(async (file, lines, options) => {
-		const content = Array.from(lines).join("");
+	spyOn(ours, "writeTextAtomic").mockImplementationOnce(async (file, content, options) => {
 		await publish(file, content, options);
 		landed = { file, content };
 		throw new Error("the store's acknowledgement of the publish was lost");

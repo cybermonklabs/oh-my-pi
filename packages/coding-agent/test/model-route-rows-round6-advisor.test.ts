@@ -1,7 +1,6 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the sixth review of the member (9aa51ddd, comment
- * 95153588) that concern the advisor: finding 11 (a blocked advisor batch is a stop that sent nothing,
- * not a provider failure) and the review's note on the writers of an advisor's live model (its
+ * Model-route regression tests (round 6) that concern the advisor: finding 11 (a blocked advisor batch is a stop that
+ * sent nothing, not a provider failure) and the review's note on the writers of an advisor's live model (its
  * context promotion). Each row runs an advisor batch through a session's prompt, as the advisor
  * reviews a primary turn, and asserts the requests the mock providers received, the advisor's status
  * and what the session records about each route.
@@ -53,7 +52,7 @@ function advisorNotices(live: AgentSession): string[] {
 	return notices;
 }
 
-describe("LINUX-2309 c-member-tests: review round 6, the advisor", () => {
+describe("model-route rows: review round 6, the advisor", () => {
 	it("round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure): a batch whose only route cools about half a second past a 100 ms bound ends with the stop, and no retry sends it once the cooldown ends", async () => {
 		let coolsUntil = 0;
 		const { live, requests, calls } = rows.session({

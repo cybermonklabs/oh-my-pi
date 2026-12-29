@@ -5,13 +5,12 @@
  * when a woken subagent re-yields, so a parent reads the same shape (status,
  * preview, `agent://` pointer) regardless of which path delivered it.
  */
-import { escapeXmlAttribute, prompt } from "@oh-my-pi/pi-utils";
+import { escapeXmlAttribute, formatBytes, formatDuration, prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
 import { escapeHarnessTags } from "../session/harness-tags";
-import { formatBytes, formatDuration } from "@oh-my-pi/pi-tui/render/render-utils";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { SingleResult } from "./task-details";
 
 /**
  * Largest output inlined whole. A cut output costs the parent a
@@ -51,7 +50,12 @@ function previewHead(output: string): string {
 /** Render the `<task-result>` envelope for a settled run. */
 export function formatTaskResultSummary(
 	result: SingleResult,
-	options: { totalDurationMs: number; mergeSummary?: string },
+	options: {
+		totalDurationMs: number;
+		mergeSummary?: string;
+		/** Caller-verified messaging and transcript eligibility; unknown never enables a budget continuation offer. */
+		resumeAvailable?: boolean;
+	},
 ): string {
 	const status = result.aborted
 		? "cancelled"
@@ -85,15 +89,16 @@ export function formatTaskResultSummary(
 				}
 			: undefined;
 	const outputCharCount = result.outputMeta?.charCount ?? output.length;
-	// A stopped-but-adopted agent (soft-budget stop, or any other recoverable
-	// abort) stays messageable; tell the parent so it can resume via irc
-	// instead of redoing the work. The same "still live, not isolated" check
-	// also applies to a run that crossed budget but cooperated and completed
-	// normally — it is still the same resumable, kept-alive agent. Isolated
-	// runs are parked without a reviver (their worktree is gone), so they must
-	// not read as resumable.
-	const resumable = !result.isolated && isResumable(AgentRegistry.global().get(result.id));
 	const budgetCrossed = result.budgetCrossed === true;
+	// A stopped agent stays messageable; tell the parent so it can resume via
+	// irc instead of redoing the work. Isolated runs are parked without a
+	// reviver (their worktree is gone), so they must not read as resumable.
+	// Keep legacy abort guidance when no caller context is available. A new
+	// budget continuation offer requires verified messaging and transcript access.
+	const resumable =
+		(result.aborted === true || budgetCrossed) &&
+		!result.isolated &&
+		(options.resumeAvailable ?? (result.aborted === true && isResumable(AgentRegistry.global().get(result.id))));
 	// A fallback answered for the requested model: name what served, so the
 	// parent never reads a substituted run as the model it dispatched. The
 	// template renders unescaped, so the selectors are escaped as attribute
@@ -113,6 +118,8 @@ export function formatTaskResultSummary(
 			agentName: result.agent,
 			id: result.id,
 			status,
+			model: result.resolvedModel === undefined ? undefined : escapeXmlAttribute(result.resolvedModel),
+			fallback: result.resolvedModelIsFallback === true,
 			missingYield: result.missingYield,
 			duration: formatDuration(options.totalDurationMs),
 			abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
@@ -124,6 +131,8 @@ export function formatTaskResultSummary(
 			budgetLimit: result.softRequestBudget,
 			preview: escapeHarnessTags(truncated ? previewHead(output) : output),
 			modelFallback,
+			// The session's notice about the model it started on: why a fallback answered for the requested model.
+			modelNotice: result.modelNotice ? escapeHarnessTags(result.modelNotice) : undefined,
 			truncated,
 			meta: result.outputMeta
 				? {
@@ -132,6 +141,7 @@ export function formatTaskResultSummary(
 					}
 				: undefined,
 			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+			handedOffJobs: result.handedOffJobs?.map(job => ({ id: job.id, label: escapeHarnessTags(job.label) })),
 		});
 	if (result.outputPath === undefined) return render(false);
 	if (outputCharCount > INLINE_OUTPUT_CHARS) return render(true);

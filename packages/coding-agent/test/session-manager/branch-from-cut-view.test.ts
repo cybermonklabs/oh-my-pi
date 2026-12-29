@@ -3,8 +3,9 @@
  * loaded, is the manager's memo, as `getBranchView()` is: the same array while the branch, the cut, the compactions
  * the cut comes from and the entry bodies do not change, grown at its end by an entry appended to the leaf, and a new
  * array once any of them changes. The caches that hold that array by identity (`AppendOnlySystemPrompt`,
- * `AppendOnlyResponses`, `SessionMaintenance`'s archive lookup) then keep what they read across requests instead of
- * reading the whole part from the cut again on each call, and still read what a turn between the requests adds.
+ * `AppendOnlyResponses`) then keep what they read across requests instead of reading the whole part from the cut again
+ * on each call, and still read what a turn between the requests adds. `SessionMaintenance`'s archive lookup reads
+ * `getLoadedBranch()`, and keeps its miss in the same way.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -24,6 +25,7 @@ import {
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { promptCacheModelKey } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
@@ -104,6 +106,21 @@ function countDataReads(entry: SessionEntry | undefined): { reads: number } {
 		get() {
 			counter.reads++;
 			return data;
+		},
+	});
+	return counter;
+}
+
+/** Counts how often an archive lookup (`SessionMaintenance.#archiveEntry`) reads `entry` from now on. */
+function countArchiveLookups(entry: SessionEntry): { visits: number } {
+	const { type } = entry;
+	const counter = { visits: 0 };
+	Object.defineProperty(entry, "type", {
+		configurable: true,
+		enumerable: true,
+		get() {
+			if (new Error().stack?.includes("archiveEntry")) counter.visits++;
+			return type;
 		},
 	});
 	return counter;
@@ -455,25 +472,20 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 				expect(compaction.preserveData).toBeUndefined();
 				const session = startSession(manager);
 				const fromCut = manager.getBranchFromCut();
-				// The lookup searches one of the manager's views: the branch from the cut on, or the loaded branch (the
-				// branch view once the history is loaded) for a reader that keys its miss on that view instead. Both keep
-				// their identity across a turn.
-				const fromCutLookups = vi.spyOn(fromCut, "findLast");
-				const loadedLookups = vi.spyOn(manager.getLoadedBranch(), "findLast");
+				const lookups = countArchiveLookups(compaction);
 				const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
 				const request = async () =>
 					JSON.stringify(await session.convertMessagesToLlm(session.messages, undefined, claude));
 				const first = await request();
 				expect(first).toContain(compaction.summary);
-				expect(fromCutLookups.mock.calls.length + loadedLookups.mock.calls.length).toBe(1);
+				expect(lookups.visits).toBe(1);
 
-				// A turn between the requests adds no archive: the second request is answered from the same miss, read on the
-				// same arrays, so a second lookup would have been counted.
+				// A turn between the requests adds no archive: the second request is answered from the same miss.
 				manager.appendMessage(user("the next request"));
 				manager.appendMessage(assistant("its answer", "anthropic"));
 				expect(await request()).toBe(first);
 				expect(manager.getBranchFromCut()).toBe(fromCut);
-				expect(fromCutLookups.mock.calls.length + loadedLookups.mock.calls.length).toBe(1);
+				expect(lookups.visits).toBe(1);
 				expect(archiveScans).not.toHaveBeenCalled();
 
 				// A patch gives the summary's own compaction an archive in place: the body revision changes, so the next
@@ -492,14 +504,20 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 					throw new Error("Expected the rendered archive");
 				}
 				await manager.patchEntries([{ entryId: compaction.id, entry: { preserveData: rendered.preserveData } }]);
-				expect(manager.getBranchFromCut()[0]).toBe(fromCut[0]);
-				expect(manager.getBranchFromCut()).not.toBe(fromCut);
 				const third = await request();
 				// The archive was found and read: Claude gets its view without reasoning in place of the plain summary.
 				expect(archiveScans).toHaveBeenCalled();
 				expect(third).not.toBe(first);
 				expect(third).not.toContain(REASONING);
 				expect(manager.isHistoryLoaded()).toBe(whole);
+				if (!whole) {
+					// Beside an archive the context keeps user prompts from before the cut, which this session has not read:
+					// the part from the cut asks for the history now, as the request above did not.
+					expect(() => manager.getBranchFromCut()).toThrow(SessionHistoryNotLoadedError);
+					await manager.loadHistory();
+				}
+				expect(manager.getBranchFromCut()[0]).toBe(fromCut[0]);
+				expect(manager.getBranchFromCut()).not.toBe(fromCut);
 			},
 			TIMEOUT,
 		);

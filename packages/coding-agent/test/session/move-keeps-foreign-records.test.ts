@@ -216,6 +216,7 @@ describe("a /move of a journal another writer appended to", () => {
 		const manager = await openForWriting(file);
 		const cwd = manager.getCwd();
 		const leaf = manager.getLeafId();
+		const storageDirs = [...manager.getSessionStorageDirs()];
 		if (journal === "source") await appendForeign(file, "MARK_FOREIGN");
 		const snapshot = manager.captureState();
 
@@ -235,6 +236,8 @@ describe("a /move of a journal another writer appended to", () => {
 			entries: marksOf(manager.getEntries()),
 			branch: marksOf(manager.getBranch()),
 			leafKept: manager.getLeafId() === leaf,
+			// The move remembered its destination among the session's storage directories; the rollback forgets it.
+			storageDirs: manager.getSessionStorageDirs(),
 		};
 		await manager.close();
 		const reopened = await open(file);
@@ -253,6 +256,7 @@ describe("a /move of a journal another writer appended to", () => {
 			entries: ["MARK_A_ROOT", "MARK_FOREIGN"],
 			branch: ["MARK_A_ROOT"],
 			leafKept: true,
+			storageDirs,
 		});
 		expect(reopenedEntries).toEqual(["MARK_A_ROOT", "MARK_FOREIGN"]);
 	});

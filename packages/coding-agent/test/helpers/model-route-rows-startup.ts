@@ -1,5 +1,5 @@
 /**
- * The task rows of LINUX-2309's `c-member-tests` on what a task spawn makes the requested model: a subagent's
+ * Task startup route tests for what a task spawn makes the requested model: a subagent's
  * spawn (`runSubprocess`, as the task tool starts one), then a later run of the same subagent
  * (`runSubagentFollowUpTurn`, as a follow-up message starts one), over mock models each of whose keys a row sets:
  * one that works, a configured one that resolves to none, or none configured at all.
@@ -149,7 +149,6 @@ export async function spawnTaskThenRunAgain(options: {
 				...options.settings,
 			}),
 			artifactsDir,
-			structured: false,
 			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,
@@ -170,7 +169,6 @@ export async function spawnTaskThenRunAgain(options: {
 				id,
 				agent,
 				message: "Report once more.",
-				structured: false,
 				storeMaskCwd: cwd,
 			});
 			later = { exitCode: result.exitCode, error: result.error, requests: requests.slice(before) };

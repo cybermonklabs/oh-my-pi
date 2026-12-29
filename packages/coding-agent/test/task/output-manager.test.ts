@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { AgentOutputManager, PINNED_HUD_TOGGLE_ID } from "@oh-my-pi/pi-coding-agent/task/output-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 // Contract: subagent output ids are the requested name, cleaned to `A-Za-z0-9_-`,
@@ -9,82 +10,79 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 // existing output and child-session files so it never reuses a name that would
 // clobber prior state.
 
-describe("AgentOutputManager", () => {
-	it("uses the requested name verbatim and suffixes only on repeat", async () => {
-		const mgr = new AgentOutputManager(() => null);
+/** A temp dir holding `files`, removed when disposed. */
+async function withFiles(files: string[], run: (dir: string) => Promise<void>): Promise<void> {
+	using tmp = TempDir.createSync("@omp-output-manager-");
+	for (const file of files) await Bun.write(path.join(tmp.path(), file), "prior");
+	await run(tmp.path());
+}
 
+describe("AgentOutputManager", () => {
+	it("uses the requested name verbatim and suffixes only on repeat, also under a parent prefix", async () => {
+		const mgr = new AgentOutputManager(() => null);
 		expect(await mgr.allocate("Anna")).toBe("Anna");
 		expect(await mgr.allocate("Anna")).toBe("Anna-2");
 		expect(await mgr.allocate("Anna")).toBe("Anna-3");
-		// A distinct name is untouched — no prefix, no suffix.
 		expect(await mgr.allocate("Bob")).toBe("Bob");
+
+		const nested = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
+		expect(await nested.allocate("Bob")).toBe("Anna.Bob");
+		expect(await nested.allocate("Bob")).toBe("Anna.Bob-2");
+		expect(await nested.allocate("Carol")).toBe("Anna.Carol");
 	});
 
-	it("nests ids under a parent prefix and still suffixes repeats", async () => {
-		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
-
-		expect(await mgr.allocate("Bob")).toBe("Anna.Bob");
-		expect(await mgr.allocate("Bob")).toBe("Anna.Bob-2");
-		expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
+	it("reserves numeric names for PIDs only when cross-instance messaging is enabled", async () => {
+		await withFiles(["Agent123.md"], async dir => {
+			const manager = (crossInstance: boolean) =>
+				new AgentOutputManager(() => dir, { settings: Settings.isolated({ "task.crossInstance": crossInstance }) });
+			expect(await manager(false).allocate("123")).toBe("123");
+			expect(await manager(true).allocate("123")).toBe("Agent123-2");
+		});
 	});
 
 	it("scans existing output files so a resume never clobbers prior outputs", async () => {
-		using tmp = TempDir.createSync("@omp-output-manager-");
-		const dir = tmp.path();
-		await Bun.write(path.join(dir, "Anna.md"), "prior");
-		await Bun.write(path.join(dir, "Anna-2.md"), "prior");
-		await Bun.write(path.join(dir, "Bob.jsonl"), "persisted child session");
 		// Unrelated tool artifacts (numeric `.log` ids) must not be mistaken for names.
-		await Bun.write(path.join(dir, "7.bash.log"), "noise");
-
-		const mgr = new AgentOutputManager(() => dir);
-
-		expect(await mgr.allocate("Anna")).toBe("Anna-3");
-		// A child JSONL without a result markdown still reserves its worker id.
-		expect(await mgr.allocate("Bob")).toBe("Bob-2");
+		await withFiles(["Anna.md", "Anna-2.md", "Bob.jsonl", "7.bash.log"], async dir => {
+			const mgr = new AgentOutputManager(() => dir);
+			expect(await mgr.allocate("Anna")).toBe("Anna-3");
+			// A child JSONL without a result markdown still reserves its worker id.
+			expect(await mgr.allocate("Bob")).toBe("Bob-2");
+		});
 	});
 
 	it("awaits one disk scan before concurrent allocations", async () => {
-		using tmp = TempDir.createSync("@omp-output-manager-");
-		const dir = tmp.path();
-		await Bun.write(path.join(dir, "Anna.jsonl"), "persisted child session");
-		const mgr = new AgentOutputManager(() => dir);
-
-		expect(await Promise.all([mgr.allocate("Anna"), mgr.allocate("Anna")])).toEqual(["Anna-2", "Anna-3"]);
+		await withFiles(["Anna.jsonl"], async dir => {
+			const mgr = new AgentOutputManager(() => dir);
+			expect(await Promise.all([mgr.allocate("Anna"), mgr.allocate("Anna")])).toEqual(["Anna-2", "Anna-3"]);
+		});
 	});
 
 	it("only counts files within its own prefix scope on resume", async () => {
-		using tmp = TempDir.createSync("@omp-output-manager-");
-		const dir = tmp.path();
-		await Bun.write(path.join(dir, "Anna.Bob.md"), "child");
-		await Bun.write(path.join(dir, "Anna.Bob.Carol.md"), "grandchild");
 		// A different parent's child must be ignored by Anna's manager.
-		await Bun.write(path.join(dir, "Other.Bob.md"), "elsewhere");
-
-		const mgr = new AgentOutputManager(() => dir, { parentPrefix: "Anna" });
-
-		expect(await mgr.allocate("Bob")).toBe("Anna.Bob-2");
-		expect(await mgr.allocate("Dave")).toBe("Anna.Dave");
+		await withFiles(["Anna.Bob.md", "Anna.Bob.Carol.md", "Other.Bob.md"], async dir => {
+			const mgr = new AgentOutputManager(() => dir, { parentPrefix: "Anna" });
+			expect(await mgr.allocate("Bob")).toBe("Anna.Bob-2");
+			expect(await mgr.allocate("Dave")).toBe("Anna.Dave");
+		});
 	});
 
 	it("matches its parent prefix on disk without regard to letter case", async () => {
 		// `anna.Bob.jsonl` and `Anna.Bob.jsonl` name one transcript on a case-insensitive volume.
-		using tmp = TempDir.createSync("@omp-output-manager-");
-		await Bun.write(path.join(tmp.path(), "anna.Bob.jsonl"), "child");
-		await Bun.write(path.join(tmp.path(), "Other.Carol.md"), "other parent's child");
-		const mgr = new AgentOutputManager(() => tmp.path(), { parentPrefix: "Anna" });
-		expect(await mgr.allocate("bob")).toBe("Anna.bob-2");
-		expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
+		await withFiles(["anna.Bob.jsonl", "Other.Carol.md"], async dir => {
+			const mgr = new AgentOutputManager(() => dir, { parentPrefix: "Anna" });
+			expect(await mgr.allocate("bob")).toBe("Anna.bob-2");
+			expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
+		});
 	});
 
 	it("scans the folder that holds its parent's child transcripts when nested", async () => {
 		// Anna's children write `<root>/Anna/Anna.<id>.jsonl`; scanning `<root>` would reuse `bob` and clobber its transcript.
-		using tmp = TempDir.createSync("@omp-output-manager-");
-		await Bun.write(path.join(tmp.path(), "Anna", "Anna.bob.jsonl"), "child");
-		const options = { parentPrefix: "Anna", getSessionFile: () => path.join(tmp.path(), "Anna.jsonl") };
-		const mgr = new AgentOutputManager(() => tmp.path(), options);
-		expect(await mgr.allocate("bob")).toBe("Anna.bob-2");
-		expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
+		await withFiles(["Anna/Anna.bob.jsonl"], async dir => {
+			const options = { parentPrefix: "Anna", getSessionFile: () => path.join(dir, "Anna.jsonl") };
+			const mgr = new AgentOutputManager(() => dir, options);
+			expect(await mgr.allocate("bob")).toBe("Anna.bob-2");
+			expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
+		});
 	});
 
 	it("matches its parent prefix in reserved ids without regard to letter case", async () => {
@@ -97,40 +95,31 @@ describe("AgentOutputManager", () => {
 	it("reserves lifecycle-known ids that no longer have files on disk", async () => {
 		const mgr = new AgentOutputManager(() => null);
 		await mgr.reserve(["Gone", "Other"]);
-
 		expect(await mgr.allocate("Gone")).toBe("Gone-2");
 		expect(await mgr.allocate("Fresh")).toBe("Fresh");
 	});
 
-	it("reserves the advisor transcript stem so a task can't clobber __advisor.jsonl", async () => {
+	it("reserves the advisor transcript stem", async () => {
 		const mgr = new AgentOutputManager(() => null);
-		// A subagent allocated `__advisor` would write `__advisor.jsonl`, colliding with
-		// the advisor transcript in the same artifacts dir; the stem is pre-reserved.
+		// `__advisor` would write `__advisor.jsonl`, colliding with the advisor transcript.
 		expect(await mgr.allocate("__advisor")).toBe("__advisor-2");
-		// Unrelated names sharing the prefix are unaffected.
-		expect(await mgr.allocate("__advisor-notes")).toBe("__advisor-notes");
-	});
-
-	it("reserves the pinned-HUD toggle sentinel so a task can't collide with it", async () => {
-		const mgr = new AgentOutputManager(() => null);
-		// A subagent allocated the sentinel id would be indistinguishable from
-		// the jump-list expander row in click routing; no allocated id equals it.
-		expect(await mgr.allocate(PINNED_HUD_TOGGLE_ID)).not.toBe(PINNED_HUD_TOGGLE_ID);
 		// Unrelated names that begin like a reserved name are unaffected.
+		expect(await mgr.allocate("__advisor-notes")).toBe("__advisor-notes");
 		expect(await mgr.allocate("omp-other")).toBe("omp-other");
 	});
 
 	it("reserves each fixed entry name of the session folder, in any letter case", async () => {
 		// Each name is an entry the session folder keeps; an id writes `<id>.jsonl` and takes `<id>/` as its
 		// own folder. Any letter case, because a case-insensitive volume folds it.
-		const names = ["local", "Local", "LOCAL", "btw-history", "annotation-drafts", "url-search", "URL-Search"];
+		const names = ["Local", "btw-history", "annotation-drafts", "blobs", "changes", "mcp", "url-search"];
 		const ids = await Promise.all(names.map(name => new AgentOutputManager(() => null).allocate(name)));
 		expect(ids).toEqual(names.map(name => `${name}-2`));
 		// Names that only share a prefix keep their names.
 		const mgr = new AgentOutputManager(() => null);
 		expect(await mgr.allocate("localhost")).toBe("localhost");
 		expect(await mgr.allocate("local-notes")).toBe("local-notes");
-		expect(await mgr.allocate("url-search-cache")).toBe("url-search-cache");
+		expect(await mgr.allocate("mcp-server")).toBe("mcp-server");
+		expect(await mgr.allocate("changes-log")).toBe("changes-log");
 	});
 
 	it("cleans a requested name before it tests it against the reserved names", async () => {
@@ -143,7 +132,27 @@ describe("AgentOutputManager", () => {
 		// `Anna.local` names no entry of the session folder, so bumping it would rename the child for nothing.
 		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
 		expect(await mgr.allocate("local")).toBe("Anna.local");
+		expect(await mgr.allocate("mcp")).toBe("Anna.mcp");
 		expect(await mgr.allocate("url-search")).toBe("Anna.url-search");
+	});
+
+	it("reserves Windows device names for a top-level id, in any letter case", async () => {
+		// Windows cannot create `CON.jsonl` or `CON/`, so a subagent given a device name could not start there.
+		const names = ["con", "C.O.N", "com1", "LPT9"];
+		const ids = await Promise.all(names.map(name => new AgentOutputManager(() => null).allocate(name)));
+		expect(ids).toEqual(["con-2", "CON-2", "com1-2", "LPT9-2"]);
+		// Names that only share a prefix keep their names.
+		const mgr = new AgentOutputManager(() => null);
+		expect(await mgr.allocate("CONSOLE")).toBe("CONSOLE");
+		expect(await mgr.allocate("nullable")).toBe("nullable");
+		expect(await mgr.allocate("COM10")).toBe("COM10");
+	});
+
+	it("keeps a device name under a parent prefix", async () => {
+		// `Anna.CON` is no device name on Windows, so bumping it would rename the nested child for nothing.
+		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
+		expect(await mgr.allocate("CON")).toBe("Anna.CON");
+		expect(await mgr.allocate("nul")).toBe("Anna.nul");
 	});
 
 	it("keeps ids unique without regard to letter case, in the case each was asked for", async () => {
@@ -156,8 +165,8 @@ describe("AgentOutputManager", () => {
 		]);
 		await mgr.reserve(["Gone"]);
 		expect(await mgr.allocate("gone")).toBe("gone-2");
-		using tmp = TempDir.createSync("@omp-output-manager-");
-		await Bun.write(path.join(tmp.path(), "Bob.jsonl"), "persisted child session");
-		expect(await new AgentOutputManager(() => tmp.path()).allocate("bob")).toBe("bob-2");
+		await withFiles(["Bob.jsonl"], async dir => {
+			expect(await new AgentOutputManager(() => dir).allocate("bob")).toBe("bob-2");
+		});
 	});
 });

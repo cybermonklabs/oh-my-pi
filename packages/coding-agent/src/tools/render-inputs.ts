@@ -33,7 +33,15 @@ function copyInput(value: unknown, depth: number): unknown {
 	if (Array.isArray(value)) return value.map(item => copyInput(item, depth + 1));
 	if (!isPlainObject(value)) return value;
 	const copy: Record<string, unknown> = {};
-	for (const key in value) copy[key] = copyInput(value[key], depth + 1);
+	for (const key in value) {
+		if (!Object.hasOwn(value, key)) continue;
+		Object.defineProperty(copy, key, {
+			value: copyInput(value[key], depth + 1),
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+	}
 	return copy;
 }
 

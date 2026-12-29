@@ -56,9 +56,6 @@ const agent = new Agent({
 });
 const settings = Settings.isolated({ "compaction.enabled": false, "power.sleepPrevention": "idle" });
 using tempDir = TempDir.createSync("@omp-power-pause-");
-// The model cache is SQLite's in-memory database, which lives as long as the connection retained
-// here, so opening it waits on no disk sync (on disk it costs 11 of them, which a loaded machine
-// can stretch past the test's timeout).
 const modelCacheDb = ":memory:";
 using _modelCache = retainModelCacheConnection(modelCacheDb);
 const session = new AgentSession({

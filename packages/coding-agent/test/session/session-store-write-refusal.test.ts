@@ -215,6 +215,20 @@ const cases: Array<[string, unknown, Kind]> = [
 		"none",
 	],
 	[
+		"a failed repair whose publish met a lost lease",
+		new SessionPersistenceIndeterminateError(shaped({ code: "ENOSPC" }), [
+			new SessionLeaseLostError("/s.jsonl", "s"),
+		]),
+		"none",
+	],
+	[
+		"a failed repair that also met a lost lease: the write this process may no longer make is no refusal",
+		new SessionPersistenceIndeterminateError(pgServerError("25P03", "terminating connection"), [
+			new SessionLeaseLostError("/s.jsonl", "01a2a555-9126-7000-8000-000000000001"),
+		]),
+		"none",
+	],
+	[
 		"a failed repair that met no refusal",
 		new SessionPersistenceIndeterminateError(new Error("boom"), [new Error("the repair did not match")]),
 		"none",
@@ -275,6 +289,14 @@ const sqlStoreCases: Array<[string, unknown, boolean]> = [
 		false,
 	],
 	["a lost lease", new SessionLeaseLostError("/s.jsonl", "01a2a555-9126-7000-8000-000000000001"), false],
+	[
+		"an AggregateError holding a lost lease beside a 25P03",
+		new AggregateError([
+			pgServerError("25P03", "terminating connection"),
+			new SessionLeaseLostError("/s.jsonl", "01a2a555-9126-7000-8000-000000000001"),
+		]),
+		false,
+	],
 	["an error with no code", new Error("boom"), false],
 	["a value that is not an error", { code: "ERR_POSTGRES_SERVER_ERROR" }, false],
 ];

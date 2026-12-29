@@ -16,10 +16,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { SESSION_TRANSFER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { sha256File } from "@oh-my-pi/pi-coding-agent/utils/file-hash";
-import { formatBytes, getBlobsDir, getConfigRootDir, setAgentDir, TempDir, VERSION } from "@oh-my-pi/pi-utils";
+import { formatBytes, getBlobsDir, setAgentDir, TempDir, VERSION } from "@oh-my-pi/pi-utils";
 import * as ar from "@oh-my-pi/pi-utils/ar";
 import { ArchiveReader, encodeArchive, openArchive, readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 import type { BunFile } from "bun";
+import { useAgentDir } from "./helpers/settings-test-state";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 const SESSION_ID = "streamed-session";
@@ -119,11 +120,12 @@ function header(cwd: string): SessionHeader {
 }
 
 /**
- * A ustar header for the file member `name` declaring `size` bytes, or for a symlink `name` to `linkTarget`:
- * the writer's header of an empty top-level member, its name, size, type, link target and checksum rewritten.
+ * A ustar header for the member `name` declaring `size` bytes: the writer's header of an empty member, its name,
+ * size and checksum rewritten; with `linkTarget`, a symlink to it.
  */
 async function tarHeaderDeclaring(name: string, size: number, linkTarget?: string): Promise<Uint8Array> {
 	const encoder = new TextEncoder();
+	// A name of one segment: a nested name would put its parent directories' headers first.
 	const header = (await encodeArchive("tar", [["placeholder", ""]])).slice(0, 512);
 	header.fill(0, 0, 100);
 	header.set(encoder.encode(name), 0);
@@ -212,7 +214,6 @@ describe("omp session pack/unpack of a long session", () => {
 	let agentB: string;
 	let cwdA: string;
 	let cwdB: string;
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 	beforeEach(async () => {
 		// Disposed in reverse: mocks, the session index, the agent directory, then the temp directory. Each step
@@ -225,15 +226,7 @@ describe("omp session pack/unpack of a long session", () => {
 		cwdB = path.join(root, "cloud", "project");
 		await fs.promises.mkdir(cwdA, { recursive: true });
 		await fs.promises.mkdir(cwdB, { recursive: true });
-		cleanup.defer(() => {
-			if (originalAgentDir) {
-				setAgentDir(originalAgentDir);
-			} else {
-				setAgentDir(path.join(getConfigRootDir(), "agent"));
-				delete process.env.PI_CODING_AGENT_DIR;
-			}
-		});
-		setAgentDir(agentA);
+		useAgentDir(cleanup, agentA);
 		cleanup.defer(() => closeSessionIndex());
 		cleanup.defer(() => vi.restoreAllMocks());
 	});
@@ -319,8 +312,8 @@ describe("omp session pack/unpack of a long session", () => {
 		// The cloud machine already holds a copy of the session, so unpack also checks that it is a prefix.
 		setAgentDir(agentB);
 		const sessionDir = SessionManager.getDefaultSessionDir(cwdB);
-		await fs.promises.mkdir(sessionDir, { recursive: true });
-		await fs.promises.copyFile(source, path.join(sessionDir, JOURNAL_NAME));
+		await fsp.mkdir(sessionDir, { recursive: true });
+		await fsp.copyFile(source, path.join(sessionDir, JOURNAL_NAME));
 		const unpack = await watchWholeValues(() => unpackSession(archive, { cwd: cwdB }));
 		expect(unpack.oversized).toEqual({});
 		expect(unpack.result.mode).toBe("replaced");
@@ -384,7 +377,7 @@ describe("omp session pack/unpack of a long session", () => {
 		const memberSize = Math.round(1.2 * 1024 ** 3);
 		const paddedSize = Math.ceil(memberSize / 512) * 512;
 		const archive = path.join(root, "huge.tar");
-		const file = await fs.promises.open(archive, "w");
+		const file = await fsp.open(archive, "w");
 		try {
 			await file.write(await tarHeaderDeclaring("manifest.json", memberSize), 0, 512, 0);
 			await file.write(await tarHeaderDeclaring("session.jsonl", memberSize), 0, 512, 512 + paddedSize);
@@ -407,7 +400,7 @@ describe("omp session pack/unpack of a long session", () => {
 		// as `artifacts/real/big.bin`: the headers declare 1.2 GiB and 1 byte, staging would write 2.4 GiB.
 		const memberSize = Math.round(1.2 * 1024 ** 3);
 		const archive = path.join(root, "aliased.tar");
-		const file = await fs.promises.open(archive, "w");
+		const file = await fsp.open(archive, "w");
 		try {
 			let offset = 0;
 			for (const [block, paddedSize] of [
@@ -424,7 +417,6 @@ describe("omp session pack/unpack of a long session", () => {
 			await file.close();
 		}
 		// The case holds only when the raw sizes stay under the limit and the alias resolves to the large member.
-		// The member limit is the unpack's: indexing a plain tar checks each member against it.
 		const index = await openArchive({ path: archive, format: "tar" }, { limits: { maxMemberSize: 2 * 1024 ** 3 } });
 		const files = [...index.indexEntries()].filter(entry => !entry.isDirectory);
 		expect(files.reduce((sum, entry) => sum + entry.size, 0)).toBe(memberSize + 1);

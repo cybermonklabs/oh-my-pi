@@ -1,11 +1,20 @@
 import { type } from "@oh-my-pi/omptype";
 import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { revisionAtLeast } from "../compat/revision";
+import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
 import { withEndpointDescription } from "../provider-models/advertised-reasoning";
 import { toModelSpec } from "../provider-models/bundled-references";
-import type { FetchImpl, Model, ModelSpec } from "../types";
+import {
+	type Api,
+	type FetchImpl,
+	type Model,
+	type ModelSpec,
+	SAMPLING_PARAMETER_NAMES,
+	STANDARD_SAMPLING_PARAMETERS,
+} from "../types";
 import { discoveryFetch } from "../utils";
-import { ListingRoster } from "./own-prefix";
+import { ListingRoster, providerLocalId } from "./own-prefix";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PAGE_SIZE = 100;
@@ -34,6 +43,7 @@ const geminiModelListItemSchema = type({
 	"supportedGenerationMethods?": "string[]",
 	"inputTokenLimit?": resilientNumber,
 	"outputTokenLimit?": resilientNumber,
+	"topK?": resilientNumber,
 	// A gateway's description of the row (`withEndpointDescription`), read only at a redirected endpoint.
 	"architecture?": "unknown",
 	"input_modalities?": "unknown",
@@ -69,6 +79,8 @@ export interface GeminiDiscoveryOptions {
 	apiKey: string;
 	/** Optional endpoint override for testing or proxying. */
 	baseUrl?: string;
+	/** Headers every list request carries; `x-goog-api-key` is always `apiKey`, whatever they name. */
+	headers?: Record<string, string>;
 	/** Optional requested page size for model listing. */
 	pageSize?: number;
 	/** Maximum number of pages to request before stopping pagination. */
@@ -77,8 +89,16 @@ export interface GeminiDiscoveryOptions {
 	signal?: AbortSignal;
 	/** Optional fetch implementation override for tests. */
 	fetch?: FetchImpl;
-	/** The endpoint is a gateway's, so its description of each row outranks the catalog's. */
+	/**
+	 * The endpoint is a gateway's: its list is its roster, so a list read only in
+	 * part (a page without a model list, a repeated page token, or the page cap
+	 * while a next page is named) is no list, and its description of each row
+	 * outranks the catalog's. Google's own list is not its roster, so there the
+	 * pages read stand, as they always have.
+	 */
 	redirected?: boolean;
+	/** The APIs an override scoped to them sends to `baseUrl`; a row of another API keeps its vendor root. */
+	apis?: readonly Api[];
 }
 
 /**
@@ -102,9 +122,14 @@ export async function fetchGeminiModels(
 	const bundledById = new Map(
 		getBundledModels("google").map(model => [model.id, toModelSpec(model as Model<"google-generative-ai">)]),
 	);
-	const roster = new ListingRoster<"google-generative-ai">("google", "last", options.redirected === true);
+	const roster = new ListingRoster<"google-generative-ai">("google", "last", options.redirected === true, baseUrl);
+	// Set on `Headers`, not spread into an object: a configured `X-Goog-Api-Key` would otherwise go out
+	// beside the key, joined into one value.
+	const headers = new Headers(options.headers);
+	headers.set("x-goog-api-key", options.apiKey);
 	const seenTokens = new Set<string>();
 	let nextPageToken: string | undefined;
+	let complete = false;
 
 	for (let page = 0; page < maxPages; page += 1) {
 		let response: Response;
@@ -112,7 +137,7 @@ export async function fetchGeminiModels(
 			const requestUrl = buildModelsUrl(baseUrl, pageSize, nextPageToken);
 			response = await fetchImpl(requestUrl, {
 				method: "GET",
-				headers: { "x-goog-api-key": options.apiKey },
+				headers,
 				signal: options.signal,
 			});
 		} catch {
@@ -129,6 +154,11 @@ export async function fetchGeminiModels(
 		} catch {
 			return null;
 		}
+		// A page of a gateway's list without a model list is a failed page.
+		const models = typeof payload === "object" && payload !== null ? Reflect.get(payload, "models") : undefined;
+		if (options.redirected && !Array.isArray(models)) {
+			return null;
+		}
 
 		const parsed = geminiModelListResponseSchema(payload);
 		if (parsed instanceof type.errors) {
@@ -138,14 +168,15 @@ export async function fetchGeminiModels(
 		for (const item of parsed.models) {
 			const listedId = normalizeModelId(item.name);
 			if (!listedId) continue;
-			roster.add(listedId, (id, _listedId, unnamedName) => {
-				const model = normalizeModel(item, id, baseUrl, bundledById, options.redirected === true, unnamedName);
+			roster.add(listedId, id => {
+				const model = normalizeModel(item, id, baseUrl, bundledById, options.redirected === true, options.apis);
 				return model && options.redirected ? withEndpointDescription(item, model) : model;
 			});
 		}
 
 		const token = normalizePageToken(parsed.nextPageToken);
 		if (!token) {
+			complete = true;
 			break;
 		}
 		if (seenTokens.has(token)) {
@@ -155,6 +186,9 @@ export async function fetchGeminiModels(
 		nextPageToken = token;
 	}
 
+	// Reading stopped while the list still names a next page (a repeated token,
+	// or the page cap): a gateway's list is its roster, so a part of it is no list.
+	if (options.redirected && !complete) return null;
 	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
 
@@ -199,43 +233,64 @@ function normalizeModel(
 	baseUrl: string,
 	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
 	redirected: boolean,
-	unnamedName: string | undefined,
+	apis: readonly Api[] | undefined,
 ): ModelSpec<"google-generative-ai"> | null {
 	// A redirected endpoint's list is its roster of every kind: a listed catalog
 	// model stays with the catalog's kind and runner even when it does not
 	// generate content (a judge). An unknown id that does not is dropped, since
 	// nothing names the runner that would serve it.
-	if (!supportsTextGeneration(item.supportedGenerationMethods) && !(redirected && bundledById.has(id))) {
+	// Admission and kind read the id with the provider's own prefix stripped; the row keeps its id.
+	const local = bundledById.get(providerLocalId("google", id));
+	if (!supportsTextGeneration(item.supportedGenerationMethods) && !(redirected && local)) {
 		return null;
 	}
+	// A row whose API an override scoped to other APIs does not send to `baseUrl` (the native API under
+	// `api: openai-completions`, a judge under `api: google-generative-ai`) keeps its vendor root.
+	const rootFor = (api: Api, vendorRoot: string | undefined): string =>
+		apis === undefined || apis.includes(api) ? baseUrl : (vendorRoot ?? GOOGLE_GENERATIVE_AI_BASE_URL);
 
 	const reference = bundledById.get(id);
 	const contextWindow = normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null);
 	const maxTokens = normalizePositiveInt(item.outputTokenLimit, reference?.maxTokens ?? null);
-	const name = normalizeModelName(item.displayName, reference?.name ?? unnamedName ?? id);
+	const name = normalizeModelName(item.displayName, reference?.name ?? id);
+	// The ListModels contract disallows a top-k override when the model has no topK default.
+	const compat = {
+		...reference?.compat,
+		samplingParameters:
+			item.topK !== undefined && item.topK > 0 ? SAMPLING_PARAMETER_NAMES : STANDARD_SAMPLING_PARAMETERS,
+	};
 
 	if (reference) {
 		return {
 			...reference,
 			id,
 			name,
-			baseUrl,
+			baseUrl: rootFor(reference.api, reference.baseUrl),
 			contextWindow,
 			maxTokens,
+			compat,
 		};
 	}
+	// A listing under the provider's own prefix (`google/gemini-decision-1`) borrows nothing from the
+	// catalog row of its local id but a kind other than chat and its runner, as the OpenAI mapper's
+	// `listedTask` does: a judge keeps its judge API, an image model its image kind.
+	const tasked = local !== undefined && (local.api !== "google-generative-ai" || (local.kind ?? "chat") !== "chat");
+	const task = tasked ? { api: local.api, ...(local.kind !== undefined && { kind: local.kind }) } : undefined;
+	const api = task?.api ?? "google-generative-ai";
 	return {
 		id,
 		name,
 		api: "google-generative-ai",
 		provider: "google",
-		baseUrl,
-		reasoning: inferReasoningFromGeminiId(id),
-		input: inferInputFromGeminiId(id),
+		baseUrl: rootFor(api, local?.baseUrl),
+		reasoning: inferReasoningFromIdentity(id),
+		input: inferInputFromIdentity(id),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,
 		maxTokens,
-	};
+		compat,
+		...task,
+	} as ModelSpec<"google-generative-ai">;
 }
 
 function normalizeModelId(value: string | undefined): string | null {
@@ -261,23 +316,19 @@ function supportsTextGeneration(methods: string[] | undefined): boolean {
 	return methods.some(method => method === "generateContent");
 }
 
-function inferReasoningFromGeminiId(id: string): boolean {
-	const normalized = id.toLowerCase();
-	if (normalized.includes("thinking")) {
-		return true;
-	}
-	if (normalized.includes("pro") || normalized.includes("2.5")) {
-		return true;
-	}
-	return false;
+// Rows without a bundled reference carry no capability metadata, so these seeds
+// come from the classified identity; `-thinking` stays a token check because the
+// experimental `*-thinking-exp` ids carry it mid-name, where the collapse
+// vocabulary's thinking suffix does not reach.
+function inferReasoningFromIdentity(id: string): boolean {
+	if (id.toLowerCase().includes("thinking")) return true;
+	const identity = classifyModel("google", id, { lenient: true });
+	return identity.class === "gemini" && (identity.family === "pro" || revisionAtLeast(identity.revision, "2.5"));
 }
 
-function inferInputFromGeminiId(id: string): ("text" | "image")[] {
+function inferInputFromIdentity(id: string): ("text" | "image")[] {
+	if (classifyModel("google", id, { lenient: true }).class === "gemini") return ["text", "image"];
+	// residue: non-Gemini rows only name image input as a capability token.
 	const normalized = id.toLowerCase();
-	// residue: modality inference for discovery rows without metadata — the
-	// id shape is the only signal; no request policy hangs off this.
-	if (normalized.includes("vision") || normalized.includes("image") || normalized.includes("gemini")) {
-		return ["text", "image"];
-	}
-	return ["text"];
+	return normalized.includes("vision") || normalized.includes("image") ? ["text", "image"] : ["text"];
 }

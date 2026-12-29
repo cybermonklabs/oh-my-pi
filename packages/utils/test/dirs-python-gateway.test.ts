@@ -1,62 +1,33 @@
-import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getAgentDir, getConfigDirName, getPythonGatewayDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { __saveDirsForTests, getConfigDirName, getPythonGatewayDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { saveEnv } from "./helpers/Uutils2";
 
-describe("python gateway directory", () => {
-	let tempRoot = "";
-	let originalAgentDir = "";
-	let originalEnv: Record<string, string | undefined> = {};
-	let homedirSpy: Mock<typeof os.homedir> | undefined;
-	const envKeys = ["PI_CONFIG_DIR", "XDG_STATE_HOME", "OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT"];
-
-	beforeEach(async () => {
-		originalAgentDir = getAgentDir();
-		originalEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
-		tempRoot = path.join(os.tmpdir(), "pi-utils-python-gateway", Snowflake.next());
-		await fs.mkdir(tempRoot, { recursive: true });
-		// The config root is `<home>/<configDir>`: a home of this test's own, not the one
-		// the test process runs in (whose root the preload replaced).
-		homedirSpy = spyOn(os, "homedir").mockReturnValue(path.join(tempRoot, "home"));
+it("uses shared XDG state only for the default agent directory", async () => {
+	if (process.platform === "win32") return;
+	const restoreDirs = __saveDirsForTests();
+	const restoreEnv = saveEnv("PI_CONFIG_DIR", "XDG_STATE_HOME", "OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT");
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-python-gateway-"));
+	const homedir = spyOn(os, "homedir").mockReturnValue(path.join(root, "home"));
+	try {
 		delete process.env.OMP_CONFIG_ROOT;
 		delete process.env.OMP_DOWNLOAD_ROOT;
-	});
-
-	afterEach(async () => {
-		for (const key of envKeys) {
-			const value = originalEnv[key];
-			if (value === undefined) delete process.env[key];
-			else process.env[key] = value;
-		}
-		homedirSpy?.mockRestore();
-		setAgentDir(originalAgentDir);
-		await fs.rm(tempRoot, { recursive: true, force: true });
-	});
-
-	it("uses XDG state for the default agent profile", async () => {
-		if (process.platform === "win32") return;
-
 		process.env.PI_CONFIG_DIR = `.omp-test-${Snowflake.next()}`;
-		process.env.XDG_STATE_HOME = path.join(tempRoot, "state");
-		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "omp"), { recursive: true });
-
-		const defaultAgentDir = path.join(os.homedir(), getConfigDirName(), "agent");
-		setAgentDir(defaultAgentDir);
-
-		expect(getPythonGatewayDir()).toBe(path.join(process.env.XDG_STATE_HOME, "omp", "python-gateway"));
-	});
-
-	it("keeps custom agent profiles isolated from XDG shared state", async () => {
-		if (process.platform === "win32") return;
-
-		process.env.XDG_STATE_HOME = path.join(tempRoot, "state");
-		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "omp"), { recursive: true });
-		const customAgentDir = path.join(tempRoot, "custom-agent");
-
-		setAgentDir(customAgentDir);
-
-		expect(getPythonGatewayDir()).toBe(path.join(customAgentDir, "python-gateway"));
-	});
+		process.env.XDG_STATE_HOME = path.join(root, "state");
+		const app = path.join(root, "state", "omp");
+		await fs.mkdir(app, { recursive: true });
+		setAgentDir(path.join(os.homedir(), getConfigDirName(), "agent"));
+		expect(getPythonGatewayDir()).toBe(path.join(app, "python-gateway"));
+		const custom = path.join(root, "custom-agent");
+		setAgentDir(custom);
+		expect(getPythonGatewayDir()).toBe(path.join(custom, "python-gateway"));
+	} finally {
+		homedir.mockRestore();
+		restoreEnv();
+		restoreDirs();
+		await fs.rm(root, { recursive: true, force: true });
+	}
 });

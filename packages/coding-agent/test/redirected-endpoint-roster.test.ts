@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as compatProviders from "@oh-my-pi/pi-catalog/compat/providers";
@@ -12,10 +12,17 @@ import { getBundledModel, getBundledModels, isGeneratedProvider } from "@oh-my-p
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { type ModelKind, modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import {
+	resolveModelOverride,
+	resolveModelRoleValue,
+	resolveSessionModelSelector,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import * as slicedWork from "@oh-my-pi/pi-coding-agent/utils/sliced-work";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import * as eventLoopSlice from "@oh-my-pi/pi-utils/event-loop-slice";
 
 type Json = Record<string, unknown>;
 interface FetchCall {
@@ -185,7 +192,7 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(registry, "anthropic")).toEqual(["claude-declared-4172", "claude-sonnet-4-5"]);
 		});
 
-		test("a prefixed-only gateway listing keeps its wire id and endpoint limits", async () => {
+		test("a prefixed-only gateway listing is offered and sent under its listed id, with the endpoint's limits", async () => {
 			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
 			const registry = newRegistry(
 				routes({
@@ -199,13 +206,122 @@ describe("ModelRegistry runtime discovery", () => {
 				}),
 			);
 			await registry.refreshProvider("anthropic", "online");
-			expect(offered(registry, "anthropic")).toEqual(["claude-other-roster-model", "claude-sonnet-4-5"]);
-			const model = registry.find("anthropic", "claude-sonnet-4-5");
+			expect(offered(registry, "anthropic")).toEqual([
+				"anthropic/claude-sonnet-4-5",
+				"claude-other-roster-model",
+				"claude-sonnet-4-5",
+			]);
+			const model = registry.find("anthropic", "anthropic/claude-sonnet-4-5");
 			const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-			expect(model?.requestModelId).toBe("anthropic/claude-sonnet-4-5");
+			expect(model?.requestModelId ?? model?.id).toBe("anthropic/claude-sonnet-4-5");
 			expect(model?.contextWindow).toBe(36_000);
-			expect(model?.name).toBe(bundled?.name);
-			expect(model?.input).toEqual(bundled?.input);
+			// The listing names no model, so the row takes no name from the catalog's row for its local id.
+			expect(model?.name).not.toBe(bundled?.name);
+			// The bundled bare row is offered beside the listing, and its exact selector sends its own id.
+			const bare = registry.find("anthropic", "claude-sonnet-4-5");
+			expect(bare?.requestModelId ?? bare?.id).toBe("claude-sonnet-4-5");
+		});
+
+		describe("a catalog model its endpoint lists only under the provider's own prefix", () => {
+			const listedIds = [
+				"anthropic/claude-opus-4-6",
+				"openai/gpt-5.6-terra",
+				"pbc/claude-opus-4-7",
+				// Longer names of the same models, listed bare and under the prefix: no exact or short name means them.
+				"claude-opus-4-6-long-4172",
+				"anthropic/claude-opus-4-6-long-4172",
+				"gpt-5.6-terra-long-4172",
+				"openai/gpt-5.6-terra-long-4172",
+			];
+			beforeEach(() => {
+				writeRawModelsJson({
+					anthropic: { baseUrl: GATEWAY, ...credentials },
+					openai: { baseUrl: GATEWAY, ...credentials },
+				});
+			});
+			/** The registry whose list just landed, then one that starts from the stored list with its endpoint down. */
+			async function* starts() {
+				const first = newRegistry(listing({ [GATEWAY]: listedIds }));
+				for (const provider of ["anthropic", "openai"]) await first.refreshProvider(provider, "online");
+				yield first;
+				yield newRegistry(offline);
+			}
+			const facts = (model: Model | undefined) =>
+				model && [
+					model.provider,
+					model.id,
+					model.requestModelId ?? model.id,
+					model.name,
+					model.cost,
+					model.input,
+					model.contextWindow,
+					model.maxTokens,
+					model.thinking?.efforts,
+				];
+
+			test.each([
+				["anthropic", "claude-opus-4-6"],
+				["openai", "gpt-5.6-terra"],
+			] as const)("%s/%s keeps the catalog's row by its exact name at every start", async (provider, id) => {
+				// The row a first start offers before any list: the catalog's, with a price and image input.
+				const catalog = newRegistry(offline)
+					.getAvailable()
+					.find(model => model.provider === provider && model.id === id);
+				expect([catalog?.name, catalog?.input]).toEqual([
+					getBundledModelSlice(provider).find(model => model.id === id)?.name,
+					["text", "image"],
+				]);
+				expect(catalog?.cost.input).toBeGreaterThan(0);
+				const selector = `${provider}/${id}`;
+				for await (const registry of starts()) {
+					// A role and a fallback step, an agent file's model, a per-call grant, and the RPC `set_model` lookup.
+					const pool = registry.getAvailable();
+					expect(pool.map(model => model.id)).toContain(`${id}-long-4172`);
+					const named = {
+						role: resolveModelRoleValue(selector, pool).model,
+						shortName: resolveModelRoleValue(id, pool).model,
+						agent: resolveModelOverride([`${selector}:high`], registry).model,
+						grant: resolveModelOverride([selector], registry, undefined, { exactOnly: true }).model,
+						setModel: pool.find(model => model.provider === provider && model.id === id),
+					};
+					for (const [reader, model] of Object.entries(named)) {
+						expect([reader, facts(model)]).toEqual([reader, facts(catalog)]);
+						expect(model?.baseUrl).toStartWith("https://gateway.example");
+					}
+					// The listing stays a row of its own that takes no price and no name from the catalog.
+					const own = pool.find(model => model.provider === provider && model.id === selector);
+					expect([own?.requestModelId ?? own?.id, own?.name, own?.cost.input]).toEqual([selector, selector, 0]);
+					// A session saved with the listing's row opens with that row, one saved with the catalog's with that.
+					expect(facts(resolveSessionModelSelector(registry, `${provider}/${selector}`)?.model)).toEqual(
+						facts(own),
+					);
+					expect(facts(resolveSessionModelSelector(registry, selector)?.model)).toEqual(facts(catalog));
+				}
+			});
+
+			test("control: a catalog model listed in neither form is not offered, nor one listed under another prefix", async () => {
+				for await (const registry of starts()) {
+					for (const id of ["claude-opus-4-5", "claude-opus-4-7"]) {
+						expect(registry.find("anthropic", id)).toBeDefined();
+						expect(offered(registry, "anthropic")).not.toContain(id);
+						expect(resolveModelRoleValue(`anthropic/${id}`, registry.getAvailable()).model).toBeUndefined();
+					}
+				}
+			});
+
+			test("control: a prefixed id that only models config declares does not offer the catalog's row", async () => {
+				writeRawModelsJson({
+					anthropic: {
+						baseUrl: GATEWAY,
+						api: "anthropic-messages",
+						...credentials,
+						models: [{ id: "anthropic/claude-opus-4-6" }],
+					},
+				});
+				const registry = newRegistry(listing({ [GATEWAY]: ["claude-sonnet-4-5"] }));
+				await registry.refreshProvider("anthropic", "online");
+				expect(offered(registry, "anthropic")).toEqual(["anthropic/claude-opus-4-6", "claude-sonnet-4-5"]);
+			});
 		});
 
 		test("a catalog model its endpoint did not list is not offered, but its exact selector still reaches that endpoint", async () => {
@@ -267,35 +383,6 @@ describe("ModelRegistry runtime discovery", () => {
 				model.contextWindow,
 				buildParams(model, context, { reasoning: Effort.High }, undefined).params.reasoning,
 			]).toEqual([true, ["text", "image"], 922_000, { effort: "high", summary: "auto" }]);
-		});
-
-		test("what a gateway states about an OpenRouter row still replaces the catalog's", async () => {
-			// OpenRouter's mapper reads `supported_parameters` and `architecture` itself and
-			// records no endpoint description; the gateway's word must still win over the
-			// bundled row's reasoning and image input.
-			const bundled = getBundledModel("openrouter", "amazon/nova-2-lite-v1" as never);
-			expect([bundled?.reasoning, bundled?.input]).toEqual([true, ["text", "image"]]);
-			writeRawModelsJson({ openrouter: { baseUrl: GATEWAY, ...credentials } });
-			const registry = newRegistry(
-				routes({
-					"https://catalog.stencil.so/models.json.zstd": {},
-					[`${GATEWAY}*`]: {
-						data: [
-							{
-								id: "amazon/nova-2-lite-v1",
-								name: "Nova 2 Lite",
-								context_length: 300_000,
-								supported_parameters: ["tools", "tool_choice"],
-								architecture: { input_modalities: ["text"], output_modalities: ["text"] },
-							},
-						],
-					},
-				}),
-			);
-			await registry.refreshProvider("openrouter", "online");
-			const model = registry.find("openrouter", "amazon/nova-2-lite-v1");
-			if (!model) throw new Error("Expected the listed amazon/nova-2-lite-v1 row");
-			expect([model.reasoning, model.input]).toEqual([false, ["text"]]);
 		});
 
 		describe("offers only the models its endpoint lists, of every kind", () => {
@@ -475,6 +562,17 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
 		});
 
+		test("an endpoint that has not answered leaves the bundled judges offered, as before", async () => {
+			writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+			// A cold start: no cache, and no request has reached the endpoint yet.
+			const registry = newRegistry(offline);
+			const judges = registry
+				.getAvailable("judge")
+				.filter(model => model.provider === "openai")
+				.map(model => model.id);
+			expect(judges).toContain("gpt-6-luna-decisions");
+		});
+
 		test("a failed refresh after a listed roster keeps offering that roster, also after a restart", async () => {
 			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
 			let listUp = true;
@@ -501,6 +599,58 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(gateway.to(GATEWAY).length).toBe(3);
 			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 		});
+
+		test("offers every page of an Anthropic list, read on from each page's last id", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(
+				routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: call =>
+						new URL(call.url).searchParams.get("after_id") === "claude-sonnet-4-5"
+							? { data: [{ id: "claude-opus-4-5", type: "model" }], has_more: false }
+							: {
+									data: [{ id: "claude-sonnet-4-5", type: "model" }],
+									has_more: true,
+									last_id: "claude-sonnet-4-5",
+								},
+				}),
+			);
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
+		});
+
+		/** What an unfinished Anthropic list says after its rows on the page read after `after`. */
+		const unfinished: Array<[string, (after: string | null) => Json]> = [
+			["names no id to read on from", () => ({ has_more: true })],
+			["names its own page again", () => ({ has_more: true, last_id: "claude-opus-4-5" })],
+			["names a new page every time", after => ({ has_more: true, last_id: `${after ?? "page"}+` })],
+		];
+		test.each(unfinished)(
+			"an Anthropic list that stops while it %s is no roster: the last whole list stays offered",
+			async (_, more) => {
+				writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+				let whole = true;
+				const gateway = routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: call =>
+						whole
+							? { data: [{ id: "claude-sonnet-4-5", type: "model" }], has_more: false }
+							: {
+									data: [{ id: "claude-opus-4-5", type: "model" }],
+									...more(new URL(call.url).searchParams.get("after_id")),
+								},
+				});
+				const registry = newRegistry(gateway);
+				await registry.refreshProvider("anthropic", "online");
+				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+				whole = false;
+				const asked = gateway.to(GATEWAY).length;
+				await registry.refreshProvider("anthropic", "online");
+				// Control: the refresh asked the endpoint again.
+				expect(gateway.to(GATEWAY).length).toBeGreaterThan(asked);
+				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+			},
+		);
 
 		test("an extension moving to another address immediately drops the old address's models", async () => {
 			const extension = (baseUrl: string, id: string) => ({
@@ -672,9 +822,60 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(registry, "anthropic")).not.toContain("claude-old-endpoint-4172");
 		});
 
+		test("a discovery whose landing is still being prepared when the endpoint changes does not land the old endpoint's list", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(listing({ [GATEWAY]: ["claude-old-endpoint-4172"] }));
+			// Held where the landing is prepared: the pass already holds the old endpoint's answer.
+			const preparing = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const { runSlicedWork } = slicedWork;
+			vi.spyOn(slicedWork, "runSlicedWork").mockImplementation(work => {
+				preparing.resolve();
+				return held.promise.then(() => runSlicedWork(work));
+			});
+			const pass = registry.refreshProvider("anthropic", "online");
+			await preparing.promise;
+			registry.registerProvider("anthropic", { baseUrl: OTHER_GATEWAY });
+			held.resolve();
+			await pass;
+			expect(offered(registry, "anthropic")).not.toContain("claude-old-endpoint-4172");
+			expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
+		});
+
+		test("an endpoint change while a landed list rebuilds the composed catalog does not bring that list back", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(listing({ [GATEWAY]: ["claude-old-endpoint-4172"] }));
+			// A composed catalog is rebuilt in slices after the landing publishes the list.
+			registry.getAll();
+			const rebuilding = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const { runSlicedWork } = slicedWork;
+			const { runInSlices } = eventLoopSlice;
+			let landing = false;
+			// The landing's preparation runs first; the first run in slices after it is the rebuild.
+			vi.spyOn(slicedWork, "runSlicedWork").mockImplementation(work => {
+				landing = true;
+				return runSlicedWork(work);
+			});
+			vi.spyOn(eventLoopSlice, "runInSlices").mockImplementation(async steps => {
+				if (landing) {
+					landing = false;
+					rebuilding.resolve();
+					await held.promise;
+				}
+				return runInSlices(steps);
+			});
+			const pass = registry.refreshProvider("anthropic", "online");
+			await rebuilding.promise;
+			registry.registerProvider("anthropic", { baseUrl: OTHER_GATEWAY });
+			held.resolve();
+			await pass;
+			expect(offered(registry, "anthropic")).not.toContain("claude-old-endpoint-4172");
+			expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
+		});
+
 		test("a provider whose discovery declares its own authority keeps its own cache namespace", async () => {
-			// TypeSafe's keyed manager is authoritative already, under its own rules: its own
-			// manager names its cache namespace (scoped by the configured endpoint).
+			// TypeSafe's keyed manager is authoritative already, under its own rules.
 			writeRawModelsJson({ typesafe: { baseUrl: GATEWAY, ...credentials } });
 			const card = { name: "jev-gateway-4172", description: "Gateway judge", release_date: "2026-12-01" };
 			const fetch = routes({
@@ -683,8 +884,9 @@ describe("ModelRegistry runtime discovery", () => {
 			});
 			await newRegistry(fetch).refreshProvider("typesafe", "online");
 			expect(fetch.to(GATEWAY).length).toBe(1);
-			const ownNamespace = resolveModelCacheProviderId("typesafe", { baseUrl: GATEWAY });
-			const stored = readModelCache(ownNamespace, 3_600_000, Date.now, cacheDbPath);
+			// Its own namespace at this endpoint, the one its manager writes and startup reads.
+			const namespace = resolveModelCacheProviderId("typesafe", { baseUrl: GATEWAY });
+			const stored = readModelCache(namespace, 3_600_000, Date.now, cacheDbPath);
 			expect(stored?.models.map(model => model.id)).toContain("jev-gateway-4172");
 		});
 
@@ -938,37 +1140,6 @@ describe("ModelRegistry runtime discovery", () => {
 					);
 				});
 
-				test("OpenRouter, whose chat mapper reads supported_parameters and architecture", async () => {
-					const registry = await atGateway("openrouter", {
-						[`${GATEWAY}/models`]: {
-							data: [
-								// States reasoning through `supported_parameters`, and nothing of input.
-								{ id: "amazon/nova-2-lite-v1", supported_parameters: ["tools", "reasoning"] },
-								// States its input through the modality summary.
-								{
-									id: "anthropic/claude-3.7-sonnet",
-									context_length: 100_000,
-									top_provider: { max_completion_tokens: 5_000 },
-									supported_parameters: ["tools"],
-									architecture: { modality: "text->text" },
-								},
-							],
-						},
-						// An image runner listed under the id of a catalog chat model that reasons.
-						[`${GATEWAY}/images/models`]: {
-							data: [
-								{ id: "anthropic/claude-3.7-sonnet:thinking", architecture: { output_modalities: ["image"] } },
-							],
-						},
-					});
-					expect(described(registry, "openrouter", "amazon/nova-2-lite-v1")).toEqual(
-						catalog("openrouter", "amazon/nova-2-lite-v1"),
-					);
-					expect(described(registry, "openrouter", "anthropic/claude-3.7-sonnet")).toEqual(stated);
-					const runner = registry.find("openrouter", "anthropic/claude-3.7-sonnet:thinking");
-					expect([runner && modelKind(runner), runner?.reasoning]).toEqual(["image", false]);
-				});
-
 				test("ZenMux, whose mapper reads capabilities.reasoning and a top-level input_modalities", async () => {
 					const registry = await atGateway("zenmux", {
 						[`${GATEWAY}*`]: {
@@ -1151,10 +1322,11 @@ describe("ModelRegistry runtime discovery", () => {
 				});
 
 				test("Xiaomi and its Token Plan regions", async () => {
+					// MiMo-V2.5 is retired and excluded from every Xiaomi roster; V2.6 Pro is a live catalog row.
 					const rows = {
 						data: [
 							{
-								id: "mimo-v2.5",
+								id: "mimo-v2.6-pro",
 								context_length: 100_000,
 								max_completion_tokens: 5_000,
 								architecture: { input_modalities: ["text"] },
@@ -1165,8 +1337,8 @@ describe("ModelRegistry runtime discovery", () => {
 					};
 					for (const providerId of ["xiaomi", "xiaomi-token-plan-sgp"]) {
 						const registry = await atGateway(providerId, { [`${GATEWAY}*`]: rows });
-						expect(offered(registry, providerId)).toEqual(["mimo-v2.5", "mimo-v2.6-flash"]);
-						expect(described(registry, providerId, "mimo-v2.5")).toEqual(stated);
+						expect(offered(registry, providerId)).toEqual(["mimo-v2.6-flash", "mimo-v2.6-pro"]);
+						expect(described(registry, providerId, "mimo-v2.6-pro")).toEqual(stated);
 						expect(described(registry, providerId, "mimo-v2.6-flash")).toEqual(
 							catalog(providerId, "mimo-v2.6-flash"),
 						);
@@ -1288,111 +1460,6 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(explicit.find("google", "gemini-2.5-pro")?.thinking?.requiresEffort).toBe(false);
 			});
 
-			describe("an OpenRouter gateway's effort ladder", () => {
-				// Each test starts in a fresh directory, so its first config is a first write.
-				let written = false;
-				beforeEach(() => {
-					written = false;
-				});
-				/** The `openrouter` row `id` at a gateway whose chat list holds one row built from `row`. */
-				const listedAt = async (id: string, row: Json) => {
-					const config = { openrouter: { baseUrl: GATEWAY, ...credentials } };
-					if (written) rewriteModelsJson(config);
-					else writeRawModelsJson(config);
-					written = true;
-					const registry = newRegistry(
-						routes({
-							"https://catalog.stencil.so/models.json.zstd": {},
-							// The chat list only: a catch-all route would list the row as an embedding too.
-							[`${GATEWAY}/models`]: {
-								data: [
-									{
-										id,
-										name: id,
-										context_length: 400_000,
-										supported_parameters: ["reasoning", "tools"],
-										architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
-										...row,
-									},
-								],
-							},
-						}),
-					);
-					await registry.refreshProvider("openrouter", "online");
-					return registry.find("openrouter", id);
-				};
-				const lockAt = async (row: Json, id = "openai/gpt-5") =>
-					(await listedAt(id, row))?.thinking?.requiresEffort;
-
-				test("keeps a lock the catalog row carries when the row does not speak about it", async () => {
-					// `openai/gpt-5` is locked on its catalog row itself: built without that field, it has no lock.
-					const bundled = getBundledModel("openrouter", "openai/gpt-5" as never);
-					expect(bundled?.thinking?.requiresEffort).toBe(true);
-					const { requiresEffort: _lock, ...unlocked } = bundled?.thinking ?? { mode: "effort" as const };
-					expect(buildModel({ ...bundled, thinking: unlocked } as ModelSpec<Api>).thinking?.requiresEffort).toBe(
-						undefined,
-					);
-					expect([
-						await lockAt({ supported_reasoning_levels: ["low", "high"] }),
-						await lockAt({ reasoning: { supported_efforts: ["low", "high"] } }),
-						await lockAt({ reasoning: { supported_efforts: ["low", "high"], mandatory: false } }),
-						// The endpoint's own word on the lock still wins.
-						await lockAt({ supported_reasoning_levels: ["low", "high"], reasoning_required: false }),
-					]).toEqual([true, true, true, false]);
-				});
-
-				test("a listed `none` unlocks a model wherever the catalog keeps its lock", async () => {
-					// `openai/gpt-5` is locked on its row, `google/gemini-2.5-pro` by a catalog rule (built
-					// without its row's lock it is still locked), and `acme/zeta-thinking`, absent from the
-					// catalog, by its identity.
-					const ruleLocked = getBundledModel("openrouter", "google/gemini-2.5-pro" as never);
-					const { requiresEffort: _lock, ...withoutRowLock } = ruleLocked?.thinking ?? { mode: "effort" as const };
-					expect(
-						buildModel({ ...ruleLocked, thinking: withoutRowLock } as ModelSpec<Api>).thinking?.requiresEffort,
-					).toBe(true);
-					expect(getBundledModel("openrouter", "acme/zeta-thinking" as never)).toBeUndefined();
-					const levels = { supported_reasoning_levels: ["low", "high"] };
-					const none = { supported_reasoning_levels: ["none", "low", "high"] };
-					expect([
-						await lockAt(none),
-						await lockAt(levels, "google/gemini-2.5-pro"),
-						await lockAt(none, "google/gemini-2.5-pro"),
-						await lockAt(levels, "acme/zeta-thinking"),
-						await lockAt(none, "acme/zeta-thinking"),
-						// An explicit lock outranks the listed `none`.
-						await lockAt({ ...none, reasoning_required: true }),
-					]).toEqual([false, true, false, true, false, true]);
-				});
-
-				test("reads the `reasoning` object whole and keeps the catalog's default when it names none", async () => {
-					const catalogDefault = getBundledModel("openrouter", "openai/gpt-5" as never)?.thinking?.defaultLevel;
-					expect(catalogDefault).toBe(Effort.Medium);
-					const efforts = [Effort.Low, Effort.Medium, Effort.High];
-					const thinkingAt = async (row: Json): Promise<unknown[]> => {
-						const thinking = (await listedAt("openai/gpt-5", row))?.thinking;
-						return [thinking?.efforts, thinking?.defaultLevel];
-					};
-					expect([
-						// An object without a default keeps the catalog's, as a flat ladder does.
-						await thinkingAt({ reasoning: { supported_efforts: efforts } }),
-						// A metadata object, even an empty one, hides the top-level object.
-						await thinkingAt({
-							metadata: { reasoning: {} },
-							reasoning: { supported_efforts: ["low", "high"] },
-						}),
-						// The top-level object's default does not leak beside a metadata object.
-						await thinkingAt({
-							metadata: { reasoning: { supported_efforts: efforts } },
-							reasoning: { supported_efforts: efforts, default_effort: "high" },
-						}),
-					]).toEqual([
-						[efforts, Effort.Medium],
-						[getBundledModel("openrouter", "openai/gpt-5" as never)?.thinking?.efforts, Effort.Medium],
-						[efforts, Effort.Medium],
-					]);
-				});
-			});
-
 			test("an effort ladder keeps its alias map, and a nested ladder is read", async () => {
 				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
 				const registry = newRegistry(
@@ -1457,6 +1524,19 @@ describe("ModelRegistry runtime discovery", () => {
 					.filter(seed => seed.api === "openai-responses")
 					.map(seed => [seed.id, seed]),
 			);
+			/** What an uncurated id reasons as when its row says nothing: no evidence, so its identity decides. */
+			const identityReasoning = (id: string) =>
+				buildModel({
+					id,
+					name: id,
+					api: "openai-responses",
+					provider: "xai-oauth",
+					baseUrl: GATEWAY,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: null,
+					maxTokens: null,
+				}).reasoning;
 			/** The xai-oauth chat models on offer at `gateway` after one online refresh against `rows`. */
 			const offeredFrom = async (gateway: string, rows: Json[]) => {
 				writeRawModelsJson({ "xai-oauth": { baseUrl: gateway, ...credentials } });
@@ -1480,16 +1560,17 @@ describe("ModelRegistry runtime discovery", () => {
 			});
 
 			test("a stated supports_reasoning: true wins over the curated flag", async () => {
-				expect(curated.get("grok-composer-2.5-fast")?.reasoning).toBe(false);
+				// Grok 4.20 (Non-Reasoning) is the curated chat row that does not reason.
+				expect(curated.get("grok-4.20-0309-non-reasoning")?.reasoning).toBe(false);
 				const models = await offeredFrom(GATEWAY, [
-					{ id: "grok-composer-2.5-fast", context_length: 300_000, supports_reasoning: true },
+					{ id: "grok-4.20-0309-non-reasoning", context_length: 300_000, supports_reasoning: true },
 				]);
 				expect(models.map(model => [model.id, model.reasoning, model.contextWindow])).toEqual([
-					["grok-composer-2.5-fast", true, 300_000],
+					["grok-4.20-0309-non-reasoning", true, 300_000],
 				]);
 			});
 
-			test("property: every offered row is a listed id, described by its own row", async () => {
+			test("property: every offered row is a listed id, or the curated row of one, described by its own row", async () => {
 				const random = mulberry32(0x5923);
 				const pick = <T>(choices: readonly T[]): T => choices[Math.floor(random() * choices.length)]!;
 				const pool = [...curated.keys(), "grok-gateway-a-4172", "grok-gateway-b-4172"];
@@ -1518,23 +1599,30 @@ describe("ModelRegistry runtime discovery", () => {
 					}));
 					const listed = new Map(rows.map(row => [row.id as string, row]));
 					const models = await offeredFrom(`https://gateway-${round}.example/v1`, rows);
+					const offeredIds = models.map(model => model.id).sort();
 					const offeredWireIds = models.map(model => model.requestModelId ?? model.id).sort();
-					// A listing under the provider's own prefix that the endpoint also lists bare names the
-					// same model, which is offered once, under the bare id.
-					const expectedWireIds = [...listed.keys()]
-						.filter(id => !(id.startsWith("xai-oauth/") && listed.has(id.slice("xai-oauth/".length))))
-						.sort();
+					// Each listing is its own row, named by the id the endpoint gave and sent under it: a model the
+					// endpoint lists both bare and under the provider's own prefix is offered twice, once under each id.
+					// The curated row of a model it lists only under the prefix is offered beside that listing.
+					const curatedIds = [...curated.keys()].filter(id => !listed.has(id) && listed.has(`xai-oauth/${id}`));
+					const expectedIds = [...listed.keys(), ...curatedIds].sort();
 					const where = `round ${round}, listed ${JSON.stringify(ids)}`;
-					if (JSON.stringify(offeredWireIds) !== JSON.stringify(expectedWireIds)) {
-						mismatches.push(`${where}: offered ${JSON.stringify(offeredWireIds)}`);
+					if (JSON.stringify([offeredIds, offeredWireIds]) !== JSON.stringify([expectedIds, expectedIds])) {
+						mismatches.push(
+							`${where}: offered ${JSON.stringify(offeredIds)}, sent as ${JSON.stringify(offeredWireIds)}`,
+						);
 						continue;
 					}
 					for (const model of models) {
-						const row = listed.get(model.requestModelId ?? model.id)!;
+						// A listing under the prefix is described by its own row alone: the curated row of its
+						// local id lends it nothing, so `curated` is read by the listed id. That curated row, in turn,
+						// takes nothing from the listing.
+						const row = listed.get(model.id) ?? { context_length: curated.get(model.id)?.contextWindow };
 						const architecture = row.architecture as Json | undefined;
 						const expected = {
 							contextWindow: row.context_length,
-							reasoning: row.supports_reasoning ?? curated.get(model.id)?.reasoning ?? false,
+							reasoning:
+								row.supports_reasoning ?? curated.get(model.id)?.reasoning ?? identityReasoning(model.id),
 							input: architecture?.input_modalities ??
 								row.input_modalities ??
 								curated.get(model.id)?.input ?? ["text"],
@@ -1628,6 +1716,43 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(model?.api).toBe("anthropic-messages");
 			expect(model?.contextWindow).toBe(150_000);
 			expect(model?.maxTokens).toBe(getBundledModel("anthropic", "claude-sonnet-4-5")?.maxTokens);
+		});
+
+		test("an anthropic-messages entry offers every page of its endpoint's list, each asked with its key", async () => {
+			writeRawModelsJson({
+				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
+			});
+			const fetch = routes({
+				[`${ROOT}/claude/v1/models*`]: call =>
+					new URL(call.url).searchParams.get("after_id") === "claude-sonnet-4-5"
+						? { data: [{ id: "claude-team-paged-4172", type: "model" }], has_more: false }
+						: {
+								data: [{ id: "claude-sonnet-4-5", type: "model" }],
+								has_more: true,
+								last_id: "claude-sonnet-4-5",
+							},
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("claude-team", "online");
+			expect(listed(registry, "claude-team")).toEqual(["claude-sonnet-4-5", "claude-team-paged-4172"]);
+			expect(fetch.to(`${ROOT}/claude/v1/models`).map(call => call.headers.get("x-api-key"))).toEqual([
+				"gateway-key",
+				"gateway-key",
+			]);
+		});
+
+		test("an anthropic-messages entry whose list stops while it names a next page offers none of it", async () => {
+			writeRawModelsJson({
+				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
+			});
+			const fetch = routes({
+				[`${ROOT}/claude/v1/models*`]: { data: [{ id: "claude-team-paged-4172", type: "model" }], has_more: true },
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("claude-team", "online");
+			// Control: the endpoint answered the list request.
+			expect(fetch.to(`${ROOT}/claude/v1/models`).length).toBe(1);
+			expect(listed(registry, "claude-team")).toEqual([]);
 		});
 
 		test("an OpenAI-protocol entry lists its endpoint's models, described by the endpoint over the catalog", async () => {
@@ -1766,29 +1891,6 @@ describe("ModelRegistry runtime discovery", () => {
 			]);
 		});
 
-		test("a configured reasoning: true on a row its endpoint says does not reason reaches the request", async () => {
-			const listing = routes({
-				[`${ROOT}/openai/v1/models*`]: { data: [{ id: "gpt-5.6", supports_reasoning: false }] },
-			});
-			const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
-			const sent = async (openai: Record<string, unknown>) => {
-				rewriteModelsJson({ openai: { baseUrl: `${ROOT}/openai/v1`, ...credentials, ...openai } });
-				const registry = newRegistry(listing);
-				await registry.refreshProvider("openai", "online");
-				const model = registry.find("openai", "gpt-5.6") as Model<"openai-responses"> | undefined;
-				if (!model) throw new Error("Expected the listed gpt-5.6 row");
-				return [
-					model.reasoning,
-					buildParams(model, context, { reasoning: Effort.High }, undefined).params.reasoning,
-				];
-			};
-			writeRawModelsJson({});
-			expect([await sent({}), await sent({ modelOverrides: { "gpt-5.6": { reasoning: true } } })]).toEqual([
-				[false, undefined],
-				[true, { effort: "high", summary: "auto" }],
-			]);
-		});
-
 		test("the endpoint's description outranks the catalog's corrections, also after a restart", async () => {
 			// The catalog pins Haiku 5.5 and GPT-5.4 at 1,000,000/128,000 with images (and Haiku's
 			// reasoning) for vendor lists that say nothing; this endpoint says otherwise.
@@ -1893,23 +1995,27 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(restored.find("claude", "claude-haiku-5-5")?.contextWindow).toBe(90_000);
 		});
 
-		test("a removed override gives back the endpoint's own value after an offline restart", async () => {
-			const claude = { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials };
-			writeRawModelsJson({
-				claude: { ...claude, modelOverrides: { "claude-haiku-5-5": { contextWindow: 50_000 } } },
+		test("a configured reasoning: true on a row its endpoint says does not reason reaches the request", async () => {
+			const listing = routes({
+				[`${ROOT}/openai/v1/models*`]: { data: [{ id: "gpt-5.6", supports_reasoning: false }] },
 			});
-			const fetch = routes({
-				[`${ROOT}/claude/v1/models`]: {
-					data: [{ id: "claude-haiku-5-5", max_input_tokens: 90_000, max_tokens: 900 }],
-				},
-			});
-			const registry = newRegistry(fetch);
-			await registry.refreshProvider("claude", "online");
-			const overridden = registry.find("claude", "claude-haiku-5-5");
-			expect([overridden?.contextWindow, overridden?.maxTokens]).toEqual([50_000, 900]);
-			rewriteModelsJson({ claude });
-			const restored = newRegistry(offline).find("claude", "claude-haiku-5-5");
-			expect([restored?.contextWindow, restored?.maxTokens]).toEqual([90_000, 900]);
+			const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+			const sent = async (openai: Record<string, unknown>) => {
+				rewriteModelsJson({ openai: { baseUrl: `${ROOT}/openai/v1`, ...credentials, ...openai } });
+				const registry = newRegistry(listing);
+				await registry.refreshProvider("openai", "online");
+				const model = registry.find("openai", "gpt-5.6") as Model<"openai-responses"> | undefined;
+				if (!model) throw new Error("Expected the listed gpt-5.6 row");
+				return [
+					model.reasoning,
+					buildParams(model, context, { reasoning: Effort.High }, undefined).params.reasoning,
+				];
+			};
+			writeRawModelsJson({});
+			expect([await sent({}), await sent({ modelOverrides: { "gpt-5.6": { reasoning: true } } })]).toEqual([
+				[false, undefined],
+				[true, { effort: "high", summary: "auto" }],
+			]);
 		});
 
 		test("a vendor-protocol entry's cached list is asked again after thirty minutes", async () => {

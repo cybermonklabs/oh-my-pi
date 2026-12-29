@@ -1,20 +1,6 @@
-/**
- * F1 late-rollback repro (holds for HOLD finding 1 on 48642f8432).
- *
- * `writeTextAtomic` settles its backend failure OUTSIDE the path queue: the
- * catch awaits `backend.readFull` after the queued op already rejected. A
- * synchronous write that commits while that readback is parked drops its own
- * frame on success, so when the old readback settles only the old frame
- * remains and `#failFrame` restores the pre-A snapshot over the newer
- * durable index. `statSync` then describes a body the backend no longer
- * holds, and a guarded follow-up keyed on the durable size is rejected.
- *
- * Settler schedule: reject atomic A, gate A's readFull, publish
- * different-sized sync B and await B's confirmWrites, release A's readback
- * (which now observes B). The backend and `statSync` must still describe B
- * and a guarded follow-up replacement must succeed.
- */
-
+// F1 late-rollback repro: `writeTextAtomic`'s failure path awaits `backend.readFull` outside the
+// path queue. A sync write B committing while that readback is parked must stay durable: the old
+// frame must not restore the pre-A snapshot, and `statSync` must describe B.
 import { describe, expect, it } from "bun:test";
 import {
 	IndexedSessionStorage,
@@ -26,42 +12,24 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
-function deferred<T = void>() {
-	let resolve!: (value: T) => void;
-	const promise = new Promise<T>(r => {
-		resolve = r;
-	});
-	return { promise, resolve };
-}
+const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
 
-/**
- * Minimal backend with a gateable `readFull`, one-shot write failures, and
- * one-shot publishes that store the body and then fail, as a lost answer
- * does, while another store's title update lands right after the body.
- */
+/** Backend with gated read-back, refused writes, and committed writes whose acknowledgement is lost. */
 class GatedBackend implements SessionStorageBackend {
 	readonly files = new Map<string, string>();
 	readonly titles = new Map<string, SessionTitleUpdate>();
 	failWrites = 0;
-	/** Full writes to store, then answer with a failure, after setting the session's title to {@link titleAfterStore}. */
 	storeThenFail = 0;
 	titleAfterStore: SessionTitleUpdate | undefined;
 	gateReadFull = false;
-	readonly writeFullAttempted = deferred();
-	readonly readFullGated = deferred();
-	#readGate = deferred();
-	#readGateOpen = false;
+	readonly writeFullAttempted = Promise.withResolvers<void>();
+	readonly readFullGated = Promise.withResolvers<void>();
+	readonly #readGate = Promise.withResolvers<void>();
 
 	async init(): Promise<void> {}
-
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
-		return [...this.files].map(([path, content]) => ({
-			path,
-			size: Buffer.byteLength(content, "utf8"),
-			mtimeMs: 0,
-		}));
+		return [...this.files].map(([path, content]) => ({ path, size: byteLength(content), mtimeMs: 0 }));
 	}
-
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
 		if (this.gateReadFull) {
 			this.readFullGated.resolve();
@@ -70,75 +38,62 @@ class GatedBackend implements SessionStorageBackend {
 		const text = this.files.get(path);
 		return text === undefined ? null : { text, title: this.titles.get(path) };
 	}
-
 	releaseReadFull(): void {
-		if (!this.#readGateOpen) {
-			this.#readGateOpen = true;
-			this.#readGate.resolve();
-		}
+		this.#readGate.resolve();
 	}
-
-	async readSlices(
-		path: string,
-		prefixBytes: number,
-		suffixBytes: number,
-	): Promise<[string, string, SessionStorageReadTitle]> {
-		const bytes = Buffer.from(this.files.get(path) ?? "", "utf8");
+	async readSlices(path: string, prefix: number, suffix: number): Promise<[string, string, SessionStorageReadTitle]> {
+		const bytes = Buffer.from(this.files.get(path) ?? "");
 		return [
-			bytes.subarray(0, prefixBytes).toString("utf8"),
-			suffixBytes > 0 ? bytes.subarray(Math.max(0, bytes.length - suffixBytes)).toString("utf8") : "",
+			bytes.subarray(0, prefix).toString(),
+			suffix > 0 ? bytes.subarray(-suffix).toString() : "",
 			this.titles.get(path),
 		];
 	}
-
-	async append(path: string, line: string): Promise<void> {
-		this.files.set(path, (this.files.get(path) ?? "") + line);
-	}
-
 	async writeFull(
 		path: string,
 		content: string,
-		_mtimeMs: number,
+		_mtime: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 	): Promise<void> {
 		this.writeFullAttempted.resolve();
 		if (this.failWrites > 0) {
-			this.failWrites -= 1;
+			this.failWrites--;
 			throw new Error("transient backend write failure");
 		}
-		const current = this.files.get(path) ?? null;
-		const actualSize = current === null ? null : Buffer.byteLength(current, "utf8");
-		if (expectedSize !== undefined && actualSize !== expectedSize) {
-			throw new Error(`backend conflict for ${path}: expected ${expectedSize}, found ${actualSize}`);
+		if (expectedSize !== undefined) {
+			const current = this.files.get(path);
+			const actual = current === undefined ? null : byteLength(current);
+			if (actual !== expectedSize) {
+				throw new Error(`backend conflict for ${path}: expected ${expectedSize}, found ${actual}`);
+			}
 		}
 		this.files.set(path, content);
 		if (title) this.titles.set(path, title);
 		else this.titles.delete(path);
 		if (this.storeThenFail > 0) {
-			this.storeThenFail -= 1;
+			this.storeThenFail--;
 			if (this.titleAfterStore) this.titles.set(path, this.titleAfterStore);
 			throw new Error("the stored write's answer was lost");
 		}
 	}
-
-	async updateSessionTitle(path: string, title: SessionTitleUpdate, _mtimeMs: number): Promise<void> {
+	async append(path: string, line: string): Promise<void> {
+		this.files.set(path, (this.files.get(path) ?? "") + line);
+	}
+	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
 		this.titles.set(path, title);
 	}
-
-	async truncate(path: string, _mtimeMs: number): Promise<void> {
+	async truncate(path: string): Promise<void> {
 		this.files.set(path, "");
 		this.titles.delete(path);
 	}
-
 	async remove(paths: string[]): Promise<void> {
 		for (const path of paths) {
 			this.files.delete(path);
 			this.titles.delete(path);
 		}
 	}
-
-	async move(src: string, dst: string, _mtimeMs: number): Promise<void> {
+	async move(src: string, dst: string): Promise<void> {
 		const content = this.files.get(src);
 		if (content === undefined) throw new Error(`ENOENT: ${src}`);
 		const title = this.titles.get(src);
@@ -150,8 +105,22 @@ class GatedBackend implements SessionStorageBackend {
 	}
 }
 
-/** A {@link GatedBackend} with its own chunked read: its start record, then the stored bytes 7 at a time. */
+// A backend without writeFullStream takes a rewrite's lines as one string and confirms it with readFull, so only
+// a streamed write reaches the read-back that digests the stored chunks.
 class ChunkedGatedBackend extends GatedBackend {
+	async writeFullStream(
+		path: string,
+		chunks: AsyncIterable<Uint8Array>,
+		_byteLength: number,
+		mtimeMs: number,
+		title?: SessionTitleUpdate,
+		expectedSize?: number | null,
+	): Promise<void> {
+		const parts: Uint8Array[] = [];
+		for await (const chunk of chunks) parts.push(chunk);
+		await this.writeFull(path, Buffer.concat(parts).toString("utf8"), mtimeMs, title, expectedSize);
+	}
+
 	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
 		const text = this.files.get(path);
 		if (text === undefined) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
@@ -218,7 +187,7 @@ describe("a failed atomic publish's read-back compares the stored bytes, not the
 		{ how: "writeTextAtomic, compared whole", Backend: GatedBackend, lines: false },
 		{ how: "writeLinesAtomic, compared by its streamed digest", Backend: ChunkedGatedBackend, lines: true },
 	]) {
-		it(`keeps the stored body of ${how}`, async () => {
+		it(`keeps the stored body of ${how}, when the session was renamed right after it stored`, async () => {
 			const backend = new Backend();
 			const storage = new IndexedSessionStorage(backend);
 			await storage.initialize();

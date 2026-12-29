@@ -26,7 +26,7 @@ import {
 function dropBash(session: AgentSession): Promise<void> {
 	return session.setActiveToolPresentation(
 		session.getEnabledToolNames().filter(name => name !== "bash"),
-		session.getMountedXdevToolNames(),
+		session.getMountedToolCommandNames(),
 	);
 }
 

@@ -10,15 +10,23 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { clearArtifactCache, getArtifactCacheStats } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	type SessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const previousStorage = defaultSessionStorage();
 const clients: SQL[] = [];
 let tempDir: TempDir | undefined;
 
 afterEach(async () => {
+	setDefaultSessionStorage(previousStorage);
 	for (const client of clients.splice(0)) await client.end();
 	tempDir?.removeSync();
 	tempDir = undefined;
@@ -49,7 +57,7 @@ async function exists(file: string): Promise<boolean> {
 
 for (const kind of ["file", "sql"] as const) {
 	describe(`clear artifact cache on ${kind} storage`, () => {
-		test("removes only artifacts older than the cutoff from a 40-day-old project", async () => {
+		test("filters each spill by age, keeping fresh outputs in old sessions and clearing old outputs in fresh sessions", async () => {
 			tempDir = TempDir.createSync(`@omp-artifact-clear-${kind}-`);
 			const sessionsDir = tempDir.join("sessions");
 			const projectDir = path.join(sessionsDir, "--project--");
@@ -62,30 +70,43 @@ for (const kind of ["file", "sql"] as const) {
 			const archive = path.join(artifactsDir, "Worker", "Old.jsonl.gz");
 			const rootLog = path.join(artifactsDir, "1.bash.log");
 			const nestedLog = path.join(artifactsDir, "Worker", "2.read.log");
+			const freshSession = path.join(projectDir, "2026-10-01_fresh.jsonl");
+			const freshArtifactsDir = freshSession.slice(0, -".jsonl".length);
 			const freshLog = path.join(artifactsDir, "3.bash.log");
+			const oldLogInFreshSession = path.join(freshArtifactsDir, "4.bash.log");
 
 			let storage: SessionStorage;
+			let client: SQL | undefined;
 			if (kind === "file") {
 				storage = new FileSessionStorage();
 			} else {
-				const client = new SQL(`sqlite:${tempDir.join("sessions.db")}`);
+				client = openTestSqlClient(`sqlite:${tempDir.join("sessions.db")}`);
 				clients.push(client);
 				storage = await SqlSessionStorage.create({ client });
 			}
+			setDefaultSessionStorage(storage);
 			for (const [file, id] of [
 				[session, "root"],
 				[child, "worker"],
 				[grandchild, "helper"],
+				[freshSession, "fresh"],
 			] as const) {
 				await storage.writeText(file, transcript(id));
 			}
 			await storage.drain();
+			if (client) {
+				const oldMs = Date.now() - 40 * DAY_MS;
+				await client.unsafe(`UPDATE omp_session_files SET mtime_ms = ? WHERE path != ?`, [oldMs, freshSession]);
+				await storage.refresh?.();
+			}
 			await fs.mkdir(path.join(artifactsDir, "Worker"), { recursive: true });
 			await Bun.write(tombstone, "");
 			await Bun.write(backup, transcript("root"));
 			await Bun.write(archive, "gz");
 			await Bun.write(rootLog, "old tool output");
 			await Bun.write(nestedLog, "old nested tool output");
+			await Bun.write(freshLog, "previous tool output");
+			await Bun.write(oldLogInFreshSession, "old output in fresh session");
 			// User data that lives beside the tool artifacts: never a cache.
 			const draft = path.join(artifactsDir, "draft.txt");
 			const btw = path.join(artifactsDir, "btw", "conversation.json");
@@ -95,6 +116,9 @@ for (const kind of ["file", "sql"] as const) {
 			await Bun.write(notArtifact, "kept");
 			await age(sessionsDir, 40);
 			await Bun.write(freshLog, "new tool output");
+			const now = new Date();
+			await fs.utimes(freshArtifactsDir, now, now);
+			if (kind === "file") await fs.utimes(freshSession, now, now);
 
 			const stats = await getArtifactCacheStats(sessionsDir, 30);
 			const cleared = await clearArtifactCache(sessionsDir, 30);
@@ -104,6 +128,7 @@ for (const kind of ["file", "sql"] as const) {
 				[session, "root"],
 				[child, "worker"],
 				[grandchild, "helper"],
+				[freshSession, "fresh"],
 			] as const) {
 				expect(await storage.readText(file)).toBe(transcript(id));
 			}
@@ -112,21 +137,45 @@ for (const kind of ["file", "sql"] as const) {
 			}
 			expect(await exists(rootLog)).toBe(false);
 			expect(await exists(nestedLog)).toBe(false);
-			expect(stats.count).toBe(2);
-			expect(cleared).toEqual({ removed: 2 });
+			expect(await exists(oldLogInFreshSession)).toBe(false);
+			expect(stats.count).toBe(3);
+			expect(stats.totalSize).toBe(
+				"old tool output".length + "old nested tool output".length + "old output in fresh session".length,
+			);
+			expect(cleared).toEqual({ removed: stats.count });
 		});
 
-		test("removes the directories it emptied inside the artifacts tree, not the session directory", async () => {
+		test("removes the subagent spill-root directory it emptied, not the session directory", async () => {
 			tempDir = TempDir.createSync(`@omp-artifact-clear-dirs-${kind}-`);
 			const sessionsDir = tempDir.join("sessions");
-			const artifactsDir = path.join(sessionsDir, "--project--", "2026-09-01_root");
-			const nested = path.join(artifactsDir, "Worker", "deep");
-			await Bun.write(path.join(nested, "1.bash.log"), "old");
+			const session = path.join(sessionsDir, "--project--", "2026-09-01_root.jsonl");
+			const artifactsDir = session.slice(0, -".jsonl".length);
+			const workerTranscript = path.join(artifactsDir, "Worker.jsonl");
+			let storage: SessionStorage;
+			let client: SQL | undefined;
+			if (kind === "file") {
+				storage = new FileSessionStorage();
+			} else {
+				client = openTestSqlClient(`sqlite:${tempDir.join("sessions.db")}`);
+				clients.push(client);
+				storage = await SqlSessionStorage.create({ client });
+			}
+			setDefaultSessionStorage(storage);
+			await storage.writeText(session, transcript("root"));
+			await storage.writeText(workerTranscript, transcript("worker"));
+			await storage.drain();
+			if (client) {
+				await client.unsafe(`UPDATE omp_session_files SET mtime_ms = ?`, [Date.now() - 40 * DAY_MS]);
+				await storage.refresh?.();
+			}
+			await Bun.write(path.join(artifactsDir, "Worker", "1.bash.log"), "old");
+			await Bun.write(path.join(artifactsDir, "2.read.log"), "old");
 			await age(sessionsDir, 40);
 
-			expect(await clearArtifactCache(sessionsDir, 30)).toEqual({ removed: 1 });
+			expect(await clearArtifactCache(sessionsDir, 30)).toEqual({ removed: 2 });
 			expect(await exists(path.join(artifactsDir, "Worker"))).toBe(false);
 			expect(await exists(artifactsDir)).toBe(true);
+			expect(await fs.readdir(artifactsDir)).toEqual(kind === "file" ? ["Worker.jsonl"] : []);
 		});
 	});
 }
@@ -135,8 +184,11 @@ describe("clear artifact cache against a tree that changes under it", () => {
 	test("leaves a directory swapped for a symlink after the walk listed it", async () => {
 		tempDir = TempDir.createSync("@omp-artifact-clear-swap-");
 		const sessionsDir = tempDir.join("sessions");
-		const worker = path.join(sessionsDir, "--project--", "2026-09-01_root", "Worker");
+		const artifactsDir = path.join(sessionsDir, "--project--", "2026-09-01_root");
+		const worker = path.join(artifactsDir, "Worker");
 		const outside = tempDir.join("outside");
+		await Bun.write(`${artifactsDir}.jsonl`, transcript("root"));
+		await Bun.write(`${worker}.jsonl`, transcript("worker"));
 		await Bun.write(path.join(worker, "1.bash.log"), "old");
 		await Bun.write(path.join(outside, "1.bash.log"), "someone else's file");
 		await age(tempDir.path(), 40);

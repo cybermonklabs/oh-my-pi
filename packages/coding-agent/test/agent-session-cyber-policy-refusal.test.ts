@@ -176,6 +176,8 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		keepOthers?: boolean;
 		/** A file-backed journal when the row compares a reopened session. */
 		sessionManager?: SessionManager;
+		/** Describe queued images at the receiving request's provider-context transform. */
+		imageDescriptions?: imageVision.ImageDescriptions;
 	}): { live: AgentSession; requested: string[]; fallbacks: string[]; nextRequest: () => Promise<void> } {
 		const requested: string[] = [];
 		const fallbacks: string[] = [];
@@ -206,6 +208,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
 			initialState: { model: options.primary, systemPrompt: ["Test"], tools: options.tools ?? [], messages: [] },
+			transformProviderContext: options.imageDescriptions?.transform,
 			streamFn: (model, context, streamOptions) => streamSimple(mockFor(model), context, streamOptions),
 		});
 		const settings = Settings.isolated({
@@ -223,6 +226,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			modelRegistry,
 			// Side turns (`runEphemeralTurn`, the idle recap) go to the same mock-API models as the agent's turns.
 			sideStreamFn: (model, context, streamOptions) => streamSimple(mockFor(model), context, streamOptions),
+			imageDescriptions: options.imageDescriptions,
 		});
 		if (options.keepOthers) others.push(live);
 		else session = live;
@@ -480,7 +484,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 				},
 			});
 			return () =>
-				streamSimple(mock.model, { messages: [{ role: "user", content: "x", timestamp: Date.now() }] }).result();
+				streamSimple(mock, { messages: [{ role: "user", content: "x", timestamp: Date.now() }] }).result();
 		}
 
 		it("its branch summary", async () => {
@@ -511,19 +515,30 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(sent).toEqual([selector(openai)]);
 		});
 
-		// A host calls `followUp` (and `steer`) directly, outside the session's own entry scope (`prompt` enters it
-		// through its admission): the description of an image queued that way must still run in the tree's scope.
+		// A host queues an image outside an entry scope; its per-request vision call still runs in this tree's scope.
 		it("its image description", async () => {
-			const { refusing, other, openai } = await refuseThenStartOther();
+			const { gateway, openai } = models();
 			const sent: string[] = [];
 			const call = openAICall(openai, sent);
+			const descriptions = new imageVision.ImageDescriptions(() => ({
+				modelRegistry,
+				settings: Settings.isolated({ modelRoles: { vision: selector(openai) } }),
+				localProtocolOptions: { getArtifactsDir: () => tempDir.path(), getSessionId: () => "image-scope" },
+				completeImpl: call,
+			}));
+			const refusing = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
+			const other = startSession({
+				primary: openai,
+				chains: {},
+				answer: () => ({ content: ["answered"] }),
+				keepOthers: true,
+				imageDescriptions: descriptions,
+			});
 			vi.spyOn(imageVision, "shouldDescribeImagesForTextModel").mockReturnValue(true);
-			vi.spyOn(imageVision, "describeAttachedImagesForTextModel").mockImplementation(async () =>
-				(await call()).stopReason === "stop" ? [{ type: "text", text: "a pixel" }] : [],
-			);
 			await refuse(refusing);
 
 			await other.live.followUp("Look at this", [{ type: "image", data: PIXEL_PNG, mimeType: "image/png" }]);
+			await other.live.waitForIdle();
 
 			expect(sent).toEqual([selector(openai)]);
 		});

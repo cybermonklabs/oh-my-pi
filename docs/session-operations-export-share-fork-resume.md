@@ -6,7 +6,6 @@ This document describes operator-visible behavior for session export, sharing, c
 
 - [`src/slash-commands/builtin-collaboration.ts`](../packages/coding-agent/src/slash-commands/builtin-collaboration.ts) — export/dump/share command specs
 - [`src/slash-commands/builtin-lifecycle.ts`](../packages/coding-agent/src/slash-commands/builtin-lifecycle.ts) — lifecycle command specs
-- [`src/slash-commands/seance.ts`](../packages/coding-agent/src/slash-commands/seance.ts) — `/seance` command and session-picker adapter
 - [`src/modes/controllers/command-controller.ts`](../packages/coding-agent/src/modes/controllers/command-controller.ts) — TUI execution
 - [`src/modes/controllers/selector-controller.ts`](../packages/coding-agent/src/modes/controllers/selector-controller.ts) — resume/import picker and cwd transition
 - [`src/session/agent-session.ts`](../packages/coding-agent/src/session/agent-session.ts)
@@ -19,25 +18,24 @@ This document describes operator-visible behavior for session export, sharing, c
 
 ## Operation matrix
 
-| Operation                                 | Entry path                   | Session mutation                              | Session file creation/switch                                                                                                                                                 | Output artifact                                                                     |
-| ----------------------------------------- | ---------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `/dump [all]`                             | Slash command (TUI/headless) | No                                            | No                                                                                                                                                                           | Clipboard/command text plus best-effort temporary JSON sidecar; `all`: temp zip     |
-| `/export [--themes] [path]`               | Slash command (TUI/headless) | No                                            | No                                                                                                                                                                           | HTML file                                                                           |
-| `--export <session.jsonl> [outputPath]`   | CLI startup fast-path        | No runtime session mutation                   | No active session; reads target file                                                                                                                                         | HTML file                                                                           |
-| `/share`                                  | Slash command (TUI/headless) | No                                            | No                                                                                                                                                                           | Encrypted share link (gist or share server); temp HTML only for TUI custom handlers |
-| `/new`                                    | Interactive slash command    | Yes (starts an empty conversation)            | Switches identity and materializes a new header in persistent mode                                                                                                           | None                                                                                |
-| `/fresh`                                  | Slash command (TUI/headless) | Yes (provider-facing in-memory id/state only) | No; keeps current session file/header                                                                                                                                        | None                                                                                |
-| `/clear`                                  | Interactive slash command    | Yes (clears live/model conversation context)  | Retains identity/file/history; a lazy session still follows the normal persistence gate                                                                                      | Appends `reset_boundary`                                                            |
-| `/delete`                                 | Interactive slash command    | Yes (starts an empty conversation)            | Attempts to delete the current persisted session and artifacts, then switches to a lazy successor (no empty file until content)                                              | None                                                                                |
-| `/fork`                                   | Interactive slash command    | Yes (active session identity changes)         | Creates new session file and switches current session to it (persistent mode only)                                                                                           | Copies artifact directory to new session namespace when present                     |
-| `/fork pane`, `/fork window`, `/fork tab` | Interactive slash command    | No (parent session retained)                  | Opens a child OMP process from the flushed current transcript in a multiplexer pane/group (tmux window, Zellij/Herdr/Orca tab, or CMUX workspace)                            | Child receives a separate forked session                                            |
-| `--fork <id\|path>`                       | CLI startup                  | Yes after session creation                    | Creates a new session fork from the selected source into current cwd/session dir                                                                                             | Copies source artifacts recursively by default                                      |
-| `/seance [id\|path] [--model sel]`        | Interactive slash command    | No (active session and model unchanged)       | Forks the source transcript into a read-only consultant subagent under the current session                                                                                   | None; the consultant reads the source's artifacts in place                          |
-| `/resume [id\|@claude\|@codex]`           | Interactive slash command    | Yes (active in-memory state replaced)         | Switches to a selected/matched session, or imports a selected foreign session                                                                                                | None                                                                                |
-| `--resume`                                | CLI startup picker           | Yes after session creation                    | Opens selected existing session file (picker opens in current-folder scope; the global list is preloaded only for the empty-everything early exit and instant Tab switching) | None                                                                                |
-| `--resume <id\|path>`                     | CLI startup                  | Yes after session creation                    | Opens existing session; a missing recorded cwd may be re-rooted into the current directory (protocol modes open it in place, except a session from a removed worktree)       | None                                                                                |
-| `/restart`                                | Interactive slash command    | Yes (process relaunches)                      | Keeps configuration flags; restores a materialized session (`--restore`), otherwise starts fresh                                                                             | None                                                                                |
-| `--continue`                              | CLI startup                  | Yes after session creation                    | Opens terminal breadcrumb or most-recent session; creates new one if none exists                                                                                             | None                                                                                |
+| Operation                                 | Entry path                   | Session mutation                              | Session file creation/switch                                                                                                                                                                                                                                                                                                                                                               | Output artifact                                                                     |
+| ----------------------------------------- | ---------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| `/dump [all]`                             | Slash command (TUI/headless) | No                                            | No                                                                                                                                                                                                                                                                                                                                                                                         | Clipboard/command text plus best-effort temporary JSON sidecar; `all`: temp zip     |
+| `/export [--themes] [path]`               | Slash command (TUI/headless) | No                                            | No                                                                                                                                                                                                                                                                                                                                                                                         | HTML file                                                                           |
+| `--export <session.jsonl> [outputPath]`   | CLI startup fast-path        | No runtime session mutation                   | No active session; reads target file                                                                                                                                                                                                                                                                                                                                                       | HTML file                                                                           |
+| `/share`                                  | Slash command (TUI/headless) | No                                            | No                                                                                                                                                                                                                                                                                                                                                                                         | Encrypted share link (gist or share server); temp HTML only for TUI custom handlers |
+| `/new`                                    | Interactive slash command    | Yes (starts an empty conversation)            | Switches identity and materializes a new header in persistent mode                                                                                                                                                                                                                                                                                                                         | None                                                                                |
+| `/fresh`                                  | Slash command (TUI/headless) | Yes (provider-facing in-memory id/state only) | No; keeps current session file/header                                                                                                                                                                                                                                                                                                                                                      | None                                                                                |
+| `/clear`                                  | Interactive slash command    | Yes (clears live/model conversation context)  | Retains identity/file/history; a lazy session still follows the normal persistence gate                                                                                                                                                                                                                                                                                                    | Appends `reset_boundary`                                                            |
+| `/delete`                                 | Interactive slash command    | Yes (starts an empty conversation)            | Attempts to delete the current persisted session and artifacts, then switches to a lazy successor (no empty file until content)                                                                                                                                                                                                                                                            | None                                                                                |
+| `/fork`                                   | Interactive slash command    | Yes (active session identity changes)         | Creates new session file and switches current session to it (persistent mode only)                                                                                                                                                                                                                                                                                                         | Copies artifact directory to new session namespace when present                     |
+| `/fork pane`, `/fork window`, `/fork tab` | Interactive slash command    | No (parent session retained)                  | Opens a child OMP process from the flushed current transcript in a multiplexer pane/group (tmux window, Zellij/Herdr/Orca tab, or CMUX workspace)                                                                                                                                                                                                                                          | Child receives a separate forked session                                            |
+| `--fork <id\|path>`                       | CLI startup                  | Yes after session creation                    | Creates a new session fork from the selected source into current cwd/session dir                                                                                                                                                                                                                                                                                                           | Copies source artifacts recursively by default                                      |
+| `/resume [id\|@claude\|@codex]`           | Interactive slash command    | Yes (active in-memory state replaced)         | Switches to a selected/matched session, or imports a selected foreign session                                                                                                                                                                                                                                                                                                              | None                                                                                |
+| `--resume`                                | CLI startup picker           | Yes after session creation                    | Opens selected existing session file (picker opens in current-folder scope; the global list is preloaded only for the empty-everything early exit and instant Tab switching)                                                                                                                                                                                                               | None                                                                                |
+| `--resume <id\|path>`                     | CLI startup                  | Yes after session creation                    | Opens existing session; a missing recorded cwd may be re-rooted into the current directory (for ID-valued resumes under `rpc`, `rpc-ui`, and `acp`, a session filed in the launch directory's own default session directory, or from a removed worktree of the launch checkout's repository, moves into the launch directory without a question; a session filed elsewhere opens in place) | None                                                                                |
+| `/restart`                                | Interactive slash command    | Yes (process relaunches)                      | Keeps configuration flags; restores a materialized session (`--restore`), otherwise starts fresh                                                                                                                                                                                                                                                                                           | None                                                                                |
+| `--continue`                              | CLI startup                  | Yes after session creation                    | Opens terminal breadcrumb or most-recent session; creates new one if none exists                                                                                                                                                                                                                                                                                                           | None                                                                                |
 
 ## Export and dump
 
@@ -46,7 +44,7 @@ This document describes operator-visible behavior for session export, sharing, c
 Flow:
 
 1. The collaboration command spec (`src/slash-commands/builtin-collaboration.ts`) parses headless arguments with `parseExportArgs`; the TUI delegates to `CommandController.handleExportCommand`, which uses the same parser.
-2. `--themes` selects the configured dark/light TUI themes instead of the standalone web palette. After removing that flag, at most one whitespace-delimited path is accepted; extra tokens produce `Usage: /export [--themes] [path]`.
+2. `--themes` selects the configured dark/light TUI themes instead of the standalone web palette. After removing that flag, at most one path is accepted (wrap a path containing spaces in quotes); extra tokens produce `Usage: /export [--themes] [path]`.
 3. `AgentSession.exportToHtml()` calls `exportSessionToHtml(sessionManager, state, { outputPath, palette, themeNames })`.
 4. The TUI shows the path and opens the file in a browser. Headless command execution prints the path without opening it.
 
@@ -60,6 +58,7 @@ Behavior details:
 - Export embeds session header/entries/leaf plus current `systemPrompt` and tool descriptions from agent state. `previousSessionFiles` is omitted from exported headers.
 - The viewer uses the `/stats` design, with Auto/Light/Dark themes; Light uses soft-gray surfaces and high-contrast secondary text. The sidebar lists the main session, nested subagents, and advisors; selecting a session or a task-card agent opens its transcript and conversation tree. Session and message links preserve the selected transcript.
 - Child transcripts stored next to the session file (`<session>/<AgentId>.jsonl`, recursively for nested spawns) are embedded as `subSessions`, including advisor and gzip-compressed transcripts. Discovery descends only into real child directories and flags tombstoned agents as `aborted`. `includeSubSessions: false` in `ExportOptions` excludes child transcripts and their trace tracks.
+- Main and included child images are embedded as bytes, not machine-local blob references, including cold plain, gzip and advisor transcripts. Export resolves detached entries one at a time and leaves the session and shared child-collection defaults unchanged.
 - The bottom **Timeline** drawer and **Trace** view reuse `/trace`'s span assembly and viewer: duration/turn/call axes, idle compression, search, zoom, nested tracks, entry details, and tool aggregates. **Jump to transcript** opens the corresponding session and message. All transcript and trace data remain embedded; no stats server is needed. Both development and release exports load shared libraries from `stencil.so`, so opening the HTML requires network access.
 - Tool calls use `<omp-tool-view>` (shared with collab-web); traces use `<omp-session-trace>` (shared with stats). `bun gen:export-viewer` bundles these with the shell, styles and default themes. A source checkout inlines the generated viewer into each export; packaged releases load their versioned viewer from `build.stencil.so`. Both load shared Markdown and highlighting libraries from content-addressed `stencil.so/assets/omp/` URLs, pinned with Subresource Integrity. Only viewer code is uploaded, never session data.
 - Packaged exports add roughly 2 KiB of fixed HTML overhead; source exports also contain the generated viewer. `--themes` embeds the selected TUI theme overrides in addition to the session data.
@@ -68,7 +67,6 @@ Behavior details:
 
 Caveat:
 
-- Parsing is whitespace-based, so quoted paths with spaces are not preserved. Use a path without spaces.
 - A source checkout needs `bun gen:export-viewer` before exporting. A missing generated viewer reports the command to run; packaged viewer assets become available when release CI publishes them.
 
 ### `--export <inputSessionFile> [outputPath]` (CLI)
@@ -273,6 +271,10 @@ command aborts it and waits for it to stop before resetting.
   session retains the marker in memory. The collapsed live transcript and
   rebuilt model context begin after the latest boundary, while persisted JSONL
   and full-transcript export retain the pre-reset history.
+- After the reset and system-prompt refresh succeed, awaits the `session_clear`
+  notification to hooks/extensions so they can invalidate context-dependent
+  caches. Empty successful clears also notify; busy/rejected resets do not.
+  This does not emit `session_switch` or allow handlers to cancel the clear.
 
 The TUI clears its rendered transcript after a successful clear. This differs
 from `/fresh`, which rotates provider stream state without clearing the
@@ -303,7 +305,13 @@ Placement commands autodetect tmux, Zellij, Herdr, CMUX, or Orca from the termin
 `/fork auto` is not a subcommand (valid arguments are `pane`, `window`, and
 `tab`). `window` maps to a tmux window, a Zellij/Herdr/Orca tab, or a CMUX workspace.
 Plain terminals, `screen`, and `wmux` cannot host this fork placement and receive
-an explicit error; use bare `/fork` there instead.
+an explicit error; use bare `/fork` there instead. Inside a Tern pane with no
+multiplexer running in it, Tern opens the fork: `/fork pane` (like bare `/fork`
+there) in a new pane beside this one, `/fork window` and `/fork tab` in a new
+tab right after this one's, held to that tab's resource limits. A Tern whose
+session daemon predates fork tabs opens a pane instead, and omp says so. Where
+bare `/fork` would fall back to forking in place, a placement reports why Tern
+did not open the fork.
 
 ### Preconditions and immediate guards
 
@@ -385,8 +393,8 @@ The original bare `/fork` uses `AgentSession.fork()`:
 - It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before `session_before_branch`, again after it, and once more after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`. `/btw` branches use the same predicate.
 - When `entryId` sits inside an assistant tool-call batch (the assistant message, or a tool result answering it), the cut extends through the batch's recorded tool results, following the tree from `entryId` and stepping over lone non-message entries between results. A fork therefore never ends on tool calls whose results exist in the source session; calls that never got a result stay as they are.
 - When the resolved message is the newest message of its branch, the cut goes on through the records written after it, each the only child of the entry before it, up to the branch's end: custom entries (held-change and image-drop records), `model_usage` entries (cache-warm refreshes), labels, title changes and credential pins. A model, thinking-level, service-tier or mode change, a compaction, a hidden message or a split in the tree after the message leaves the cut at the message. The copy then holds what the source records after its newest reply, so it reads the same cache entry with the same figures, whether or not this process had taken those records in.
-- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last entry kept under its own id, not a dropped one as for `branch()`: a label at the cut is re-created under a new id, so `entryId` names the newest entry before it), `SessionManager.createBranchedSession(leafId, { copyArtifacts: true })`, rebuilt agent messages, then `session_branch` with reason `"fork"`.
-- The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries (re-created after the last kept entry under new ids; an entry written after a label, such as a title, an extension record or a warm refresh's usage, hangs from the label's parent, so the conversation stays whole in this process and in one that resumes the file), keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving `artifact://`, so kept `artifact://N` references still resolve and new artifacts get fresh ids. Unlike the whole-session fork, the provider prompt-cache key is not inherited (same as `branch()`).
+- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last entry kept under its own id, not a dropped one as for `branch()`: a label at the cut is re-created under a new id, so `entryId` names the newest entry before it), `SessionManager.createBranchedSession(leafId, { trigger: "fork", copyArtifacts: true })` (`trigger: "rewind"` when the rewind selector cuts at a reply), rebuilt agent messages, then `session_branch` with reason `"fork"`.
+- The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries (re-created after the last kept entry under new ids; an entry written after a label, such as a title, an extension record or a warm refresh's usage, hangs from the label's parent, so the conversation stays whole in this process and in one that resumes the file), keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving spills, so kept `local://N.log` references still resolve and new spills get fresh ids. As for the whole-session fork, the provider prompt-cache key is inherited from the previous header (or the previous session id) unless an explicit key is pinned; the same holds for `branch()`. A Task sibling cache candidate is not carried over.
 - After the cut, the session follows the copy as on every copy path (`/btw` and the whole-session fork included): a change the prompt withholds records itself there (and a hold this process ended is ended there), and each image drop the source recorded on any branch for a conversation the copy holds is written into it.
 - Works in non-persistent mode (in-memory replacement), unlike the whole-session fork.
 - `AgentSession.fork(undefined, { requireIdle: true })` applies the same idle rule to the whole-session fork (before `session_before_switch` and again after the flushes). RPC `fork` passes it for both variants, so both reject with `code: "session_busy"`. Interactive `/fork` does not, so it can still carry a running bash command into the new session.
@@ -410,20 +418,6 @@ Startup `--fork` is resolved before normal session creation:
 
 Use `--prompt-cache-key <key>` to pin the provider prompt-cache identity explicitly and independently from both the OMP session id and `--provider-session-id`. `--provider-session-id` continues to control provider session/routing headers and sticky credential selection; `--prompt-cache-key` controls the OpenAI Responses `prompt_cache_key` payload where supported.
 
-## Seance
-
-`/seance [id|path] [--model selector]` opens a source picker when no source is supplied; an id or path (`~` expands) selects directly. Typed ids search the current project, then every project. The source is read without opening a writer and is never modified.
-
-Each consult forks only the source transcript, into `<current session artifacts>/<ConsultId>.jsonl`, with `seanceSource` in its header. Artifacts are not copied: the consultant's `history://`, `artifact://`, and `agent://` read the source's artifacts directory in place, and its own new artifact ids are allocated past the source's so inherited `artifact://<n>` references keep naming the source artifact. Consulting the current session repeatedly adds one transcript per consult, not a copy of the tree.
-
-The model comes from the source's active branch when restorable; `--model selector` overrides it. When the source has no saved model, the model picker opens directly.
-
-The consult excludes additional workspace roots, the workspace tree, context files, skills, rules, inherited agents, extensions, MCP, IRC, and LSP; the source's `session_init` contracts become inert `source_session_init` entries, and the candidates the source's model list gave its requested model (`model-candidates`) inert `source_model-candidates` entries, so the consult walks only its own model list even when it names the source's requested model. Tools are limited to `read`, `grep`, and `glob` (as enabled); `task.structured` adds `yield`. Cold revival requires the `seanceSource` header and restores the persisted prompt with the same read-only tools.
-
-Inherited source charges are zeroed; new consultation turns use existing task/Agent Hub usage tracking.
-
-Ownership: [`src/slash-commands/seance.ts`](../packages/coding-agent/src/slash-commands/seance.ts) (command and pickers), [`src/task/seance.ts`](../packages/coding-agent/src/task/seance.ts) (source/model resolution, revival contract), [`src/task/seance-policy.ts`](../packages/coding-agent/src/task/seance-policy.ts) (isolation options), and `SessionManager.forkFrom(..., { seance: true })` (fork).
-
 ## Resume and continue
 
 ## Interactive `/resume [value]`
@@ -437,7 +431,7 @@ Without an argument:
 
 With an argument:
 
-- `/resume <id>` resolves an id/filename prefix with local-first, then global fallback, and opens the copy `resolveResumeTarget` picks, the same one the CLI's `--resume <id>` opens (see CLI `--resume <value>`); an unknown value reports `Session "<value>" not found`.
+- `/resume <id>` resolves an id/filename prefix with local-first, then global fallback, and opens the copy `resolveResumeTarget` picks. It follows that session's continuations, unlike CLI `--resume <whole-id>`, which opens exactly that id (see below). An unknown value reports `Session "<value>" not found`.
 - `/resume @claude` and `/resume @codex` open a foreign-session picker. Selecting one converts and persists it under a fresh OMP session identity, then switches to that new session.
 
 ## CLI `--resume`
@@ -457,18 +451,18 @@ With an argument:
    - global sessions only when no explicit `sessionDir` was provided: for a prefix of a canonical id on a storage with an id table, the sessions the same table read names elsewhere under the sessions root, at any depth, those directly in a project directory first, so no list of every session is loaded; for any other key, every session (`SessionManager.listAll()`)
    - then, also only without an explicit `sessionDir`, the transcripts `omp gc --archive` moved out of the sessions tree, newest first; the one that opens is first restored to its own path
 3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it. A prefix of a canonical id looked up through the id table matches only the id a session header names, never a file name: a file named for the key whose header names another id is not opened (step 5 may follow it in the current scope). Each file a lookup reads to match the value (here, in step 4 and among the archives) is read again, never taken from the session listing's cache, which knows a file by its size and modification time: on SQL and Redis storage another process can rewrite a file to another session with the same size and time, so a lookup judges each file by the header it holds now. It uses the [stored-header rule](session.md#session-discovery-utilities). The picker and the listings keep the cache and their lenient read.
-4. A whole session id (`8-4-4-4-12` hex digits, either case) opens only a session whose header holds that id, and no continuation is followed. Its lookup lists no sessions: in the current scope first and then, without an explicit `sessionDir`, in each project directory under the sessions root, it reads the file named `<timestamp>_<sessionId>.jsonl` for the id, then, when none of those holds the id, the files whose names hold no id (`current.jsonl`, which a session resumed by path keeps writing). On a storage with an id table (SQL and Redis storage, `findPathsById`) the lookup reads the table once, after it loads the current scope, and reads each file the table names for the id by its key, whatever its name says and whether or not that load held it: the table read that file's header, so a generated file named for another id whose header holds this one is found, and so is a file written between the load and the table read, or one under a session's artifacts directory, in the scope it lies under. In the current scope it reads the files named for the id, whether or not the table names them (an older build wrote no row), then the files with no id in their names together with the other files under it that the table names; under the rest of the sessions root it reads only the files the table names for the id, at any depth, those named for it first, then the others. So it walks no sessions root and loads no list of every session, and a file of another project's directory that the table does not name, one with no id in its name included, is never read. It reads no other file named for another id, and of each candidate file it reads it reads only the 4 KiB prefix a listing reads: not the last 32 KiB a listing reads for a status, nor, past that prefix, the records before a first prompt or reply, so the match it returns has no status, and its assistant turn count is unknown when the prefix of a longer file holds no turn. A row is a hint: each file's header is read before it counts, so a row whose file holds another session, or no longer exists, costs one read and is passed over. On a SQL store with no id table the other project directories are picked by name from a load of every path, as before. A file named for the id that holds no session (it no longer parses) or another session never matches, so when no other file holds the id resolution fails with `Session "<id>" not found.`; `--session-id <id>` follows the copies that continue such a file of the current scope instead (see CLI `--session-id`). On file storage, without an explicit `sessionDir`, archives follow the same rule (reading archived files as needed): of the archives named for the id, newest first, the first whose header holds the id opens; when none does, the newest that does not read as a session is handed back by its name, so opening it reports why it cannot be read; when each holds another session, nothing matches.
+4. A whole session id (`8-4-4-4-12` hex digits, either case) opens only a session whose header holds that id, without following continuations. In the current scope first and then, without an explicit `sessionDir`, in each project directory under the sessions root, it reads files named `<timestamp>_<sessionId>.jsonl` for that id, then files whose names hold no id (`current.jsonl`, which a session resumed by path keeps writing). On a storage with an id table (SQL and Redis storage, `findPathsById`) the lookup reads the table once, after it loads the current scope, and reads each file the table names for the id by its key, whatever its name says and whether or not that load held it: the table read that file's header, so a generated file named for another id whose header holds this one is found, and so is a file written between the load and the table read, or one under a session's artifacts directory, in the scope it lies under. In the current scope it reads the files named for the id, whether or not the table names them (an older build wrote no row), then the files with no id in their names together with the other files under it that the table names; under the rest of the sessions root it reads only the files the table names for the id, at any depth, those named for it first, then the others. So it walks no sessions root and loads no list of every session, and a file of another project's directory that the table does not name, one with no id in its name included, is never read. It reads no other file named for another id, and of each candidate file it reads it reads only the 4 KiB prefix a listing reads: not the last 32 KiB a listing reads for a status, nor, past that prefix, the records before a first prompt or reply, so the match it returns has no status, and its assistant turn count is unknown when the prefix of a longer file holds no turn. A row is a hint: each file's header is read before it counts, so a row whose file holds another session, or no longer exists, costs one read and is passed over. On a SQL store with no id table the other project directories are picked by name from a load of every path, as before. A file named for the id that holds another session or no longer parses never matches. When no file holds the id, resolution fails with `Session "<id>" not found.`; `--session-id <id>` instead follows the copies that continue such a file of the current scope (see below). On file storage, without an explicit `sessionDir`, archives follow the same rule (reading archived files as needed): of the archives named for the id, newest first, the first whose header holds the id opens; when none does, the newest that does not read as a session is handed back by its name, so opening it reports why it cannot be read; when each holds another session, nothing matches.
    Candidate selection in project session directories reads only each file's first 4 KiB, which hold its header (a header line that runs past them is read from the stored header window). It reads neither a listing's last 32 KiB for status nor a line pass beyond that prefix for the first prompt or reply; the returned match has no status. Archive and continuation checks can read more.
-5. When another key matches nothing, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.` A key that is a prefix of a canonical session id, on a storage with an id table, looks in the other project directories only among the files the table names for it, read once by a range of its index for both steps; a changed answer from earlier releases follows: a replaced file in another project's directory (named for the key, holding another session) is not followed, so such a `--resume` answers `Session "<value>" not found.`, with no load of every session. In the current scope a replaced file is followed as before.
+5. When another key matches nothing, `resolveResumeTarget` looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session, and takes the copy that continues it. Otherwise resolution fails with `Session "<value>" not found.` A key that is a prefix of a canonical session id, on a storage with an id table, looks in the other project directories only among the files the table names for it, read once by a range of its index for both steps; a changed answer from earlier releases follows: a replaced file in another project's directory (named for the key, holding another session) is not followed, so such a `--resume` answers `Session "<value>" not found.`, with no load of every session. In the current scope a replaced file is followed as before.
 
-Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key other than a whole session id, which opens as step 4 says): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 5. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced. As in step 3, the continuation searches (this one, and `--continue`'s) read each file they judge again rather than take it from the session listing's cache, and follow a `continuationOf` only from a header the rule of step 3 accepts, so the links they follow are those of the bytes stored now. `--continue`'s walk up to the session its pick continues finds that session by its generated name in the same directory, on every storage (see `docs/session.md`, "Session Discovery Utilities").
+Paths and keys other than a whole session id then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 5. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced. As in step 3, the continuation searches (this one, and `--continue`'s) read each file they judge again rather than take it from the session listing's cache, and follow a `continuationOf` only from a header the rule of step 3 accepts, so the links they follow are those of the bytes stored now. `--continue`'s walk up to the session its pick continues finds that session by its generated name in the same directory, on every storage (see `docs/session.md`, "Session Discovery Utilities").
 
 Id/filename-prefix match behavior (local or global):
 
 - If the matched session's recorded directory no longer exists, CLI asks `Session's directory no longer exists (...). Move (re-root) it into the current directory? [Y/n]`.
    - On yes (default), `SessionManager.open()` is anchored at the missing source cwd with `initialCwd`, then `manager.moveTo(cwd, sessionDir)` re-roots the existing session without duplicating it.
    - On no, startup is cancelled. In non-TTY mode, startup fails with an error directing the user to run interactively.
-   - Under `--mode rpc`, `--mode rpc-ui` and `--mode acp` no question is asked, because the protocol owns standard input and standard output: the session opens where it is stored, with the launch directory as its working directory, as a path-valued resume does.
+   - Under `--mode rpc`, `--mode rpc-ui` and `--mode acp` no question is asked, because the protocol owns standard input and standard output. A session whose recorded cwd is missing and whose file is in the launch directory's own default session directory moves into the launch directory without a question. A session filed elsewhere opens where it is stored, with the launch directory as its working directory, as a path-valued resume does, except for the removed-worktree case below.
    - A session recorded in a since-removed worktree of the launch checkout's repository is moved into the launch directory without a question, in every mode.
 - If the recorded directory still exists, the matched session is opened directly. Startup later changes the process/project scope to the resumed session's cwd and reloads cwd-scoped settings and plugin caches. It is not implicitly forked.
 
@@ -483,78 +477,89 @@ replaced under a session that went on in a sibling (see above).
 
 ## CLI `--session-id`
 
-`--session-id <uuid>` resumes the session that holds that id, or starts a new
-session whose header and file name carry it instead of a generated id. A
-launcher records the id before the first launch and runs the same command for
-every later one. The value must be a lowercase UUID (`8-4-4-4-12` hex digits).
-Any other value, or the flag with no value, is a usage error raised while the
-arguments are parsed, so no other session flag acts first.
+`--session-id <uuid>` opens the saved session with that id as `--resume <uuid>`
+does, or starts a new session under it when none exists. A launcher can record the
+id before starting and pass the same id on later launches. The value must be a
+lowercase UUID (`8-4-4-4-12` hex digits). Any other value, or the flag with no
+value, is a usage error raised while parsing arguments, before a session is opened,
+forked or imported.
 
-`createSessionManager()` first loads the session directory of the launch
-(`--session-dir`, or the cwd's) into a key-indexed store's view, then looks for
-a stored session that holds the id, as `--resume <id>` opens a whole id (step 4
-of CLI `--resume <value>`): exactly that session (`resolveResumableSession` with
-`exactId`, then the archive, no continuation followed), else a file of the
-launch's session directory named for the id that holds no session or another
-session, through the copy that continues it (`findUnlistedSessionContinuation`
-with `exactId`, in that directory alone: a replaced file in another project's
-directory is not followed, and the launch starts a new session under the id).
-It opens that session as `--resume <id>` does, the moved-directory
-prompt included, and claims it as an explicit resume does
-(`claimOpenedSession`). Without `OMP_SESSION_EXCLUSIVE=1`, a session that was
-packed and moved to another machine (`omp session pack`) forks to a copy under a
-new id each time it opens, as with `--resume <id>`: every launch under the id
-starts another copy, and the id no longer names the conversation that goes on.
-Under `OMP_SESSION_EXCLUSIVE=1` it opens in place.
+Startup's `normalizeSessionIdArg()` checks the id with `resolveExplicitSessionId()`:
+the current project first, then the other project buckets, in the selected
+storage. It loads only the launch's session directory (`--session-dir`, or the
+cwd's) into a key-indexed store's view, and on a store with an id table (SQL and
+Redis storage) reads the table once after that load: a file the table names for
+the id counts once its header holds the id, in that directory when it lies under
+it and otherwise, under the sessions root, as another project's. No other
+project's files are listed and no whole index is loaded. The lookup of a saved
+id's target takes the table's answer that check read, so a saved id reads the
+table once; a new id reads it once more in the check made after the claim. On a
+store without an id table (file storage) every project bucket's files are judged
+as the launch directory's are. With
+`--session-dir`, only a session in that directory can be reopened; an id taken
+elsewhere is refused. `--fork` and `--no-session` always start a session under the
+given id and refuse an id already in use. A live session's ownership lease
+reserves its id even before its first write.
 
-When no stored session holds the id, `SessionManager.createWithSessionId()`
-creates the session object without touching the terminal's last-session record,
-claims the id's ownership lease for this process (on SQL storage, the claim the
-database confirms), and asks again whether a stored session holds the id. The
-first lookup reads the session directory as the launch loaded it; this second
-one is a real lookup again: it reads that directory once more and, on a store
-with an id table, the table once more (two reads for a new id on a claiming store), so it finds a session another launch stored in between. A claimless store also checks for another session after publishing its header and can make a third id-table lookup. If one
-does now, the launch resumes the session that lookup found. On file storage,
-without `--session-dir`, an archived session counts as stored, so a launch never
-starts a new session under an id that an archive holds. Otherwise the session's header is written at once, rather than
-with its first entry, so a later launch under the same id finds it, and only then
-is the terminal's record updated.
+The saved-id lookup uses the same filename-first rule as a whole id given to
+`--resume`: in the launch's session directory a file named for the id counts
+whatever its header holds, a file whose name holds no id (`current.jsonl`) counts
+when its header holds the id, and only a matching header opens. A file named for
+another id is inspected only when the id table names it for the id. On a store
+with an id table, a file of another project's directory that the table does not
+name for the id (one named for the id that holds another session, or one with no
+id in its name) is not found, and the launch starts a new session under the id;
+on a store without one, a file there named for the id reserves it whatever it
+holds, so a launch whose id only such a file names fails with
+`Session "<id>" not found.` When a file of the launch's session directory named
+for the id holds another session or no longer parses,
+`findUnlistedSessionContinuation` can select the copy that continues it; a
+replaced file in another project's directory is not followed.
+Startup keeps that selected target through argument normalization
+and manager creation, including the moved-directory prompt and continuation
+notice.
 
-The header is first published on the condition that its file does not exist yet,
-so a launch that drew the same file name (the same id at the same millisecond)
-loses there. A store with no ownership lease (a SQL store built without `claims`)
-still cannot make the held check atomic for two different file names: there each
-launch reads the store again once its own header is durable, and withdraws,
-deleting the header it wrote, when another session holds the id (on a store with
-an id table, a file the table names for the id whose header names it, read with
-no load of every path; elsewhere a file named for the id). At most
-one of them goes on; two that each see the other both lose. A launch that loses
-either way is refused as below: the other launch is creating the session now.
+Before opening a saved session, startup claims it, so refusal changes neither
+its transcript nor the terminal's last-session record. It waits as an explicit
+resume does: up to 35 seconds on PostgreSQL and MySQL, with a notice on stderr;
+on file storage it waits only under `OMP_SESSION_EXCLUSIVE=1`. A session still
+held by another live process is refused before any model call with exit status 1:
 
-Either way the session must be this process's. Before it opens a stored session,
-the launch claims it. While another live omp process owns it (holds its ownership
-lease), a resume would write this process's turns to a new sibling session under
-another id, or, under `OMP_SESSION_EXCLUSIVE=1`, stop at its first write. So the
-launch first waits for a holder that is ending, as an explicit resume does (on
-PostgreSQL and MySQL up to 35 s for its lease row to expire, saying so on stderr;
-on a SQLite file briefly, since its OS lock drops when the holder exits; on file
-storage only under `OMP_SESSION_EXCLUSIVE=1`), and then is refused, before any
-model call, with exit status 1 and
-`Session "<id>" is open in another running omp process. Stop that process, then run this command again to resume it.`
-A refused launch writes nothing: no session file, no change to the other
-process's session, and no change to the terminal's record that `--continue` reads.
+```text
+Session "<id>" is open in another running omp process. Stop that process, then run this command again to resume it.
+```
 
-On file storage and SQLite files the ownership lease is an OS lock local to one
-machine and one lease directory (`~/.omp/run/session-owners`), so only omp
-processes that share it exclude each other: one user's processes on one machine.
-Processes with separate homes, or in separate containers, that share a session
-directory or a SQLite file each take their own lease, and both write; they need
-PostgreSQL or MySQL, whose lease is a row in the database.
+The opened manager takes its own claim before startup releases the pre-open
+claim. The usual moved-directory prompt applies. A packed session moved to
+another machine still forks on open, unless `OMP_SESSION_EXCLUSIVE=1` keeps it
+in place, as with `--resume`.
 
-`--session-id` selects its session itself, so it is refused beside every other
-session selector: `--resume`/`-r`/`--session`, `--restore`, `--continue`/`-c`,
-`--fork`, `--no-session`, `--from-claude` and `--from-codex`. It is also refused in
-ACP mode (`--mode acp`, `omp acp`), which starts a session for each client request.
+For an unused id, startup first takes a confirmed ownership claim and checks
+again for a stored session. The first lookup reads the session directory as the
+launch loaded it; this check is a real lookup again: it reads that directory
+once more and, on a store with an id table, the table once more (two reads for a
+new id on a claiming store), so it finds a session another launch stored in
+between. If another launch stored it meanwhile, startup resumes that session.
+On file storage, without `--session-dir`, an archived session counts as stored,
+so a launch never starts a new session under an id that an archive holds. New
+sessions retain normal lazy persistence: creation
+claims the id and records a fresh terminal breadcrumb, and file storage writes
+the session file when the session acquires content or persistence is requested.
+SQL and other indexed stores publish the new header conditionally before
+recording the terminal breadcrumb; stores without ownership claims also check
+for another session holding the id after publishing (on a store with an id
+table, a file the table names for the id whose header names it, read with no
+load of every path, which can make a third id-table lookup; elsewhere a file
+named for the id) and delete their own header if they lose.
+
+File storage and SQLite use local OS locks under `~/.omp/run/session-owners`.
+Only processes sharing that directory exclude each other. Separate homes or
+containers sharing a transcript directory or SQLite database need PostgreSQL
+or MySQL for a lease enforced in the shared database.
+
+`--session-id` cannot accompany `--resume`/`-r`/`--session`, `--restore`,
+`--continue`/`-c`, `--from-claude` or `--from-codex`. It is also refused in ACP mode
+(`--mode acp`, `omp acp`), which starts a session for each client request.
 
 ## CLI `--restore`
 
@@ -565,13 +570,16 @@ session daemon relaunches omp panes with it after a crash: omp reports
 `omp_restore=1` (OSC 1337 user variable) beside its session file to say it
 understands the flag. `/restart` relaunches with it too.
 
-A subagent whose turn the process teardown cut off counts as left mid-turn, even
-though the teardown was clean: its owner's shutdown aborts the run with
-`INTERRUPTED_TURN_ERROR` and records its `session_exit` as a process exit
-(`postmortem.Reason.EXIT`), both for a first run the task executor drives and for
-a revived agent's turn the lifecycle teardown disposes. A top-level session that
-ends while the process goes on (an ACP session's close, the end of a `/security`
-scan) stops instead the turns of the subagents under it, a first run's or a
+A turn the process teardown cut off counts as left mid-turn, even though the
+teardown was clean: a process-exit dispose (`postmortem.Reason.EXIT`, also used by
+`/restart`) aborts the session's own turn with `INTERRUPTED_TURN_ERROR` and records
+its `session_exit` as a process exit. The task executor treats that abort of a
+foreground `task` call like the job manager's shutdown of a background one: it
+aborts the subagent's run the same way and disposes it with a process exit, as the
+lifecycle teardown does for a revived agent's turn.
+
+A top-level session that ends while the process goes on (an ACP session's close,
+the end of a `/security` scan) stops the turns of the subagents under it, a first run's or a
 revived agent's, then releases those subagents: no process exit is recorded,
 `--restore` leaves them, and none of them stays live after the session's end.
 The subagents of the other sessions the process serves go on.
@@ -598,9 +606,14 @@ The subagents of the other sessions the process serves go on.
    cut off without a `session_exit` record (a crash, SIGKILL or power loss records
    none) is first closed the way exit recovery closes one whose exit was recorded:
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
-   abort ends it. That turn is then retried as `/retry` does: a batch whose every
-   call was cut off runs again; otherwise the model answers from where the
-   transcript stops.
+   abort ends it. Restore follows `/retry`: a tool batch runs again only when
+   every result proves that the call never ran, and not once any call started.
+   Otherwise the model sees the saved results and continues from there. A call
+   that started a relaunched or already-run subagent gets a result that names
+   that subagent; calls are matched through `spawnCallId` in `session_init`,
+   with `parentToolCallId` as a legacy fallback. Whenever subagents were
+   relaunched, a hidden `restored-subagents` notice names them as well.
+   Restored subagents get the same rule for their own children.
 
 A turn that ended because no request could resolve its provider key, even after
 its retries (a `!command` apiKey that produced nothing, stored credentials that
@@ -638,7 +651,7 @@ a result written before the subagent's last turn began (its task prompt, or the
 message that woke it again): that result answered an earlier turn, and the
 parent waits on this one. A parent that holds the failed result acts on it
 itself. A restored turn, or `/retry`, that runs a batch again whose every result
-is an error leaves the batch's first run on a branch of its own, below the
+proves its call never ran leaves the batch's first run on a branch of its own, below the
 batch's reply; for a subagent spawned in the current conversation (its spawn
 record names a call there), a handover on such a branch counts too, also when
 the replay itself was cut off before its first result. Such a branch is known
@@ -653,7 +666,8 @@ branch the conversation went on with starts one of that reply's calls again
 before any new input, or `--restore` itself is about to run that batch again: it
 resumes the branch's turn, closes it (results for the calls left unfinished,
 then the interrupted-turn abort), and the batch's error results then follow the
-reply in the context, which is when `/retry` replays a batch. Records between
+reply in the context, which is when `/retry` replays a batch whose results prove
+its calls never ran. Records between
 them, such as a fallback revert's model change or an exit record, keep that; a
 context message between them (the eval snapshot a `/tree` move, a start or a
 compaction writes, a branch summary), a later reply, or a closing that gives the
@@ -670,6 +684,20 @@ a quit, `omp -c` and a `/restart` before any input), or the move's eval snapshot
 sits between the reply and its results (a `/tree` move, then a kill or a
 `/restart`). It does not count: the conversation they went on with never got
 those results.
+
+When a reply was replaced, an unrecorded spawn belongs to the selected branch
+only when a saved entry places the parent's return to it. The activation
+written by the current restore does not supply that evidence for the previous
+process. Earlier branch summaries and activation records still can.
+
+A restore never runs any tool of a batch again once any call in that batch has a
+`tool_execution_start` record: its effects may have happened, even when its result
+is unknown. The model answers from the saved or unknown outcome instead. With no
+started call, restore replays the batch but skips calls whose subagents it
+relaunched, or whose earlier restore skip says those subagents ran. Other calls
+of that unstarted batch run again. A skipped call records which subagents already
+do its work, or where to read their earlier result. Whenever subagents were
+relaunched, the hidden notice naming them is kept for either kind of batch.
 
 An abort while such a turn waits to retry ends it or leaves it by who gets its
 result:
@@ -739,21 +767,26 @@ This is startup-only behavior; there is no interactive `/continue` slash command
 
 ## Restart
 
-Interactive `/restart` performs normal teardown, flushes postmortem cleanup and
-stdout, then relaunches the CLI. `restartArgv()` preserves launch configuration
-flags but strips original prompts/`@file` positionals and one-shot session
-selectors (`--session`, `--resume`, `--restore`, `--continue`, `--fork`,
-`--session-id`, and foreign imports). It adds `--restore <session-file>` only
-when the session actually exists on disk, so the subagents the teardown cut off
-mid-turn go on in the new process (see [CLI `--restore`](#cli---restore)); an
-in-memory or never-materialized session restarts fresh. It asks the store
+Interactive `/restart` tears down as a process exit (`postmortem.Reason.EXIT`): the
+session's turn and every running subagent, foreground or background, are cut off
+rather than stopped. It then flushes postmortem cleanup and stdout and relaunches
+the CLI. `restartArgv()` preserves launch configuration flags but strips original
+prompts/`@file` positionals and one-shot session selectors (`--session`,
+`--resume`, `--restore`, `--continue`, `--fork`, `--session-id`, and foreign imports). The relaunch
+puts `--restore <session-file>` right after the command, only when the session
+actually exists on disk, so the
+new process goes on with what the teardown cut off exactly as it would after a
+crash (see [CLI `--restore`](#cli---restore)); an in-memory or never-materialized
+session restarts fresh. It asks the store
 after the teardown closed the session (`await isSessionOnDisk()`), which reads a
 key-indexed store's file by its key again when the close let go of it, so a
 session of another project's directory is restored too; a store that fails that
 read is reported, and nothing is relaunched.
 
-POSIX uses process-image replacement when available. Windows or a failed exec
-falls back to spawning the replacement with inherited terminal streams.
+POSIX uses process-image replacement when available. On Windows, a launcher
+keeps the terminal attached and starts each replacement after the old
+interactive process exits. It returns the final process's exit status. A failed
+POSIX exec falls back to spawning with inherited terminal streams.
 
 ## How session switching actually mutates runtime state
 
@@ -774,6 +807,18 @@ falls back to spawning the replacement with inherited terminal streams.
       `switchSession()` returns `false` when a before-switch hook cancels or cwd policy rejects the transition. A cross-project switch without a cwd-change callback is rejected rather than silently adopting the target cwd; callback rejection is also cancellation. The interactive selector checks this result and leaves the existing session/UI unchanged.
 
 If a throwing step in the guarded transition fails, `switchSession()` restores the captured session, agent queues/messages, tools/prompts, requested model with its list candidates and serving route, thinking/service-tier, provider/cache, memory, and checkpoint state; it reconnects the prior agent subscription and re-runs mode reconciliation before rethrowing.
+
+The outgoing session's claim remains held while the target loads and pending
+writes settle. A failed or refused switch restores that claim without an
+ownership gap. Reloading the same SQL-backed session keeps its id, journal and
+claim even when its transcript exists only in the database.
+
+SQL storage also permits only one independent journal writer per session in a
+single store. A second manager cannot co-write the first manager's journal; it
+moves to a sibling, or stops under `OMP_SESSION_EXCLUSIVE=1`. A coordinated
+same-journal handover, such as `cloneCurrentSession()`, can share the journal.
+A matching session id alone, including a copy of the transcript, gives no such
+authority.
 
 Normal resume switching opens an existing transcript. Because it delegates to
 `setSessionFile()`, a missing/empty explicit target can instead materialize a
@@ -829,7 +874,6 @@ When session manager is created with `SessionManager.inMemory()` (`--no-session`
 ## Known implementation caveats (as of current code)
 
 - `/share` custom-share failures do not degrade to the default encrypted share flow; they terminate the TUI command with an error.
-- `/export` argument tokenization does not preserve quoted paths with spaces.
 - `/delete` treats deletion as best-effort: it attempts to delete the current
   session JSONL and artifact directory, logs any deletion failure, and still
   creates and switches to a new session. A failed or partial deletion can leave

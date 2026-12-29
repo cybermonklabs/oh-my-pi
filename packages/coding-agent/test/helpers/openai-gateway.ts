@@ -19,7 +19,7 @@ const PATHS: Record<OpenAIGatewayApi, string> = {
 	"openai-completions": "/v1/chat/completions",
 };
 
-export const RESPONSES_GATEWAY_BASE_URL = "http://model-gateway.model-gateway.svc.cluster.local:4000/v1";
+export const RESPONSES_GATEWAY_BASE_URL = "http://responses-gateway.test.local:4000/v1";
 export const OPENAI_BASE_URL = "https://api.openai.com/v1";
 
 /**
@@ -35,7 +35,7 @@ export function openAIGatewayModelsYml(): string {
     apiKey: gateway-test-key
     compat:
       supportsStrictMode: true
-    models:
+${api === "openai-completions" ? "      thinkingFormat: openai\n" : ""}    models:
       - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}, promptCache: {short: 300, long: 3600}}
 `,
 	);

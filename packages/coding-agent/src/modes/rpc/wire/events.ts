@@ -12,6 +12,7 @@ export const eventDefs = {
 	AutoCompactionReason: "'threshold' | 'overflow' | 'idle' | 'incomplete'",
 	AutoCompactionAction: "'context-full' | 'remote' | 'handoff' | 'shake' | 'snapcompact'",
 	CacheWarmingPhase: "'streaming' | 'idle'",
+	CacheWarmingMethod: "'prewarm' | 'replay'",
 	CacheWarmingOutcome: "'hit' | 'miss' | 'error' | 'aborted'",
 	NotifyType: "'info' | 'warning' | 'error'",
 
@@ -95,7 +96,7 @@ export const eventDefs = {
 			type: "'manual_compaction_start'",
 			"mode?": doc("string", "The `/compact <mode>` subcommand, when one was given."),
 		},
-		"A manual compaction (`compact` command, `/compact`, extension `ctx.compact()`) began; the live turn is already aborted.",
+		"A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle.",
 	),
 	ManualCompactionEndEvent: doc(
 		{
@@ -134,13 +135,20 @@ export const eventDefs = {
 		),
 	},
 	CacheWarmingStartEvent: doc(
-		{ type: "'cache_warming_start'", phase: "CacheWarmingPhase", provider: "string", model: "string" },
+		{
+			type: "'cache_warming_start'",
+			phase: "CacheWarmingPhase",
+			method: "CacheWarmingMethod",
+			provider: "string",
+			model: "string",
+		},
 		"A prompt-cache refresh was handed to the provider.",
 	),
 	CacheWarmingEndEvent: doc(
 		{
 			type: "'cache_warming_end'",
 			phase: "CacheWarmingPhase",
+			method: "CacheWarmingMethod",
 			provider: "string",
 			model: "string",
 			outcome: "CacheWarmingOutcome",
@@ -195,29 +203,13 @@ export const eventDefs = {
 			liveSteered: absentAs(
 				doc(
 					"number.integer",
-					"Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.",
+					"Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.",
 				),
 				0,
 			),
 		},
 		"Coalesced snapshot of the displayable steering/follow-up queue, sent whenever it changes.",
 	),
-	UserWaitStartEvent: doc(
-		{
-			type: "'user_wait_start'",
-			prompt: doc("string", "What the session is asking a person to decide."),
-			"kind?": doc(
-				"'permission' | 'question'",
-				"Whether the dialog approves an operation or asks a question; absent when its opener named no classification.",
-			),
-			"toolCalls?": doc(
-				"string[]",
-				"Every tool call whose dialog is open, oldest first; absent when no open dialog belongs to one. A call that leaves this list between frames has had its own dialog answered, which is not the same moment as the last dialog settling.",
-			),
-		},
-		"The session opened a dialog only a person can answer and the turn is held until it settles.",
-	),
-	UserWaitEndEvent: doc({ type: "'user_wait_end'" }, "The last dialog waiting on a person settled; the turn goes on."),
 
 	RpcAgentEvent: doc(
 		[
@@ -254,8 +246,6 @@ export const eventDefs = {
 			"ThinkingLevelChangedEvent",
 			"GoalUpdatedEvent",
 			"QueueUpdateEvent",
-			"UserWaitStartEvent",
-			"UserWaitEndEvent",
 		].join(" | "),
 		"A session event, discriminated by `type`; `set_event_filter` selects which are sent.",
 	),

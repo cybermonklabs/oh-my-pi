@@ -1,4 +1,4 @@
-import { type FileDiagnosticsResult } from "@oh-my-pi/pi-tui/tools/lsp";
+import type { FileDiagnosticsResult, IncompleteDiagnostics } from "../tools/details/lsp";
 import * as fs from "node:fs";
 import path from "node:path";
 import { isRecord, logger, untilAborted, toError } from "@oh-my-pi/pi-utils";
@@ -12,11 +12,13 @@ import {
 	supportsDocumentDiagnostics,
 	waitForProjectLoaded,
 } from "./client";
-import { getLinterClient } from "./clients";
-import { hasRootMarkerAncestor } from "./config";
+import { runLinterRequest } from "./clients";
+import { NoBiomeProjectError } from "./clients/biome-project";
+import { hasRootMarkerAncestor, type LspSourcePolicy } from "./config";
 import { applyTextEditsToString } from "./edits";
 import { resolveFormatOptions } from "./format-options";
 import { isProjectAwareLspServer } from "./servers";
+import type { LspSession } from "./session";
 import type {
 	Diagnostic,
 	Location,
@@ -28,19 +30,17 @@ import type {
 	TextEdit,
 } from "./types";
 import {
-	fileToUri,
 	formatDiagnostic,
 	formatDiagnosticsSummary,
 	formatLocation,
 	mergeDiagnosticLists,
 	readLocationContext,
-	sortDiagnostics,
-	uriToFile,
+	uniqueSortedDiagnostics,
 } from "./utils";
+import { fileToUri, uriToFile } from "./uri";
 
 const DIAGNOSTIC_MESSAGE_LIMIT = 50;
 export const SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS = 3000;
-export const BATCH_DIAGNOSTICS_WAIT_TIMEOUT_MS = 400;
 const DIAGNOSTICS_POLL_MS = 100;
 /** Build-status notifications for a document that did not change arrive ~10–90 ms apart. */
 const BUILD_STATUS_POLL_MS = 20;
@@ -89,9 +89,17 @@ export const WORKSPACE_SYMBOL_LIMIT = 200;
  * Summary for a file some servers sent no fresh report on, appended to the summary of
  * the reports that did arrive, so the file never reads as clean.
  */
-export function unreportedSummary(servers: readonly string[], reported?: string): string {
-	const unverified = `no diagnostics report yet from ${servers.join(", ")}`;
-	return reported ? `${reported}; ${unverified}` : unverified;
+export function unreportedSummary(
+	servers: readonly string[],
+	reported?: string,
+	incomplete: readonly IncompleteDiagnostics[] = [],
+): string {
+	const status = [
+		...(reported ? [reported] : []),
+		...(servers.length ? [`no diagnostics report yet from ${servers.join(", ")}`] : []),
+		...incomplete.map(failure => `diagnostics incomplete: ${failure.server}: ${failure.reason}`),
+	];
+	return status.join("; ") || "OK";
 }
 
 export const PROJECT_INDEXED_ACTIONS: ReadonlySet<string> = new Set([
@@ -547,6 +555,8 @@ export type ServerVersionMap = Map<string, number>;
 
 interface GetDiagnosticsForFileOptions {
 	signal?: AbortSignal;
+	lspSession?: LspSession;
+	sourcePolicy?: LspSourcePolicy;
 	minVersions?: ServerVersionMap;
 	expectedDocumentVersions?: ServerVersionMap;
 	/** Per-server wait budget (ms). Defaults to {@link SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS}. */
@@ -625,16 +635,16 @@ export async function getDiagnosticsForFile(
 	const uri = fileToUri(absolutePath);
 	const relPath = formatPathRelativeToCwd(absolutePath, cwd);
 	const allDiagnostics: Diagnostic[] = [];
+	/** The server whose report produced each collected diagnostic. */
+	const diagnosticServers = new Map<Diagnostic, string>();
 	const serverNames: string[] = [];
 
 	// Wait for diagnostics from all servers in parallel. Each server's whole
 	// pipeline is wrapped in a hard wall-clock bound: the caller's signal is
 	// typically user-abort-only (never fires on its own), and both `sendRequest`
 	// during client init (no default timeout when a signal is present) and
-	// custom `LinterClient.lint` (no signal at all) can otherwise block forever
-	// on a wedged server (issue #4910). A server that overruns its budget is
-	// rejected by `untilAborted`, lands as a rejected `allSettled` entry, and is
-	// simply skipped for this round — the edit still returns.
+	// custom linters can otherwise block forever on a wedged server. Preserve
+	// rejected outcomes with server identity rather than treating them as clean.
 	const results = await Promise.allSettled(
 		servers.map(([serverName, serverConfig]) => {
 			const budgetSignal = AbortSignal.timeout(pipelineBudgetMs);
@@ -643,8 +653,16 @@ export async function getDiagnosticsForFile(
 				throwIfAborted(boundSignal);
 				// Use custom linter client if configured
 				if (serverConfig.createClient) {
-					const linterClient = getLinterClient(serverName, serverConfig, cwd);
-					const diagnostics = await linterClient.lint(absolutePath, boundSignal);
+					const diagnostics = await runLinterRequest(
+						serverName,
+						serverConfig,
+						cwd,
+						absolutePath,
+						(client, requestSignal) => client.lint(absolutePath, requestSignal, pipelineBudgetMs),
+						boundSignal,
+						options.lspSession,
+						options.sourcePolicy,
+					);
 					return { serverName, serverConfig, diagnostics };
 				}
 
@@ -667,8 +685,14 @@ export async function getDiagnosticsForFile(
 	);
 
 	const unreported: string[] = [];
-	for (const result of results) {
-		if (result.status !== "fulfilled") continue;
+	const incomplete: IncompleteDiagnostics[] = [];
+	for (const [index, result] of results.entries()) {
+		if (result.status === "rejected") {
+			// Biome does not apply to a file outside every Biome project; that is not an unusable report.
+			if (result.reason instanceof NoBiomeProjectError) continue;
+			incomplete.push({ server: servers[index]![0], reason: toError(result.reason).message });
+			continue;
+		}
 		// A server that sent no fresh report leaves the file unverified: counting it
 		// as a server that answered would report the file as clean.
 		if (result.value.diagnostics === undefined) {
@@ -676,55 +700,51 @@ export async function getDiagnosticsForFile(
 			continue;
 		}
 		serverNames.push(result.value.serverName);
-		allDiagnostics.push(
-			...filterOrphanProjectDiagnostics(
-				absolutePath,
-				result.value.serverName,
-				result.value.serverConfig,
-				result.value.diagnostics,
-			),
+		const diagnostics = filterOrphanProjectDiagnostics(
+			absolutePath,
+			result.value.serverName,
+			result.value.serverConfig,
+			result.value.diagnostics,
 		);
+		allDiagnostics.push(...diagnostics);
+		for (const diagnostic of diagnostics) {
+			if (!diagnosticServers.has(diagnostic)) diagnosticServers.set(diagnostic, result.value.serverName);
+		}
 	}
 
-	if (serverNames.length === 0 && unreported.length === 0) {
-		return undefined;
-	}
-	const server = [...serverNames, ...unreported].join(", ");
+	if (serverNames.length === 0 && unreported.length === 0 && incomplete.length === 0) return undefined;
+	const server = [...serverNames, ...unreported, ...incomplete.map(failure => failure.server)].join(", ");
 	const unreportedField = unreported.length > 0 ? unreported : undefined;
+	const incompleteField = incomplete.length > 0 ? incomplete : undefined;
 
 	if (allDiagnostics.length === 0) {
 		return {
 			server,
 			messages: [],
-			summary: unreportedField ? unreportedSummary(unreportedField) : "OK",
+			summary: unreportedSummary(unreported, undefined, incomplete),
 			errored: false,
 			unreported: unreportedField,
+			incomplete: incompleteField,
 		};
 	}
 
-	// Deduplicate diagnostics by range + message (different servers might report similar issues)
-	const seen = new Set<string>();
-	const uniqueDiagnostics: Diagnostic[] = [];
-	for (const d of allDiagnostics) {
-		const key = `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.message}`;
-		if (!seen.has(key)) {
-			seen.add(key);
-			uniqueDiagnostics.push(d);
-		}
-	}
-
-	sortDiagnostics(uniqueDiagnostics);
+	const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
 	const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
 	const limited = limitDiagnosticMessages(formatted);
+	// `limited` is a prefix of `formatted`, which follows `uniqueDiagnostics` entry for entry.
+	// A duplicate kept its first report, so that report's server is the one recorded.
+	const messageServers = uniqueDiagnostics.slice(0, limited.length).map(d => diagnosticServers.get(d)!);
 	const summary = formatDiagnosticsSummary(uniqueDiagnostics);
 	const hasErrors = uniqueDiagnostics.some(d => d.severity === 1);
 
 	return {
 		server,
 		messages: limited,
-		summary: unreportedField ? unreportedSummary(unreportedField, summary) : summary,
+		messageServers,
+		summary: unreportedSummary(unreported, summary, incomplete),
 		errored: hasErrors,
 		unreported: unreportedField,
+		incomplete: incompleteField,
 	};
 }
 
@@ -753,6 +773,8 @@ export async function formatContent(
 	cwd: string,
 	servers: Array<[string, ServerConfig]>,
 	signal?: AbortSignal,
+	lspSession?: LspSession,
+	sourcePolicy?: LspSourcePolicy,
 ): Promise<FormatContentResult> {
 	if (servers.length === 0) {
 		// No formatters configured at all
@@ -778,8 +800,16 @@ export async function formatContent(
 			throwIfAborted(signal);
 			// Use custom linter client if configured
 			if (serverConfig.createClient) {
-				const linterClient = getLinterClient(serverName, serverConfig, cwd);
-				const formattedContent = await linterClient.format(absolutePath, content);
+				const formattedContent = await runLinterRequest(
+					serverName,
+					serverConfig,
+					cwd,
+					absolutePath,
+					(client, requestSignal) => client.format(absolutePath, content, requestSignal),
+					signal,
+					lspSession,
+					sourcePolicy,
+				);
 				return { content: formattedContent, failed: false, unsupported: false };
 			}
 
@@ -811,7 +841,9 @@ export async function formatContent(
 
 			// Apply edits in-memory and return
 			return { content: applyTextEditsToString(content, edits), failed: false, unsupported: false };
-		} catch {
+		} catch (error) {
+			// Biome does not apply to a file outside every Biome project, so it formats nothing there.
+			if (error instanceof NoBiomeProjectError) continue;
 			// A formatter was available but the request failed;
 			// record the failure and try the next server
 			hadFailure = true;

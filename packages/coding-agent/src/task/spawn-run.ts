@@ -9,9 +9,10 @@
  * a run that advanced before adoption is not rendered as pending.
  */
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import type { TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import type { TaskToolDetails } from "./task-details";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
+import { turnAbortKind } from "../session/exit-diagnostics";
 import { TOOLS_SOURCE_LABEL } from "./widget-inputs";
 
 /** Wall-clock stamps a spawn reports to the executor: call time and permit time. */
@@ -56,6 +57,7 @@ export class SpawnRun {
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
 	#retainedCleanup: (() => Promise<void>) | undefined;
 	#discarded = false;
+	readonly #retire: (() => Promise<void>) | undefined;
 	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
 	 * source of its job widget; closed once the run settles.
@@ -66,12 +68,18 @@ export class SpawnRun {
 	/** The run's payload; rejects only when `started` does. */
 	readonly result: Promise<AgentToolResult<TaskToolDetails>>;
 
-	/** Acquire a permit, then run `body` and release the permit when it settles. */
+	/**
+	 * Acquire a permit, then run `body` and release the permit when it settles.
+	 * `retire` kills the agent a discarded run registered once that run settles, unless
+	 * `discard()` received a cut-off abort reason (`turnAbortKind(abortReason) === "cutOff"`).
+	 */
 	constructor(
 		permit: SpawnPermit,
 		body: (run: SpawnRunBody) => Promise<AgentToolResult<TaskToolDetails>>,
 		readonly identity: SpawnIdentity,
+		retire?: () => Promise<void>,
 	) {
+		this.#retire = retire;
 		const invokedAt = Date.now();
 		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
 		this.result = this.started.then(async timing => {
@@ -125,16 +133,23 @@ export class SpawnRun {
 	}
 
 	/**
-	 * Abort an unadopted run and drop anything it retained; nothing ever consumes its result.
-	 * The run aborts with `abortReason`: by default an error naming `reason`, which stops a
-	 * sync run's turn; a discard caused by the call's own abort passes that abort's reason,
-	 * so the run stops or is cut off with it, as its parent's turn is.
+	 * Abort the run and drop anything it retained. By default, `abortReason` is
+	 * an error naming `reason`, which stops the run.
+	 * Retirement is skipped whenever `turnAbortKind(abortReason) === "cutOff"`.
+	 * For example, `task/index.ts` passes the parent's process-exit reason when
+	 * discarding an adopted run the call never invoked. `task/restore.ts` resumes
+	 * its subagent as a continuing background job, without replaying the parent's call.
+	 * Unadopted speculative discards and stop-kind discards still retire their
+	 * agents once the run settles, so unowned launches do not remain resumable.
 	 */
 	discard(reason: string, abortReason: unknown = new Error(reason)): void {
+		if (this.#discarded) return;
 		this.#discarded = true;
 		this.#controller.abort(abortReason);
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;
 		if (retained) void retained();
+		const retire = this.#retire;
+		if (retire && turnAbortKind(abortReason) !== "cutOff") void this.result.then(retire, retire);
 	}
 }

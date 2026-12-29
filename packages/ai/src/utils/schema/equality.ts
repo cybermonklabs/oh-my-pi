@@ -2,14 +2,7 @@ import { jsonDeepEquals } from "@oh-my-pi/pi-utils";
 import type { JsonObject } from "./types";
 import { isJsonObject } from "./types";
 
-/**
- * Whether two JSON values are equal ({@link jsonDeepEquals}): primitives as
- * `Object.is` compares them, arrays element by element, and objects with the
- * same keys holding equal values, at any depth `JSON.parse` reads (`const`,
- * `enum` and `uniqueItems` compare a tool call's arguments). A value JSON does
- * not hold (a `Date`, a `Map`, a class instance, a key holding `undefined`)
- * compares as `Bun.deepEquals` compares it.
- */
+/** Compare JSON at any depth, and non-JSON values by their value rather than their enumerable keys. */
 export function areJsonValuesEqual(left: unknown, right: unknown): boolean {
 	return jsonDeepEquals(left, right);
 }

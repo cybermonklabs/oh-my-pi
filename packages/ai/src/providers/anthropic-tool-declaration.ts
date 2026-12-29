@@ -33,8 +33,7 @@ export function declareAnthropicTools(
 	for (const tool of inactiveTools ?? []) {
 		if (!definitions.has(tool.name)) definitions.set(tool.name, tool);
 	}
-	// A declared name without a definition cannot be re-sent: accepted cache miss (e.g. a resumed transcript that
-	// stores no definition of it).
+	// A declared name without a definition cannot be re-sent: accepted cache miss (e.g. after a resume).
 	const declared = latest ? latest.declared.filter(name => definitions.has(name)) : tools.map(tool => tool.name);
 	const declaredSet = new Set(declared);
 	const deferred = new Set<string>();
@@ -52,6 +51,13 @@ export function declareAnthropicTools(
 		// conversation gaining tools, or a resume that kept none of the loaded
 		// ones), so load them all and let the controls replay availability.
 		if (declared.every(name => deferred.has(name))) deferred.clear();
+	} else if (tools.length > 0) {
+		for (const tool of inactiveTools ?? []) {
+			if (declaredSet.has(tool.name)) continue;
+			declared.push(tool.name);
+			declaredSet.add(tool.name);
+			deferred.add(tool.name);
+		}
 	}
 	const declaredTools: Tool[] = [];
 	for (const name of declared) {

@@ -110,14 +110,14 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 		// Notify all waiting consumers that we're done
 		while (this.waiting.length > 0) {
 			const waiter = this.waiting.shift()!;
-			waiter.resolve({ value: undefined as any, done: true });
+			waiter.resolve({ value: undefined, done: true });
 		}
 	}
 
 	endWaiting(): void {
 		while (this.waiting.length > 0) {
 			const waiter = this.waiting.shift()!;
-			waiter.resolve({ value: undefined as any, done: true });
+			waiter.resolve({ value: undefined, done: true });
 		}
 	}
 
@@ -216,7 +216,13 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 }
 
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
-	constructor() {
+	/** When each open thinking block's `thinking_start` passed (`performance.now()`), by content index. */
+	readonly #thinkingSince: Map<number, number> | undefined;
+	/** Each ended thinking block's duration (ms), by content index, for the final message. */
+	readonly #thinkingTook: Map<number, number> | undefined;
+
+	/** Disable local timing when a proxy's server owns the final thinking metadata. */
+	constructor(trackThinking = true) {
 		super(
 			event => event.type === "done" || event.type === "error",
 			event => {
@@ -228,10 +234,15 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 				throw new AIError.ProviderResponseError("Unexpected event type for final result", { kind: "envelope" });
 			},
 		);
+		if (trackThinking) {
+			this.#thinkingSince = new Map();
+			this.#thinkingTook = new Map();
+		}
 	}
 
 	override push(event: AssistantMessageEvent): void {
 		if (this.done) return;
+		this.#timeThinking(event);
 
 		if (event.type === "error" && event.error.stopReason === "error") {
 			// A call a guard held ends on the hold's failure, whichever transport built the reply.
@@ -247,6 +258,39 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 		}
 
 		this.deliver(event);
+	}
+
+	/**
+	 * Stamps each thinking block's {@link ThinkingContent.duration}: every provider's reasoning
+	 * passes here, so the persisted message keeps how long the model thought. The final message
+	 * gets the stamps too, by content index, when the provider built it from fresh blocks.
+	 */
+	#timeThinking(event: AssistantMessageEvent): void {
+		switch (event.type) {
+			case "thinking_start":
+				this.#thinkingSince?.set(event.contentIndex, performance.now());
+				return;
+			case "thinking_end": {
+				const starts = this.#thinkingSince;
+				const durations = this.#thinkingTook;
+				if (!starts || !durations) return;
+				const since = starts.get(event.contentIndex);
+				if (since === undefined) return;
+				starts.delete(event.contentIndex);
+				const took = Math.round(performance.now() - since);
+				durations.set(event.contentIndex, took);
+				stampThinking(event.partial, event.contentIndex, took);
+				return;
+			}
+			case "done":
+			case "error": {
+				const durations = this.#thinkingTook;
+				if (!durations) return;
+				const message = event.type === "done" ? event.message : event.error;
+				for (const [index, took] of durations) stampThinking(message, index, took);
+				return;
+			}
+		}
 	}
 
 	override end(result?: AssistantMessage): void {
@@ -268,6 +312,12 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 		}
 		this.endWaiting();
 	}
+}
+
+/** Sets the duration of `message`'s thinking block at `index` when it has none yet. */
+function stampThinking(message: AssistantMessage, index: number, took: number): void {
+	const block = message.content[index];
+	if (block?.type === "thinking" && block.duration === undefined) block.duration = took;
 }
 
 /** Create an assistant-message event stream for legacy extension providers. */

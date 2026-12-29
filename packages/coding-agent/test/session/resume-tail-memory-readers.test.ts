@@ -19,12 +19,8 @@ import {
 import { persistRetainedThrough, toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import type { HindsightConversationTracking } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import {
-	loadMnemopi,
-	loadMnemopiCore,
-	MnemopiSessionState,
-	setMnemopiSessionState,
-} from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -125,8 +121,12 @@ async function initSettings(engine: Engine): Promise<void> {
 	await Settings.init({ agentDir: directory().path(), inMemory: true, overrides: settingsFor(engine) });
 }
 
+/**
+ * Turn `turn`'s question. Hindsight caps an automatic recall query at `HINDSIGHT_RECALL_MAX_QUERY_TOKENS` (500, from
+ * upstream 24b96885f37), so two questions and their answers must fit in it for a three-turn query to keep turn 4.
+ */
 function question(turn: number): string {
-	return `question ${turn}: ${`stored-user-${turn} `.repeat(80)}`;
+	return `question ${turn}: ${`stored-user-${turn} `.repeat(20)}`;
 }
 
 function turn(manager: SessionManager, number: number): { user: string; result: string; answer: string } {
@@ -343,6 +343,7 @@ function mnemopi(manager: SessionManager): MnemopiProcess {
 		modelRegistry: { getApiKeyForProvider: async () => undefined, resolver: () => async () => undefined },
 		getXdevToolEntries: () => [],
 		getHindsightSessionState: () => undefined,
+		getToolByName: () => undefined,
 		emitNotice: () => {},
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			listeners.add(listener);
@@ -426,7 +427,7 @@ function hindsightReader(engine: Exclude<Engine, "mnemopi">, manager: SessionMan
 		state: process.state,
 		bank,
 		recall: (prompt: string) => process.state.beforeAgentStartPrompt(prompt),
-		retain: () => process.state.maybeRetainOnAgentEnd(),
+		retain: () => process.endTurn(),
 		position: () => process.state.lastRetainedTurn,
 		force: () => process.state.forceRetainCurrentSession(),
 		queries: () => query.mock.calls.map(([, text]) => text),
@@ -534,7 +535,7 @@ function appendProcess(manager: SessionManager, bankId: string, everyNTurns: num
 	);
 	cleanup.push(() => omp.state.dispose());
 	return {
-		retain: () => omp.state.maybeRetainOnAgentEnd(),
+		retain: () => omp.endTurn(),
 		transcripts: () => bank.retains.map(request => request.transcript),
 	};
 }
@@ -1628,6 +1629,15 @@ describe("SDK memory readers and range admission", () => {
 				scope: data.scope,
 				metadataOnly: true,
 			}).retained;
+			// Mnemopi opens its bank asynchronously (on its store worker) before it installs the session's state, and the
+			// SDK starts memory in the background: the prompt recalls through Mnemopi only once that state exists. Nothing
+			// exposes that start's promise and fake timers cannot advance the worker, so this polls for the state, as
+			// test/advisor-memory.test.ts does.
+			if (engine === "mnemopi") {
+				for (let attempt = 0; !opened.session.getMnemopiSessionState() && attempt < 100; attempt++) {
+					await Bun.sleep(10);
+				}
+			}
 			const warn = vi.spyOn(logger, "warn");
 			vi.spyOn(store.storage, "readBytesRange").mockRejectedValue(new Error("SDK recall body temporarily absent"));
 			await opened.session.prompt("Complete this new user turn despite the missing older memory.");

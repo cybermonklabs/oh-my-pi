@@ -99,6 +99,7 @@ async function serveAcp(
 	const stopServing = new Error("stop ACP server");
 	let served = false;
 	const { parsed, raw } = acpArgs(extra, dir.join("sessions"));
+	const disposers: Array<() => void> = [];
 	try {
 		await runRootCommand(parsed, raw, {
 			discoverAuthStorage: async () => authStorage,
@@ -108,6 +109,9 @@ async function serveAcp(
 					sessionManager: options?.sessionManager,
 					extensionRunner: undefined,
 					model: undefined,
+					// U's ACP factory registers the scoped-model settings listener on each new session.
+					setScopedModelsRefresher: () => {},
+					addDisposer: (dispose: () => void) => disposers.push(dispose),
 					dispose: async () => {},
 				} as unknown as AgentSession;
 				return { session, setToolUIContext: () => {} } as unknown as CreateAgentSessionResult;
@@ -125,6 +129,7 @@ async function serveAcp(
 		else process.env.OMP_SESSION_STORAGE = saved.kind;
 		if (saved.dsnFile === undefined) delete process.env.OMP_SESSION_SQL_DSN_FILE;
 		else process.env.OMP_SESSION_SQL_DSN_FILE = saved.dsnFile;
+		for (const dispose of disposers.splice(0)) dispose();
 		logger.endTiming();
 		authStorage.close();
 	}
@@ -206,7 +211,7 @@ describe("omp --mode acp under session.storage: sql", () => {
 		const refusals: Record<string, string | undefined> = {};
 		const refusal = async (promise: Promise<unknown>): Promise<string | undefined> => {
 			const error = await rejection(promise);
-			return error && `${String((error as { code?: unknown }).code)} ${error.message}`;
+			return error && `${String("code" in error ? error.code : undefined)} ${error.message}`;
 		};
 		let capabilities: unknown;
 		await serveAcp(dir, `sqlite://${databasePath}`, ["--no-session"], async (createAcpSession, options) => {

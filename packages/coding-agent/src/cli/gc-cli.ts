@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { constants as fsConstants, type Stats } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Readable } from "node:stream";
@@ -7,6 +7,7 @@ import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import { isCompressScratchPath } from "@oh-my-pi/omp-stats/parser";
 import {
+	errorMessage,
 	ConcatSink,
 	formatBytes,
 	getAgentDir,
@@ -19,29 +20,32 @@ import {
 	getSessionsDir,
 	getTerminalSessionsDir,
 	hashPath,
-	isPidAlive,
 	normalizePathForComparison,
+	pathExists,
 	readLines,
 	type FileLockHandle,
 } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
-import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath, type SessionBlobSweep } from "../session/blob-store";
+import { BLOB_STAGING_RE, blobStagingPath, type SessionBlobSweep, type SessionBlobTier } from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
+import { sessionArtifactsPath, sqliteNumber } from "../session/session-db-purge";
 import {
 	findArchivedSessionFiles,
 	getArchivedSessionsDir,
 	inflateArchivedBytes,
 	inflateArchivedTranscript,
+	type IncompleteSessionRestore,
 	isArchivedSessionPath,
 	listArchivedSessionFiles,
+	listIncompleteSessionRestores,
 	liveSessionPathForArchive,
 	restoreArchivedSessionLocked,
 } from "../session/session-archive";
 import { codeOf, statIfPresent, withGcLock } from "../session/gc-lock";
-import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
+import { collectBlobRefHashes, readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import {
 	FileSessionStorage,
 	retryRacedRead,
@@ -79,7 +83,8 @@ import { applyStrip, planStrip, type StripPlan } from "./gc-strip";
 import { createProgressTracker, type ProgressOutput, type ProgressTracker } from "./progress-reporter";
 
 const BLOB_FILE_RE = /^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/;
-const BLOB_REF_RE = /\bblob:sha256:([a-f0-9]{64})\b/gi;
+/** A blob reference spelled out in a line's raw text; see {@link collectBlobHashesFromText}. */
+const SPELLED_BLOB_REF_RE = /\bblob:sha256:([a-f0-9]{64})\b/gi;
 const JSONL_GLOB = new Bun.Glob("**/*.jsonl");
 /** Top-level transcripts: `<sessionsRoot>/<cwd>/<id>.jsonl`. */
 const TRANSCRIPT_GLOB = new Bun.Glob("*/*.jsonl");
@@ -110,17 +115,14 @@ const STALE_POINTER_GRACE_MS = DAY_MS;
 const LOCAL_SESSION_FILES = new FileSessionStorage();
 /** Sessions (and archived transcripts) stripped at once, so one's reads overlap another's writes. */
 const STRIP_CONCURRENCY = 8;
+/** How long a WAL checkpoint waits on active readers/writers before reporting the database busy. */
+const WAL_CHECKPOINT_BUSY_TIMEOUT_MS = 5000;
 
 export interface GcCommandFlags {
 	apply?: boolean;
 	json?: boolean;
 	agentDir?: string;
 	blobs?: boolean;
-	/**
-	 * With the blob phase under SQL session storage: write the references of every stored transcript's
-	 * blobs, then the mark that later sweeps take the blobs stored sessions name from the references.
-	 */
-	backfillRefs?: boolean;
 	archive?: boolean;
 	wal?: boolean;
 	stale?: boolean;
@@ -141,6 +143,8 @@ export interface GcCommandArgs {
 	flags: GcCommandFlags;
 	/** Where to draw transient per-step progress bars; drawn only on a TTY, none when omitted. */
 	progress?: ProgressOutput;
+	/** SQLite busy timeout for WAL checkpoints; defaults to {@link WAL_CHECKPOINT_BUSY_TIMEOUT_MS}. Tests shorten it. */
+	walBusyTimeoutMs?: number;
 }
 
 export interface BlobGcResult {
@@ -152,13 +156,6 @@ export interface BlobGcResult {
 	errors: string[];
 	/** Under SQL session storage: the blob table's rows no session names (see `SessionBlobTier.sweep`). */
 	table?: SessionBlobSweep;
-	/**
-	 * Set under SQL session storage when the blobs stored sessions name came from the references table, whose
-	 * mark a full backfill wrote, and no stored transcript was read.
-	 */
-	fromReferences?: true;
-	/** `--backfill-refs`: the stored sessions whose blob references it wrote, and whether it wrote the mark. */
-	backfill?: { sessions: number; marked: boolean };
 }
 
 export interface ArchiveGcResult {
@@ -329,16 +326,12 @@ interface ResolvedGcOptions {
 	json: boolean;
 	agentDir: string;
 	runBlobs: boolean;
-	/** `--backfill-refs`: see {@link GcCommandFlags.backfillRefs}. */
-	backfillRefs: boolean;
 	runArchive: boolean;
 	runWal: boolean;
 	runStale: boolean;
 	runCompress: boolean;
 	/** Set by `--restore`; it runs alone, since no sweep may race a restore. */
 	restoreTarget?: string;
-	/** Phase flags the caller passed, so `--restore` can refuse to drop them. */
-	explicitPhases: string[];
 	runStrip: boolean;
 	coldArchiveAfterDays: number;
 	retainNewestGlobal: number;
@@ -347,6 +340,7 @@ interface ResolvedGcOptions {
 	staleRetainDays: number;
 	compressAfterDays: number;
 	stripAfterDays: number;
+	walBusyTimeoutMs: number;
 	/** Wraps each slow per-item loop in a progress bar. */
 	track: ProgressTracker;
 }
@@ -367,15 +361,25 @@ function numberSetting(value: number | undefined, fallback: unknown, defaultValu
 	return normalizeNumberSetting(fallback, defaultValue);
 }
 
-async function resolveOptions({ flags, progress }: GcCommandArgs): Promise<ResolvedGcOptions> {
+async function resolveOptions({
+	flags,
+	progress,
+	walBusyTimeoutMs = WAL_CHECKPOINT_BUSY_TIMEOUT_MS,
+}: GcCommandArgs): Promise<ResolvedGcOptions> {
 	const agentDir = path.resolve(flags.agentDir ?? getAgentDir());
-	const selected =
-		flags.blobs === true ||
-		flags.archive === true ||
-		flags.wal === true ||
-		flags.stale === true ||
-		flags.compress === true ||
-		flags.strip === true;
+	const restoreTarget = flags.restore?.trim();
+	if (restoreTarget !== undefined && restoreTarget.length === 0) {
+		throw new Error("--restore requires a non-empty session id or archive path");
+	}
+	const explicitPhases = (["blobs", "archive", "wal", "stale", "compress", "strip"] as const).filter(
+		phase => flags[phase] === true,
+	);
+	if (restoreTarget !== undefined && explicitPhases.length > 0) {
+		// Refuse before loading settings or running maintenance, rather than
+		// reporting success for phase flags the restore would silently skip.
+		throw new Error(`--restore runs alone; drop ${explicitPhases.map(flag => `--${flag}`).join(" ")}`);
+	}
+	const selected = explicitPhases.length > 0;
 	const archiveSelected = selected && flags.archive === true;
 	const staleSelected = selected && flags.stale === true;
 	const compressSelected = selected && flags.compress === true;
@@ -400,12 +404,8 @@ async function resolveOptions({ flags, progress }: GcCommandArgs): Promise<Resol
 		apply: flags.apply === true,
 		json: flags.json === true,
 		agentDir,
-		restoreTarget: flags.restore?.trim() || undefined,
-		explicitPhases: (["blobs", "archive", "wal", "stale", "compress"] as const).filter(
-			phase => flags[phase] === true,
-		),
+		restoreTarget,
 		runBlobs: selected ? flags.blobs === true : read(cfgGcBlobs),
-		backfillRefs: flags.backfillRefs === true,
 		runArchive: selected ? flags.archive === true : read(cfgGcArchive),
 		runWal: selected ? flags.wal === true : read(cfgGcWal),
 		runStale: selected ? flags.stale === true : read(cfgGcStale),
@@ -438,6 +438,7 @@ async function resolveOptions({ flags, progress }: GcCommandArgs): Promise<Resol
 			cfgGcCompressAfterDays.default,
 		),
 		stripAfterDays: numberSetting(flags.stripAfterDays, read(cfgGcStripAfterDays), cfgGcStripAfterDays.default),
+		walBusyTimeoutMs,
 		track: createProgressTracker(progress),
 	};
 }
@@ -454,20 +455,6 @@ export function collectGcErrors(result: GcResult): string[] {
 		// line asked for cannot be done, so the run fails.
 		...(result.refused ?? []).filter(refusal => refusal.requested).map(r => `${r.phase}: ${r.reason}`),
 	];
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
-async function pathExists(target: string): Promise<boolean> {
-	try {
-		await fs.stat(target);
-		return true;
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return false;
-		throw error;
-	}
 }
 
 /** Small registry/breadcrumb marker files; a missing file reads as empty. */
@@ -506,15 +493,14 @@ async function scanSessionLines(
 }
 
 /**
- * Every transcript below `root`, links followed.
+ * Sorted absolute paths of the files under `root` that `glob` matches, links followed; none when `root` is missing.
  *
  * `followSymlinks` because a transcript placed in a session directory as a
  * symlink is a transcript like any other — `FileSessionStorage.listFilesSync`
- * already treats one that way — and a blob it references must not be swept
- * as unreferenced because this walk could not see the file that references
- * it.
+ * already treats one that way — and a blob it references or a pending nested
+ * session must not be missed because this walk could not see the link.
  */
-async function scanSessionTree(glob: Bun.Glob, root: string): Promise<string[]> {
+async function collectGlobFiles(glob: Bun.Glob, root: string): Promise<string[]> {
 	try {
 		const files = await Array.fromAsync(glob.scan({ cwd: root, followSymlinks: true }), name =>
 			path.join(root, name),
@@ -525,17 +511,6 @@ async function scanSessionTree(glob: Bun.Glob, root: string): Promise<string[]> 
 		if (codeOf(error) === "ENOENT") return [];
 		throw error;
 	}
-}
-async function collectJsonlFiles(root: string): Promise<string[]> {
-	return await scanSessionTree(JSONL_GLOB, root);
-}
-
-async function collectCompressedJsonlFiles(root: string): Promise<string[]> {
-	return await scanSessionTree(JSONL_GZ_GLOB, root);
-}
-
-async function collectBackupJsonlFiles(root: string): Promise<string[]> {
-	return await scanSessionTree(JSONL_BACKUP_GLOB, root);
 }
 
 /**
@@ -570,11 +545,28 @@ async function sessionTreeCensus(
 ): Promise<{ entries?: Map<string, string>; unresolved?: string }> {
 	try {
 		const names = new Set<string>();
+		const base = path.dirname(getSessionsDir(agentDir));
 		for (const root of sessionRoots) {
+			// An absent unconfigured tree is empty, but a configured symlink
+			// whose target is unavailable must not hide archived blob references.
+			for (let directory = root; directory !== base;) {
+				const entry = await fs.lstat(directory).catch(error => {
+					if (codeOf(error) === "ENOENT") return undefined;
+					throw error;
+				});
+				if (entry) {
+					const stat = entry.isSymbolicLink() ? await fs.stat(directory) : entry;
+					if (!stat.isDirectory()) throw new Error(`The session source "${directory}" is not a directory`);
+					if (directory === root) await fs.access(directory, fsConstants.R_OK | fsConstants.X_OK);
+				}
+				const parent = path.dirname(directory);
+				if (parent === directory) break;
+				directory = parent;
+			}
 			for (const file of [
-				...(await collectJsonlFiles(root)),
-				...(await collectCompressedJsonlFiles(root)),
-				...(await collectBackupJsonlFiles(root)),
+				...(await collectGlobFiles(JSONL_GLOB, root)),
+				...(await collectGlobFiles(JSONL_GZ_GLOB, root)),
+				...(await collectGlobFiles(JSONL_BACKUP_GLOB, root)),
 			]) {
 				names.add(file);
 			}
@@ -600,18 +592,27 @@ async function sessionTreeCensus(
 	}
 }
 
+/**
+ * Add to `hashes` every blob `text`, one transcript line, references, read two ways, so gc keeps the union:
+ * - as the session loader reads it ({@link collectBlobRefHashes}), after its JSON is decoded, so a reference whose
+ *   characters are escaped (`blob\u003asha256:…`) counts;
+ * - as its raw text spells it, in any case and anywhere: in prose, and in a line that does not parse (a torn write, a
+ *   damaged backup or archive), which the loader cannot read.
+ * The second only keeps more. A line with neither `sha256` nor a `\u` escape names no blob either way.
+ */
 function collectBlobHashesFromText(text: string, hashes: Set<string>): void {
-	for (const match of text.matchAll(BLOB_REF_RE)) {
-		const hash = match[1]?.toLowerCase();
-		if (hash && BLOB_HASH_RE.test(hash)) hashes.add(hash);
+	if (!/sha256|\\u/i.test(text)) return;
+	for (const match of text.matchAll(SPELLED_BLOB_REF_RE)) hashes.add((match[1] ?? "").toLowerCase());
+	let line: unknown;
+	try {
+		line = JSON.parse(text);
+	} catch {
+		return;
 	}
+	collectBlobRefHashes(line, hashes);
 }
 
-/**
- * {@link collectBlobHashesFromText} over the bytes `chunks` yields, a line at
- * a time, holding one chunk and the line it ends inside. A reference never
- * spans lines.
- */
+/** Scan one complete line at a time, holding only the current chunk and partial line. */
 async function collectBlobHashesFromChunks(chunks: AsyncIterable<Uint8Array>, hashes: Set<string>): Promise<void> {
 	const decoder = new TextDecoder();
 	const lines = new ConcatSink();
@@ -756,7 +757,7 @@ async function collectReferencedBlobHashes(
 			// until the deletions are done — once per session id, because a
 			// second file carrying the same id is this run's own claim
 			// looking back at it.
-			const sessionId = await readSessionHeaderId(file).catch(() => undefined);
+			const sessionId = await readSessionHeaderId(file, LOCAL_SESSION_FILES).catch(() => undefined);
 			if (sessionId !== undefined && !leasedIds.has(sessionId)) {
 				const lease = tryAcquireSessionLease(sessionId);
 				if (lease === null) {
@@ -969,10 +970,78 @@ async function restoreReusedBlob(moved: string, canonical: string, result: BlobG
 	}
 }
 
+function isIncompleteRestoreSource(file: string, restores: readonly IncompleteSessionRestore[]): boolean {
+	if (restores.length === 0) return false;
+	const container =
+		file.endsWith(SESSION_SUFFIX) || isArchivedSessionPath(file)
+			? `${sessionArtifactsPath(file)}${path.sep}`
+			: undefined;
+	for (const restore of restores) {
+		const archiveArtifacts = sessionArtifactsPath(restore.archivePath);
+		if (
+			file === restore.archivePath ||
+			file === archiveArtifacts ||
+			file.startsWith(`${archiveArtifacts}${path.sep}`) ||
+			(container !== undefined && restore.archivePath.startsWith(container))
+		) {
+			return true;
+		}
+		for (const source of restore.sessionPaths) {
+			const artifacts = sessionArtifactsPath(source);
+			if (
+				file === source ||
+				file === artifacts ||
+				file.startsWith(`${artifacts}${path.sep}`) ||
+				(container !== undefined && source.startsWith(container))
+			) {
+				return true;
+			}
+		}
+		for (const stage of restore.stagingPaths) {
+			if (
+				file === stage ||
+				file.startsWith(`${stage}${path.sep}`) ||
+				(container !== undefined && stage.startsWith(container))
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/** A blob tier that reads the parts a parted blob's row lists. */
+type PartsTier = SessionBlobTier & Required<Pick<SessionBlobTier, "blobParts">>;
+
+/**
+ * `named` and the parts each parted one's row lists, at every depth: each part is a blob row of its own, which can
+ * itself be parted, as when a blob's first part is a smaller blob the table held already. The parts' references
+ * are not consulted: a row copied in, or one an older build wrote, can lack them, and a sweep that trusted them
+ * would delete a part of a blob a transcript names. A row the walk met already is not read again, so a list that
+ * names an earlier row ends it.
+ */
+async function withListedParts(tier: PartsTier, named: ReadonlySet<string>): Promise<Set<string>> {
+	const needed = new Set(named);
+	let frontier = [...needed];
+	while (frontier.length > 0) {
+		const next: string[] = [];
+		for (const parts of (await tier.blobParts(frontier)).values()) {
+			for (const part of parts) {
+				if (needed.has(part)) continue;
+				needed.add(part);
+				next.push(part);
+			}
+		}
+		frontier = next;
+	}
+	return needed;
+}
+
 async function runBlobGc(
 	options: ResolvedGcOptions,
 	archiveSessionsRoot: string,
 	storage: SessionStorage,
+	incompleteRestores: () => Promise<readonly IncompleteSessionRestore[]>,
 ): Promise<BlobGcResult> {
 	const blobDir = getBlobsDir(options.agentDir);
 	const sessionsRoot = getSessionsDir(options.agentDir);
@@ -1002,34 +1071,20 @@ async function runBlobGc(
 		// so a reference in any of them keeps its blob. The whole refresh comes
 		// first: such a store loads only the paths a process asks for, and a
 		// census of those alone would judge unused every blob the others name.
-		// A store whose references a full backfill marked complete names those
-		// blobs in its references table instead, and no transcript is read; it
-		// takes the whole refresh as well, which reads each row's path, size and
-		// time but no transcript, so no keyed gc judges a blob unused while only
-		// part of the store is loaded.
 		const tier = storage.blobTier;
 		const keyed = storage instanceof FileSessionStorage ? undefined : storage;
-		const marked = keyed !== undefined && !options.backfillRefs && (await tier?.referencesComplete?.()) === true;
 		await keyed?.refresh?.();
-		let backfill: BlobGcResult["backfill"];
-		if (keyed && !marked) {
+		if (keyed) {
 			const stored = keyed.listAllSync?.();
 			if (stored === undefined) {
 				throw new Error(
 					"blob gc cannot enumerate the configured session storage, so it cannot prove a blob unreferenced",
 				);
 			}
-			// Every stored session's references, a session another process holds included: a reference only keeps a
-			// blob, so the backfill writes them under no session's claim. A held session's open referenced only the
-			// blobs it named then, and a writer older than the references table writes none.
-			const writing =
-				options.backfillRefs && tier?.markReferencesComplete && tier.backfillReferences ? tier : undefined;
-			if (writing) backfill = { sessions: 0, marked: false };
-			let unwritten = 0;
 			for (const file of stored) {
 				let named = new Set<string>();
 				try {
-					// Raced by a rewrite: read it again, never skip it, or the blobs only it references would go.
+					// A rewrite raced the read: start again rather than overlooking that transcript's references.
 					await retryRacedRead(() => {
 						named = new Set();
 						return collectBlobHashesFromChunks(transcriptByteChunks(file, storage), named);
@@ -1040,19 +1095,28 @@ async function runBlobGc(
 					continue;
 				}
 				for (const hash of named) referenced.hashes.add(hash);
-				if (!writing?.backfillReferences || !backfill || named.size === 0) continue;
-				try {
-					await writing.backfillReferences(file, [...named]);
-					backfill.sessions++;
-				} catch (error) {
-					unwritten++;
-					referenced.unresolved.push(`${file}: its blob references could not be written: ${errorMessage(error)}`);
-				}
 			}
-			// The mark says every stored session's references are written: only once none failed.
-			if (writing?.markReferencesComplete && backfill && unwritten === 0) {
-				await writing.markReferencesComplete();
-				backfill.marked = true;
+		}
+		try {
+			const pending = await incompleteRestores();
+			for (const restore of pending) {
+				referenced.unresolved.push(
+					`Incomplete archive restore for ${restore.sessionPaths.join(", ")}; finish recovery before reclaiming blobs`,
+				);
+			}
+		} catch (error) {
+			referenced.unresolved.push(`Could not inspect local restore state: ${errorMessage(error)}`);
+		}
+		// A transcript that names a parted blob needs every part its row lists, at every depth, whatever
+		// references the table holds: the table's sweep keeps them with the blobs transcripts name.
+		let kept: ReadonlySet<string> = referenced.hashes;
+		if (tier?.blobParts) {
+			try {
+				kept = await withListedParts(tier as PartsTier, referenced.hashes);
+			} catch (error) {
+				referenced.unresolved.push(
+					`blob table: the parts of the parted blobs transcripts name could not be read (${errorMessage(error)})`,
+				);
 			}
 		}
 		const { candidates, staging } = await collectBlobCandidates(blobDir, options.track);
@@ -1063,8 +1127,6 @@ async function runBlobGc(
 			deleted: 0,
 			bytes: 0,
 			errors: [],
-			...(marked ? { fromReferences: true } : {}),
-			...(backfill ? { backfill } : {}),
 		};
 		// A sweep that could not finish reading keeps. Every refusal above is a
 		// reading this run knows is incomplete — a path it could not follow, a
@@ -1093,22 +1155,9 @@ async function runBlobGc(
 			result.errors.push(`${unlisted ?? change}; no blob was deleted in this run`);
 			return result;
 		}
-
 		const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
-		// Marked: a local blob file goes only where the blob table holds its blob and no reference names it.
-		// The references name only blobs the table holds, so they cannot tell who uses a file the table lacks.
-		let tableHeld: ReadonlySet<string> | undefined;
-		let tableNamed: ReadonlySet<string> | undefined;
-		if (marked && tier?.referenced) {
-			const unread = candidates
-				.filter(candidate => candidate.mtimeMs <= deleteBeforeMs && !referenced.hashes.has(candidate.hash))
-				.map(candidate => candidate.hash);
-			tableHeld = new Set((await tier.sizes(unread)).keys());
-			tableNamed = await tier.referenced([...tableHeld]);
-		}
 		for (const candidate of options.track.each("Scanning blobs", candidates)) {
 			if (referenced.hashes.has(candidate.hash)) continue;
-			if (marked && (!tableHeld?.has(candidate.hash) || tableNamed?.has(candidate.hash) !== false)) continue;
 			if (candidate.mtimeMs > deleteBeforeMs) continue;
 			if (options.apply && !(await deleteBlobCandidate(candidate, deleteBeforeMs, result))) continue;
 			result.wouldDelete += candidate.paths.length;
@@ -1124,11 +1173,11 @@ async function runBlobGc(
 		}
 		// Under SQL session storage, the blob table's rows no session names go as well, while the
 		// sessions read above are still held.
-		if (storage.blobTier) {
+		if (tier) {
 			try {
-				result.table = await storage.blobTier.sweep(referenced.hashes, deleteBeforeMs, options.apply);
+				result.table = await tier.sweep(kept, deleteBeforeMs, options.apply);
 			} catch (error) {
-				result.errors.push(`blob table: ${error instanceof Error ? error.message : String(error)}`);
+				result.errors.push(`blob table: ${errorMessage(error)}`);
 			}
 		}
 		return result;
@@ -1231,7 +1280,11 @@ async function collectExpiredFiles(
 	return files.slice(options.staleRetainNewest).filter(entry => entry.mtimeMs < deleteBeforeMs);
 }
 
-async function runStaleGc(options: ResolvedGcOptions, storage: SessionStorage): Promise<StaleGcResult> {
+async function runStaleGc(
+	options: ResolvedGcOptions,
+	storage: SessionStorage,
+	incompleteRestores: readonly IncompleteSessionRestore[],
+): Promise<StaleGcResult> {
 	const markersDir = getCustomSessionFilesDir(options.agentDir);
 	const breadcrumbDir = getTerminalSessionsDir(options.agentDir);
 	const candidates: StaleCandidate[] = [
@@ -1283,6 +1336,12 @@ async function runStaleGc(options: ResolvedGcOptions, storage: SessionStorage): 
 		errors: [],
 	};
 	for (const candidate of options.track.each("Scanning stale entries", candidates)) {
+		if (
+			incompleteRestores.length > 0 &&
+			candidate.paths.some(target => isIncompleteRestoreSource(target, incompleteRestores))
+		) {
+			continue;
+		}
 		const lease = candidate.ownedSession ? await tryAcquireSessionFileLease(candidate.ownedSession) : undefined;
 		if (lease === null) continue;
 		try {
@@ -1364,7 +1423,7 @@ async function isIdleTranscript(transcript: string, idleBeforeMs: number): Promi
 }
 
 async function listNestedSessionsReadOnly(artifactsRoot: string): Promise<SessionInfo[]> {
-	const files = await collectJsonlFiles(artifactsRoot);
+	const files = await collectGlobFiles(JSONL_GLOB, artifactsRoot);
 	const dirs = [...new Set(files.map(file => path.dirname(file)))].sort();
 	const storage = LOCAL_SESSION_FILES;
 	const sessions: SessionInfo[] = [];
@@ -1419,13 +1478,6 @@ async function movePath(source: string, destination: string): Promise<void> {
 	}
 	await fs.copyFile(source, destination);
 	await fs.unlink(source);
-}
-
-function sessionArtifactsPath(sessionPath: string): string {
-	if (sessionPath.endsWith(COMPRESSED_SESSION_SUFFIX)) {
-		return sessionPath.slice(0, -COMPRESSED_SESSION_SUFFIX.length);
-	}
-	return sessionPath.slice(0, -SESSION_SUFFIX.length);
 }
 
 /** SHA-256 and byte count of a stream, used to prove an archive inflates to its source. */
@@ -1619,12 +1671,6 @@ async function moveSessionWithArtifacts(
 	return { orphanedTarget, brokenLinks };
 }
 
-function sqliteNumber(value: number | bigint | null | undefined): number {
-	if (typeof value === "bigint") return Number(value);
-	if (typeof value === "number") return value;
-	return 0;
-}
-
 /**
  * Staging temps ({@link SESSION_STAGING_RE}) anywhere under `sessionsRoot`,
  * plus those beside exact session files recorded elsewhere (`--session`
@@ -1664,6 +1710,7 @@ async function sweepSessionStagingFiles(
 	sessionsRoot: string,
 	registeredSessionPaths: string[],
 	result: ArchiveGcResult,
+	incompleteRestores: readonly IncompleteSessionRestore[],
 ): Promise<void> {
 	const exactSessionFiles = [
 		...registeredSessionPaths,
@@ -1671,6 +1718,7 @@ async function sweepSessionStagingFiles(
 	];
 	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 	for (const file of await collectSessionStagingFiles(sessionsRoot, exactSessionFiles)) {
+		if (isIncompleteRestoreSource(file, incompleteRestores)) continue;
 		const stat = await statIfPresent(file);
 		if (!stat?.isFile() || stat.mtimeMs > deleteBeforeMs) continue;
 		result.wouldDeleteTemps += 1;
@@ -1689,6 +1737,7 @@ async function runArchiveGc(
 	options: ResolvedGcOptions,
 	archiveRoot: string,
 	registeredSessionPaths: string[],
+	incompleteRestores: readonly IncompleteSessionRestore[],
 ): Promise<ArchiveGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
 	const sessions = await listActiveSessions(sessionsRoot, options.track);
@@ -1713,6 +1762,10 @@ async function runArchiveGc(
 	const archiveBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 
 	for (const session of options.track.each("Scanning sessions to archive", sessions)) {
+		if (isIncompleteRestoreSource(session.path, incompleteRestores)) {
+			result.skippedActive += 1;
+			continue;
+		}
 		if (session.status && ACTIVE_STATUSES.has(session.status)) {
 			result.skippedActive += 1;
 			continue;
@@ -1725,6 +1778,13 @@ async function runArchiveGc(
 			result.skippedActive += 1;
 			continue;
 		}
+		// An unreadable tree has an unknown owner, which counts as live.
+		const leases = await tryAcquireArchiveLeases(session.path).catch(() => null);
+		if (leases === null) {
+			result.skippedActive += 1;
+			continue;
+		}
+		for (const held of leases) held.release();
 		const cwdKey = sessionCwdKey(sessionsRoot, session);
 		const cwdSeen = inactiveSeenByCwd.get(cwdKey) ?? 0;
 		const keepGlobal = inactiveSeen < options.retainNewestGlobal;
@@ -1746,7 +1806,7 @@ async function runArchiveGc(
 	}
 
 	// Before archiving moves transcripts away from the temps staged beside them.
-	await sweepSessionStagingFiles(options, sessionsRoot, registeredSessionPaths, result);
+	await sweepSessionStagingFiles(options, sessionsRoot, registeredSessionPaths, result, incompleteRestores);
 
 	// An archived session keeps every row that describes it. Its prompt-history,
 	// title and recap rows exist nowhere else, and its stats rows are only
@@ -1758,13 +1818,11 @@ async function runArchiveGc(
 		// a session under its writer and lose the turn it was about to append.
 		// The dry run takes the lease too, so `wouldArchive` counts what
 		// `--apply` would really take.
-		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		let leases: FileLockHandle[] | null = null;
 		try {
-			tree = await tryAcquireSessionTreeLeases(
-				candidate.session.path,
-				await collectSessionFiles(candidate.session.path),
-			);
-			if (tree === null) {
+			// Retaken since the scan, and held through the move so no omp process resumes the session mid-move.
+			leases = await tryAcquireArchiveLeases(candidate.session.path);
+			if (leases === null) {
 				result.skippedActive += 1;
 				continue;
 			}
@@ -1777,7 +1835,7 @@ async function runArchiveGc(
 		} catch (error) {
 			result.errors.push(`${candidate.session.path}: ${errorMessage(error)}`);
 		} finally {
-			for (const held of tree?.leases ?? []) held.release();
+			for (const held of leases ?? []) held.release();
 		}
 	}
 	return result;
@@ -1848,6 +1906,15 @@ async function tryAcquireSessionTreeLeases(
 }
 
 /**
+ * Leases of every transcript in the session tree at `transcript`, for archiving
+ * ({@link tryAcquireSessionTreeLeases}). Null while any of them is live.
+ */
+async function tryAcquireArchiveLeases(transcript: string): Promise<FileLockHandle[] | null> {
+	const tree = await tryAcquireSessionTreeLeases(transcript, await collectSessionFiles(transcript));
+	return tree?.leases ?? null;
+}
+
+/**
  * Store idle sessions compressed in place. A session qualifies once its
  * transcript is `compressAfterDays` old and no running process holds its
  * ownership lease; files written more recently than that are left alone.
@@ -1856,7 +1923,11 @@ async function tryAcquireSessionTreeLeases(
  * deleted, so it stays resumable. Leftover scratch directories from a killed
  * run are removed first. A session that fails is reported and skipped.
  */
-async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): Promise<CompressGcResult> {
+async function runCompressGc(
+	options: ResolvedGcOptions,
+	archiveRoot: string,
+	incompleteRestores: () => Promise<readonly IncompleteSessionRestore[]>,
+): Promise<CompressGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
 	const method = await compressMethod(sessionsRoot);
 	const result: CompressGcResult = {
@@ -1874,8 +1945,16 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 		errors: [],
 	};
 	if (method === undefined) return result;
+	// Unsupported compression performs no mutation and needs no recovery census.
+	let protectedRestores: readonly IncompleteSessionRestore[];
+	try {
+		protectedRestores = await incompleteRestores();
+	} catch (error) {
+		result.errors.push(`Could not inspect local restore state: ${errorMessage(error)}`);
+		return result;
+	}
 
-	if (method === "apfs") {
+	if (method === "apfs" && protectedRestores.length === 0) {
 		// Only the APFS copy-and-swap uses scratch directories. Archiving can carry a
 		// leftover inside an artifact tree into the archive root.
 		result.leftoverScratchDirs = await sweepCompressScratch(
@@ -1900,6 +1979,10 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 	result.scanned = transcripts.length;
 	const cutoffMs = Date.now() - Math.max(options.compressAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
 	for (const transcript of options.track.each("Scanning sessions to compress", transcripts)) {
+		if (isIncompleteRestoreSource(transcript, protectedRestores)) {
+			result.skippedLive += 1;
+			continue;
+		}
 		let files: string[];
 		try {
 			if (!(await isIdleTranscript(transcript, cutoffMs))) continue;
@@ -1999,7 +2082,11 @@ async function applyStripPlans(
  * Sessions, then archived transcripts, are processed {@link STRIP_CONCURRENCY}
  * at a time.
  */
-async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Promise<StripGcResult> {
+async function runStripGc(
+	options: ResolvedGcOptions,
+	archiveRoot: string,
+	incompleteRestores: readonly IncompleteSessionRestore[],
+): Promise<StripGcResult> {
 	const transcripts = await collectTranscriptFiles(getSessionsDir(options.agentDir));
 	const idleBeforeMs = Date.now() - Math.max(options.stripAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
 	const result: StripGcResult = {
@@ -2020,6 +2107,10 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 	};
 	await options.track.pool(`${verb} sessions`, transcripts, pool, async transcript => {
 		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		if (isIncompleteRestoreSource(transcript, incompleteRestores)) {
+			result.skippedLive += 1;
+			return;
+		}
 		try {
 			if (!(await isIdleTranscript(transcript, idleBeforeMs))) return;
 			const files = await collectSessionFiles(transcript);
@@ -2039,10 +2130,14 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 	});
 
 	const archived = [
-		...(await collectCompressedJsonlFiles(archiveRoot)),
-		...(await collectJsonlFiles(archiveRoot)),
+		...(await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot)),
+		...(await collectGlobFiles(JSONL_GLOB, archiveRoot)),
 	].filter(file => !isCompressScratchPath(path.relative(archiveRoot, file)));
 	await options.track.pool(`${verb} archive`, archived, pool, async file => {
+		if (isIncompleteRestoreSource(file, incompleteRestores)) {
+			result.skippedLive += 1;
+			return;
+		}
 		const [plan] = await planStrips(
 			[file],
 			idleBeforeMs,
@@ -2066,7 +2161,7 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 	return result;
 }
 
-async function checkpointWal(dbPath: string, apply: boolean): Promise<WalCheckpointResult> {
+async function checkpointWal(dbPath: string, apply: boolean, busyTimeoutMs: number): Promise<WalCheckpointResult> {
 	const walPath = `${dbPath}-wal`;
 	let walBytes = 0;
 	try {
@@ -2088,7 +2183,7 @@ async function checkpointWal(dbPath: string, apply: boolean): Promise<WalCheckpo
 	const db = new Database(dbPath);
 	let checkpointAttempted = false;
 	try {
-		db.run("PRAGMA busy_timeout = 5000");
+		db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 		using checkpointStmt = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)");
 		const row = checkpointStmt.get() as WalCheckpointRow | null;
 		checkpointAttempted = true;
@@ -2114,7 +2209,7 @@ async function checkpointWal(dbPath: string, apply: boolean): Promise<WalCheckpo
 async function runWalGc(options: ResolvedGcOptions): Promise<WalGcResult> {
 	const databases = await Promise.all(
 		[getHistoryDbPath(options.agentDir), getModelDbPath(options.agentDir)].map(dbPath =>
-			checkpointWal(dbPath, options.apply),
+			checkpointWal(dbPath, options.apply, options.walBusyTimeoutMs),
 		),
 	);
 	return {
@@ -2149,13 +2244,6 @@ function renderText(result: GcResult): string {
 		if (result.blobs.table) {
 			const table = result.blobs.table;
 			lines.push(`blob table: ${table.deleted}/${table.candidates} rows, ${formatBytes(table.bytes)}`);
-		}
-		if (result.blobs.fromReferences) lines.push("blob refs: read from the references table (marked complete)");
-		if (result.blobs.backfill) {
-			const backfill = result.blobs.backfill;
-			lines.push(
-				`blob refs backfill: ${backfill.sessions} sessions, ${backfill.marked ? "marked complete" : "not marked"}`,
-			);
 		}
 		if (result.blobs.errors.length > 0) lines.push(`blob errors: ${result.blobs.errors.length}`);
 	}
@@ -2285,6 +2373,7 @@ async function runRestoreGc(options: ResolvedGcOptions, query: string): Promise<
 		result.bytes = restored.bytes;
 		result.artifactsRestored = restored.artifactsRestored;
 		// An artifact tree left behind is a half-restored session, not a note.
+		result.notRestored.push(...restored.notRestored);
 		result.errors.push(...restored.notRestored.map(note => `could not restore ${note}`));
 	} catch (error) {
 		result.errors.push(errorMessage(error));
@@ -2332,6 +2421,7 @@ async function writeWarningBeforeDeleting(text: string): Promise<void> {
 	process.stderr.once("error", reject);
 	await promise;
 }
+
 /**
  * Phases that work only on session files on disk, and why each is unavailable
  * while sessions are rows in a key-indexed store (`session.storage: sql`).
@@ -2349,17 +2439,8 @@ const DISK_ONLY_PHASE_REASONS = {
 export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 	const options = await resolveOptions(args);
 	const archiveRoot = getArchivedSessionsDir(options.agentDir);
-	if (options.restoreTarget !== undefined && options.explicitPhases.length > 0) {
-		// Saying nothing about phases it dropped is how a command reports success
-		// for work it never did.
-		throw new Error(`--restore runs alone; drop ${options.explicitPhases.map(flag => `--${flag}`).join(" ")}`);
-	}
 	if (!options.apply && args.progress === process.stderr && process.stderr.isTTY) {
-		process.stderr.write(
-			options.backfillRefs && options.runBlobs && options.restoreTarget === undefined
-				? "Dry run: nothing will be deleted; with SQL session storage, --backfill-refs still writes blob references and their mark. Pass --apply to delete.\n"
-				: "Dry run: nothing will be changed. Pass --apply to apply.\n",
-		);
+		process.stderr.write("Dry run: nothing will be changed. Pass --apply to apply.\n");
 	}
 	// Built outside the lock so a phase that throws after an earlier one
 	// deleted something still has somewhere to say what was done.
@@ -2405,11 +2486,23 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 				else refuse("restore", true);
 				return next;
 			}
+			// Pending identities and locations share this GC lock with moves.
+			// Cache even a rejection, preserving each phase's error handling.
+			let restoreScan: Promise<readonly IncompleteSessionRestore[]> | undefined;
+			const incompleteRestores = (): Promise<readonly IncompleteSessionRestore[]> =>
+				(restoreScan ??= listIncompleteSessionRestores(options.agentDir));
+			// Archive/strip/stale inspection failures precede all phase mutations.
+			// A compress-only run does not scan on unsupported filesystems, and
+			// archive and strip, refused under a key-indexed store, scan nothing.
+			const protectedRestores =
+				((options.runArchive || options.runStrip) && sessionsOnDisk) || options.runStale
+					? await incompleteRestores()
+					: [];
 			// Pruned collab replicas release their blobs to this run's sweep.
-			if (options.runStale && storage) next.stale = await runStaleGc(options, storage);
+			if (options.runStale && storage) next.stale = await runStaleGc(options, storage, protectedRestores);
 			// Before archiving and compressing, which then store the stripped transcripts.
 			if (options.runStrip) {
-				if (sessionsOnDisk) next.strip = await runStripGc(options, archiveRoot);
+				if (sessionsOnDisk) next.strip = await runStripGc(options, archiveRoot, protectedRestores);
 				else refuse("strip", args.flags.strip);
 			}
 			if (options.runBlobs && storage) {
@@ -2425,14 +2518,17 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 				// receipt, and the reader who most needs it is the one whose
 				// run then failed.
 				if (options.apply) await writeWarningBeforeDeleting(`warning: blobs: ${GC_BLOBS_WARNING}\n`);
-				next.blobs = await runBlobGc(options, archiveRoot, storage);
+				next.blobs = await runBlobGc(options, archiveRoot, storage, incompleteRestores);
 			}
 			if (options.runArchive) {
-				if (sessionsOnDisk) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
-				else refuse("archive", args.flags.archive);
+				if (sessionsOnDisk) {
+					next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths, protectedRestores);
+				} else {
+					refuse("archive", args.flags.archive);
+				}
 			}
 			if (options.runCompress) {
-				if (sessionsOnDisk) next.compress = await runCompressGc(options, archiveRoot);
+				if (sessionsOnDisk) next.compress = await runCompressGc(options, archiveRoot, incompleteRestores);
 				else refuse("compress", args.flags.compress);
 			}
 			if (options.runWal) next.wal = await runWalGc(options);

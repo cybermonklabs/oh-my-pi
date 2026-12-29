@@ -21,9 +21,14 @@ import {
 	type SqlSessionStorageOptions,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import {
+	dropSessionStoreTables,
+	type MySqlTestIsolation,
+	mysqlTestClient,
+	openTestSqlClient,
+} from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -98,8 +103,9 @@ export function liveLeaseClients(): number {
 	return liveClients.size;
 }
 
-function leaseClient(dsn: string): SqlClient {
-	const client = new SQL(dsn);
+/** A client of `dsn` these fixtures track; `durable` keeps SQLite's default (FULL), see {@link openLeaseDb}. */
+function leaseClient(dsn: string, durable = false): SqlClient {
+	const client = durable ? new SQL(dsn) : openTestSqlClient(dsn);
 	liveClients.add(client);
 	return client;
 }
@@ -127,6 +133,9 @@ export interface LeaseDb extends AsyncDisposable {
 	readonly table: string;
 	readonly leaseTable: string;
 	readonly dir: TempDir;
+	/** Whether its clients keep SQLite's default (FULL), as `openLeaseDb`'s `durable` asked; a process config passes it on. */
+	readonly durable: boolean;
+	readonly isolation: MySqlTestIsolation | undefined;
 	/**
 	 * A new store on its own client. `dsn` overrides the URL (a proxy's);
 	 * `wrap` wraps the client the store sends its statements through;
@@ -157,20 +166,39 @@ export interface LeaseDb extends AsyncDisposable {
 	/**
 	 * Lock `sessionId`'s lease row `FOR UPDATE` in a transaction of another
 	 * connection, held until the returned function runs, as a slow or stuck
-	 * client would.
+	 * client would. With `withinMs` the row lock is tried, not waited for
+	 * (`NOWAIT`), and the setup is bounded: a row locked elsewhere fails it at
+	 * once, and a setup with no answer within `withinMs` fails at that bound.
+	 * A failed setup closes its client at once. `NOWAIT` covers the row lock
+	 * only: a statement that waits for a table lock can stay on the server
+	 * after the close.
 	 */
-	lockLeaseRow(sessionId: string): Promise<() => Promise<void>>;
+	lockLeaseRow(sessionId: string, withinMs?: number): Promise<() => Promise<void>>;
 	/** Drop the fixture's tables and close its clients; narrows AsyncDisposable's PromiseLike to Promise. */
 	[Symbol.asyncDispose](): Promise<void>;
+	/**
+	 * A dead client's autocommit heartbeat may still run on the server; aging must wait until its connections end.
+	 * This matches proxy ports only over a direct TCP route, without a pooler or address translation.
+	 */
+	connectedPorts(ports: readonly number[]): Promise<number[]>;
 }
 
-export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string): Promise<LeaseDb> {
+/**
+ * A throwaway database for `adapter` (a SQLite file in a new directory; `url` elsewhere). Its clients open through
+ * {@link openTestSqlClient}, so SQLite commits without fsync; `durable` keeps SQLite's default (FULL), for a test of
+ * durability or of recovery after a crash, a kill or the end of a process.
+ */
+export async function openLeaseDb(
+	adapter: SqlSessionStorageAdapter,
+	url: string,
+	{ durable = false, isolation }: { durable?: boolean; isolation?: MySqlTestIsolation } = {},
+): Promise<LeaseDb> {
 	await using acquired = new AsyncDisposableStack();
 	const dir = acquired.adopt(TempDir.createSync(`@omp-sql-lease-${adapter}-`), created => created.remove());
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
 	const table = `sl_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
 	const leaseTable = `${table}_leases`;
-	const admin = leaseClient(dsn);
+	const admin = leaseClient(dsn, durable);
 	acquired.defer(() => endLeaseClient(admin));
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");
@@ -192,14 +220,17 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		table,
 		leaseTable,
 		dir,
+		durable,
+		isolation,
 		sql,
 		async open(options = {}) {
 			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
-			const client = leaseClient(storeDsn ?? dsn);
+			const client = leaseClient(storeDsn ?? dsn, durable);
 			let storage: SqlSessionStorage;
 			try {
+				const configured = mysqlTestClient(client, isolation);
 				storage = await SqlSessionStorage.create({
-					client: wrap ? wrap(client) : client,
+					client: wrap ? wrap(configured) : configured,
 					table,
 					leaseTable,
 					claims: true,
@@ -241,24 +272,49 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		async ageLease(sessionId, ms) {
 			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1 WHERE session_id = @2`, [ms, sessionId]);
 		},
-		async lockLeaseRow(sessionId) {
-			const locker = leaseClient(dsn);
+		async connectedPorts(ports) {
+			if (adapter === "sqlite") throw new Error("a SQLite database has no server connections");
+			if (ports.length === 0) return [];
+			const query =
+				adapter === "postgres"
+					? "SELECT client_port AS port FROM pg_catalog.pg_stat_activity WHERE client_port IS NOT NULL"
+					: "SELECT SUBSTRING_INDEX(HOST, ':', -1) AS port FROM information_schema.PROCESSLIST";
+			const listed = new Set((await sql(query)).map(row => Number(row.port)));
+			return ports.filter(port => listed.has(port));
+		},
+		async lockLeaseRow(sessionId, withinMs) {
+			const locker = leaseClient(dsn, durable);
 			const locked = Promise.withResolvers<void>();
 			const unlock = Promise.withResolvers<void>();
-			const held = locker.transaction(async transaction => {
+			const held = mysqlTestClient(locker, isolation).transaction(async transaction => {
 				await transaction.unsafe(
-					`SELECT holder FROM ${leaseTable} WHERE session_id = ${placeholder(1)} FOR UPDATE`,
+					`SELECT holder FROM ${leaseTable} WHERE session_id = ${placeholder(1)} FOR UPDATE${withinMs === undefined ? "" : " NOWAIT"}`,
 					[sessionId],
 				);
 				locked.resolve();
 				await unlock.promise;
 			});
 			held.catch((err: unknown) => locked.reject(err));
-			try {
-				await locked.promise;
-			} catch (error) {
-				await endLeaseClient(locker);
-				throw error;
+			if (withinMs === undefined) {
+				try {
+					await locked.promise;
+				} catch (error) {
+					await endLeaseClient(locker);
+					throw error;
+				}
+			} else {
+				try {
+					await withTimeout(
+						locked.promise,
+						withinMs,
+						`the lease row of ${sessionId} was not locked within ${withinMs} ms`,
+					);
+				} catch (error) {
+					unlock.resolve();
+					await locker.close({ timeout: 0 });
+					liveClients.delete(locker);
+					throw error;
+				}
 			}
 			return async () => {
 				unlock.resolve();
@@ -481,25 +537,27 @@ export interface GatedClient {
  * `client`, whose transactions (on PostgreSQL, its reserved connections)
  * pause right after (or, with `when: "before"`, right before) the statement
  * `pause` matches, until the test opens the gate: so a write transaction
- * stays open with the test choosing how long.
+ * stays open with the test choosing how long. With `bound`, only a statement
+ * with that value bound pauses.
  */
 export function gatedClient(
 	client: SqlSessionStorageClient,
 	pause: RegExp,
 	when: "before" | "after" = "after",
+	bound?: string,
 ): GatedClient {
 	let gate: PromiseWithResolvers<void> | undefined;
 	let reached = Promise.withResolvers<void>();
-	const hold = async (query: string): Promise<void> => {
-		if (!gate || !pause.test(query)) return;
+	const hold = async (query: string, values: readonly unknown[] | undefined): Promise<void> => {
+		if (!gate || !pause.test(query) || (bound !== undefined && !values?.includes(bound))) return;
 		reached.resolve();
 		await gate.promise;
 	};
 	const gated = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
-			if (when === "before") await hold(query);
+			if (when === "before") await hold(query, values);
 			const result = await executor.unsafe(query, values);
-			if (when === "after") await hold(query);
+			if (when === "after") await hold(query, values);
 			return result;
 		},
 	});
@@ -540,6 +598,8 @@ interface ProxyPair {
 	timer: Timer | undefined;
 	/** The parser of what this connection's client sends, while the proxy records (see {@link TcpProxy.recordPostgres}). */
 	wire: PostgresFrontendParser | undefined;
+	/** A late upstream connection must close even if its client already ended. */
+	clientClosed: boolean;
 }
 
 /** One statement a PostgreSQL client ran through a recording {@link TcpProxy}, as the wire carried it. */
@@ -650,6 +710,7 @@ export class TcpProxy {
 	#delayMs = 0;
 	#record: WireRecord | undefined;
 	#connections = 0;
+	readonly #upstreamPorts: number[] = [];
 
 	private constructor(upstream: Upstream) {
 		this.#server = Bun.listen<ProxyPair>({
@@ -663,6 +724,7 @@ export class TcpProxy {
 						delayed: [],
 						timer: undefined,
 						wire: this.#record ? new PostgresFrontendParser(++this.#connections, this.#record) : undefined,
+						clientClosed: false,
 					};
 					client.data = pair;
 					this.#pairs.add(pair);
@@ -688,7 +750,9 @@ export class TcpProxy {
 					void connecting.then(
 						socket => {
 							pair.toUpstream.socket = socket;
+							this.#upstreamPorts.push(socket.localPort);
 							if (!this.#frozen) this.#flush(pair.toUpstream);
+							if (pair.clientClosed) socket.end();
 						},
 						() => client.end(),
 					);
@@ -701,6 +765,7 @@ export class TcpProxy {
 				},
 				drain: client => this.#flush(client.data.toClient, client),
 				close: client => {
+					client.data.clientClosed = true;
 					client.data.toUpstream.socket?.end();
 					this.#pairs.delete(client.data);
 				},
@@ -723,6 +788,14 @@ export class TcpProxy {
 			return TcpProxy.start({ unix: path.join(socketDir, `.s.PGSQL.${parsed.port || "5432"}`) });
 		}
 		return TcpProxy.start({ hostname: parsed.hostname, port: Number(parsed.port) });
+	}
+
+	/**
+	 * Over direct TCP these local ports identify the client's connections in the server's connection list.
+	 * Unix sockets, poolers and address translation do not preserve that identity.
+	 */
+	upstreamPorts(): number[] {
+		return [...this.#upstreamPorts];
 	}
 
 	/** `url` with its host and port replaced by this proxy's. */
@@ -816,6 +889,12 @@ export class TcpProxy {
 	}
 }
 
+/** A hang guard, not a correctness deadline, for rows awaiting a lease, heartbeat, claim or process. */
+export const ROW_GUARD_MS = 1_125_000;
+
+/** Expiry and self-fence outlast the row even when the holder's heartbeat is delayed. */
+export const HELD_LEASE = { expiryMs: ROW_GUARD_MS * 3, heartbeatMs: ROW_GUARD_MS };
+
 const PROCESS_SCRIPT = path.join(import.meta.dir, "sql-session-lease-process.ts");
 
 /** The configuration a {@link LeaseProcess} opens its store with. */
@@ -832,6 +911,16 @@ export interface LeaseProcessConfig {
 	 * gets one that answers nothing.
 	 */
 	holderLookupMs?: number;
+	/** Open the store's client with `new SQL`, keeping SQLite's default (FULL), as `openLeaseDb`'s `durable` does. */
+	durable?: boolean;
+	/** Child-local killed-holder transition: keep the caller's wait, then age by `ms` after its real wait callback. */
+	ageLeaseOnWait?: { adapter: "postgres" | "mysql"; ms: number };
+	/**
+	 * The wait of each claim whose caller asked for one, in place of the caller's. A case sets it to its own limit when
+	 * no claim may wait and a waiting one would say nothing: the limit starts before the claim's wait and is no longer
+	 * than it, so a claim that waited ends the case at the limit, never by its success.
+	 */
+	claimWaitMs?: number;
 }
 
 /** What a {@link LeaseProcess} answers each command with. */
@@ -977,8 +1066,16 @@ export class LeaseProcess implements AsyncDisposable {
 	async [Symbol.asyncDispose](): Promise<void> {
 		if (this.#child.exitCode !== null || this.#child.signalCode !== null) return;
 		this.#child.stdin.end();
-		const exited = await Promise.race([this.#child.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
-		if (!exited) this.#child.kill("SIGKILL");
-		await this.#child.exited;
+		const timeout = new Error(`lease process ${this.#child.pid} exit timed out`);
+		try {
+			await withTimeout(this.#child.exited, ROW_GUARD_MS, timeout);
+		} catch (error) {
+			if (error !== timeout) throw error;
+			this.#child.kill("SIGKILL");
+			await this.#child.exited;
+			throw new Error(
+				`lease process ${this.#child.pid} did not exit within ${ROW_GUARD_MS} ms of the end of its stdin`,
+			);
+		}
 	}
 }

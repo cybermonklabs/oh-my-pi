@@ -9,11 +9,17 @@
  * services can import it without changing the order their module graph evaluates in.
  */
 import type { Effort, JsonValue } from "@oh-my-pi/pi-ai";
-import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel, parseEffort } from "@oh-my-pi/pi-tui/thinking";
+import {
+	effortCeilingFor,
+	parseConfiguredThinkingLevel,
+	parseEffort,
+	type ThinkingLevelCeiling,
+} from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { EvalToolDescriptor } from "../eval/types";
 import type { CreateAgentSessionOptions } from "../sdk";
-import type { PersistedSessionInit } from "../session/session-manager";
+import type { PersistedSessionInit } from "../session/session-entries";
 import type { IrcWakeTurnMonitorOptions } from "./executor";
 import type { WarmReviveCache, WarmReviveState } from "./subagent-revive";
 import type { SubagentLiveInputs, SubagentPromptInputs } from "./subagent-session-options";
@@ -22,6 +28,9 @@ import type { AgentDefinition } from "./types";
 
 /** Version of the stored spec; a record whose `v` differs reads as having none. */
 export const SPAWN_SPEC_VERSION = 1;
+
+/** Bridge active tool waits, but never warm a subagent's cache after its run settles. */
+export const SUBAGENT_CACHE_WARMING = "streaming";
 
 /** A JSON object, as a transcript line stores it. */
 export type JsonRecord = { readonly [key: string]: JsonValue };
@@ -51,7 +60,7 @@ type StoredToolOptionKeys = "toolNames" | "restrictToolNames" | "requireYieldToo
 
 /** The tools the spawn asked for. */
 export interface SpawnSpecTools extends Pick<CreateAgentSessionOptions, StoredToolOptionKeys> {
-	/** Names the session presented as `xd://` devices at spawn. */
+	/** Names the session presented as mounted tool commands at spawn. */
 	mountedToolNames: string[];
 	/** Todos are parent-owned and stripped from a subagent, except under prewalk. */
 	keepTodo: boolean;
@@ -80,7 +89,13 @@ export type SpawnSpecPolicy = Pick<
 /** The identity the spawn gave the session. */
 export type SpawnSpecIdentity = Pick<
 	CreateAgentSessionOptions,
-	"agentId" | "agentName" | "agentDisplayName" | "parentAgentId" | "parentTaskPrefix"
+	| "agentId"
+	| "agentName"
+	| "agentDisplayName"
+	| "parentAgentId"
+	| "parentTaskPrefix"
+	| "parentSessionKey"
+	| "rootSessionId"
 >;
 
 /** Prompt inputs that only the live process holds; the spec does not store them. */
@@ -102,7 +117,6 @@ type StoredWakeKeys =
 	| "completionProbe"
 	| "softRequestBudget"
 	| "softRequestBudgetNotice"
-	| "structured"
 	| "outputSchemaMode"
 	| "outputSchemaSource"
 	| "artifactsDir";
@@ -156,6 +170,8 @@ export interface SubagentSpawnSpec {
 	thinkingLevel: ConfiguredThinkingLevel | null;
 	/** The spawn's effort ceiling; absent when it set none. */
 	thinkingLevelCeiling?: Effort;
+	/** The ceiling came from taskEffortCeiling: cold revival rebuilds its per-model policy from the live owner. */
+	taskEffortCeiling?: true;
 	/** The model came from a per-call `model`. */
 	perCallModel: boolean;
 	/**
@@ -173,7 +189,40 @@ export interface SubagentSpawnSpec {
 	wake: SpawnSpecWake;
 	/** The live inputs the spawn passed; absent, a revive passes every live input it has. */
 	liveInputs?: SpawnLiveInputName[];
+	/** Values a warm revive must retain; cold revival may rebuild a marked task-policy ceiling, but no other exception. */
+	processLocal?: SpawnSpecRuntimeField[];
 }
+
+/**
+ * The same recipe before transcript serialization. A first build and a warm revive keep the original
+ * schemas and settings values; only a cold revive has to reconstruct them from the stored JSON form.
+ */
+export interface RuntimeSubagentSpawnSpec extends Omit<
+	SubagentSpawnSpec,
+	"settings" | "tools" | "prompt" | "wake" | "thinkingLevelCeiling"
+> {
+	thinkingLevelCeiling?: ThinkingLevelCeiling;
+	settings: { layers: SubagentSettingsSnapshot["layers"]; rootThresholds?: RootCompactionThresholds };
+	tools: Omit<SpawnSpecTools, "outputSchema"> & { outputSchema?: unknown };
+	prompt: Omit<SpawnSpecPrompt, "outputSchema"> & { outputSchema?: unknown };
+	wake: Omit<SpawnSpecWake, "agent" | "outputSchema"> & {
+		agent: Omit<AgentDefinition, "systemPrompt"> & Partial<Pick<AgentDefinition, "systemPrompt">>;
+		outputSchema?: unknown;
+	};
+}
+
+/** Exceptional values used only to mark and safely project the transcript's process-local fields. */
+export interface SpawnSpecRuntimeValues {
+	thinkingLevelCeiling?: ThinkingLevelCeiling;
+	toolsOutputSchema?: unknown;
+	promptOutputSchema?: unknown;
+	wakeOutputSchema?: unknown;
+	wakeAgent?: RuntimeSubagentSpawnSpec["wake"]["agent"];
+	settings?: RuntimeSubagentSpawnSpec["settings"];
+	customTools?: EvalToolDescriptor[];
+}
+
+export type SpawnSpecRuntimeField = keyof SpawnSpecRuntimeValues;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Inventory
@@ -188,7 +237,6 @@ export interface SubagentSpawnSpec {
  *   parent session's at a cold revive.
  * - `C`: a constant of every spawn; it also applies to a record with no spawn spec.
  * - `P`: process-local state that only a warm revive holds.
- * - `X`: set only for a seance consult, which stores no spawn spec.
  * - `N`: set by no subagent build, so the SDK default holds on every path.
  * - `S+L`: stored descriptors rebuilt over a live input (custom tools over the parent's eval kernel).
  * - `S over L`: stored layers applied over a live base (the overlay over the parent `Settings`).
@@ -209,7 +257,6 @@ export type InputClass =
 	| "L"
 	| "C"
 	| "P"
-	| "X"
 	| "N"
 	| "S+L"
 	| "S over L"
@@ -235,14 +282,21 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	authStorage: "L",
 	modelRegistry: "L",
 	getApiKey: "L",
+	inheritedNamedSecrets: "L",
+	inheritedSecretKeyDir: "L",
 	credentialSourceSessionId: "S, cold L parent",
 	oauthAccountPools: "L",
 	model: "S",
 	modelRole: "N",
+	onModelRoleSelected: "N",
 	rebindModelAfterDiscovery: "N",
 	deferRetryFallbackValidation: "N",
+	hydrateStartupModelCaches: "N",
+	deferStartupModelCacheHydration: "N",
+	deferInteractiveStartupWork: "N",
 	modelPattern: "R",
-	modelPatternAuthFallback: "R",
+	modelPatternParentFallback: "R",
+	modelPatternFromAgentDefinition: "R",
 	modelPatternFallbackRole: "R",
 	modelPatternDefaultFallbackChain: "R",
 	// Passed by the spawn's first build only where it left the model to the session; a revive starts on the
@@ -256,18 +310,24 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	disableServerSideFallback: "D",
 	exclusiveRetryFallbackRole: "S",
 	thinkingLevel: "S",
-	thinkingLevelCeiling: "S",
+	thinkingLevelCeiling: "S+P",
 	openAIServiceTier: "N",
+	modelSpeed: "N",
 	cacheWarming: "S",
 	resolveServiceTierByFamily: "launch",
 	scopedModels: "N",
+	scopedModelsFromSettings: "N",
 	prewalk: "S",
 	deferredPrewalk: "N",
+	deferredPlanYolo: "N",
 	onPrewalkWarning: "N",
 	suppressAutoPrewalk: "N",
 	awaitingAssignment: "launch",
 	planYolo: "N",
 	systemPrompt: "S+held+L",
+	// Held session_init metadata expires with its blocks; later renders resolve their own decisions.
+	systemPromptRequestSwitches: "S+held+L",
+	systemPromptSources: "S+held+L",
 	systemPromptTemplate: "N",
 	customSystemPrompt: "N",
 	appendSystemPrompt: "N",
@@ -282,7 +342,8 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	customTools: "S+L",
 	extensions: "N",
 	additionalExtensionPaths: "N",
-	disableExtensionDiscovery: "X",
+	topLevelExtensions: "N",
+	disableExtensionDiscovery: "N",
 	extensionRoots: "L",
 	preloadedExtensions: "N",
 	deferredExtensionPaths: "N",
@@ -297,7 +358,9 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	subagentEventBus: "L",
 	skills: "L",
 	// A record with no spawn spec takes `true`, which every internal spawner passes and the cold revive passed.
+	skillPaths: "N",
 	mergeDiscoveredSkillPaths: "S",
+	inheritedHiddenSkillNames: "L",
 	rules: "L",
 	contextFiles: "L",
 	noContextFiles: "S",
@@ -310,6 +373,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	mcpManager: "L",
 	mcpTools: "L",
 	mcpToolScope: "L",
+	syncMCPTools: "L",
 	enableLsp: "S",
 	lspReadOnly: "N",
 	enableIrc: "S",
@@ -318,11 +382,13 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	mountedToolNames: "S",
 	restrictToolNames: "S",
 	allowRestrictedCustomTools: "N",
+	allowRestrictedExtensionTools: "L",
 	outputSchema: "S",
 	outputSchemaMode: "S",
 	requireYieldTool: "S",
 	bindProcessState: "N",
 	taskDepth: "S",
+	tanFork: "N",
 	parentHindsightSessionState: "L",
 	parentMnemopiSessionState: "L",
 	// Set only by `/tan` for its clone (the forked session that withholds a change); no subagent build passes it.
@@ -339,8 +405,9 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	jobWidgetAuthor: "N",
 	jobCaptionWriter: "N",
 	parentAgentId: "S",
+	parentSessionKey: "S",
 	// At a revive, the main session the agent's registry record names (a cold revive's default: the live root's).
-	rootSessionId: "L",
+	rootSessionId: "S",
 	sessionManager: "L",
 	localProtocolOptions: "L",
 	settings: "S over L",
@@ -349,10 +416,14 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	allowSessionModelFallback: "N",
 	interactivePrompts: "N",
 	advertiseHeadlessAsk: "N",
+	advertiseVibeTools: "N",
+	hasEditTool: "N",
 	settingsApproval: "N",
 	tuiTranscript: "N",
+	printMode: "N",
 	autoTitle: "N",
-	deferSkillDescriptionCompression: "N",
+	showsTitle: "N",
+	deferHintCompression: "N",
 	deferUsageReserveConfirmation: "N",
 	telemetry: "L",
 	onFirstChatDispatch: "launch",
@@ -367,9 +438,11 @@ const subagentPromptInputClasses: InputClasses<SubagentPromptInputs> = {
 	planReference: "S",
 	planReferencePath: "S",
 	worktree: "S",
+	cwd: "S",
 	structured: "S",
 	outputSchema: "S",
 	outputSchemaOverridesAgent: "S",
+	pendingJobs: "S",
 	ircEnabled: "S",
 	// Resolved again at each build (`resolveSubagentIrcRoot`).
 	ircRoot: "D",
@@ -384,11 +457,14 @@ const warmReviveStateClasses: InputClasses<WarmReviveState> = {
 	storage: "L",
 	live: "L",
 	liveOwn: "L",
-	// A per-call worker's approval is built again at each revive over these.
+	// A per-call worker's approval and the offline provider gate are built again at each revive over these.
 	perCallGrants: "L",
+	allowedProvider: "L",
 	cache: "nested",
 	// Of the spec the transcript stores, which a warm revive reads back: a spec it does not match revives cold.
 	specDigest: "P",
+	// The spec's own values JSON cannot store (its `processLocal` fields), put back over the spec read back.
+	runtime: "P",
 };
 
 const warmReviveCacheClasses: InputClasses<WarmReviveCache> = {
@@ -417,11 +493,12 @@ const ircWakeTurnMonitorOptionClasses: InputClasses<IrcWakeTurnMonitorOptions> =
 	completionProbe: "S",
 	softRequestBudget: "S",
 	softRequestBudgetNotice: "S",
-	structured: "S",
 	outputSchema: "S",
 	outputSchemaMode: "S",
 	outputSchemaSource: "S",
 	artifactsDir: "S",
+	// The task call's progress sink remains in warm process inputs, not in durable recipes.
+	onWakeJob: "P",
 	// The parent session's cwd: the spawner's at a warm revive, the root session's at a cold revive.
 	storeMaskCwd: "L",
 };
@@ -464,6 +541,8 @@ export interface SpawnSpecInputs {
 	perCallModel: boolean;
 	/** The role the spawn held its named model to; undefined where it held none. */
 	exclusiveRetryFallbackRole: string | undefined;
+	/** Only the executor's taskEffortCeiling producer sets this marker. */
+	taskEffortCeiling?: true;
 	keepTodo: boolean;
 	/** The overlay's own writes and root thresholds, as the warm capture takes them. */
 	settings: SubagentSettingsSnapshot;
@@ -507,39 +586,42 @@ function jsonRecord(value: Readonly<Record<string, unknown>>): JsonRecord {
 /** A subagent overlay's own writes (`Settings.overlayLayers()`) and the root thresholds its chain pins, as the spec stores them. */
 export function spawnSpecSettings(snapshot: SubagentSettingsSnapshot): SpawnSpecSettings {
 	const { layers, rootThresholds } = snapshot;
+	// Match persistedSpawnSpec's safe projection: the warm state, not JSON, keeps exceptional settings.
+	if (!isPlainJson(definedMembers(snapshot))) {
+		return { layers: { global: {}, overrides: {}, derived: layers.derived } };
+	}
 	return definedMembers({
 		layers: { global: jsonRecord(layers.global), overrides: jsonRecord(layers.overrides), derived: layers.derived },
 		rootThresholds: rootThresholds ? definedMembers({ ...rootThresholds }) : undefined,
 	});
 }
 
-/** The spawn spec of a subagent the spawn has just built, from the values the spawn holds. */
-export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): SubagentSpawnSpec {
+/** The in-memory recipe of a new subagent. Schemas remain caller-owned runtime values. */
+export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): RuntimeSubagentSpawnSpec {
 	const { options, prompt, wake, prewalk } = spawn;
-	const { systemPrompt: _storedAsPrompt, output, ...agent } = wake.agent;
-	// The tools, the prompt and the wake each store an output schema; an object they share is converted once.
-	const outputSchema = jsonValue(options.outputSchema);
-	const spec: SubagentSpawnSpec = {
+	const agent = wake.agent;
+	const spec: RuntimeSubagentSpawnSpec = {
 		v: SPAWN_SPEC_VERSION,
 		model: spawn.model,
 		thinkingLevel: options.thinkingLevel ?? null,
 		thinkingLevelCeiling: options.thinkingLevelCeiling,
+		taskEffortCeiling: spawn.taskEffortCeiling,
 		perCallModel: spawn.perCallModel,
 		exclusiveRetryFallbackRole: spawn.exclusiveRetryFallbackRole,
 		prewalk: prewalk ? definedMembers({ ...prewalk }) : undefined,
-		settings: spawnSpecSettings(spawn.settings),
+		settings: spawn.settings,
 		tools: definedMembers({
 			toolNames: options.toolNames,
 			mountedToolNames: spawn.mountedToolNames,
 			restrictToolNames: options.restrictToolNames,
 			requireYieldTool: options.requireYieldTool,
 			keepTodo: spawn.keepTodo,
-			outputSchema,
+			outputSchema: options.outputSchema,
 			outputSchemaMode: options.outputSchemaMode,
 			customTools: spawn.customTools.map(tool => ({
 				name: tool.name,
 				description: tool.description,
-				parameters: jsonRecord(tool.parameters),
+				parameters: tool.parameters,
 				language: tool.language,
 			})),
 		}),
@@ -563,6 +645,8 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): SubagentSpawnSpec {
 			agentDisplayName: options.agentDisplayName,
 			parentAgentId: options.parentAgentId,
 			parentTaskPrefix: options.parentTaskPrefix,
+			parentSessionKey: options.parentSessionKey,
+			rootSessionId: options.rootSessionId,
 		}),
 		prompt: definedMembers({
 			id: prompt.id,
@@ -572,14 +656,16 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): SubagentSpawnSpec {
 			planReference: prompt.planReference,
 			planReferencePath: prompt.planReferencePath,
 			worktree: prompt.worktree,
+			cwd: prompt.cwd,
 			structured: prompt.structured,
-			outputSchema: prompt.outputSchema === options.outputSchema ? outputSchema : jsonValue(prompt.outputSchema),
+			outputSchema: prompt.outputSchema,
 			outputSchemaOverridesAgent: prompt.outputSchemaOverridesAgent,
+			pendingJobs: prompt.pendingJobs,
 			ircEnabled: prompt.ircEnabled,
 		}),
 		wake: definedMembers({
 			index: wake.index,
-			agent: definedMembers({ ...agent, output: jsonValue(output) }),
+			agent,
 			description: wake.description,
 			modelOverride: wake.modelOverride,
 			modelRole: wake.modelRole,
@@ -588,8 +674,7 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): SubagentSpawnSpec {
 			completionProbe: wake.completionProbe,
 			softRequestBudget: wake.softRequestBudget,
 			softRequestBudgetNotice: wake.softRequestBudgetNotice,
-			structured: wake.structured,
-			outputSchema: wake.outputSchema === options.outputSchema ? outputSchema : jsonValue(wake.outputSchema),
+			outputSchema: wake.outputSchema,
 			outputSchemaMode: wake.outputSchemaMode,
 			outputSchemaSource: wake.outputSchemaSource,
 			artifactsDir: wake.artifactsDir,
@@ -597,6 +682,145 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): SubagentSpawnSpec {
 		liveInputs: [...spawn.liveInputs],
 	};
 	return definedMembers(spec);
+}
+
+/**
+ * `stored`, the spawn spec a transcript holds, as the runtime recipe a warm revive builds: each field its
+ * `processLocal` names is taken back from `runtime`, what {@link captureSpawnSpecRuntimeValues} kept of the spec the
+ * spawn built. Undefined where the spec names a process-local field `runtime` does not hold: only a cold revive can
+ * rebuild such a spec.
+ */
+export function restoreSpawnSpecRuntimeValues(
+	stored: SubagentSpawnSpec,
+	runtime: SpawnSpecRuntimeValues | undefined,
+): RuntimeSubagentSpawnSpec | undefined {
+	const fields = stored.processLocal ?? [];
+	if (fields.length === 0) return stored;
+	if (!runtime || fields.some(field => !(field in runtime))) return undefined;
+	return {
+		...stored,
+		thinkingLevelCeiling:
+			"thinkingLevelCeiling" in runtime ? runtime.thinkingLevelCeiling : stored.thinkingLevelCeiling,
+		settings: runtime.settings ?? stored.settings,
+		tools: {
+			...stored.tools,
+			outputSchema: "toolsOutputSchema" in runtime ? runtime.toolsOutputSchema : stored.tools.outputSchema,
+			customTools: runtime.customTools ?? stored.tools.customTools,
+		},
+		prompt: {
+			...stored.prompt,
+			outputSchema: "promptOutputSchema" in runtime ? runtime.promptOutputSchema : stored.prompt.outputSchema,
+		},
+		wake: {
+			...stored.wake,
+			agent: runtime.wakeAgent ?? stored.wake.agent,
+			outputSchema: "wakeOutputSchema" in runtime ? runtime.wakeOutputSchema : stored.wake.outputSchema,
+		},
+	};
+}
+
+/**
+ * Capture the fields JSON cannot preserve without invoking their accessors during projection. A warm revive state
+ * keeps the result (`WarmReviveState.runtime`), undefined for a spec whose every field is plain JSON.
+ */
+export function captureSpawnSpecRuntimeValues(spec: RuntimeSubagentSpawnSpec): SpawnSpecRuntimeValues | undefined {
+	const runtime: SpawnSpecRuntimeValues = {};
+	if (typeof spec.thinkingLevelCeiling === "function") runtime.thinkingLevelCeiling = spec.thinkingLevelCeiling;
+	if (spec.tools.outputSchema !== undefined && !isPlainJson(spec.tools.outputSchema)) {
+		runtime.toolsOutputSchema = spec.tools.outputSchema;
+	}
+	if (spec.prompt.outputSchema !== undefined && !isPlainJson(spec.prompt.outputSchema)) {
+		runtime.promptOutputSchema = spec.prompt.outputSchema;
+	}
+	if (spec.wake.outputSchema !== undefined && !isPlainJson(spec.wake.outputSchema)) {
+		runtime.wakeOutputSchema = spec.wake.outputSchema;
+	}
+	// Discovery supplies optional agent members as own undefined properties; wake consumers treat them as unset.
+	if (!isPlainJson(spec.wake.agent, undefined, true)) runtime.wakeAgent = spec.wake.agent;
+	if (!isPlainJson(definedMembers(spec.settings))) runtime.settings = spec.settings;
+	if (!isPlainJson(spec.tools.customTools)) runtime.customTools = spec.tools.customTools;
+	return Object.keys(runtime).length > 0 ? runtime : undefined;
+}
+
+/**
+ * The transcript projection, never a running session's recipe. Exceptional fields have safe JSON
+ * projections and are declared in `processLocal`, so a cold revive cannot silently use those projections.
+ */
+export function persistedSpawnSpec(spec: RuntimeSubagentSpawnSpec): SubagentSpawnSpec {
+	const runtime = captureSpawnSpecRuntimeValues(spec);
+	// Do not enumerate an exceptional agent: its unrelated accessors may not be safe to call at persistence.
+	const { systemPrompt: _storedAsPrompt, ...agent } = runtime?.wakeAgent
+		? {
+				name: spec.wake.agent.name,
+				description: spec.wake.agent.description,
+				source: spec.wake.agent.source,
+				systemPrompt: undefined,
+			}
+		: spec.wake.agent;
+	const stored: SubagentSpawnSpec = JSON.parse(
+		JSON.stringify({
+			...spec,
+			thinkingLevelCeiling: runtime?.thinkingLevelCeiling
+				? spec.taskEffortCeiling
+					? effortCeilingFor(runtime.thinkingLevelCeiling, undefined)
+					: undefined
+				: spec.thinkingLevelCeiling,
+			settings: runtime?.settings
+				? { layers: { global: {}, overrides: {}, derived: spec.settings.layers.derived } }
+				: definedMembers(spec.settings),
+			tools: {
+				...spec.tools,
+				outputSchema: runtime && "toolsOutputSchema" in runtime ? undefined : spec.tools.outputSchema,
+				customTools: runtime?.customTools ? [] : spec.tools.customTools,
+			},
+			prompt: {
+				...spec.prompt,
+				outputSchema: runtime && "promptOutputSchema" in runtime ? undefined : spec.prompt.outputSchema,
+			},
+			wake: {
+				...spec.wake,
+				agent,
+				outputSchema: runtime && "wakeOutputSchema" in runtime ? undefined : spec.wake.outputSchema,
+			},
+			processLocal: runtime ? Object.keys(runtime) : undefined,
+		}),
+	);
+	// The parse copied the output schema for each part. The session keeps the record, so parts that share a schema
+	// share the copy too.
+	const { outputSchema } = stored.tools;
+	if (outputSchema !== undefined) {
+		if (spec.prompt.outputSchema === spec.tools.outputSchema) stored.prompt.outputSchema = outputSchema;
+		if (spec.wake.outputSchema === spec.tools.outputSchema) stored.wake.outputSchema = outputSchema;
+	}
+	return stored;
+}
+
+/** Reject JSON's lossy cases without invoking getters or toJSON. The path set permits shared subtrees. */
+function isPlainJson(value: unknown, ancestors = new Set<object>(), allowUnsetMembers = false): boolean {
+	if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+	if (typeof value === "number") return Number.isFinite(value) && !Object.is(value, -0);
+	if (typeof value !== "object" || ancestors.has(value)) return false;
+	try {
+		const array = Array.isArray(value);
+		if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype)) return false;
+		ancestors.add(value);
+		const keys = Reflect.ownKeys(value);
+		if (array && keys.length !== value.length + 1) return false;
+		for (const key of keys) {
+			if (array && key === "length") continue;
+			if (typeof key !== "string") return false;
+			if (array && (!/^(0|[1-9]\d*)$/.test(key) || Number(key) >= value.length)) return false;
+			const descriptor = Object.getOwnPropertyDescriptor(value, key);
+			if (!descriptor?.enumerable || !("value" in descriptor)) return false;
+			if (allowUnsetMembers && descriptor.value === undefined) continue;
+			if (!isPlainJson(descriptor.value, ancestors)) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	} finally {
+		ancestors.delete(value);
+	}
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -616,6 +840,8 @@ export interface SpawnSpecWakeOptions extends Omit<SpawnSpecWake, "agent"> {
 export interface SpawnSpecParts {
 	/** The record holds a spec of {@link SPAWN_SPEC_VERSION}; a spec of another version reads as none. */
 	stored: boolean;
+	/** Present when cold revival cannot reconstruct the recipe's process-local values. */
+	processLocal?: true;
 	model?: { model: string | null; perCallModel: boolean; exclusiveRetryFallbackRole?: string };
 	thinking?: { thinkingLevel: ConfiguredThinkingLevel | null; thinkingLevelCeiling?: Effort };
 	/** Absent where the spawn armed no prewalk, as where the part is malformed. */
@@ -724,7 +950,7 @@ function isPolicy(value: unknown): value is SpawnSpecPolicy {
 				noContextFiles: isBoolean,
 				mergeDiscoveredSkillPaths: isBoolean,
 				enableLsp: isBoolean,
-				cacheWarming: isBoolean,
+				cacheWarming: mode => mode === "off" || mode === "streaming" || mode === "idle",
 				enableIrc: isBoolean,
 				enableMCP: isBoolean,
 				skipPythonPreflight: isBoolean,
@@ -733,6 +959,15 @@ function isPolicy(value: unknown): value is SpawnSpecPolicy {
 			},
 		)
 	);
+}
+
+/** Published v1 records used a boolean before cache warming acquired mode caps. */
+function readPolicy(value: unknown): SpawnSpecPolicy | undefined {
+	const policy =
+		isRecord(value) && isBoolean(value.cacheWarming)
+			? { ...value, cacheWarming: value.cacheWarming ? "idle" : "off" }
+			: value;
+	return isPolicy(policy) ? policy : undefined;
 }
 
 function isIdentity(value: unknown): value is SpawnSpecIdentity {
@@ -747,6 +982,8 @@ function isIdentity(value: unknown): value is SpawnSpecIdentity {
 				agentDisplayName: isString,
 				parentAgentId: isString,
 				parentTaskPrefix: isString,
+				parentSessionKey: isString,
+				rootSessionId: isString,
 			},
 		)
 	);
@@ -764,11 +1001,12 @@ function isPrompt(value: unknown): value is SpawnSpecPrompt {
 				planReference: isString,
 				planReferencePath: isString,
 				worktree: isString,
+				cwd: isString,
 				structured: isBoolean,
 				outputSchemaOverridesAgent: isBoolean,
 				ircEnabled: isBoolean,
 			},
-			{ model: isString },
+			{ model: isString, pendingJobs: mode => mode === "handoff" || mode === "block" },
 		)
 	);
 }
@@ -847,8 +1085,17 @@ export function readSpawnSpec(init: PersistedSessionInit): SpawnSpecParts {
 		liveInputs,
 	} = spec;
 	const agentSystemPrompt = isRecord(prompt) ? prompt.agentSystemPrompt : undefined;
+	// A task-policy resolver is held for a warm revive, but its declared global cap and the live owner's
+	// per-model settings rebuild the cold limit. Arbitrary callbacks still require the original process.
+	const rebuildsTaskCeiling =
+		spec.taskEffortCeiling === true &&
+		isEffort(thinkingLevelCeiling) &&
+		isStringArray(spec.processLocal) &&
+		spec.processLocal.length === 1 &&
+		spec.processLocal[0] === "thinkingLevelCeiling";
 	return {
 		stored: true,
+		...(spec.processLocal === undefined || rebuildsTaskCeiling ? {} : { processLocal: true as const }),
 		model:
 			(model === null || isString(model)) &&
 			isBoolean(perCallModel) &&
@@ -863,7 +1110,7 @@ export function readSpawnSpec(init: PersistedSessionInit): SpawnSpecParts {
 		prewalk: isPrewalk(prewalk) ? prewalk : undefined,
 		settings: isSettings(spec.settings) ? spec.settings : undefined,
 		tools: isTools(spec.tools) ? spec.tools : undefined,
-		policy: isPolicy(spec.policy) ? spec.policy : undefined,
+		policy: readPolicy(spec.policy),
 		identity: isIdentity(spec.identity) ? spec.identity : undefined,
 		prompt: isPrompt(prompt) ? prompt : undefined,
 		wake:

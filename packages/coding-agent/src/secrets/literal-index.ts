@@ -56,14 +56,17 @@ function compiledAlternation(keys: readonly string[], flags: string): RegExp {
 }
 
 /**
- * Whether `literal`, which is in lower case, starts at `at` in `text` up to ASCII case: an ASCII
- * capital of the text compares as its small letter, every other character as it is.
+ * Whether `literal`, which is in lower case, starts at `at` in `text` up to ASCII case. Unicode
+ * folding also admits Kelvin sign and long s, the two non-ASCII folds of ASCII letters.
  */
-function startsAtIgnoringAsciiCase(text: string, literal: string, at: number): boolean {
+function startsAtIgnoringAsciiCase(text: string, literal: string, at: number, unicode: boolean): boolean {
 	if (at + literal.length > text.length) return false;
 	for (let offset = 0; offset < literal.length; offset++) {
-		const code = text.charCodeAt(at + offset);
-		if ((code >= 0x41 && code <= 0x5a ? code + 0x20 : code) !== literal.charCodeAt(offset)) return false;
+		let code = text.charCodeAt(at + offset);
+		if (unicode && code === 0x212a) code = 0x6b;
+		else if (unicode && code === 0x017f) code = 0x73;
+		else if (code >= 0x41 && code <= 0x5a) code += 0x20;
+		if (code !== literal.charCodeAt(offset)) return false;
 	}
 	return true;
 }
@@ -72,14 +75,12 @@ function startsAtIgnoringAsciiCase(text: string, literal: string, at: number): b
  * Finds held literals in a text: each literal by its key, and alternations of the keys within
  * {@link CHUNK_PATTERN_CHARS} each. An empty literal is left out.
  *
- * Under `ignoreCase` it finds each literal up to ASCII case: the literals and keys are held in lower
- * case and the alternations carry the `i` flag, without `u`, which for an ASCII key finds the key up
- * to ASCII case and no other. Every literal must then be ASCII: for another, the alternations, the
- * lower-case fold and the ASCII comparison disagree, and what the index finds would depend on the
- * literal's length.
+ * Under `ignoreCase` the literals must be ASCII. By default only ASCII case variants match;
+ * `unicode` also accepts their Unicode simple folds, as a Unicode case-insensitive regex does.
  */
 export class LiteralIndex {
 	readonly #ignoreCase: boolean;
+	readonly #unicode: boolean;
 	/** The literals of each key. */
 	readonly #byKey = new Map<string, string[]>();
 	/** The keys that occur only where a literal does: a key that is a literal, or that starts with a shorter key. */
@@ -89,9 +90,14 @@ export class LiteralIndex {
 	readonly #keyChunks: RegExp[] = [];
 
 	/** Throws when it cannot build the index, and under `ignoreCase` for a literal that is not ASCII. */
-	constructor(literals: Iterable<string>, options: { readonly ignoreCase?: boolean } = {}) {
+	constructor(
+		literals: Iterable<string>,
+		options: { readonly ignoreCase?: boolean; readonly unicode?: boolean } = {},
+	) {
 		const ignoreCase = options.ignoreCase ?? false;
 		this.#ignoreCase = ignoreCase;
+		const unicode = ignoreCase && options.unicode === true;
+		this.#unicode = unicode;
 		const held = new Set<string>();
 		for (const literal of literals) {
 			if (literal === "") continue;
@@ -107,7 +113,7 @@ export class LiteralIndex {
 			if (sharing === undefined) this.#byKey.set(key, [literal]);
 			else sharing.push(literal);
 		}
-		const flags = ignoreCase ? "gi" : "g";
+		const flags = ignoreCase ? (unicode ? "giu" : "gi") : "g";
 		const shortKeyLengths = new Set<number>();
 		let chunk: string[] = [];
 		let chars = 0;
@@ -143,10 +149,15 @@ export class LiteralIndex {
 				// Resume one character on, so a key that starts inside this one is found too.
 				chunk.lastIndex = at + 1;
 				const key = this.#ignoreCase ? match[0].toLowerCase() : match[0];
-				if (this.#wholeKeys.has(key)) return true;
+				const canonicalKey = this.#unicode ? key.replaceAll("\u017f", "s") : key;
+				if (this.#wholeKeys.has(canonicalKey)) return true;
 				// Every key found is one of `#byKey`'s: the alternations hold no other.
-				for (const literal of this.#byKey.get(key)!) {
-					if (this.#ignoreCase ? startsAtIgnoringAsciiCase(text, literal, at) : text.startsWith(literal, at)) {
+				for (const literal of this.#byKey.get(canonicalKey)!) {
+					if (
+						this.#ignoreCase
+							? startsAtIgnoringAsciiCase(text, literal, at, this.#unicode)
+							: text.startsWith(literal, at)
+					) {
 						return true;
 					}
 				}
@@ -170,9 +181,11 @@ export class LiteralIndex {
 				// Resume one character on, so a key that starts inside this one is found too.
 				chunk.lastIndex = index + 1;
 				const key = this.#ignoreCase ? match[0].toLowerCase() : match[0];
+				const canonicalKey = this.#unicode ? key.replaceAll("\u017f", "s") : key;
 				reaches ??= new Map();
-				const reach = reaches.get(key);
-				if (reach === undefined) reaches.set(key, { literals: this.#byKey.get(key)!, first: index, last: index });
+				const reach = reaches.get(canonicalKey);
+				if (reach === undefined)
+					reaches.set(canonicalKey, { literals: this.#byKey.get(canonicalKey)!, first: index, last: index });
 				else reach.last = index;
 			}
 		}

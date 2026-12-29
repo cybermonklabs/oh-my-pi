@@ -38,7 +38,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
-import { readStoredSession } from "../helpers/sql-session-storage";
+import { openTestSqlClient, readStoredSession } from "../helpers/sql-session-storage";
 
 const TABLE = "omp_session_files";
 
@@ -126,7 +126,7 @@ it("writes a spawned subagent's transcript to its parent's SQL storage, where th
 	const tempDir = TempDir.createSync("@omp-subagent-transcript-storage-");
 	tempDirs.push(tempDir);
 	setDefaultSessionStorage(new FileSessionStorage());
-	const client = new SQL(`sqlite:${tempDir.join("sessions.db")}`);
+	const client = openTestSqlClient(`sqlite:${tempDir.join("sessions.db")}`);
 	clients.push(client);
 	const sqlStorage = await SqlSessionStorage.create({ client });
 	const cwd = tempDir.join("project");

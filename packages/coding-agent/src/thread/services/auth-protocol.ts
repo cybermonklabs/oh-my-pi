@@ -35,12 +35,14 @@ import type {
 	Context,
 	ClientUsageReport,
 	ClientUsageSummary,
+	CredentialBlockStatus,
 	CredentialDisabledEvent,
 	CredentialHealthResult,
 	CredentialRotation,
 	DisabledCredentialSummary,
 	InvalidateCredentialMatchingOptions,
 	ListResetCreditsOptions,
+	MarkServiceTierUnavailableOptions,
 	MarkUsageLimitOptions,
 	Model,
 	ModelUsageHealth,
@@ -54,6 +56,8 @@ import type {
 	OAuthLoginIdentity,
 	OAuthProviderId,
 	OAuthRefreshByIdOptions,
+	OAuthSignOutOptions,
+	OAuthSignOutResult,
 	ObservedUsageInput,
 	Provider,
 	RedeemResetCreditOptions,
@@ -61,6 +65,7 @@ import type {
 	ResetCreditRedeemOutcome,
 	ResolvedApiKey,
 	RotateCredentialOptions,
+	ServiceTier,
 	StoredAuthCredential,
 	StoredCredentialBlock,
 	UsageHistoryEntry,
@@ -70,6 +75,11 @@ import type {
 	UsageReport,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
+import type {
+	ImageGenerationOptions,
+	ImageGenerationRequest,
+	ImageGenerationResult,
+} from "@oh-my-pi/pi-ai/images/types";
 import type { ModelRefreshStrategy } from "@oh-my-pi/pi-catalog/model-manager";
 import type {
 	ModelRegistryMirrorBatch,
@@ -86,6 +96,8 @@ import type {
 	AnthropicSlowModeLane,
 } from "../../session/anthropic-slow-mode";
 import type { UsageLimitState } from "../../session/usage-limit";
+import type { SearchParams } from "../../web/search/providers/base";
+import type { SearchResponse } from "../../web/search/types";
 import type { RpcMethod } from "../rpc";
 
 /** Exported-class kind of `AuthStorage`. */
@@ -105,10 +117,16 @@ export type InheritTable = Record<string, readonly [boolean, boolean]>;
 
 /**
  * One provider's answers to `keys.source` with the default `env` mode (absent = no auth),
- * `keys.keyless` and `credentials.hasOAuth`.
+ * `keys.currentSource`'s kind, `keys.keyless` and `credentials.hasOAuth`.
  */
 export interface ProviderAuthAvailability {
 	readonly source?: AuthSource;
+	/**
+	 * The kind `keys.currentSource` gives on the owner (absent = no auth). It differs from
+	 * `source` for an empty runtime override, which is no runtime key, so a worker that must know
+	 * which credential a request takes reads this and never classifies `source` itself.
+	 */
+	readonly currentSourceKind?: AuthSource["kind"];
 	readonly keyless: boolean;
 	/** Without a stored OAuth credential no session has an OAuth account (`oauth.identity`, `usage.ingestHeaders`). */
 	readonly oauth: boolean;
@@ -164,6 +182,10 @@ export type AuthStorageProtocol = {
 	"credentials.remove": RpcMethod<[provider: string], void>;
 	"credentials.removeById": RpcMethod<[provider: string, credentialId: number], boolean>;
 	"credentials.disable": RpcMethod<[id: number, disabledCause: string], boolean>;
+	"credentials.disableIfWireMatches": RpcMethod<
+		[id: number, expectedWireData: string, disabledCause: string],
+		"disabled" | "mismatch" | "missing"
+	>;
 	"credentials.listDisabled": RpcMethod<[provider?: string, signal?: AbortSignal], DisabledCredentialSummary[]>;
 	"credentials.snapshot": RpcMethod<[], AuthCredentialSnapshot>;
 
@@ -212,6 +234,10 @@ export type AuthStorageProtocol = {
 		[id: number, signal?: AbortSignal, options?: OAuthRefreshByIdOptions],
 		AuthCredentialSnapshotEntry
 	>;
+	"oauth.signOut": RpcMethod<
+		[provider: string, credentialId: number, options?: OAuthSignOutOptions],
+		OAuthSignOutResult
+	>;
 
 	"sessions.pin": RpcMethod<
 		[provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }],
@@ -247,16 +273,23 @@ export type AuthStorageProtocol = {
 	"usage.clientSummary": RpcMethod<[sinceMs: number], ClientUsageSummary>;
 	/** Sync hooks of the returned provider are `rpcSync` wrappers. */
 	"usage.providerFor": RpcMethod<[provider: Provider], UsageProvider | undefined>;
+	"usage.authRejection": RpcMethod<[provider: Provider, credentialId: number], number | undefined>;
 	"usage.reportingModelIds": RpcMethod<
 		[provider: Provider, modelIds: readonly string[], reports: readonly UsageReport[]],
 		string[]
 	>;
 	"usage.setProvider": RpcMethod<[provider: Provider, usageProvider: UsageProvider, apiKey?: string], void>;
+	"usage.setRefreshInterval": RpcMethod<[intervalMs: number | null], void>;
 	"usage.removeProvider": RpcMethod<[provider: Provider], void>;
+	"usage.replaceConfiguredProviders": RpcMethod<[providers: [Provider, UsageProvider][]], void>;
 
 	"health.model": RpcMethod<[provider: Provider, options: ModelUsageHealthOptions], ModelUsageHealth>;
 	"health.check": RpcMethod<[options?: WireCheckCredentialsOptions], CredentialHealthResult[]>;
 
+	"limits.credentialBlocks": RpcMethod<
+		[provider: string, sessionId: string | undefined, modelId: string],
+		CredentialBlockStatus[]
+	>;
 	"limits.markReached": RpcMethod<
 		[provider: string, sessionId: string | undefined, options?: MarkUsageLimitOptions],
 		UsageLimitMarkResult
@@ -265,6 +298,11 @@ export type AuthStorageProtocol = {
 		[provider: string, sessionId: string | undefined, options?: RotateCredentialOptions],
 		CredentialRotation
 	>;
+	"limits.markServiceTierUnavailable": RpcMethod<
+		[provider: string, options: MarkServiceTierUnavailableOptions],
+		boolean
+	>;
+	"limits.rearmServiceTier": RpcMethod<[provider: string, serviceTier: ServiceTier, modelId: string], void>;
 	"limits.invalidateMatching": RpcMethod<
 		[provider: string, apiKey: string, options?: InvalidateCredentialMatchingOptions],
 		boolean
@@ -299,9 +337,41 @@ export type MainStreamSimple = (
  * {@link streamOnMain}; `usage` stays on main (main's `AuthStorage` already
  * serves it); OAuth `getApiKey`/`modifyModels` are `rpcSync`.
  */
-export interface WireProviderConfig extends Omit<ProviderConfigInput, "streamSimple" | "usage"> {
+export interface WireProviderConfig extends Omit<
+	ProviderConfigInput,
+	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage"
+> {
 	streamOnMain?: MainStreamSimple;
+	/** The provider `stream` hook, run on main like {@link streamOnMain}. */
+	streamHookOnMain?: MainStreamSimple;
+	/** The provider `generateImage` hook, run on main with the worker's `fetch` bridged. */
+	generateImageOnMain?: MainGenerateImage;
+	/** The provider `webSearch` hook, run on main against main's `AuthStorage` and registry. */
+	webSearchOnMain?: MainWebSearch;
 }
+
+/** Image options as a main-side `generateImage` hook receives them; `fetch` crosses as {@link WorkerFetch}. */
+export interface WireImageOptions extends Omit<ImageGenerationOptions, "fetch"> {
+	fetchOnWorker?: WorkerFetch;
+}
+
+/** A provider `generateImage` hook run on main for a worker. */
+export type MainGenerateImage = (
+	model: Model<Api>,
+	request: ImageGenerationRequest,
+	options: WireImageOptions,
+) => Promise<ImageGenerationResult>;
+
+/**
+ * Search parameters as a main-side `webSearch` hook receives them: main
+ * supplies its own `AuthStorage` and registry; `fetch` crosses as {@link WorkerFetch}.
+ */
+export interface WireSearchParams extends Omit<SearchParams, "authStorage" | "modelRegistry" | "fetch"> {
+	fetchOnWorker?: WorkerFetch;
+}
+
+/** A provider `webSearch` hook run on main for a worker. */
+export type MainWebSearch = (params: WireSearchParams) => Promise<SearchResponse>;
 
 /**
  * A worker's stream options as a main-side `streamSimple` receives them.
@@ -367,10 +437,14 @@ export type ModelRegistryProtocol = {
 	mirror: RpcMethod<[listener: (batch: WireMirrorBatch) => void], ModelRegistryMirrorWire>;
 	invalidateCommandConfigs: RpcMethod<[provider?: string], void>;
 	/**
-	 * Sync: a worker's cooldown write, with its kind (`walkOnly`). Main keeps the one record, the cooldown of a
-	 * route that stands, sends it to every mirror, and answers with it, which the worker's mirror keeps at once.
+	 * Sync: a worker's cooldown write, with its kind (`walkOnly`, `rateLimited`). Main keeps the one record, the
+	 * cooldown of a route that stands, sends it to every mirror, and answers with it, which the worker's mirror
+	 * keeps at once.
 	 */
-	suppressSelector: RpcMethod<[selector: string, untilMs: number, cause?: string, walkOnly?: true], SelectorCooldown>;
+	suppressSelector: RpcMethod<
+		[selector: string, untilMs: number, cause?: string, walkOnly?: true, rateLimited?: true],
+		SelectorCooldown
+	>;
 	clearSuppressedSelectors: RpcMethod<[], void>;
 	commandKeyRetryAfterMs: RpcMethod<[provider: string], number | undefined>;
 	refresh: RpcMethod<[strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions], void>;
@@ -380,7 +454,7 @@ export type ModelRegistryProtocol = {
 	>;
 	refreshDiscoverableProviders: RpcMethod<[providerIds: string[], strategy: ModelRefreshStrategy], void>;
 	refreshRuntimeProviders: RpcMethod<[strategy: ModelRefreshStrategy], void>;
-	hydrateCredentialScopedModelCaches: RpcMethod<[], void>;
+	hydrateCredentialScopedModelCaches: RpcMethod<[providers?: readonly string[]], void>;
 	reapplyModelPolicies: RpcMethod<[], void>;
 	refreshInBackground: RpcMethod<[strategy: ModelRefreshStrategy], void>;
 	/** Sync. */

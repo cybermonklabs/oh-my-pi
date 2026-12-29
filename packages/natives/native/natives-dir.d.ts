@@ -6,8 +6,8 @@
 export function resolveAbsoluteDir(value: string | null | undefined): string | undefined;
 
 /**
- * The natives directory: the native addon's cached copies (`<dir>/<version>-<digest prefix>`
- * per compiled build and per Windows install's leaf package) and the
+ * The natives directory: compiled builds under `<dir>/<version>/embedded-<sha256>`,
+ * Windows leaf builds under `<dir>/<version>-<leaf digest prefix>`, and the
  * downloaded tree-sitter grammars (`<dir>/grammars`). Shared by the addon loader and
  * `@oh-my-pi/pi-utils`, and one answer per process: the first call resolves it, and every
  * later call in the process and its worker threads returns that answer, so a directory
@@ -51,10 +51,13 @@ export function nativesDirHandoffDir(
 
 /**
  * Whether this process was started with a natives-directory handoff, taken or not (an omp
- * worker, its launch broker, an omp daemon): its native shell and its spawns with no `env`
+ * worker or shared daemon): its native shell and its spawns with no `env`
  * start from an environment that holds one, which a command must not carry.
  */
 export function startedWithNativesDirHandoff(): boolean;
 
 /** Forget this process's answer, so a test can resolve again from a changed environment. */
 export function __resetNativesDirForTests(): void;
+
+/** Save and restore the process and worker-thread answer, including an unset answer. */
+export function __saveNativesDirForTests(): () => void;

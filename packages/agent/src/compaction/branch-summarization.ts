@@ -7,6 +7,7 @@
 
 import type { Api, ApiKey, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { prompt } from "@oh-my-pi/pi-utils";
@@ -25,11 +26,11 @@ import {
 import branchSummaryPrompt from "./prompts/branch-summary.md" with { type: "text" };
 import branchSummaryPreamble from "./prompts/branch-summary-preamble.md" with { type: "text" };
 import {
+	addSummaryFileOps,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
-	stripReadSelector,
 } from "./utils";
 
 // ============================================================================
@@ -79,12 +80,7 @@ export interface GenerateBranchSummaryOptions {
 	reserveTokens?: number;
 	/** Optional metadata forwarded to the underlying API request (e.g. user_id for session attribution). */
 	metadata?: Record<string, unknown>;
-	/**
-	 * Convert app-specific messages before serializing the branch summary
-	 * prompt. The token budget counts the transcript of the converted rows, so
-	 * text put in place of an image (an image description) is charged at its
-	 * length.
-	 */
+	/** Convert app-specific rows before rendering and budgeting the summarizer's transcript. */
 	convertToLlm?: ConvertToLlm;
 	/**
 	 * Optional telemetry handle. When provided, the branch summary LLM call is
@@ -180,6 +176,8 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 			return entry.message;
 
 		case "custom_message":
+			// A row kept out of context is not conversation: it must not use the summary's budget.
+			if (entry.excludeFromContext) return undefined;
 			return createCustomMessage(
 				entry.customType,
 				entry.content,
@@ -211,8 +209,7 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 }
 
 /**
- * The summarizer's transcript of branch rows: the text
- * {@link generateBranchSummary} sends between its `<conversation>` tags.
+ * The text generateBranchSummary sends between its <conversation> tags.
  */
 export type BranchTranscript = (messages: AgentMessage[]) => string;
 
@@ -228,9 +225,8 @@ export type BranchTranscript = (messages: AgentMessage[]) => string;
  *
  * @param entries - Entries in chronological order
  * @param tokenizer - Counts the summarizer's tokens
- * @param tokenBudget - Maximum tokens of transcript to include (0 = no limit)
- * @param transcript - The transcript the summary request sends for the selected rows; default: the rows
- *   converted by {@link defaultConvertToLlm}, as the plain text of a summarizer with no dialect
+ * @param tokenBudget - Maximum transcript tokens to include (0 = no limit)
+ * @param transcript - The rendered transcript the summary request sends for selected rows
  */
 export function prepareBranchEntries(
 	entries: SessionEntry[],
@@ -247,16 +243,7 @@ export function prepareBranchEntries(
 	// Only extract from pi-generated summaries (fromExtension !== true), not extension-generated ones
 	for (const entry of entries) {
 		if (entry.type === "branch_summary" && !entry.fromExtension && entry.details) {
-			const details = entry.details as BranchSummaryDetails;
-			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(stripReadSelector(f));
-			}
-			if (Array.isArray(details.modifiedFiles)) {
-				// Modified files go into both edited and written for proper deduplication
-				for (const f of details.modifiedFiles) {
-					fileOps.edited.add(f);
-				}
-			}
+			addSummaryFileOps(fileOps, entry.details as BranchSummaryDetails);
 		}
 	}
 
@@ -271,15 +258,11 @@ export function prepareBranchEntries(
 		// Extract file ops from assistant messages (tool calls)
 		extractFileOpsFromMessage(message, fileOps);
 
-		// The row's own transcript: what it adds to the summarizer's input, give or take its neighbors.
 		const tokens = transcriptTokens([message]);
 
 		// Check budget before adding
 		if (tokenBudget > 0 && totalTokens + tokens > tokenBudget) {
-			// A converter can send a row shorter beside the row after it, so measure the row with the
-			// rows already selected before it is left out. The coding-agent already strips a
-			// user-interrupted turn's unfinished reasoning on its own, without the `interrupted-thinking`
-			// row after it.
+			// A converter can shorten a row only when it is beside the newer selected rows.
 			const withRow = transcriptTokens([message, ...messages]);
 			if (withRow <= tokenBudget) {
 				messages.unshift(message);
@@ -301,18 +284,12 @@ export function prepareBranchEntries(
 		totalTokens += tokens;
 	}
 
-	// The request renders the selected rows as one transcript, which can carry more than the rows
-	// do one by one: the separators between turns, or a converter's text for rows converted together
-	// (a notice that closes what an earlier selected row opened, sent only once both are selected).
-	// Keep the newest rows whose transcript fits. A summary entry admitted past the budget above
-	// keeps the transcript it was admitted with.
+	// Joint conversion can grow the transcript too; separators belong to no individual row.
+	// Preserve a summary entry admitted past the budget above, but otherwise retain a fitting newest suffix.
 	if (tokenBudget > 0) {
 		const allowance = Math.max(tokenBudget, totalTokens);
 		totalTokens = transcriptTokens(messages);
 		if (totalTokens > allowance) {
-			// Bisect for the oldest start whose transcript fits. Every start kept is measured, so the
-			// result fits even if leaving out an older row made the rest longer; since leaving one out
-			// normally only shortens it, this keeps the longest suffix that fits.
 			let over = 0;
 			let fits = messages.length;
 			let fitTokens = 0;
@@ -360,13 +337,9 @@ export async function generateBranchSummary(
 	const tokenBudget = contextWindow - reserveTokens;
 	const tokenizer = new Tokenizer(model);
 
-	// A snapcompact summary rendered for another model may carry reasoning
-	// sections and their legend, which Claude refuses (issue #6093).
 	const readsThinking = snapcompact.readerIncludesThinking(model);
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
-	// Transform to LLM-compatible messages, then serialize to text
-	// Serialization prevents the model from treating it as a conversation to continue
 	const transcript: BranchTranscript = rows =>
 		serializeConversationForSummary(
 			convertToLlm(
@@ -381,7 +354,6 @@ export async function generateBranchSummary(
 			dialect,
 			dropThinking,
 		);
-
 	const { messages: branchMessages, fileOps } = prepareBranchEntries(entries, tokenizer, tokenBudget, transcript);
 
 	if (branchMessages.length === 0) {
@@ -409,7 +381,13 @@ export async function generateBranchSummary(
 			model,
 			{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
 			{ apiKey, signal, maxTokens: 2048, metadata },
-			{ telemetry: options.telemetry, oneshotKind: "branch_summary", completeImpl: options.completeImpl, retry: {} },
+			{
+				telemetry: options.telemetry,
+				oneshotKind: "branch_summary",
+				completeImpl: options.completeImpl,
+				retry: {},
+				requireText: true,
+			},
 		);
 	} catch (error) {
 		if (signal.aborted) return { aborted: true };
@@ -427,13 +405,8 @@ export async function generateBranchSummary(
 		return { error: incompleteOutputError("Summarization failed") };
 	}
 
-	let summary = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
-
 	// Prepend preamble to provide context about the branch summary
-	summary = BRANCH_SUMMARY_PREAMBLE + summary;
+	let summary = BRANCH_SUMMARY_PREAMBLE + joinTextContent(response.content);
 
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = snapcompact.computeFileLists(fileOps);

@@ -33,8 +33,9 @@
  * read under the run's abort signal; a cooldown recorded while the key was read passes it over too:
  * - `model`: the candidate the run goes to, with its key;
  * - `wait`: every candidate the run may take is cooling, and the soonest cooldown ends within
- *   `retry.maxDelayMs` (0 turns that ceiling off, as for every retry wait);
- * - `blocked`: the soonest cooldown ends past `retry.maxDelayMs`: the run ends with
+ *   `retry.maxDelayMs` (0 turns that ceiling off, as for every retry wait) and, after a rate limit, within
+ *   what the turn may still wait ({@link RouteRequest.rateLimitWait});
+ * - `blocked`: the soonest cooldown ends past one of these bounds: the run ends with
  *   {@link ModelRouter.stopFor}'s retryable `model_cooldown` stop, which names that route and its end,
  *   and sends nothing;
  * - `none`: no candidate can serve and none is cooling: each was passed over for its key (`keyless` lists
@@ -53,9 +54,9 @@
  * route. Nor a wait without a bound: a run waits only as long as `retry.maxDelayMs` lets any retry wait.
  */
 import type { AgentRouteStop, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Effort, Model } from "@oh-my-pi/pi-ai";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { calculateRateLimitBackoffMs, parseRateLimitReason } from "@oh-my-pi/pi-ai";
-import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
+import { effortCeilingFor, modelSupportsEffortCeiling, type ThinkingLevelCeiling } from "../thinking/levels";
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -79,6 +80,8 @@ export interface RouteFailure {
 	errorMessage?: string;
 	/** Only walks read the cooldown: see the module's doc comment. */
 	walkOnly?: true;
+	/** The failure is a rate limit: an HTTP 429 that is not a usage limit. */
+	rateLimited?: true;
 }
 
 /** A model a run may go to, the spelling (a chain entry) that named it, and the effort that spelling names. */
@@ -102,14 +105,29 @@ export interface CoolingRoute {
 	route: string;
 	untilMs: number;
 	cause: string | undefined;
+	/** It follows a rate limit ({@link RouteFailure.rateLimited}), whichever session recorded it. */
+	rateLimited?: true;
+	/** The limit a `blocked` answer's wait is past, when it is the request's own ({@link RouteRequest.rateLimitWait}). */
+	pastLimit?: string;
+}
+
+/** A candidate the effort cap passed over before the one that serves: its route and the reason naming the cap. */
+export interface CappedRoute {
+	route: string;
+	reason: string;
 }
 
 export type RouteAnswer<T extends RouteCandidate> =
-	/** `passedOver`: why the first candidate passed over did not serve (no credential, spent usage, a cooldown). */
-	| { kind: "model"; candidate: T; apiKey: string | undefined; passedOver?: string }
+	/**
+	 * `passedOver`: why the first candidate passed over did not serve (no credential, spent usage, a cooldown, the
+	 * effort cap). `capped`: each candidate the effort cap passed over before `candidate`, in order, that first one
+	 * included when the cap passed it over.
+	 */
+	| { kind: "model"; candidate: T; apiKey: string | undefined; passedOver?: string; capped?: readonly CappedRoute[] }
 	| { kind: "wait"; cooling: CoolingRoute }
 	| { kind: "blocked"; cooling: CoolingRoute }
-	| { kind: "none"; keyless?: readonly T[] }
+	/** `passedOver` and `capped`, with `keyless` only: as a model answer's, for the keyless candidate a host serves. */
+	| { kind: "none"; keyless?: readonly T[]; passedOver?: string; capped?: readonly CappedRoute[] }
 	| { kind: "aborted" };
 
 /** What a run asks the router: see the module's doc comment. */
@@ -118,19 +136,41 @@ export interface RouteRequest<T extends RouteCandidate> {
 	candidates: Iterable<T>;
 	/** The run's abort signal: it ends every key read. */
 	signal?: AbortSignal;
-	/** The session's effort cap: a candidate with no effort at or under it is passed over. */
-	ceiling?: Effort;
+	/** The session's effort cap on each model: a candidate with no effort at or under its cap is passed over. */
+	ceiling?: ThinkingLevelCeiling;
 	/** Passes over a candidate before anything else is read: it neither serves nor counts for the wait. */
 	excludes?(candidate: T): boolean;
 	/**
-	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
-	 * `"reserve"` keeps it for when no candidate after it can serve (a coding plan at its usage reserve).
+	 * Called with what {@link excludes} threw for a candidate the walk reached: true once the host made that test
+	 * answerable (it read what the test needs), and the test runs again for that candidate alone; false leaves the
+	 * error standing. The candidates before it are not read again, so no usage or key read repeats.
 	 */
-	admits?(candidate: T, signal: AbortSignal | undefined): boolean | "reserve" | Promise<boolean | "reserve">;
+	recoverExcludes?(error: unknown): Promise<boolean>;
+	/**
+	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
+	 * `"spent"` passes it over as a candidate whose usage is spent, `"reserve"` keeps it for when no candidate after it
+	 * can serve (a coding plan at its usage reserve).
+	 */
+	admits?(
+		candidate: T,
+		signal: AbortSignal | undefined,
+	): boolean | "reserve" | "spent" | Promise<boolean | "reserve" | "spent">;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
+	/**
+	 * Rethrow unexpected key-read failures during an actual failure walk; availability probes pass them over. Past a
+	 * candidate `admits` passes over as spent, the walk takes what the check before that model's call would pick
+	 * from it, which passes a failed key read over too.
+	 */
+	throwOnKeyError?: boolean;
 	/** The provider session keys resolve for, when not the session's own (an advisor's). */
 	keySessionId?: string;
+	/**
+	 * What the turn may still wait after rate limits (`retry.rateLimitMaxTotalDelayMs`), and the words that name it: a
+	 * second bound, beside `retry.maxDelayMs`, on the wait for a route that cools after one
+	 * ({@link CoolingRoute.rateLimited}).
+	 */
+	rateLimitWait?: { leftMs: number; name: string };
 }
 
 /** A recorded cooldown, as {@link ModelRouter} hands it to its `onRecord` listener. */
@@ -140,6 +180,8 @@ export interface RecordedCooldown {
 	cause?: string;
 	/** Only walks read it ({@link RouteFailure.walkOnly}). */
 	walkOnly?: true;
+	/** It follows a rate limit ({@link RouteFailure.rateLimited}). */
+	rateLimited?: true;
 }
 
 /**
@@ -161,7 +203,8 @@ export function keylessServing<T extends RouteCandidate>(
 /** The text a run that cannot wait for `cooling` ends with: it names that cooldown and its end. */
 export function describeCooldown(cooling: CoolingRoute, boundMs: number): string {
 	const cause = cooling.cause ? ` (${cooling.cause})` : "";
-	return `Every model this turn can use is cooling; the soonest, ${cooling.route}${cause}, cools until ${new Date(cooling.untilMs).toISOString()}, past retry.maxDelayMs (${boundMs}ms), so the turn ends without a request.`;
+	const limit = cooling.pastLimit ?? `retry.maxDelayMs (${boundMs}ms)`;
+	return `Every model this turn can use is cooling; the soonest, ${cooling.route}${cause}, cools until ${new Date(cooling.untilMs).toISOString()}, past ${limit}, so the turn ends without a request.`;
 }
 
 /**
@@ -184,9 +227,16 @@ export class ModelCooldownError extends Error {
 	}
 }
 
-/** Waits for `promise`, or for `signal` to fire (then undefined); the promise's own failure reads as undefined. */
-async function abortable<V>(promise: Promise<V>, signal: AbortSignal | undefined): Promise<V | undefined> {
-	const settled = promise.catch(() => undefined);
+/** Waits for `promise` or an abort; key-read failures read as unavailable unless the failure walk must surface them. */
+async function abortable<V>(
+	promise: Promise<V>,
+	signal: AbortSignal | undefined,
+	throwOnError = false,
+): Promise<V | undefined> {
+	const settled = promise.catch(error => {
+		if (throwOnError && !signal?.aborted) throw error;
+		return undefined;
+	});
 	if (!signal) return settled;
 	if (signal.aborted) return undefined;
 	const { promise: aborted, resolve } = Promise.withResolvers<undefined>();
@@ -235,7 +285,13 @@ export class ModelRouter {
 	recordFailure(route: Model | string, failure: RouteFailure): number {
 		const key = typeof route === "string" ? route : formatModelStringWithRouting(route);
 		const untilMs = failure.untilMs ?? Date.now() + this.#cooldownMs(failure);
-		const kept = this.#registry.suppressSelector(key, untilMs, this.#describeCause(failure), failure.walkOnly);
+		const kept = this.#registry.suppressSelector(
+			key,
+			untilMs,
+			this.#describeCause(failure),
+			failure.walkOnly,
+			failure.rateLimited,
+		);
 		this.#onRecord?.({ route: key, ...kept });
 		return kept.untilMs;
 	}
@@ -265,6 +321,7 @@ export class ModelRouter {
 			if (!suppression || (suppression.walkOnly && !walk)) continue;
 			if (!cooling || suppression.untilMs > cooling.untilMs) {
 				cooling = { route, untilMs: suppression.untilMs, cause: suppression.cause };
+				if (suppression.rateLimited) cooling.rateLimited = true;
 			}
 		}
 		return cooling;
@@ -297,16 +354,32 @@ export class ModelRouter {
 	 * one whose lowest effort is above it is passed over like any other candidate.
 	 */
 	#eligible<T extends RouteCandidate>(request: RouteRequest<T>, candidate: T): boolean {
-		if (request.excludes?.(candidate)) return false;
-		return request.ceiling === undefined || modelSupportsEffortCeiling(candidate.model, request.ceiling);
+		return !request.excludes?.(candidate) && this.#overEffortCap(request, candidate) === undefined;
 	}
 
-	/** The wait or block for `soonest`, by the wait bound; `none` without one, naming the `keyless` candidates. */
-	#waitOrBlock<T extends RouteCandidate>(soonest: CoolingRoute | undefined, keyless?: readonly T[]): RouteAnswer<T> {
+	/**
+	 * Why the effort cap passes `candidate` over, naming the cap and the model; undefined when it has an effort at or
+	 * under the cap, or no cap holds. A route change past it records the reason as its cause (`effort-cap`).
+	 */
+	#overEffortCap<T extends RouteCandidate>(request: RouteRequest<T>, candidate: T): string | undefined {
+		const ceiling = effortCeilingFor(request.ceiling, candidate.model);
+		if (ceiling === undefined || modelSupportsEffortCeiling(candidate.model, ceiling)) return undefined;
+		return `effort cap ${ceiling}: ${formatModelStringWithRouting(candidate.model)} has no effort at or under it`;
+	}
+
+	/** The wait or block for `soonest`, by the wait bounds; `none` without one, naming the `keyless` candidates. */
+	#waitOrBlock<T extends RouteCandidate>(
+		soonest: CoolingRoute | undefined,
+		rateLimitWait: RouteRequest<T>["rateLimitWait"],
+		keyless?: readonly T[],
+	): RouteAnswer<T> {
 		if (!soonest) return keyless?.length ? { kind: "none", keyless } : NONE;
-		return soonest.untilMs - Date.now() <= this.waitBoundMs()
-			? { kind: "wait", cooling: soonest }
-			: { kind: "blocked", cooling: soonest };
+		const waitMs = soonest.untilMs - Date.now();
+		if (waitMs > this.waitBoundMs()) return { kind: "blocked", cooling: soonest };
+		if (rateLimitWait && waitMs > rateLimitWait.leftMs && soonest.rateLimited) {
+			return { kind: "blocked", cooling: { ...soonest, pastLimit: rateLimitWait.name } };
+		}
+		return { kind: "wait", cooling: soonest };
 	}
 
 	/** The one answer for `request`: see the module's doc comment. */
@@ -318,6 +391,9 @@ export class ModelRouter {
 		const passOver = (reason: string): void => {
 			passedOver ??= reason;
 		};
+		// Each candidate the effort cap passed over, once per route: a route change records each one.
+		const capped: CappedRoute[] = [];
+		const cappedSoFar = (): readonly CappedRoute[] | undefined => (capped.length > 0 ? capped : undefined);
 		const cooling = (candidate: T): boolean => {
 			const found = this.cooldownOf(candidate);
 			if (!found) return false;
@@ -327,20 +403,23 @@ export class ModelRouter {
 		};
 		// The candidates passed over for their key alone (`none` names them).
 		const keyless: T[] = [];
+		// Whether a key read that fails surfaces: only until the walk passes over a spent candidate.
+		let throwOnKeyError = request.throwOnKeyError === true;
 		// The candidate's key, read under the run's signal: its answer, `undefined` to pass it over, or aborted.
 		const serve = async (candidate: T): Promise<RouteAnswer<T> | undefined> => {
 			if (request.key === false) {
 				// The host's test may have awaited: a cooldown recorded meanwhile passes the candidate over.
 				if (cooling(candidate)) return undefined;
-				return { kind: "model", candidate, apiKey: undefined, passedOver };
+				return { kind: "model", candidate, apiKey: undefined, passedOver, capped: cappedSoFar() };
 			}
-			// A key read that rejects or throws (a pooled key lookup refused) passes the candidate over like no key.
+			// Pool misses are unavailable; unexpected key failures surface only when the actual walk requests it.
 			const apiKey = await abortable(
 				(async () =>
 					probeModelApiKey(this.#registry, candidate.model, request.keySessionId ?? this.#sessionId(), {
 						signal,
 					}))(),
 				signal,
+				throwOnKeyError,
 			);
 			if (signal?.aborted) return ABORTED;
 			// A cooldown recorded while the key was read (a sibling's failure) passes the candidate over.
@@ -350,18 +429,34 @@ export class ModelRouter {
 				keyless.push(candidate);
 				return undefined;
 			}
-			return { kind: "model", candidate, apiKey, passedOver };
+			return { kind: "model", candidate, apiKey, passedOver, capped: cappedSoFar() };
 		};
 		// Candidates at their usage reserve serve only when no candidate past them can (`admits` answers "reserve").
 		const reserved: T[] = [];
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
-			if (!this.#eligible(request, candidate)) continue;
+			let excluded: boolean;
+			try {
+				excluded = request.excludes?.(candidate) === true;
+			} catch (error) {
+				if (!(await request.recoverExcludes?.(error))) throw error;
+				if (signal?.aborted) return ABORTED;
+				excluded = request.excludes?.(candidate) === true;
+			}
+			if (excluded) continue;
+			const overCap = this.#overEffortCap(request, candidate);
+			if (overCap) {
+				passOver(overCap);
+				const route = formatModelStringWithRouting(candidate.model);
+				if (!capped.some(entry => entry.route === route)) capped.push({ route, reason: overCap });
+				continue;
+			}
 			if (cooling(candidate)) continue;
 			const admitted = request.admits ? await request.admits(candidate, signal) : true;
 			if (signal?.aborted) return ABORTED;
-			if (admitted === false) {
+			if (admitted === false || admitted === "spent") {
 				passOver(`usage spent for ${formatModelStringWithRouting(candidate.model)}`);
+				if (admitted === "spent") throwOnKeyError = false;
 				continue;
 			}
 			if (admitted === "reserve") {
@@ -376,7 +471,8 @@ export class ModelRouter {
 			const answer = await serve(candidate);
 			if (answer) return answer;
 		}
-		return this.#waitOrBlock(soonest, keyless);
+		const answer = this.#waitOrBlock(soonest, request.rateLimitWait, keyless);
+		return answer.kind === "none" && answer.keyless ? { ...answer, passedOver, capped: cappedSoFar() } : answer;
 	}
 
 	/**
@@ -393,7 +489,23 @@ export class ModelRouter {
 			if (!found) return { kind: "model", candidate, apiKey: undefined };
 			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
 		}
-		return this.#waitOrBlock(soonest);
+		return this.#waitOrBlock(soonest, request.rateLimitWait);
+	}
+
+	/**
+	 * The candidate a choice over `request` serves whatever a key read would find, known at once: the only eligible
+	 * candidate, when it is not cooling. With a key, {@link choose} answers it; without one, its `none` answer names
+	 * it alone, and {@link keylessServing} serves it. Undefined when another candidate is eligible, the only one cools
+	 * or none is eligible: the choice then needs {@link choose}.
+	 */
+	soleServing<T extends RouteCandidate>(request: Omit<RouteRequest<T>, "admits" | "key" | "signal">): T | undefined {
+		let sole: T | undefined;
+		for (const candidate of request.candidates) {
+			if (!this.#eligible(request, candidate)) continue;
+			if (sole) return undefined;
+			sole = candidate;
+		}
+		return sole && this.cooldownOf(sole) === undefined ? sole : undefined;
 	}
 
 	/** The stop a run ends with when every route it may take is cooling past the wait bound (`blocked`). */

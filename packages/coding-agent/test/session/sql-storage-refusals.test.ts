@@ -8,6 +8,7 @@
  */
 import { SQL } from "bun";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as stats from "@oh-my-pi/omp-stats";
 import * as cleanse from "@oh-my-pi/pi-coding-agent/cleanse/index";
@@ -33,15 +34,17 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { stopStatsDashboard } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/stats-dashboard";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import * as ternPage from "@oh-my-pi/pi-coding-agent/tools/browser/tern/user-page";
 import * as openUtils from "@oh-my-pi/pi-coding-agent/utils/open";
 import { getAgentDir, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import type { Component, OverlayHandle, OverlayOptions } from "@oh-my-pi/pi-tui";
-import * as theme from "@oh-my-pi/pi-tui/theme";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import * as usageDashboardModule from "../../src/ui/overlays/panels/usage-dashboard";
+import type { UsageDashboardModel } from "../../src/ui/overlays/panels/usage-dashboard-model";
+import * as themeService from "../../src/ui/theme/service";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { rejectionOf } from "../helpers/rejection";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 type Kind = "file" | "sql";
 
@@ -116,7 +119,7 @@ async function openFixture(kind: Kind): Promise<Fixture> {
 		dsnFile = dir.join("dsn");
 		await Bun.write(dsnFile, `${database}\n`);
 		process.env.OMP_SESSION_SQL_DSN_FILE = dsnFile;
-		const client = new SQL(database);
+		const client = openTestSqlClient(database);
 		clients.push(client);
 		storage = await SqlSessionStorage.create({ client });
 	}
@@ -163,7 +166,7 @@ for (const kind of ["file", "sql"] as const) {
 	describe(`disk-only features on ${kind} storage`, () => {
 		test(`omp stats ${refuses ? "refuses before ingesting session files" : "ingests and prints the summary"}`, async () => {
 			await openFixture(kind);
-			vi.spyOn(theme, "initTheme").mockResolvedValue();
+			vi.spyOn(themeService, "initTheme").mockImplementation(() => {});
 			const sync = vi.spyOn(stats, "syncAllSessions").mockResolvedValue({ processed: 0, files: 0 });
 			vi.spyOn(stats, "refreshRollups").mockResolvedValue();
 			vi.spyOn(stats, "getTotalMessageCount").mockResolvedValue(0);
@@ -184,11 +187,16 @@ for (const kind of ["file", "sql"] as const) {
 
 		test(`/usage ${refuses ? "shows quotas but refuses the activity heatmap" : "loads the activity heatmap"}`, async () => {
 			const fx = await openFixture(kind);
-			await theme.initTheme(false);
+			themeService.initTheme();
 			const activity = vi.spyOn(activityClient, "loadDailyActivity").mockImplementation(async push => {
 				push([]);
 			});
-			const shown: Component[] = [];
+			let dashboardModel: UsageDashboardModel | undefined;
+			const realUsageDashboard = usageDashboardModule.UsageDashboard;
+			vi.spyOn(usageDashboardModule, "UsageDashboard").mockImplementation(props => {
+				dashboardModel = props.model;
+				return realUsageDashboard(props);
+			});
 			const ctx = createInteractiveModeContext({
 				sessionManager: SessionManager.create(fx.cwd, path.dirname(fx.sessionFile), fx.storage),
 				session: {
@@ -197,32 +205,34 @@ for (const kind of ["file", "sql"] as const) {
 					fetchUsageReports: async () => null,
 					modelRegistry: {
 						authStorage: {
-							credentials: { all: () => ({}) },
+							credentials: { snapshot: () => ({ generation: 0, generatedAt: 0, credentials: [] }) },
 							usage: { providerFor: () => undefined },
 							oauth: { identity: () => undefined },
 						},
 					},
 				},
-				ui: {
-					showOverlay: (component: Component, _options?: OverlayOptions): OverlayHandle => {
-						shown.push(component);
-						return { hide: () => {}, setHidden: () => {}, isHidden: () => false };
-					},
-				},
 			});
 
-			// The dashboard starts its history load while it is built, so the outcome is known on return.
 			new SelectorController(ctx).showUsageDashboard([{ provider: "anthropic", fetchedAt: Date.now(), limits: [] }]);
 
 			// The dashboard opens either way: provider quotas do not come from session files.
-			expect(shown).toHaveLength(1);
-			const rendered = Bun.stripANSI(shown[0]?.render(160).join("\n") ?? "");
-			if (refuses) {
-				expect(rendered).toContain(`Usage history unavailable (/usage activity heatmap ${SQL_REFUSAL}`);
-				expect(activity).not.toHaveBeenCalled();
-			} else {
-				expect(rendered).not.toContain("Usage history unavailable");
-				expect(activity).toHaveBeenCalledTimes(1);
+			expect(ctx.shell.overlays.open()).toBe(true);
+			if (!dashboardModel) throw new Error("expected UsageDashboard model");
+			try {
+				await dashboardModel.loaded;
+				const overlay = ctx.shell.overlays.top();
+				if (!overlay) throw new Error("expected UsageDashboard overlay");
+				const term = createTestTerminal(() => ({ main: overlay.node }), { columns: 160, rows: 40 });
+				const rendered = term.screen().join("\n");
+				if (refuses) {
+					expect(rendered).toContain(`Usage history unavailable (/usage activity heatmap ${SQL_REFUSAL}`);
+					expect(activity).not.toHaveBeenCalled();
+				} else {
+					expect(rendered).not.toContain("Usage history unavailable");
+					expect(activity).toHaveBeenCalledTimes(1);
+				}
+			} finally {
+				dashboardModel.close();
 			}
 		});
 
@@ -272,11 +282,7 @@ for (const kind of ["file", "sql"] as const) {
 				},
 			});
 
-			try {
-				await executeBuiltinSlashCommand("/stats", { ctx });
-			} finally {
-				stopStatsDashboard();
-			}
+			await executeBuiltinSlashCommand("/stats", { ctx });
 
 			if (refuses) {
 				expect(errors).toEqual([
@@ -322,6 +328,9 @@ for (const kind of ["file", "sql"] as const) {
 
 		test(`gc.autoCompress ${refuses ? "logs a refusal instead of launching" : "goes on to the volume check"}`, async () => {
 			const fx = await openFixture(kind);
+			// SQL storage writes no session file under the agent dir, but the launch claim locks a sidecar file
+			// (`<log>.lock`) in it: create the directory, as the file fixture's session write does.
+			await fs.mkdir(fx.agentDir, { recursive: true });
 			const probe = vi.spyOn(gcCompress, "compressMethod").mockResolvedValue(undefined);
 
 			expect(await scheduleGcAutoCompress(fx.agentDir)).toBeUndefined();

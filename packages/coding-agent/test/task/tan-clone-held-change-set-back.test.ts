@@ -18,6 +18,7 @@ import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import pragmaticPersonality from "../../src/prompts/system/personalities/pragmatic.md" with { type: "text" };
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	answer,
@@ -37,7 +38,7 @@ const OVERLAY =
 const PRAGMATIC = `${OVERLAY}personality: pragmatic\n`;
 
 /** The first line the `pragmatic` personality renders into the system prompt. */
-const PRAGMATIC_TEXT = "Pragmatic, effective senior engineer.";
+const PRAGMATIC_TEXT = pragmaticPersonality.split("\n", 1)[0] ?? "";
 
 /** The opening of the hidden settings notice. */
 const SETTINGS_NOTICE = '<system-notice id="settings">';
@@ -163,16 +164,17 @@ it("sends the prompt the settings give from a /tan clone after the deadline once
 			showStatus: () => {},
 		} as unknown as InteractiveModeContext;
 		const parentRequests = gateway.requests.length;
-		cloneFirstTurn = parentRequests + 1;
 		setClock(2 * MINUTE_MS);
 		await new TanCommandController(context).start("Check the deploy host");
+		const cloneRequests = gateway.requests.length;
+		cloneFirstTurn = cloneRequests + 1;
 		if (!runJob) throw new Error("Tan did not register its job");
 		await runJob();
 		await setBack;
 		await parent.prompt("after the deadline");
 
 		const parentHeld = gateway.requests[parentRequests - 1];
-		const [cloneFirst, cloneSetBack, cloneLate, parentLate] = gateway.requests.slice(parentRequests);
+		const [cloneFirst, cloneSetBack, cloneLate, parentLate] = gateway.requests.slice(cloneRequests);
 		if (!parentHeld || !cloneFirst || !cloneSetBack || !cloneLate || !parentLate) {
 			throw new Error("Expected the session's and the clone's requests");
 		}

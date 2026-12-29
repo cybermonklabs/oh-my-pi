@@ -11,7 +11,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { unpackEnvelope } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { FakeWebSocket, InMemoryRelay } from "./in-memory-relay";
 
 export const HIGH_WATER_MARK = 64 * 1024;
@@ -55,10 +54,11 @@ export function makeHostContext(snapshot: Snapshot, seen: HostObservations): Int
 		sessionManager: {
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
-			snapshotForReplication: () => snapshot,
+			// SessionManager deep-clones per call, and the host mutates what it gets
+			// (image stripping) and retains it behind a lazy batch. Sharing one object
+			// would hide both.
+			snapshotForReplication: () => structuredClone(snapshot),
 			onEntryAppended: undefined,
-			// The host reads a subagent's transcript through the session's storage, which holds its subagent tree.
-			getStorage: () => new FileSessionStorage(),
 		},
 		session: {
 			isStreaming: false,
@@ -86,10 +86,8 @@ export function makeHostContext(snapshot: Snapshot, seen: HostObservations): Int
 			setCollabStatus: (status: { participantCount: number } | null) => {
 				if (status) seen.participantCounts.push(status.participantCount);
 			},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			facts: () => ({ context: { tokens: 0, window: 0, percent: null } }),
 		},
-		ui: { requestRender: () => {} },
 		showStatus: () => {},
 		collabHost: undefined,
 	} as unknown as InteractiveModeContext;

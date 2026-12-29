@@ -26,6 +26,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createSessionDefaults } from "./helpers/session-defaults";
+
+const cleanups: Array<() => unknown> = [];
 
 async function loadAgentsApi(
 	cwd: string,
@@ -43,6 +46,7 @@ async function loadAgentsApi(
 		runtime,
 	);
 	const authStorage = await AuthStorage.create(":memory:");
+	cleanups.push(() => authStorage.close());
 	const runner = new ExtensionRunner(
 		[extension],
 		runtime,
@@ -54,8 +58,8 @@ async function loadAgentsApi(
 	await initializeExtensions(
 		{
 			extensionRunner: runner,
-			discoverStartupSkillPaths: async () => {},
 			getAgentId: () => agentId,
+			discoverStartupSkillPaths: async () => {},
 			sessionManager: { getSessionFile: () => sessionFile },
 		} as unknown as AgentSession,
 		{
@@ -90,6 +94,7 @@ async function loadAgentsApiAcpStyle(cwd: string, scope: ExtensionAgentActionsSc
 		runtime,
 	);
 	const authStorage = await AuthStorage.create(":memory:");
+	cleanups.push(() => authStorage.close());
 	const runner = new ExtensionRunner(
 		[extension],
 		runtime,
@@ -123,6 +128,8 @@ async function loadAgentsApiAcpStyle(cwd: string, scope: ExtensionAgentActionsSc
 		getContextUsage: () => undefined,
 		compact: async () => {},
 		getSystemPrompt: () => [],
+		getSkills: () => [],
+		setSkillHidden: async () => {},
 	};
 	runner.initialize(actions, contextActions);
 	if (!agents) throw new Error("Extension factory did not receive api.agents");
@@ -160,7 +167,8 @@ describe("ExtensionAPI agents", () => {
 		AgentLifecycleManager.resetGlobalForTests();
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		for (const cleanup of cleanups.splice(0)) await cleanup();
 		vi.restoreAllMocks();
 		MCPManager.resetForTests();
 		AgentLifecycleManager.resetGlobalForTests();
@@ -353,6 +361,7 @@ describe("ExtensionAPI agents", () => {
 			runtime,
 		);
 		const authStorage = await AuthStorage.create(":memory:");
+		cleanups.push(() => authStorage.close());
 		const runner = new ExtensionRunner(
 			[extension],
 			runtime,
@@ -363,8 +372,8 @@ describe("ExtensionAPI agents", () => {
 		await initializeExtensions(
 			{
 				extensionRunner: runner,
-				discoverStartupSkillPaths: async () => {},
 				getAgentId: () => MAIN_AGENT_ID,
+				discoverStartupSkillPaths: async () => {},
 				sessionManager: { getSessionFile: () => currentSessionFile },
 			} as unknown as AgentSession,
 			{
@@ -424,6 +433,7 @@ describe("ExtensionAPI agents", () => {
 			runtime,
 		);
 		const authStorage = await AuthStorage.create(":memory:");
+		cleanups.push(() => authStorage.close());
 		const runner = new ExtensionRunner(
 			[extension],
 			runtime,
@@ -434,8 +444,8 @@ describe("ExtensionAPI agents", () => {
 		await initializeExtensions(
 			{
 				extensionRunner: runner,
-				discoverStartupSkillPaths: async () => {},
 				getAgentId: () => MAIN_AGENT_ID,
+				discoverStartupSkillPaths: async () => {},
 				sessionManager: { getSessionFile: () => currentSessionFile },
 			} as unknown as AgentSession,
 			{
@@ -466,19 +476,27 @@ describe("ExtensionAPI agents", () => {
 		expect(AgentRegistry.global().get("OldChild")).toBeUndefined();
 	});
 
-	it("ensureLive rescans past a stale in-scope ref when the current transcript has a same-named child", async () => {
+	it("keeps three live same-named transcript generations distinct and resolves the current one", async () => {
 		using tempDir = TempDir.createSync("@omp-extension-agents-stale-samename-");
 		const cwd = tempDir.path();
 		const oldSessionFile = path.join(cwd, "before.jsonl");
 		const oldChildFile = path.join(cwd, "before", "Worker.jsonl");
 		const newSessionFile = path.join(cwd, "after.jsonl");
 		const newChildFile = path.join(cwd, "after", "Worker.jsonl");
+		const thirdSessionFile = path.join(cwd, "latest.jsonl");
+		const thirdChildFile = path.join(cwd, "latest", "Worker.jsonl");
 		await Bun.write(oldSessionFile, "");
 		await Bun.write(oldChildFile, `${persistedWorkerTranscript()}\n`);
 		await Bun.write(newSessionFile, "");
 		await Bun.write(newChildFile, `${persistedWorkerTranscript()}\n`);
+		await Bun.write(thirdSessionFile, "");
+		await Bun.write(thirdChildFile, `${persistedWorkerTranscript()}\n`);
+		const deliveries: Array<{ sessionFile: string | null; text: string }> = [];
 		AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-			async () => async () => sessionStub(),
+			async ref => async () =>
+				sessionStub({
+					onPrompt: text => deliveries.push({ sessionFile: ref.sessionFile, text }),
+				}),
 			() => 0,
 		);
 
@@ -497,6 +515,7 @@ describe("ExtensionAPI agents", () => {
 			runtime,
 		);
 		const authStorage = await AuthStorage.create(":memory:");
+		cleanups.push(() => authStorage.close());
 		const runner = new ExtensionRunner(
 			[extension],
 			runtime,
@@ -507,8 +526,8 @@ describe("ExtensionAPI agents", () => {
 		await initializeExtensions(
 			{
 				extensionRunner: runner,
-				discoverStartupSkillPaths: async () => {},
 				getAgentId: () => MAIN_AGENT_ID,
+				discoverStartupSkillPaths: async () => {},
 				sessionManager: { getSessionFile: () => currentSessionFile },
 			} as unknown as AgentSession,
 			{
@@ -531,6 +550,7 @@ describe("ExtensionAPI agents", () => {
 		// on to a DIFFERENT directory that happens to persist its own
 		// same-named "Worker" child.
 		currentSessionFile = newSessionFile;
+		const scanSpy = vi.spyOn(persistedAgentsModule, "registerPersistedSubagents");
 
 		// Before the fix: "Worker" was already `inScope` (it's still
 		// `MAIN_AGENT_ID`'s descendant from the old transcript), so the rescan
@@ -539,12 +559,60 @@ describe("ExtensionAPI agents", () => {
 		const newRevived = await agents.ensureLive("Worker", { parentSessionFile: newSessionFile });
 		expect(newRevived.sessionFile).toBe(newChildFile);
 		expect(newRevived.status).toBe("idle");
-		expect(newRevived.id).not.toBe(oldRevived.id);
+		expect(newRevived.id).toBe(`${MAIN_AGENT_ID}/Worker`);
+		expect(await agents.ensureLive("Worker", { parentSessionFile: newSessionFile })).toEqual(newRevived);
+		expect(scanSpy).toHaveBeenCalledTimes(1);
 
 		// The stale ref is left alone — not clobbered, not returned again —
 		// while the fresh one is registered under its own disambiguated key.
 		expect(AgentRegistry.global().get("Worker")?.sessionFile).toBe(oldChildFile);
 		expect(AgentRegistry.global().get(newRevived.id)?.sessionFile).toBe(newChildFile);
+
+		const registry = AgentRegistry.global();
+		const oldRef = registry.get(oldRevived.id);
+		const secondRef = registry.get(newRevived.id);
+		const oldSession = oldRef?.session;
+		const secondSession = secondRef?.session;
+		// Bun replaces asymmetric-matched properties, so match snapshots rather than live refs.
+		expect({ status: oldRef?.status, session: oldSession }).toMatchObject({
+			status: "idle",
+			session: expect.any(Object),
+		});
+		expect({ status: secondRef?.status, session: secondSession }).toMatchObject({
+			status: "idle",
+			session: expect.any(Object),
+		});
+		expect(oldSession).not.toBeNull();
+		expect(secondSession).not.toBeNull();
+		currentSessionFile = thirdSessionFile;
+
+		const thirdRevived = await agents.ensureLive("Worker", { parentSessionFile: thirdSessionFile });
+		expect(thirdRevived).toMatchObject({ status: "idle", sessionFile: thirdChildFile });
+		expect(new Set([oldRevived.id, newRevived.id, thirdRevived.id]).size).toBe(3);
+		expect(agents.list()).toHaveLength(3);
+		expect(agents.list()).toEqual(expect.arrayContaining([oldRevived, newRevived, thirdRevived]));
+		expect(registry.get(oldRevived.id)).toBe(oldRef);
+		expect(registry.get(newRevived.id)).toBe(secondRef);
+		expect(registry.get(oldRevived.id)?.session).toBe(oldSession);
+		expect(registry.get(newRevived.id)?.session).toBe(secondSession);
+
+		expect(agents.get("Worker")).toEqual(thirdRevived);
+		expect(await agents.ensureLive("Worker")).toEqual(thirdRevived);
+		expect(await agents.ensureLive("Worker", { parentSessionFile: thirdSessionFile })).toEqual(thirdRevived);
+		expect(scanSpy).toHaveBeenCalledTimes(2);
+		await agents.prompt("Worker", "continue the latest generation");
+		expect(deliveries).toEqual([{ sessionFile: thirdChildFile, text: "continue the latest generation" }]);
+
+		for (const [file, ref] of [
+			[oldSessionFile, oldRevived],
+			[newSessionFile, newRevived],
+			[thirdSessionFile, thirdRevived],
+		] as const) {
+			currentSessionFile = file;
+			expect(agents.get("Worker")).toEqual(ref);
+			expect(await agents.ensureLive("Worker", { parentSessionFile: file })).toEqual(ref);
+		}
+		expect(scanSpy).toHaveBeenCalledTimes(2);
 	});
 
 	it("get, prompt, and option-less ensureLive resolve to the current-transcript agent, not a stale same-named sibling", async () => {
@@ -582,6 +650,7 @@ describe("ExtensionAPI agents", () => {
 			runtime,
 		);
 		const authStorage = await AuthStorage.create(":memory:");
+		cleanups.push(() => authStorage.close());
 		const runner = new ExtensionRunner(
 			[extension],
 			runtime,
@@ -592,8 +661,8 @@ describe("ExtensionAPI agents", () => {
 		await initializeExtensions(
 			{
 				extensionRunner: runner,
-				discoverStartupSkillPaths: async () => {},
 				getAgentId: () => MAIN_AGENT_ID,
+				discoverStartupSkillPaths: async () => {},
 				sessionManager: { getSessionFile: () => currentSessionFile },
 			} as unknown as AgentSession,
 			{
@@ -680,7 +749,8 @@ describe("ExtensionAPI agents", () => {
 		const childId = path.basename(childFile, ".jsonl");
 
 		const parentSessionStub = {
-			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
+			sessionManager: parentManager,
+			getAgentId: () => "AcpSessionA",
 			get sessionFile() {
 				return parentFile;
 			},
@@ -694,20 +764,15 @@ describe("ExtensionAPI agents", () => {
 		});
 
 		const revivedSession = {
-			applyPendingPrompt: async (_reason: string) => {},
+			...createSessionDefaults(),
 			getAgentId: () => childId,
-			getMountedXdevToolNames: () => [],
-			setActiveToolsByName: async () => {},
 			subscribe: () => () => {},
-			setIrcWakeTurnObserver: () => {},
-			subscribeRunState: () => () => {},
-			addDisposer: () => {},
-			getLastAssistantMessage: () => undefined,
 			extensionRunner: undefined,
 		} as unknown as AgentSession;
-		const createAgentSessionSpy = vi
-			.spyOn(sdkModule, "createAgentSession")
-			.mockImplementation(async () => ({ session: revivedSession }) as CreateAgentSessionResult);
+		const createAgentSessionSpy = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			cleanups.unshift(() => options?.sessionManager?.close());
+			return { session: revivedSession } as CreateAgentSessionResult;
+		});
 
 		// Mirrors the ACP fix: bypass the process-global reviver-factory slot
 		// entirely (which ACP never installs — see acp-agent.ts) with a
@@ -832,7 +897,7 @@ describe("ExtensionAPI agents", () => {
 		// ("AcpSessionB/Parent"). B's nested "Child" collides too, but is
 		// qualified against its ALREADY-qualified parent ("AcpSessionB/Parent"),
 		// producing "AcpSessionB/Parent/Child" — not the single-level
-		// "AcpSessionB/Child" the round-4 resolver used to probe. Before the
+		// "AcpSessionB/Child" a single-level resolver would probe. Before the
 		// fix this scan completed (registering the child) but the resolver
 		// still rejected the caller's own agent as invisible.
 		const revivedChildB = await agentsB.ensureLive("Child", { parentSessionFile: parentFileB });
@@ -897,7 +962,8 @@ describe("ExtensionAPI agents", () => {
 		const cId = path.basename(cFile, ".jsonl");
 
 		const topSessionStub = {
-			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
+			sessionManager: topManager,
+			getAgentId: () => "AcpTop",
 			get sessionFile() {
 				return topFile;
 			},
@@ -909,6 +975,8 @@ describe("ExtensionAPI agents", () => {
 			settings: Settings.isolated(),
 			enableLsp: true,
 		});
+		// Set before any revive, as ACP sets its root's: a cold-revived agent's own actions inherit this scope.
+		topSessionStub.agentActionsScope = { reviverFactory, idleTtlMs: 0 };
 
 		// Real extension runtime for B's revived session — `initializeExtensions`
 		// early-returns without an `extensionRunner`, which would hide the bug.
@@ -923,6 +991,7 @@ describe("ExtensionAPI agents", () => {
 			bRuntime,
 		);
 		const bAuthStorage = await AuthStorage.create(":memory:");
+		cleanups.push(() => bAuthStorage.close());
 		const bExtensionRunner = new ExtensionRunner(
 			[bExtension],
 			bRuntime,
@@ -931,20 +1000,14 @@ describe("ExtensionAPI agents", () => {
 			new ModelRegistry(bAuthStorage),
 		);
 		const revivedBSession = {
-			applyPendingPrompt: async (_reason: string) => {},
+			...createSessionDefaults(),
 			getAgentId: () => bId,
-			getMountedXdevToolNames: () => [],
-			setActiveToolsByName: async () => {},
 			subscribe: () => () => {},
-			setIrcWakeTurnObserver: () => {},
-			subscribeRunState: () => () => {},
-			addDisposer: () => {},
-			getLastAssistantMessage: () => undefined,
-			discoverStartupSkillPaths: async () => {},
 			extensionRunner: bExtensionRunner,
 			sessionManager: { getSessionFile: () => bFile },
 		} as unknown as AgentSession;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async (options = {}) => {
+			cleanups.unshift(() => options.sessionManager?.close());
 			if (options.agentId === bId) return { session: revivedBSession } as CreateAgentSessionResult;
 			// Grandchild C needs no extension capture of its own to prove the
 			// fix: a stub without a real `ExtensionRunner` just confirms B's own
@@ -952,15 +1015,9 @@ describe("ExtensionAPI agents", () => {
 			// successfully instead of throwing "no reviver registered".
 			return {
 				session: {
-					applyPendingPrompt: async (_reason: string) => {},
+					...createSessionDefaults(),
 					getAgentId: () => options.agentId,
-					getMountedXdevToolNames: () => [],
-					setActiveToolsByName: async () => {},
 					subscribe: () => () => {},
-					setIrcWakeTurnObserver: () => {},
-					subscribeRunState: () => () => {},
-					addDisposer: () => {},
-					getLastAssistantMessage: () => undefined,
 					extensionRunner: undefined,
 				} as unknown as AgentSession,
 			} as CreateAgentSessionResult;

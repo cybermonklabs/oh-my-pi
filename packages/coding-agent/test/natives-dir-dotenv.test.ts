@@ -84,11 +84,11 @@ describe("the CLI with PI_NATIVES_DIR set in the agent's .env", () => {
  * Which natives directory omp's children use. Each case runs stand-ins as real processes, so
  * each child has its own parent and environment: a session (loads the addon, then applies its
  * `.env` files), a subprocess worker such as the JS eval kernel (`workerEnvFromParent()`), the
- * programs that worker starts, a command as the bash tool builds it (`filterChildShellEnv`), a
- * `{...Bun.env}` child as the debugger, MCP and language-server spawns build theirs, and the
- * launch broker (`brokerEnvFromParent`) with a service and an omp daemon it runs
- * (`managedDaemonEnv`). Children that are omp take the session's directory from a handoff;
- * every other program resolves its own.
+ * programs that worker starts, a command as the bash tool builds it (`filterChildShellEnv`),
+ * ordinary language servers and browser children (`commandEnvFromParent`), and the
+ * unified daemon (`daemonEnvFromParent`) with a service and an omp worker it
+ * starts (`managedChildEnv`). Only omp children inherit the session's answer;
+ * ordinary programs resolve for themselves.
  */
 describe("the natives directory of omp's children", () => {
 	let tempRoot = "";
@@ -172,7 +172,7 @@ console.log(JSON.stringify({ given, dir, PI_NATIVES_DIR: process.env.PI_NATIVES_
 const { initLoaderContext } = await import(${JSON.stringify(loaderStateJs)});
 const first = initLoaderContext({ isCompiledBinary: true }).nativesDir;
 const { filterChildShellEnv } = await import(${JSON.stringify(envTs)});
-const { workerEnvFromParent } = await import(${JSON.stringify(workerClientTs)});
+const { commandEnvFromParent, workerEnvFromParent } = await import(${JSON.stringify(workerClientTs)});
 const worker = Bun.spawnSync([process.execPath, "--no-env-file", ${JSON.stringify(path.join(tempRoot, "worker.ts"))}], { env: workerEnvFromParent() });
 if (worker.exitCode !== 0) throw new Error(worker.stderr.toString());
 const commandEnv = filterChildShellEnv(Bun.env);
@@ -182,8 +182,8 @@ console.log(JSON.stringify({
 	worker: JSON.parse(worker.stdout.toString()),
 	commandEnv: { PI_NATIVES_DIR: commandEnv.PI_NATIVES_DIR ?? null, handoff: commandEnv.__PI_NATIVES_DIR_HANDOFF ?? null },
 	command: run(commandEnv, ${JSON.stringify(ownHome)}),
-	spread: run({ ...Bun.env }),
-	spreadOwnHome: run({ ...Bun.env }, ${JSON.stringify(ownHome)}).dir,
+	spread: run(commandEnvFromParent()),
+	spreadOwnHome: run(commandEnvFromParent(), ${JSON.stringify(ownHome)}).dir,
 }));
 `,
 			{
@@ -215,23 +215,23 @@ console.log(JSON.stringify({
 		expect(result.spreadOwnHome).toBe(ownDir);
 	}, 120_000);
 
-	it("gives a broker service the bash tool's environment, without a project .env value, and the broker and an omp daemon the session's directory", async () => {
+	it("gives a shared-daemon service the client's complete command environment and an omp worker the session's directory", async () => {
 		const printer = path.join(tempRoot, "print-natives-dir.ts");
 		const ownHome = path.join(tempRoot, "own-home");
 		const projectDownloads = path.join(tempRoot, "proj-dl");
-		// An input the agent `.env` sets, which the bash tool's environment keeps: a broker or a
-		// daemon that resolved for itself would name `<agentCache>/omp/natives`.
+		// An input the agent `.env` sets, which the bash tool's environment keeps: a
+		// shared daemon that resolved for itself would name `<agentCache>/omp/natives`.
 		const agentCache = path.join(tempRoot, "agent-cache");
 		await fs.mkdir(path.join(agentCache, "omp"), { recursive: true });
-		// The broker stand-in: reads the specs the session sent, and runs each as the broker does.
+		// The unified daemon starts both children with the complete client environments.
 		await Bun.write(
-			path.join(tempRoot, "broker.ts"),
+			path.join(tempRoot, "daemon.ts"),
 			`${helpers(printer)}
 const given = Object.keys(process.env).filter(name => name.startsWith("__PI_NATIVES_DIR") && process.env[name]);
-const { managedDaemonEnv } = await import(${JSON.stringify(workerClientTs)});
+const { managedChildEnv } = await import(${JSON.stringify(workerClientTs)});
 const dir = (await import(${JSON.stringify(nativesDirJs)})).getNativesDir();
 const specs = JSON.parse(process.argv[2]);
-console.log(JSON.stringify({ given, dir, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME ?? null, service: run(managedDaemonEnv(specs.service)), daemon: run(managedDaemonEnv(specs.daemon)) }));
+console.log(JSON.stringify({ given, dir, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME ?? null, service: run(managedChildEnv(specs.service)), worker: run(managedChildEnv(specs.worker)) }));
 `,
 		);
 		const { home, result } = await session(
@@ -239,16 +239,15 @@ console.log(JSON.stringify({ given, dir, XDG_CACHE_HOME: process.env.XDG_CACHE_H
 const { initLoaderContext } = await import(${JSON.stringify(loaderStateJs)});
 const first = initLoaderContext({ isCompiledBinary: true }).nativesDir;
 const { filterChildShellEnv } = await import(${JSON.stringify(envTs)});
-const { brokerEnvFromParent, ompDaemonSpecEnv } = await import(${JSON.stringify(workerClientTs)});
-// A launch-tool service's spec is the shell environment (launch/services.ts), here an omp with
-// a home of its own; an omp daemon's spec is an overlay with the handoff.
+const { daemonEnvFromParent, workerEnvFromParent } = await import(${JSON.stringify(workerClientTs)});
+// Services carry the client's complete command env; omp workers carry a handoff too.
 const shellEnv = filterChildShellEnv(Bun.env);
 const service = { ...shellEnv, HOME: ${JSON.stringify(ownHome)}, USERPROFILE: ${JSON.stringify(ownHome)} };
 delete service.OMP_CONFIG_ROOT;
-const specs = JSON.stringify({ service, daemon: ompDaemonSpecEnv({}) });
-const broker = Bun.spawnSync([process.execPath, "--no-env-file", ${JSON.stringify(path.join(tempRoot, "broker.ts"))}, specs], { env: brokerEnvFromParent({}) });
-if (broker.exitCode !== 0) throw new Error(broker.stderr.toString());
-console.log(JSON.stringify({ first, applied: process.env.OMP_DOWNLOAD_ROOT ?? null, direct: run(service), broker: JSON.parse(broker.stdout.toString()) }));
+const specs = JSON.stringify({ service, worker: workerEnvFromParent() });
+const daemon = Bun.spawnSync([process.execPath, "--no-env-file", ${JSON.stringify(path.join(tempRoot, "daemon.ts"))}, specs], { env: daemonEnvFromParent() });
+if (daemon.exitCode !== 0) throw new Error(daemon.stderr.toString());
+console.log(JSON.stringify({ first, applied: process.env.OMP_DOWNLOAD_ROOT ?? null, direct: run(service), daemon: JSON.parse(daemon.stdout.toString()) }));
 `,
 			{ agent: `XDG_CACHE_HOME=${agentCache}\n`, project: `OMP_DOWNLOAD_ROOT=${projectDownloads}\n` },
 		);
@@ -257,22 +256,22 @@ console.log(JSON.stringify({ first, applied: process.env.OMP_DOWNLOAD_ROOT ?? nu
 		expect(result.first).toBe(sessionDir);
 		// The project `.env` was applied in the session, so a base that kept it would carry it.
 		expect(result.applied).toBe(projectDownloads);
-		// The broker has the agent `.env`'s input, so it names the session's directory only
-		// through its handoff; so does the daemon, through the handoff the broker re-issues.
-		expect(result.broker.XDG_CACHE_HOME).toBe(agentCache);
-		expect(result.broker.dir).toBe(sessionDir);
-		expect(result.broker.daemon.dir).toBe(sessionDir);
-		// The broker and the daemon are omp: each is given the handoff, and nothing else of the
-		// session's answer.
-		expect(result.broker.given).toEqual(["__PI_NATIVES_DIR_HANDOFF"]);
-		expect(result.broker.daemon.given).toEqual(["__PI_NATIVES_DIR_HANDOFF"]);
+		// The shared daemon has the agent `.env`'s input, so it names the session's directory
+		// only through its handoff; so does the worker, through the handoff the daemon re-issues.
+		expect(result.daemon.XDG_CACHE_HOME).toBe(agentCache);
+		expect(result.daemon.dir).toBe(sessionDir);
+		expect(result.daemon.worker.dir).toBe(sessionDir);
+		// The shared daemon and the worker are omp: each gets the handoff, and nothing else
+		// of the session's answer.
+		expect(result.daemon.given).toEqual(["__PI_NATIVES_DIR_HANDOFF"]);
+		expect(result.daemon.worker.given).toEqual(["__PI_NATIVES_DIR_HANDOFF"]);
 		// The service gets what the same command run directly gets: the agent `.env`'s input,
-		// not the project `.env`'s, and nothing of the session's answer or the broker's.
+		// not the project `.env`'s, and nothing of the session's answer or the daemon's.
 		expect(result.direct.dir).toBe(path.join(agentCache, "omp", "natives"));
 		expect(result.direct.given).toEqual([]);
-		expect(result.broker.service.OMP_DOWNLOAD_ROOT).toBeNull();
-		expect(result.broker.service.dir).toBe(result.direct.dir);
-		expect(result.broker.service.given).toEqual([]);
+		expect(result.daemon.service.OMP_DOWNLOAD_ROOT).toBeNull();
+		expect(result.daemon.service.dir).toBe(result.direct.dir);
+		expect(result.daemon.service.given).toEqual([]);
 	}, 120_000);
 
 	it("gives a worker started in a directory whose .env sets an input the session's directory", async () => {

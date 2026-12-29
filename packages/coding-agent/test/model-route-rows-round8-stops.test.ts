@@ -1,6 +1,6 @@
 /**
- * The rows of LINUX-2309's round-8 triage of the member (87d725fd) for GPT-6.1 Sol's blocking findings 1 and 2
- * (review comment dca1ddf8): the router's `none` answer must serve no candidate the effort cap excluded, and a route
+ * Model-route regression tests (round 8, stops): the router's `none` answer must serve no candidate the effort cap
+ * excluded, and a route
  * stop of a run that resumes a tail of unpaired tool calls must reach every prompt queued while its hook chose, and
  * let the session settle. Each row drives a production entry point (startup's `createAgentSession` and a prompt as RPC
  * mode sends it; a restored tail continued through `Agent.continue` with RPC mode's `prompt_result` and
@@ -14,7 +14,7 @@ import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { RpcPromptResults, reportPromptResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
+import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import {
 	HOUR_MS,
 	OK,
@@ -199,7 +199,7 @@ async function steerDuringTailRouteChoice() {
 	};
 }
 
-describe("c-member-tests rows: review round 8 of the member (87d725fd), stops", () => {
+describe("model-route rows: review round 8, stops", () => {
 	it("round 8, Sol finding 1 (the router's none answer serves no route the effort cap excluded): a held list [DeepSeek V4 Pro, GPT-4o Mini] capped at low, DeepSeek keyed and Mini's key resolving to nothing, sends nothing to DeepSeek from the first prompt, and the prompt gets its result", async () => {
 		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
 

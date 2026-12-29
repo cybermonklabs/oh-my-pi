@@ -13,6 +13,7 @@
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -490,7 +491,7 @@ interface NoCreateLogin extends AsyncDisposable {
 	/** The login's connection URL for that database. */
 	readonly agentUrl: string;
 	/** Open the store as the CLI does, through the login's DSN file, with `OMP_SESSION_SQL_CREATE_TABLE` so (or unset). */
-	open(createTable: string | undefined): Promise<Awaited<ReturnType<typeof resolveSessionStorage>>>;
+	open(createTable: string | undefined): Promise<SessionStorage>;
 	/** Whether `table` exists in `public` there, as the tables' owner sees it. */
 	exists(table: string): Promise<boolean>;
 }
@@ -1120,7 +1121,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				}).toEqual({ outcome: plant.opens ? "opened (write landed; delete landed)" : "names it", ran: [] });
 			} finally {
 				await db.sql(
-					`DROP TABLE IF EXISTS ${db.leaseTable}, ${db.table}_parts, ${db.table}_blobs, ${db.table} CASCADE`,
+					`DROP TABLE IF EXISTS ${db.leaseTable}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table} CASCADE`,
 				);
 				await db.sql(
 					`DROP TABLE IF EXISTS public.planted_parted_${process.pid}, public.planted_parent_${process.pid}, public.planted_other_${process.pid}, public.planted_fkref_${process.pid} CASCADE`,

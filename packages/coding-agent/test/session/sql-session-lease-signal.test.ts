@@ -42,10 +42,9 @@ const LEASE_EXPIRY_MS = 30_000;
  */
 const TAKE_CLOCK_SLACK_MS = 1000;
 /**
- * How long the frozen-database row lets the holder take to exit after SIGTERM before it counts it as hung. It
- * does not time the exit: it only tells an exit that postmortem's 10 s cleanup deadline ended (10.1 to 11.3 s
- * after the signal in the runs, at a load average up to 805 on 288 CPUs) from a holder the deadline never ends,
- * which would stay until the database answers again, and here it never does.
+ * The frozen-database case allows this long after SIGTERM before treating the holder as hung. This is a watchdog,
+ * not an exit-latency assertion: postmortem bounds cleanup at 10 s unless a callback's own deadline extends it.
+ * A holder that waits forever for the database would never finish here because the database stays frozen.
  */
 const HUNG_AFTER_MS = 60_000;
 
@@ -120,8 +119,10 @@ function startRpc(home: string, cwd: string, sessionDir: string, dsnFile: string
 			cliEntry,
 			"--no-title",
 			"--no-lsp",
-			...(extension ? ["--extension", extension] : ["--no-extensions"]),
-			"--no-tools",
+			"--no-extensions",
+			"--no-skills",
+			"--no-rules",
+			...(extension ? ["--extension", extension] : ["--no-tools"]),
 			"--model",
 			"@default",
 			"--session-dir",

@@ -1,5 +1,5 @@
 /**
- * A session at a new path writes its header at once (a subagent's transcript, a seance fork, a switch
+ * A session at a new path writes its header at once (a subagent's transcript, a fork, a switch
  * to a new path), and a session makes its directory when it starts. When the store refuses either (see
  * isSessionStoreWriteRefusal: a full, quota-exceeded, read-only or denied disk; a SQL store whose
  * connection is refused or whose transaction is read-only), the session still starts, as one started
@@ -7,21 +7,22 @@
  * write sends them once the store accepts writes again. The first write is one attempt, with no wait.
  * So does any other error of a SQL store's database or client (isSqlStoreError: a database permission
  * error, an ended connection, a server error): a subagent whose first transcript write failed runs on,
- * told of the failure (INFRA-9126). A write conflict, a held publish lock and every other error (a file
+ * told of the failure. A write conflict, a held publish lock, a lost lease and every other error (a file
  * system's, a claim store's) still stop the session, as before.
  */
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
+	SessionLeaseLostError,
 	SessionLockError,
 	SessionWriteConflictError,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import {
 	assistant,
@@ -34,10 +35,15 @@ import {
 } from "./helpers/refusing-session-stores";
 
 const tempDirs: TempDir[] = [];
+let restoreDirs: () => void;
+
+beforeEach(() => {
+	restoreDirs = __saveDirsForTests();
+});
 
 afterEach(async () => {
 	vi.restoreAllMocks();
-	__resetDirsFromEnvForTests();
+	restoreDirs();
 	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 });
 
@@ -130,7 +136,7 @@ describe("a new session file whose first write the store refuses", () => {
 		await manager.close();
 	});
 
-	it("a seance fork opens with its source's history while the store refuses, and writes it once the store accepts writes", async () => {
+	it("a fork opens with its source's history while the store refuses, and writes it once the store accepts writes", async () => {
 		const dir = tempDir();
 		const sourceDir = dir.join("source");
 		const source = SessionManager.create(dir.path(), sourceDir);
@@ -138,11 +144,11 @@ describe("a new session file whose first write the store refuses", () => {
 		source.appendMessage(assistant("the source's answer"));
 		await source.close();
 		const forkDir = dir.join("fork");
-		const forkFile = path.join(forkDir, "Seance.jsonl");
+		const forkFile = path.join(forkDir, "Fork.jsonl");
 		const disk = installFullDisk(fpath => fpath.startsWith(forkDir + path.sep));
 
 		const fork = await SessionManager.forkFrom(source.getSessionFile() as string, dir.path(), forkDir, undefined, {
-			seance: true,
+			copyArtifacts: false,
 			suppressBreadcrumb: true,
 			sessionFile: forkFile,
 		});
@@ -150,27 +156,27 @@ describe("a new session file whose first write the store refuses", () => {
 		expect(fs.existsSync(forkFile)).toBe(false);
 
 		disk.full = false;
-		fork.appendMessage(assistant("the seance's answer"));
+		fork.appendMessage(assistant("the fork's answer"));
 		await fork.flush();
 		expect(storedIds(fs.readFileSync(forkFile, "utf8"))).toEqual(heldIds(fork));
 		await fork.close();
 	});
 
-	it("kept as before: a seance fork whose first write meets a held publish lock rejects", async () => {
+	it("kept as before: a fork whose first write meets a held publish lock rejects", async () => {
 		const dir = tempDir();
 		const source = SessionManager.create(dir.path(), dir.join("source"));
 		source.appendMessage(assistant("the source's answer"));
 		await source.close();
 		const forkDir = dir.join("fork");
 		fs.mkdirSync(forkDir, { recursive: true });
-		const forkFile = path.join(forkDir, "Seance.jsonl");
+		const forkFile = path.join(forkDir, "Fork.jsonl");
 		const disk = installFullDisk(fpath => fpath === forkFile);
 		disk.dirs = false;
 		disk.error = () => new SessionLockError(forkFile, "another writer holds the publish lock");
 
 		await expect(
 			SessionManager.forkFrom(source.getSessionFile() as string, dir.path(), forkDir, undefined, {
-				seance: true,
+				copyArtifacts: false,
 				suppressBreadcrumb: true,
 				sessionFile: forkFile,
 			}),
@@ -191,6 +197,35 @@ describe("errors that are not refusals still reject the open, as before", () => 
 		await expect(
 			SessionManager.open(sessionFile, sessionDir, undefined, { initialCwd: dir.path() }),
 		).rejects.toBeInstanceOf(SessionLockError);
+		expect(fs.existsSync(sessionFile)).toBe(false);
+	});
+
+	it("a failed repair whose errors hold a lost lease beside a 25P03: the session this process may not write does not start", async () => {
+		const dir = tempDir();
+		const sessionDir = dir.join("sessions");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const sessionFile = path.join(sessionDir, "leased.jsonl");
+		const sessionId = "01a2a555-9126-7000-8000-000000000001";
+		const disk = installFullDisk(fpath => fpath === path.resolve(sessionFile));
+		disk.dirs = false;
+		// What a store write reports when the server ended its transaction for idleness and the repair that
+		// followed found the session held by another process.
+		disk.error = () =>
+			new AggregateError(
+				[
+					Object.assign(new Error("terminating connection due to idle-in-transaction timeout"), {
+						name: "PostgresError",
+						code: "ERR_POSTGRES_SERVER_ERROR",
+						errno: "25P03",
+					}),
+					new SessionLeaseLostError(sessionFile, sessionId),
+				],
+				"the write failed and its repair found another holder",
+			);
+
+		await expect(
+			SessionManager.open(sessionFile, sessionDir, undefined, { initialCwd: dir.path() }),
+		).rejects.toBeInstanceOf(AggregateError);
 		expect(fs.existsSync(sessionFile)).toBe(false);
 	});
 

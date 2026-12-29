@@ -257,63 +257,57 @@ for (const kind of ["unlink", "rename"] as const) {
 it.skipIf(!MY)(
 	"MY3 mysql at READ COMMITTED: a third store's delete of a file whose row a directory delete puts back keeps rows in step",
 	async () => {
-		await using db = await openLeaseDb("mysql", MY as string);
+		await using db = await openLeaseDb("mysql", MY as string, { isolation: "READ COMMITTED" });
 		const ids = `${db.table}_ids`;
-		const [before] = await db.sql("SELECT @@global.transaction_isolation AS level");
-		await db.sql("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED");
-		try {
-			await (await db.open({ claims: false })).drain();
-			const del = await tapped(db, "del");
-			const w = await tapped(db, "w");
-			const d2 = await tapped(db, "d2");
-			const P = sessionPath(1);
-			const stem = P.slice(0, -".jsonl".length);
-			const X = `${stem}/Late.jsonl`;
-			await del.s.writeText(P, header(sid(1)) + turn("p"));
-			await del.s.writeText(`${stem}/One.jsonl`, header(sid(2)) + turn("one"));
-			await del.s.drain();
-			await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [X, sid(3)]);
-			let wrote = "not run";
-			del.t.before(
-				q => new RegExp(`^SELECT path, session_id FROM \\S*${ids}\\b.*FOR UPDATE`).test(q),
-				async () => {
-					wrote = await w.s.writeText(X, header(sid(4)) + turn("late")).then(
-						() => "ok",
-						e => String(e).slice(0, 120),
-					);
-				},
-			);
-			let lockedRow = false;
-			let third: Promise<string> | undefined;
-			let thirdWaited = false;
-			del.t.before(
-				q => {
-					if (new RegExp(`^SELECT path, session_id FROM \\S*${ids}\\b.*FOR UPDATE`).test(q)) lockedRow = true;
-					return lockedRow && new RegExp(`^SELECT path FROM ${db.table} WHERE path IN`).test(q);
-				},
-				async () => {
-					await d2.s.refresh();
-					third = d2.s.unlink(X).then(
-						() => "ok",
-						e => String(e).slice(0, 120),
-					);
-					thirdWaited = await untilWaits(db, 1, 3000);
-				},
-			);
-			const deleting = await del.s.deleteSessionWithArtifacts(P).then(
-				() => "ok",
-				e => String(e).slice(0, 120),
-			);
-			const results = { wrote, deleting, third: await third };
-			await d2.s.drain().catch(() => undefined);
-			const differ = await outOfStep(db);
-			console.log(
-				`MY3 ${JSON.stringify({ results, thirdWaited, paths: (await db.paths()).map(p => p.slice(-30)), rows: (await idRows(db)).map(([p, i]) => [p.slice(-30), i.slice(-3)]), differ, delIds: del.t.log.filter(l => l.includes(ids)) })}`,
-			);
-			expect(differ).toEqual([]);
-		} finally {
-			await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${String(before?.level).replace("-", " ")}`);
-		}
+		await (await db.open({ claims: false })).drain();
+		const del = await tapped(db, "del");
+		const w = await tapped(db, "w");
+		const d2 = await tapped(db, "d2");
+		const P = sessionPath(1);
+		const stem = P.slice(0, -".jsonl".length);
+		const X = `${stem}/Late.jsonl`;
+		await del.s.writeText(P, header(sid(1)) + turn("p"));
+		await del.s.writeText(`${stem}/One.jsonl`, header(sid(2)) + turn("one"));
+		await del.s.drain();
+		await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [X, sid(3)]);
+		let wrote = "not run";
+		del.t.before(
+			q => new RegExp(`^SELECT path, session_id FROM \\S*${ids}\\b.*FOR UPDATE`).test(q),
+			async () => {
+				wrote = await w.s.writeText(X, header(sid(4)) + turn("late")).then(
+					() => "ok",
+					e => String(e).slice(0, 120),
+				);
+			},
+		);
+		let lockedRow = false;
+		let third: Promise<string> | undefined;
+		let thirdWaited = false;
+		del.t.before(
+			q => {
+				if (new RegExp(`^SELECT path, session_id FROM \\S*${ids}\\b.*FOR UPDATE`).test(q)) lockedRow = true;
+				return lockedRow && new RegExp(`^SELECT path FROM ${db.table} WHERE path IN`).test(q);
+			},
+			async () => {
+				await d2.s.refresh();
+				third = d2.s.unlink(X).then(
+					() => "ok",
+					e => String(e).slice(0, 120),
+				);
+				thirdWaited = await untilWaits(db, 1, 3000);
+			},
+		);
+		const deleting = await del.s.deleteSessionWithArtifacts(P).then(
+			() => "ok",
+			e => String(e).slice(0, 120),
+		);
+		const results = { wrote, deleting, third: await third };
+		await d2.s.drain().catch(() => undefined);
+		const differ = await outOfStep(db);
+		console.log(
+			`MY3 ${JSON.stringify({ results, thirdWaited, paths: (await db.paths()).map(p => p.slice(-30)), rows: (await idRows(db)).map(([p, i]) => [p.slice(-30), i.slice(-3)]), differ, delIds: del.t.log.filter(l => l.includes(ids)) })}`,
+		);
+		expect(differ).toEqual([]);
 	},
 	60_000,
 );
@@ -322,8 +316,8 @@ it.skipIf(!MY)(
 const NAT_CASES = [
 	{ name: "postgres with the C index", adapter: "postgres" as const, url: PG, cIndex: true },
 	{ name: "postgres without the C index", adapter: "postgres" as const, url: PG, cIndex: false },
-	{ name: "mysql at READ COMMITTED", adapter: "mysql" as const, url: MY, isolation: "READ COMMITTED" },
-	{ name: "mysql at REPEATABLE READ", adapter: "mysql" as const, url: MY, isolation: "REPEATABLE READ" },
+	{ name: "mysql at READ COMMITTED", adapter: "mysql" as const, url: MY, isolation: "READ COMMITTED" as const },
+	{ name: "mysql at REPEATABLE READ", adapter: "mysql" as const, url: MY, isolation: "REPEATABLE READ" as const },
 ];
 const NAT_ONLY = process.env.RV3_NAT_ONLY;
 for (const c of NAT_CASES) {
@@ -331,91 +325,81 @@ for (const c of NAT_CASES) {
 		it.skipIf(!c.url || (NAT_ONLY !== undefined && !c.name.startsWith(NAT_ONLY)))(
 			`NAT ${c.name}, ${older ? "at the path of an older id row" : "a new file"}: a directory delete racing a write under it`,
 			async () => {
-				await using db = await openLeaseDb(c.adapter, c.url as string);
+				await using db = await openLeaseDb(c.adapter, c.url as string, { isolation: c.isolation });
 				const ids = `${db.table}_ids`;
-				const [before] = c.isolation ? await db.sql("SELECT @@global.transaction_isolation AS level") : [];
-				if (c.isolation) await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${c.isolation}`);
-				try {
-					await (await db.open({ claims: false })).drain();
-					if (c.adapter === "postgres" && !c.cIndex)
-						await db.sql(`DROP INDEX IF EXISTS ${`${ids}_cpath`.slice(0, 63)}`);
-					const deleter = await db.open({ claims: false });
-					const writer = await db.open({ claims: false });
-					const tally = { kept: 0, gone: 0, missing: 0, extra: 0, wrongId: 0, corrupt: 0, leftoverKept: 0 };
-					const errors: Record<string, number> = {};
-					const firsts: unknown[] = [];
-					for (let round = 0; round < ROUNDS; round++) {
-						const P = `${DIR}/2026-12-05T00-00-00-${String(round % 1000).padStart(3, "0")}Z_${sid(10_000 + round)}.jsonl`;
-						const stem = P.slice(0, -".jsonl".length);
-						const X = `${stem}/Back.jsonl`;
-						const body = header(sid(20_000 + round)) + turn("x");
-						await deleter.writeText(P, header(sid(10_000 + round)) + turn("p"));
-						await deleter.writeText(`${stem}/Old.jsonl`, header(sid(30_000 + round)) + turn("old"));
-						await deleter.drain();
-						if (older)
-							await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [X, sid(40_000 + round)]);
-						const deleting = deleter.deleteSessionWithArtifacts(P).then(
-							() => undefined,
-							(err: unknown) => err,
-						);
-						// A real race of two servers' transactions: no event marks a point inside the delete.
-						await Bun.sleep(round % 5);
-						const writing = writer.writeText(X, body).then(
-							() => undefined,
-							(err: unknown) => err,
-						);
-						for (const err of await Promise.all([deleting, writing])) {
-							if (!err) continue;
-							const e = err as { errno?: unknown; message?: string };
-							const key = `${String(e.errno)} ${String(e.message).slice(0, 70)}`;
-							errors[key] = (errors[key] ?? 0) + 1;
-						}
-						await writer.drain().catch(() => undefined);
-						await deleter.drain().catch(() => undefined);
-						const row = await db.row(X);
-						const [idRow] = await db.sql(`SELECT session_id FROM ${ids} WHERE path = @1`, [X]);
-						const id = idRow ? String(idRow.session_id) : undefined;
-						if (row) {
-							tally.kept++;
-							if (row.content !== body) {
-								tally.corrupt++;
-								if (firsts.length < 3)
-									firsts.push({ round, corrupt: row.content.length, byteLen: row.byteLen, id });
-							} else if (id === undefined) {
-								tally.missing++;
-								if (firsts.length < 3) firsts.push({ round, missing: X.slice(-40) });
-							} else if (id !== sid(20_000 + round)) tally.wrongId++;
-						} else {
-							tally.gone++;
-							if (id === sid(40_000 + round)) tally.leftoverKept++;
-							else if (id !== undefined) {
-								tally.extra++;
-								if (firsts.length < 3) firsts.push({ round, extra: id });
-							}
-						}
-						await writer.refresh();
-						if (row) await writer.unlink(X).catch(() => undefined);
-						await db.sql(`DELETE FROM ${ids} WHERE path = @1`, [X]);
-					}
-					console.log(
-						`NAT ${c.name} older=${older} ${JSON.stringify({ rounds: ROUNDS, ...tally, errors, firsts })}`,
+				await (await db.open({ claims: false })).drain();
+				if (c.adapter === "postgres" && !c.cIndex)
+					await db.sql(`DROP INDEX IF EXISTS ${`${ids}_cpath`.slice(0, 63)}`);
+				const deleter = await db.open({ claims: false });
+				const writer = await db.open({ claims: false });
+				const tally = { kept: 0, gone: 0, missing: 0, extra: 0, wrongId: 0, corrupt: 0, leftoverKept: 0 };
+				const errors: Record<string, number> = {};
+				const firsts: unknown[] = [];
+				for (let round = 0; round < ROUNDS; round++) {
+					const P = `${DIR}/2026-12-05T00-00-00-${String(round % 1000).padStart(3, "0")}Z_${sid(10_000 + round)}.jsonl`;
+					const stem = P.slice(0, -".jsonl".length);
+					const X = `${stem}/Back.jsonl`;
+					const body = header(sid(20_000 + round)) + turn("x");
+					await deleter.writeText(P, header(sid(10_000 + round)) + turn("p"));
+					await deleter.writeText(`${stem}/Old.jsonl`, header(sid(30_000 + round)) + turn("old"));
+					await deleter.drain();
+					if (older)
+						await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [X, sid(40_000 + round)]);
+					const deleting = deleter.deleteSessionWithArtifacts(P).then(
+						() => undefined,
+						(err: unknown) => err,
 					);
-					expect({
-						missing: tally.missing,
-						extra: tally.extra,
-						wrongId: tally.wrongId,
-						corrupt: tally.corrupt,
-					}).toEqual({
-						missing: 0,
-						extra: 0,
-						wrongId: 0,
-						corrupt: 0,
-					});
-				} finally {
-					if (c.isolation) {
-						await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${String(before?.level).replace("-", " ")}`);
+					// A real race of two servers' transactions: no event marks a point inside the delete.
+					await Bun.sleep(round % 5);
+					const writing = writer.writeText(X, body).then(
+						() => undefined,
+						(err: unknown) => err,
+					);
+					for (const err of await Promise.all([deleting, writing])) {
+						if (!err) continue;
+						const e = err as { errno?: unknown; message?: string };
+						const key = `${String(e.errno)} ${String(e.message).slice(0, 70)}`;
+						errors[key] = (errors[key] ?? 0) + 1;
 					}
+					await writer.drain().catch(() => undefined);
+					await deleter.drain().catch(() => undefined);
+					const row = await db.row(X);
+					const [idRow] = await db.sql(`SELECT session_id FROM ${ids} WHERE path = @1`, [X]);
+					const id = idRow ? String(idRow.session_id) : undefined;
+					if (row) {
+						tally.kept++;
+						if (row.content !== body) {
+							tally.corrupt++;
+							if (firsts.length < 3)
+								firsts.push({ round, corrupt: row.content.length, byteLen: row.byteLen, id });
+						} else if (id === undefined) {
+							tally.missing++;
+							if (firsts.length < 3) firsts.push({ round, missing: X.slice(-40) });
+						} else if (id !== sid(20_000 + round)) tally.wrongId++;
+					} else {
+						tally.gone++;
+						if (id === sid(40_000 + round)) tally.leftoverKept++;
+						else if (id !== undefined) {
+							tally.extra++;
+							if (firsts.length < 3) firsts.push({ round, extra: id });
+						}
+					}
+					await writer.refresh();
+					if (row) await writer.unlink(X).catch(() => undefined);
+					await db.sql(`DELETE FROM ${ids} WHERE path = @1`, [X]);
 				}
+				console.log(`NAT ${c.name} older=${older} ${JSON.stringify({ rounds: ROUNDS, ...tally, errors, firsts })}`);
+				expect({
+					missing: tally.missing,
+					extra: tally.extra,
+					wrongId: tally.wrongId,
+					corrupt: tally.corrupt,
+				}).toEqual({
+					missing: 0,
+					extra: 0,
+					wrongId: 0,
+					corrupt: 0,
+				});
 			},
 			900_000,
 		);
@@ -710,7 +694,7 @@ it.skipIf(!PG)(
 it.skipIf(!MY)(
 	"REPRO mysql at REPEATABLE READ: a delete of a path an older build emptied while another store writes it again",
 	async () => {
-		await using db = await openLeaseDb("mysql", MY as string);
+		await using db = await openLeaseDb("mysql", MY as string, { isolation: "REPEATABLE READ" });
 		const ids = `${db.table}_ids`;
 		await (await db.open({ claims: false })).drain();
 		const del = await tapped(db, "del");

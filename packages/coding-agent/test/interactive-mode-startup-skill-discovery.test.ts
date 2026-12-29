@@ -11,8 +11,8 @@ import { ExtensionRunner, loadExtensions } from "@oh-my-pi/pi-coding-agent/exten
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { AutocompleteProvider } from "@oh-my-pi/pi-tui";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { initTheme } from "../src/ui/theme/service";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -33,6 +33,7 @@ describe("InteractiveMode startup skill discovery (PR #9379 review)", () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		resetSettingsForTest();
 	});
 
@@ -98,8 +99,8 @@ describe("InteractiveMode startup skill discovery (PR #9379 review)", () => {
 			// is whatever gets pushed to the editor after discovery — capture
 			// every provider handed to the editor and assert on the last one.
 			let provider: AutocompleteProvider | undefined;
-			vi.spyOn(mode.editor, "setAutocompleteProvider").mockImplementation(next => {
-				provider = next;
+			vi.spyOn(mode.composer, "setAutocomplete").mockImplementation(next => {
+				provider = next as AutocompleteProvider | undefined;
 			});
 			await mode.refreshSlashCommandState(tempDir, session.slashCommands);
 			const suggestionsBefore = await provider?.getSuggestions(["/skill:contrib"], 0, "/skill:contrib".length);
