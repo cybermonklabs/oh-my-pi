@@ -9,6 +9,7 @@ import {
 	type SessionStorageIndexEntry,
 	type SessionStorageReadTitle,
 	type SessionStorageStoredWindow,
+	type ConditionalRemoval,
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
 import { UNVERSIONED } from "./redis-window-generation";
@@ -1200,11 +1201,17 @@ const REMOVE_REPEATS = 5;
 // KEYS are the three base hashes, the five derived keys for a wide call, then
 // the declared file keys. ARGV[1] is the file-key prefix, ARGV[2..3] are
 // directory bounds (empty for no directory), ARGV[4] counts the declarations,
-// and ARGV[5..] are explicit paths. DEL uses bounded chunks with the same
+// ARGV[5] is the content guard ("" for none, else `<byte length>:<SHA-1>`,
+// which the first explicit path's key must hold), and ARGV[6..] are explicit
+// paths. DEL uses bounded chunks with the same
 // original first key, preserving Redis 6 first-argument grants without read
 // or undo grants.
 // Returns {1, the number of paths it deleted, the mark}, or the read-only
-// retry as {0, paths, the mark} (see indexMode).
+// retry as {0, paths, the mark} (see indexMode). A guard the key does not
+// match writes nothing and returns {2, 0, the mark} for a key the store does
+// not hold and {3, 0, the mark} for other bytes: the comparison and the
+// deletes are in this one script, so no write of any client lands between
+// them, and a transcript this delete is not for keeps its key.
 // Only an unmarked non-directory unlink keeps the base's DEL-before-metadata
 // failures. Directory deletion keeps the declared-key/preflight exception on
 // every prefix, even when it has no mark. Each deleted path's spend field
@@ -1232,7 +1239,7 @@ local function add(path)
 		paths[#paths + 1] = path
 	end
 end
-for i = 5, #ARGV do
+for i = 6, #ARGV do
 	add(ARGV[i])
 end
 if INDEX_DONE and ARGV[2] ~= "" then
@@ -1244,6 +1251,13 @@ local declared = {}
 for i = (wide and 9 or 4), #KEYS do declared[KEYS[i]] = true end
 for _, path in ipairs(paths) do
 	if not declared[prefix .. path] then return {0, paths, INDEXED and 1 or 0} end
+end
+if ARGV[5] ~= "" then
+	local want_len, want_sha = string.match(ARGV[5], "^(%d+):(%x+)$")
+	if not want_len then error({err = "ERR malformed content guard"}) end
+	local held = redis.call("GET", prefix .. paths[1])
+	if not held then return {2, 0, INDEXED and 1 or 0} end
+	if #held ~= tonumber(want_len) or redis.sha1hex(held) ~= want_sha then return {3, 0, INDEXED and 1 or 0} end
 end
 if #paths > 0 then
 	redis.call("HGET", KEYS[1], paths[1])
@@ -2443,8 +2457,36 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * running it, for a user limited to the base's keys, is no discovery: its base-key variant runs in its place
 	 * while this client last saw no mark (see `#write`).
 	 */
-	async remove(paths: string[], dir?: string): Promise<void> {
-		if (paths.length === 0 && dir === undefined) return;
+	/**
+	 * {@link SessionStorageBackend.removesConditionally}: a delete of this store compares the stored bytes in
+	 * the script that deletes them.
+	 */
+	readonly removesConditionally = true;
+
+	/**
+	 * With `conditional`, the comparison of the stored bytes runs in the script that deletes them, so no
+	 * client's write lands between the two. Its path must be the first of `paths`, the key the script reads.
+	 * The caller's last word is taken before the script is sent: the script is one step of the server, so
+	 * nothing of this client's can change between them.
+	 */
+	async remove(paths: string[], dir?: string, conditional?: ConditionalRemoval): Promise<void> {
+		if (!conditional) {
+			await this.#removeKeys(paths, dir);
+			return;
+		}
+		if (paths[0] !== conditional.path) {
+			throw new Error("RedisSessionStorage: a conditional delete reads its own path first");
+		}
+		if (conditional.stillWanted && !conditional.stillWanted()) {
+			conditional.report("kept");
+			return;
+		}
+		const reply = await this.#removeKeys(paths, dir, `${conditional.expected.bytes}:${conditional.expected.sha1}`);
+		conditional.report(reply === 2 ? "absent" : reply === 3 ? "changed" : "deleted");
+	}
+
+	async #removeKeys(paths: string[], dir?: string, guard = ""): Promise<number> {
+		if (paths.length === 0 && dir === undefined) return 1;
 		const base = [this.#metaKey(), this.#titleMetaKey(), this.#generationKey()];
 		const filePrefix = this.#fileKey("");
 		const indexKeys = this.#indexKeys();
@@ -2457,10 +2499,11 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				REMOVE_SCRIPT,
 				[...base, ...indexKeys, ...files],
 				[...base, ...files],
-				[filePrefix, ...bounds, String(files.length), ...paths],
+				[filePrefix, ...bounds, String(files.length), guard, ...paths],
 				tryWide,
 			);
-			if (!Array.isArray(reply) || Number(reply[0]) !== 0) return;
+			if (!Array.isArray(reply)) return 1;
+			if (Number(reply[0]) !== 0) return Number(reply[0]);
 			if (discoveries > REMOVE_REPEATS) {
 				throw new Error(
 					`RedisSessionStorage: the directory ${dir} changed before each of ${discoveries} delete scripts in a row; nothing was deleted`,

@@ -8,9 +8,11 @@ import {
 	byteLimit,
 	byteOffset,
 	byteWindow,
+	type ConditionalDeleteOutcome,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
+	type StoredContentIdentity,
 	type SessionStoragePresence,
 	type SessionStorageScope,
 	type SessionStorageStat,
@@ -36,6 +38,18 @@ export interface SessionStorageIndexEntry {
 	path: string;
 	size: number;
 	mtimeMs: number;
+}
+
+/**
+ * What makes a removal conditional: the bytes it may remove, at which path, and the caller's last word before
+ * anything goes. The backend calls `report` with what it did — it deletes nothing unless it reports
+ * `"deleted"` — and `stillWanted`, where given, inside the step that would delete, after the comparison.
+ */
+export interface ConditionalRemoval {
+	readonly path: string;
+	readonly expected: StoredContentIdentity;
+	readonly stillWanted?: () => boolean;
+	readonly report: (outcome: ConditionalDeleteOutcome) => void;
 }
 
 /**
@@ -324,7 +338,15 @@ export interface SessionStorageBackend {
 	 * `paths`. A later row is kept whole, with its parts, id row and references.
 	 * Spend summaries of what is removed go with it.
 	 */
-	remove(paths: string[], dir?: string): Promise<void>;
+	remove(paths: string[], dir?: string, conditional?: ConditionalRemoval): Promise<void>;
+	/**
+	 * Whether {@link remove} takes a {@link ConditionalRemoval}: the comparison of the stored bytes and the
+	 * removal are then one step of the store itself (a SQL transaction that holds the row's write lock from
+	 * the comparison to the delete, a Redis script), so a write that lands between them is never removed by
+	 * it. A backend that does not declare it is never given one, and the session it would have deleted is
+	 * kept and named.
+	 */
+	readonly removesConditionally?: boolean;
 	/**
 	 * Move `src` to `dst`, replacing `dst`. With `noReplace` a `dst` the shared
 	 * store holds, including one another client commits while the move runs,
@@ -2383,6 +2405,81 @@ export class IndexedSessionStorage implements SessionStorage {
 				);
 			}
 		});
+	}
+
+	/**
+	 * {@link SessionStorage.deleteSessionWithArtifactsIfContent} on an indexed store: the backend compares the
+	 * stored bytes and deletes them in one step of its own ({@link SessionStorageBackend.removeIfContent}), so
+	 * a write that lands after the comparison keeps its transcript. A backend without that step deletes
+	 * nothing and answers `"kept"`: this store will not delete bytes it cannot account for. An outcome other
+	 * than `"deleted"` puts every index entry back, as a failed removal does.
+	 */
+	async deleteSessionWithArtifactsIfContent(
+		sessionPath: string,
+		expected: StoredContentIdentity,
+		stillWanted?: () => boolean,
+	): Promise<ConditionalDeleteOutcome> {
+		if (this.#backend.removesConditionally !== true) return "kept";
+		if (this.#deferredOpen) await this.pendingOpen();
+		const artifactsDir = sessionPath.slice(0, -6);
+		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
+		const sessionPaths = (): string[] => [sessionPath, ...this.#keysWithPrefix(prefix)];
+		let answer: ConditionalDeleteOutcome = "kept";
+		await this.#inAsyncWriteOrder(sessionPaths(), async () => {
+			await this.refresh({ prefixes: [prefix], paths: [sessionPath] });
+			const sessionEntry = this.#index.get(sessionPath);
+			if (!sessionEntry) {
+				answer = "absent";
+				return;
+			}
+			const paths = sessionPaths();
+			for (const path of paths) await this.#awaitPath(path);
+
+			const previous = new Map<string, IndexEntry>();
+			for (const path of paths) {
+				const entry = this.#index.get(path);
+				if (entry) previous.set(path, entry);
+				this.#index.delete(path);
+			}
+			for (const [path, entry] of previous) {
+				this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
+			}
+
+			const took: { outcome: ConditionalDeleteOutcome } = { outcome: "kept" };
+			const conditional: ConditionalRemoval = {
+				path: sessionPath,
+				expected,
+				stillWanted,
+				report: outcome => {
+					took.outcome = outcome;
+				},
+			};
+			try {
+				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix, conditional), {
+					trackDrain: false,
+				});
+			} catch (err) {
+				for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
+				throw toError(err);
+			}
+			// Everything the store kept is still there to read, so every index entry goes back.
+			answer = took.outcome;
+			if (took.outcome !== "deleted") {
+				for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
+				return;
+			}
+			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+			try {
+				await fs.promises.rm(artifactsDir, { recursive: true, force: true });
+			} catch (err) {
+				const error = toError(err);
+				throw new Error(
+					`Session deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
+					{ cause: error },
+				);
+			}
+		});
+		return answer;
 	}
 
 	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */

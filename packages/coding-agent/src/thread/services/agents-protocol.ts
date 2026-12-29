@@ -3,7 +3,7 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
+import type { HeldStop, IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
 import type {
 	AdoptOptions,
 	AgentLifecycleDisposeOptions,
@@ -120,6 +120,7 @@ export type IrcBusProtocol = {
 		[from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string],
 		number[]
 	>;
+	answered: RpcMethod<[from: string, message: IrcMessage], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
 	trackQueuedSend: RpcMethod<
 		[from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions],
@@ -143,4 +144,7 @@ export type IrcBusProtocol = {
 	forgetAgent: RpcMethod<[agentId: string], void>;
 	/** Returns a sync release, which main also runs if the worker dies first. */
 	holdSentMarks: RpcMethod<[agentId: string], () => void>;
+	holdUndelivered: RpcMethod<[to: string, messages: IrcMessage[], stop: HeldStop], void>;
+	deliverHeld: RpcMethod<[to: string], void>;
+	heldEpoch: RpcMethod<[], string>;
 };

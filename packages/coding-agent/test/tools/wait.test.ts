@@ -762,6 +762,100 @@ describe("wait", () => {
 			childRun.resolve("done");
 		});
 
+		test("keeps waiting when a stopped subagent handed the accepted question back to the IRC bus", async () => {
+			const { registry, child } = registerParentAndChild();
+			const bus = IrcBus.global() as IrcBus;
+			let accepted: IrcMessage | undefined;
+			vi.spyOn(child.session, "deliverIrcMessage").mockImplementation(async message => {
+				accepted = message;
+				return "injected";
+			});
+			expect((await bus.send({ from: "Main", to: "Child", body: "which codeword?" })).outcome).toBe("injected");
+			if (!accepted) throw new Error("the question did not reach the recipient");
+			const abort = new AbortController();
+			let actual: string | undefined;
+			// The row's own abort ends the wait with a rejection; any other end is what the wait returned.
+			const settled = new WaitTool(session(new AsyncJobManager({}), "Main"))
+				.execute("held-question", {}, abort.signal)
+				.then(
+					result => {
+						const item = result.content[0];
+						actual = item?.type === "text" ? item.text : "wait returned without text";
+					},
+					(error: unknown) => {
+						if (!abort.signal.aborted) actual = `wait failed: ${String(error)}`;
+					},
+				);
+			bus.holdUndelivered("Child", [accepted], { retryAtMs: Date.now() + 3_600_000, reason: "test route stop" });
+			expect(bus.hasPendingDeliveries("Child")).toBe(true);
+			child.endTurn();
+			registry.setStatus("Child", "idle");
+			try {
+				// Let the turn-end re-check run (it waits on queued replies, a resolved promise here).
+				const checked = Promise.withResolvers<void>();
+				setImmediate(checked.resolve);
+				await checked.promise;
+				expect(actual).toBeUndefined();
+			} finally {
+				abort.abort();
+				await settled;
+			}
+		});
+
+		test("keeps the asking conversation ID in the reply ledger after replay", async () => {
+			const { child } = registerParentAndChild();
+			const bus = IrcBus.global() as IrcBus;
+			let accepted: IrcMessage | undefined;
+			vi.spyOn(child.session, "deliverIrcMessage").mockImplementation(async message => {
+				accepted = message;
+				return "injected";
+			});
+			const fromInstance = "review-asking-conversation";
+			expect((await bus.send({ from: "Main", to: "Child", fromInstance, body: "question" })).outcome).toBe(
+				"injected",
+			);
+			if (!accepted) throw new Error("the question did not reach the recipient");
+			expect(accepted.fromInstance).toBe(fromInstance);
+			bus.recordReply("Child", "Main", "a-different-conversation");
+			expect(bus.unansweredSends("Main", 0)).toMatchObject([{ to: "Child" }]);
+			// A stop that ended already: the bus's timer delivers the question again at once.
+			bus.holdUndelivered("Child", [accepted], { retryAtMs: Date.now(), reason: "test route stop" });
+			for (let i = 0; i < 100 && bus.hasPendingDeliveries("Child"); i++) await Bun.sleep(5);
+			expect(bus.hasPendingDeliveries("Child")).toBe(false);
+			bus.recordReply("Child", "Main", "a-different-conversation");
+			expect(bus.unansweredSends("Main", 0)).toMatchObject([{ to: "Child" }]);
+		});
+
+		test("does not count an answer delivered again to another conversation of the asker's name", async () => {
+			// If this regresses, a held answer the bus delivers again loses the session instance it went to: it settles a
+			// question that another conversation of the asker's name asked, and that conversation's wait ends unanswered.
+			const { registry, child } = registerParentAndChild();
+			const bus = IrcBus.global() as IrcBus;
+			let answer: IrcMessage | undefined;
+			const deliveries = vi.spyOn(child.session, "deliverIrcMessage").mockImplementation(async message => {
+				answer = message;
+				return "injected";
+			});
+			// Child asked from a conversation it no longer runs; the answer goes to the one it runs now.
+			const fromInstance = "child-asking-conversation";
+			expect((await bus.send({ from: "Child", to: "Main", fromInstance, body: "which codeword?" })).outcome).toBe(
+				"injected",
+			);
+			expect((await bus.send({ from: "Main", to: "Child", body: "heliotrope" })).outcome).toBe("injected");
+			if (!answer) throw new Error("the answer did not reach the asker");
+			const running = registry.get("Child")?.instanceId;
+			expect(running).toEqual(expect.any(String));
+			expect(running).not.toBe(fromInstance);
+			expect(answer.toInstance).toBe(running);
+			expect(bus.unansweredSends("Child", 0)).toMatchObject([{ to: "Main" }]);
+			// Child's stop hands the answer back; the stop ended already, so the bus's timer delivers it again at once.
+			bus.holdUndelivered("Child", [answer], { retryAtMs: Date.now(), reason: "test route stop" });
+			for (let i = 0; i < 100 && bus.hasPendingDeliveries("Child"); i++) await Bun.sleep(5);
+			expect(bus.hasPendingDeliveries("Child")).toBe(false);
+			expect(deliveries).toHaveBeenCalledTimes(2);
+			expect(bus.unansweredSends("Child", 0)).toMatchObject([{ to: "Main" }]);
+		});
+
 		test("ends once the agent asked finishes its turn without replying", async () => {
 			const { main } = registerParentAndChild();
 			await ask();

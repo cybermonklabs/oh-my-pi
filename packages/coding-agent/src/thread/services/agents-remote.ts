@@ -44,7 +44,7 @@ import type {
 	RegistryListener,
 } from "../../registry/agent-registry";
 import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
-import type { IrcBusApi, IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
+import type { HeldStop, IrcBusApi, IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { takePublishedMessages } from "../session-publisher";
 import { onSessionWriterRelease } from "../../session/session-storage";
@@ -418,6 +418,10 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.callSync("sentRunsSince", from, to, sinceTs, sessionKey, toInstance);
 	}
 
+	answered(from: string, message: IrcMessage): boolean {
+		return this.#remote.callSync("answered", from, message);
+	}
+
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
 		return this.#remote.callSync("unansweredSends", from, sinceTs);
 	}
@@ -463,4 +467,20 @@ export class RemoteIrcBus implements IrcBusApi {
 	holdSentMarks(agentId: string): () => void {
 		return this.#remote.callSync("holdSentMarks", agentId);
 	}
+
+	holdUndelivered(to: string, messages: IrcMessage[], stop: HeldStop): void {
+		this.#remote.notify("holdUndelivered", to, messages, stop);
+	}
+
+	deliverHeld(to: string): void {
+		this.#remote.notify("deliverHeld", to);
+	}
+
+	/** Main's epoch, read once: it never changes while the process runs. */
+	heldEpoch(): string {
+		this.#heldEpoch ??= this.#remote.callSync("heldEpoch");
+		return this.#heldEpoch;
+	}
+
+	#heldEpoch: string | undefined;
 }

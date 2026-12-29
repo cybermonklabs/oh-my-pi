@@ -92,6 +92,8 @@ function takeQueuedMessages(messaging: WaitMessaging, woke?: IrcMessage): IrcMes
 interface PendingReplies {
 	/** Agents asked that can still answer: running, holding the question for a turn of its own, or that promised a reply, and not blocked on the caller or the user. */
 	from: string[];
+	/** Of `from`, agents whose question the IRC bus holds until their model route's cooldown ends (`until`, epoch ms). */
+	held: Array<{ to: string; until: number }>;
 	/** Agents asked that cannot answer before the caller finishes (see `AgentAwaits.blocksOn`). */
 	blocked: string[];
 	/** Agents asked that cannot answer before the user does: a dialog of theirs waits on the user (`ask`, an approval). */
@@ -107,17 +109,22 @@ interface PendingReplies {
  * result. A running agent, or one still holding the question for a turn of
  * its own (a subagent answers a message that reached it as it finished after
  * its result is out), can answer, and so can a live one that sent progress
- * promising a later reply. Any other idle agent has finished the turn it got
- * the question in, and any automatic reply (a woken subagent's relayed
- * output) has arrived by then.
+ * promising a later reply. So can one whose question the IRC bus holds: it
+ * took it, its run ended on a route stop, and the bus delivers it again once
+ * the stop ends (`IrcBusApi.holdUndelivered`), also after it parked. Any
+ * other idle agent has finished the turn it got the question in, and any
+ * automatic reply (a woken subagent's relayed output) has arrived by then.
  */
 function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const { registry, senderId } = messaging;
-	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stopped: [] };
+	const replies: PendingReplies = { from: [], held: [], blocked: [], onUser: [], stopped: [] };
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
-	for (const { to, sentAt, promised, pendingReply } of IrcBus.global().unansweredSends(senderId, since)) {
+	const sends = IrcBus.global().unansweredSends(senderId, since);
+	for (const { to, sentAt, promised, pendingReply, redelivering, heldUntil } of sends) {
 		const session = registry.get(to)?.session;
-		if (pendingReply) replies.from.push(to);
+		if (heldUntil !== undefined) replies.held.push({ to, until: heldUntil });
+		// A held question, or one the bus is giving it again (it revives for that), can still get its answer.
+		if (pendingReply || redelivering || heldUntil !== undefined) replies.from.push(to);
 		else if (session && registry.awaits.blocksOn(to, senderId, sentAt)) replies.blocked.push(to);
 		else if (session && registry.awaits.blocksOn(to, USER_AWAIT_ID, sentAt)) replies.onUser.push(to);
 		else if (session && (promised || session.isStreaming || session.hasQueuedIrcFrom(senderId)))
@@ -242,7 +249,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		}
 		const serviceRunning = hasLiveOwnedService(this.session);
 		if (jobs.length === 0 && !serviceRunning) {
-			const replies = messaging ? pendingReplies(messaging) : { from: [], blocked: [], onUser: [], stopped: [] };
+			const replies = messaging
+				? pendingReplies(messaging)
+				: { from: [], held: [], blocked: [], onUser: [], stopped: [] };
 			if (replies.from.length === 0) {
 				// An idle poll, not a failure: flagged so the loop guard keeps counting
 				// across it, unless an interrupt (news for the model) landed meanwhile
@@ -306,7 +315,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			self && waitInstance !== undefined
 				? {
 						instanceId: waitInstance,
-						admit: async () => (self.instanceId === waitInstance ? "injected" : "refused"),
+						// A session that admits nothing now (a transition in progress, a `/clear` that could not
+						// write its boundary) refuses with that reason, as its delivery path does: its sender must
+						// not read that another session holds the name while this one still runs the conversation
+						// the message was addressed to.
+						admit: async () => {
+							const refusal = self.ircAdmissionRefusal?.();
+							if (refusal !== undefined) return { refused: refusal };
+							return self.instanceId === waitInstance ? "injected" : "refused";
+						},
 					}
 				: {};
 		const busLeg = messaging
@@ -445,8 +462,13 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				return woke;
 			}
 			if (wake === "timeout") {
+				// An agent asked that holds the question until its route's cooldown ends answers late, not never.
+				const held = (replyWait ? pendingReplies(messaging).held : []).map(
+					({ to, until }) =>
+						` \`${to}\` holds your question until its model route's cooldown ends at ${new Date(until).toISOString()}; its answer comes after that.`,
+				);
 				const text = replyWait
-					? elapsedReport("No reply", rung)
+					? `${elapsedReport("No reply", rung)}${held.join("")}`
 					: `${elapsedReport("No service finished", rung)} Read proc:// for status.`;
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {

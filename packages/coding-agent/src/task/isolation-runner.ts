@@ -506,7 +506,12 @@ function renderIsolationError(context: IsolationErrorContext): string {
  * cleanup waits for either ({@link ExecutorOptions.onCleanupDeferred}).
  * One-shot and failed startup paths clean up in `finally`. If captured
  * changes cannot be written to disk, the workspace is retained under a unique
- * `.retained-*` sibling and its path is named in the resulting error.
+ * `.retained-*` sibling and its path is named in the resulting error. A
+ * cleanup the run's end takes over that fails moves what it left there too:
+ * once the changes were captured, the result keeps its outcome and names the
+ * path (`isolationLeftover`); with nothing captured, the run fails with an
+ * error that names it, or, when that cleanup goes on after a failed run's
+ * result, the log does.
  */
 export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<SingleResult> {
 	let changes: RunChanges | undefined;
@@ -525,6 +530,16 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	 * or none that called the hook.
 	 */
 	let runEndCleanup: Promise<void> | undefined;
+	/**
+	 * Where what a run-end cleanup that failed after the capture left of the workspace is kept, out of the id's slot
+	 * ({@link keepLeftover}).
+	 */
+	let leftover: string | undefined;
+	/**
+	 * The result a run's end hands back once it captured the run's changes; a cleanup the end waits for may add
+	 * {@link leftover} to it.
+	 */
+	let returned: SingleResult | undefined;
 	/** The run's IRC wake hold, released only once the run-end capture is done. */
 	let releaseIrcWakes: (() => void) | undefined;
 	/** The launch reservation of the id this launch holds, from the registry on main. */
@@ -544,9 +559,51 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		})();
 		return cleanupPromise;
 	};
-	/** The run's end takes the cleanup over ({@link runEndCleanup}), after the cleanup the run deferred. */
+	/**
+	 * Keep what a run-end cleanup that failed left of the workspace: move it out of the id's slot (`retain`), so a later
+	 * launch of the id neither deletes it nor fails on it again. A move that fails too leaves it in the slot; the path
+	 * then said is the slot's, with both errors. When the run's changes were captured ({@link handedOff}), the caller
+	 * holds them and the run keeps its result: the path goes to {@link leftover}. When they were not (a failed run, or
+	 * a run that threw before its capture), what is left may be their only copy: this throws an error that says where
+	 * it is.
+	 */
+	const keepLeftover = async (error: unknown): Promise<void> => {
+		// Only a run whose workspace opened takes its cleanup over.
+		if (!workspace) throw error;
+		const message = error instanceof Error ? error.message : String(error);
+		retainWorkspace = true;
+		let kept = workspace.dir;
+		let retainError: string | undefined;
+		try {
+			kept = (await workspace.retain()).dir;
+		} catch (moveError) {
+			retainError = moveError instanceof Error ? moveError.message : String(moveError);
+		}
+		if (handedOff === undefined) {
+			const moveFailure =
+				retainError === undefined
+					? ""
+					: `; moving it out of the id's slot failed too, so a later launch of the id may delete it: ${retainError}`;
+			throw new Error(
+				`Isolated task cleanup failed before the run's changes were captured; what it left of the workspace is kept at ${kept}: ${message}${moveFailure}`,
+				{ cause: error },
+			);
+		}
+		leftover = kept;
+		logger.warn("Isolated task cleanup failed; its workspace was left", {
+			agentId: opts.agentId,
+			path: kept,
+			error: message,
+			...(retainError === undefined ? {} : { retainError }),
+		});
+	};
+	/**
+	 * The run's end takes the cleanup over ({@link runEndCleanup}), after the cleanup the run deferred; a cleanup that
+	 * fails leaves the workspace to {@link keepLeftover}.
+	 */
 	const takeCleanupOver = (): Promise<void> => {
-		runEndCleanup = deferredCleanup ? deferredCleanup.then(cleanupHandle) : cleanupHandle();
+		const cleanup = deferredCleanup ? deferredCleanup.then(cleanupHandle) : cleanupHandle();
+		runEndCleanup = cleanup.catch(keepLeftover);
 		return runEndCleanup;
 	};
 	/**
@@ -702,11 +759,12 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
 				try {
 					const artifacts = await handOffPatch(runChanges);
-					return rememberAgentArtifacts({
+					returned = rememberAgentArtifacts({
 						...result,
 						...artifacts,
 						error: renderIsolationError({ kind: "merge-failed", message: msg, rescueBranch }),
 					});
+					return returned;
 				} catch (patchErr) {
 					retainWorkspace = true;
 					const retained = await workspace.retain();
@@ -748,13 +806,14 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					opts.agentId,
 					commitResult?.nestedPatches ?? [],
 				);
-				return rememberAgentArtifacts({
+				returned = rememberAgentArtifacts({
 					...result,
 					branchName: commitResult?.branchName,
 					branchBaseSha: commitResult?.baseSha,
 					nestedPatches: commitResult?.nestedPatches,
 					nestedPatchPaths,
 				});
+				return returned;
 			} catch (persistErr) {
 				retainWorkspace = true;
 				const retained = await workspace.retain();
@@ -775,7 +834,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		if (result.exitCode === 0) {
 			try {
 				const artifacts = await handOffPatch(runChanges);
-				return rememberAgentArtifacts({ ...result, ...artifacts });
+				returned = rememberAgentArtifacts({ ...result, ...artifacts });
+				return returned;
 			} catch (patchErr) {
 				retainWorkspace = true;
 				const retained = await workspace.retain();
@@ -857,20 +917,28 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			} else {
 				// No release was asked for or is in flight, and no adoption holds
 				// the agent: this run's end takes the cleanup over, which a release
-				// called later only waits for.
+				// called later only waits for. A failed run's end went on without
+				// the cleanup the run deferred, which must end first, so that run's
+				// cleanup goes on after the result. Any other end waits for it: a
+				// cleanup that fails then names in the result where it kept the
+				// workspace, or fails the run when nothing was captured
+				// ({@link keepLeftover}).
 				const cleanup = takeCleanupOver();
-				if (deferredCleanup) {
+				if (deferredCleanup && !deferredCleanupAwaited) {
 					trackLateCleanup(cleanup, { agentId: opts.agentId, resource: "isolation" });
 					handedOn = cleanup;
 				} else {
 					await cleanup;
+					if (returned && leftover !== undefined) returned.isolationLeftover = leftover;
 				}
 			}
-			// The run's end is done with the worktree: a held peer message may now wake a turn in it.
+		} finally {
+			// The run's end is done with the worktree, whether its cleanup succeeded or threw: a held peer message may
+			// now wake a turn in it. A throw that skipped this release kept the agent owing those messages a turn, so
+			// the lifecycle never parked it.
 			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
 				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
 			else releaseIrcWakes?.();
-		} finally {
 			// The id is this launch's until the workspace cleanup this `finally` hands on, and the cleanup the run
 			// deferred, have settled, whether they succeed or fail: until then a second launch of the id would open
 			// its workspace where that cleanup still deletes.

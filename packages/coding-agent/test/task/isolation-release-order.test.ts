@@ -59,19 +59,22 @@ function agentSession(): AgentSession {
 
 /**
  * Runs the isolated agent `id` (kept alive unless `keepAlive` is false) in patch mode in a real worktree directory.
- * Its capture reads the directory; its cleanup takes a while and then removes it, recording `cleanup` once done. `run`
- * plays the run between its registration and its result. When the run returns, `returned` is recorded.
+ * Its capture records `capture` and reads the directory. Its cleanup records `cleanup starts`, ends a turn of the event
+ * loop later (after every step a run takes without I/O, so a run that does not wait for the cleanup has its result
+ * first) by removing the directory, and records `cleanup`; `cleanedUp` settles then. `run` plays the run between its
+ * registration and its result. When the run returns, `returned` is recorded.
  */
 async function runAndRecord(
 	id: string,
 	run: (options: executorModule.ExecutorOptions) => Promise<SingleResult>,
 	keepAlive = true,
-): Promise<{ settled: SingleResult; worktree: string }> {
+): Promise<{ settled: SingleResult; worktree: string; cleanedUp: Promise<void> }> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-order-"));
 	tempRoots.push(root);
 	const slot = path.join(root, "slot");
 	const worktree = path.join(slot, "merged");
 	await Bun.write(path.join(worktree, "task.txt"), "work\n");
+	const cleanedUp = Promise.withResolvers<void>();
 	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
 		mergedDir: worktree,
 		backend: natives.IsoBackendKind.Rcopy,
@@ -80,14 +83,18 @@ async function runAndRecord(
 	});
 	vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue(BASELINE);
 	vi.spyOn(worktreeModule, "captureDeltaPatch").mockImplementation(async dir => {
-		const work = await Bun.file(path.join(dir, "task.txt")).text();
 		events.push("capture");
+		const work = await Bun.file(path.join(dir, "task.txt")).text();
 		return { rootPatch: `diff --git a/task.txt b/task.txt\n+${work}`, nestedPatches: [] };
 	});
 	vi.spyOn(worktreeModule, "cleanupIsolation").mockImplementation(async () => {
-		await Bun.sleep(50);
+		events.push("cleanup starts");
+		const nextTurn = Promise.withResolvers<void>();
+		setImmediate(() => nextTurn.resolve());
+		await nextTurn.promise;
 		await fs.rm(slot, { recursive: true, force: true });
 		events.push("cleanup");
+		cleanedUp.resolve();
 	});
 	vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
 		events.push("commit");
@@ -121,7 +128,7 @@ async function runAndRecord(
 		buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
 	});
 	events.push("returned");
-	return { settled, worktree };
+	return { settled, worktree, cleanedUp: cleanedUp.promise };
 }
 
 /** The run's finalize for an agent its release removed before the run finalized: it calls the release hook itself. */
@@ -150,7 +157,7 @@ describe("isolated run's result and its release", () => {
 		});
 
 		expect(settled.error).toBeUndefined();
-		expect(events).toEqual(["capture", "capture", "cleanup", "returned"]);
+		expect(events).toEqual(["capture", "capture", "cleanup starts", "cleanup", "returned"]);
 	});
 
 	it("returns only once the release is done for a successful run that waited for its deferred cleanup", async () => {
@@ -162,12 +169,14 @@ describe("isolated run's result and its release", () => {
 			await AgentLifecycleManager.global().release(id);
 			await finalizeReleased(id, options.onRelease);
 			options.onCleanupDeferred?.(ownerJobs.promise.then(() => void events.push("owner jobs done")));
-			setTimeout(() => ownerJobs.resolve(), 20);
+			// The owner jobs end a turn of the event loop after the run: after every step its end takes without I/O,
+			// so an end that does not wait for them captures first.
+			setImmediate(() => ownerJobs.resolve());
 			return result(id);
 		});
 
 		expect(settled.error).toBeUndefined();
-		expect(events).toEqual(["owner jobs done", "capture", "capture", "cleanup", "returned"]);
+		expect(events).toEqual(["owner jobs done", "capture", "capture", "cleanup starts", "cleanup", "returned"]);
 	});
 
 	it("removes a failed run's worktree only once the cleanup it deferred is done", async () => {
@@ -175,7 +184,7 @@ describe("isolated run's result and its release", () => {
 		// write in it.
 		const id = "OrderFailedDeferred";
 		const ownerJobs = Promise.withResolvers<void>();
-		await runAndRecord(
+		const { cleanedUp } = await runAndRecord(
 			id,
 			async options => {
 				options.onCleanupDeferred?.(ownerJobs.promise.then(() => void events.push("owner jobs done")));
@@ -183,11 +192,15 @@ describe("isolated run's result and its release", () => {
 			},
 			false,
 		);
-		await Bun.sleep(150);
+		// A turn of the event loop: by then the run's end has taken every step it takes without I/O, and a cleanup it
+		// started too early has recorded `cleanup starts`.
+		const nextTurn = Promise.withResolvers<void>();
+		setImmediate(() => nextTurn.resolve());
+		await nextTurn.promise;
 		expect(events).toEqual(["returned"]);
 
 		ownerJobs.resolve();
-		await Bun.sleep(150);
-		expect(events).toEqual(["returned", "owner jobs done", "cleanup"]);
+		await cleanedUp;
+		expect(events).toEqual(["returned", "owner jobs done", "cleanup starts", "cleanup"]);
 	});
 });
