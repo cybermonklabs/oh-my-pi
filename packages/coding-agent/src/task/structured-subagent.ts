@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { isEnoent, once, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { isEnoent, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -37,6 +37,7 @@ import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" wit
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
@@ -793,6 +794,37 @@ async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
 	lease.unregister?.();
 }
 
+/** The two holders of a temporary artifacts lease; each release runs once and resolves after any removal it caused. */
+interface TemporaryArtifactHolds {
+	/** The run's result, which advertises `agent://<id>` until it is delivered. */
+	releaseResult: () => Promise<void>;
+	/** The agent, whose transcript (`<id>.jsonl`) lives there for as long as it can be revived. */
+	releaseAgent: () => Promise<void>;
+}
+
+/**
+ * Remove a temporary lease only once both its result and its agent let go of it. A kept-alive agent parks
+ * after its result is delivered; removing the lease with the result would leave the parked agent with a
+ * transcript path that no longer exists, so a later message could not revive it and `agent://<id>` would
+ * lose the output published there.
+ */
+function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
+	let holders = 2;
+	let removal: Promise<void> | undefined;
+	const holder = (): (() => Promise<void>) => {
+		let released = false;
+		return () => {
+			if (!released) {
+				released = true;
+				holders--;
+				if (holders === 0) removal = removeTemporaryLease(lease);
+			}
+			return removal ?? Promise.resolve();
+		};
+	};
+	return { releaseResult: holder(), releaseAgent: holder() };
+}
+
 /**
  * Agents are rediscovered on every spawn, but the session's skill list is
  * fixed at startup. Rediscover skills once when an agent autoloads a skill the
@@ -1114,7 +1146,13 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	let deferredCleanup: Promise<void> | undefined;
-	const cleanupArtifacts = once(() => removeTemporaryLease(lease));
+	// The lease holds this run's published result and the child's transcript, which a parked agent is
+	// revived from: it goes once both let go of it.
+	const temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
+	/** The id the run reserved, to ask the lifecycle whether an agent still holds the lease. */
+	let agentId: string | undefined;
+	/** The registry generation of that id before this run launched: a ref still at it is another run's. */
+	let priorAgentGeneration: number | undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
@@ -1141,6 +1179,11 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
+		agentId = id;
+		priorAgentGeneration = AgentRegistry.global().get(id)?.generation;
+		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
+		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
+		if (temporaryHolds) baseOptions.onRelease = temporaryHolds.releaseAgent;
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
@@ -1266,23 +1309,52 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	} finally {
 		// A held peer message can wake a turn only after merging the isolated run.
 		releaseIrcWakes?.();
-		// Deferred executor/workspace cleanup may still write these artifacts.
-		const lateCleanup = deferredCleanup;
-		const removeArtifacts = lateCleanup ? () => lateCleanup.then(cleanupArtifacts) : cleanupArtifacts;
-		const shouldRetainArtifacts =
-			request.detached === true ||
-			retainSalvagedArtifact ||
-			(request.retainArtifacts && (completedSuccessfully || hasValidStructuredOutput)) ||
-			(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
-		const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
-		if (shouldCleanup) {
-			if (lateCleanup) {
-				trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });
-			} else {
-				await removeArtifacts();
+		if (temporaryHolds) {
+			// Only an agent the lifecycle adopted still holds the lease: it releases it with the agent, so
+			// a parked child's transcript and published output outlive the delivered result. Any other run
+			// releases that hold here and leaves the lease to its result alone.
+			// A ref still at the generation the id had before this launch is another run's (a spawn the
+			// executor refused because that run owns the id), and never took this lease's hold.
+			const ownRef = agentId === undefined ? undefined : AgentRegistry.global().get(agentId);
+			const ownsAgent = agentId !== undefined && ownRef !== undefined && ownRef.generation !== priorAgentGeneration;
+			const agentHoldsLease = (): boolean => {
+				if (!ownsAgent || agentId === undefined) return false;
+				const lifecycle = AgentLifecycleManager.global();
+				// A release already running still ends in this hook, so the hold stays with it until it does.
+				return lifecycle.has(agentId, ownRef) || lifecycle.isReleasing(agentId);
+			};
+			if (!agentHoldsLease()) await temporaryHolds.releaseAgent();
+			// Deferred executor/workspace cleanup may still write these artifacts.
+			const lateCleanup = deferredCleanup;
+			const releaseResult = async (): Promise<void> => {
+				// An adoption can be dropped without its release hook (a session an SDK root disposed itself, any
+				// registry removal), so ask again before the result lets go: the lease must not outlive both holds.
+				if (!agentHoldsLease()) await temporaryHolds.releaseAgent();
+				await temporaryHolds.releaseResult();
+			};
+			const removeArtifacts = lateCleanup ? () => lateCleanup.then(releaseResult) : releaseResult;
+			const shouldRetainArtifacts =
+				request.detached === true ||
+				retainSalvagedArtifact ||
+				(request.retainArtifacts && (completedSuccessfully || hasValidStructuredOutput)) ||
+				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
+			if (!shouldRetainArtifacts) {
+				if (lateCleanup) {
+					trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });
+				} else {
+					await removeArtifacts();
+				}
+			} else if (request.onArtifactsRetained) {
+				request.onArtifactsRetained(removeArtifacts);
+			} else if (agentHoldsLease()) {
+				// Retained with no owner for the result's hold: the agent's hold is then the only one, so the
+				// lifecycle removes the lease when it releases the agent. Keeping the result's would leak it.
+				if (lateCleanup) {
+					trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });
+				} else {
+					await removeArtifacts();
+				}
 			}
-		} else if (lease.temporary && request.onArtifactsRetained) {
-			request.onArtifactsRetained(removeArtifacts);
 		}
 	}
 }
