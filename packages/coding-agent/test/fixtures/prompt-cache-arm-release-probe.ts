@@ -68,6 +68,7 @@ function newSession(): AgentSession {
 			getApiKey: async () => "test-key",
 			find: () => undefined,
 			selectorSuppression: () => undefined,
+			getAvailable: () => [],
 		} as never,
 		toolRegistry: new Map<string, AgentTool>([[read.name, read]]),
 		builtInToolNames: ["read"],

@@ -93,7 +93,6 @@ import autoHandoffThresholdFocusPrompt from "./prompts/auto-handoff-threshold-fo
 import compactionShortSummaryPrompt from "./prompts/compaction-short-summary.md" with { type: "text" };
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
-import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
 
@@ -189,10 +188,10 @@ export interface CompactionSettings {
 	 */
 	reserveTokens?: number;
 	/**
-	 * Opt-in output budget for regular history summaries, replacing the default
-	 * `min(floor(0.8 × reserveTokens), MAX_SUMMARY_TOKENS)` and clamped to the
-	 * summarizer's own output limit. Turn-prefix and provider-native summaries
-	 * keep their defaults. Unset keeps the default budget.
+	 * Opt-in output budget for regular history summaries, clamped to the
+	 * summarizer's own output limit, which is the default. The input leaves the
+	 * whole budget free. Turn-prefix and provider-native summaries keep their
+	 * own limits.
 	 */
 	summaryMaxTokens?: number;
 	keepRecentTokens: number;
@@ -228,29 +227,30 @@ export const DEFAULT_THRESHOLD_CEILING_TOKENS = 690_000;
  */
 export const COMPACTION_RECOVERY_BAND = 0.8;
 
-/**
- * Hard ceiling on a generated compaction summary.
- *
- * The summary budget is `floor(0.8 * reserveTokens)`, and the effective reserve is
- * at least 15% of the declared context window, so a 1M-token window authorizes a
- * ~120k-token summary. At that size the model copies rather than compresses, and
- * output is the slowest and most expensive token class. Capping absolutely keeps
- * the compression ratio improving with window size instead of degrading. The value
- * mirrors {@link DEFAULT_RESERVE_TOKENS} so this adds no new tuning constant.
- */
+/** Output cap for split-turn and native summaries; a regular summary's fallback cap and planned output room. */
 export const MAX_SUMMARY_TOKENS = DEFAULT_RESERVE_TOKENS;
 
 /**
- * Output budget for one regular history summary. The default is the reserve
- * fraction under {@link MAX_SUMMARY_TOKENS}; a positive configured
- * `summaryMaxTokens` replaces it, bounded by the summarizer's output limit.
+ * Output of one regular history summary: `limit`, the most a call may ask for, and `room`, what its input leaves free
+ * for it and what is left of the limit after a context overflow. The limit is the summarizer's own output limit, or
+ * `min(floor(0.8 × reserveTokens), MAX_SUMMARY_TOKENS)` where the catalog has none and for a custom remote endpoint,
+ * which runs its own model; that cap is the room as well. A positive configured `summaryMaxTokens`, bounded by the
+ * summarizer's limit, is both.
  */
-function regularSummaryMaxTokens(model: Model, reserveTokens: number, summaryMaxTokens: number | undefined): number {
-	if (summaryMaxTokens === undefined || !Number.isFinite(summaryMaxTokens) || summaryMaxTokens <= 0) {
-		return Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
+function regularSummaryOutput(
+	model: Model,
+	reserveTokens: number,
+	options: SummaryOptions | undefined,
+): { limit: number; room: number } {
+	const modelLimit = model.maxTokens && model.maxTokens > 0 ? model.maxTokens : undefined;
+	const configured = options?.summaryMaxTokens;
+	if (configured !== undefined && Number.isFinite(configured) && configured > 0) {
+		const limit = Math.min(Math.floor(configured), modelLimit ?? Number.POSITIVE_INFINITY);
+		return { limit, room: limit };
 	}
-	const requested = Math.floor(summaryMaxTokens);
-	return model.maxTokens && model.maxTokens > 0 ? Math.min(requested, model.maxTokens) : requested;
+	const fallback = Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
+	const limit = options?.remoteEndpoint ? fallback : (modelLimit ?? fallback);
+	return { limit, room: Math.min(limit, fallback) };
 }
 
 // reserveTokens is deliberately absent: an unset reserve is what marks it as
@@ -642,8 +642,6 @@ export function findCutPoint(
 
 const SUMMARIZATION_PROMPT = prompt.render(compactionSummaryPrompt);
 
-const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt);
-
 const SHORT_SUMMARY_PROMPT = prompt.render(compactionShortSummaryPrompt);
 
 const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
@@ -734,7 +732,6 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
 
 /**
  * Generate a summary of the conversation using the LLM.
- * If previousSummary is provided, uses the update prompt to merge.
  */
 export interface SummaryOptions {
 	promptOverride?: string;
@@ -962,17 +959,18 @@ function minSummaryInputTokens(model: Model): number {
 	return Math.min(MIN_SUMMARY_INPUT_TOKENS, Math.max(1_024, Math.floor(window / 8)));
 }
 
-/**
- * Input available for the conversation and carried summary together, after
- * reserving output and discounting the window for prompt scaffolding and
- * differences between provider and local tokenizer counts.
- */
-function summaryInputBudgetTokens(model: Model, maxTokens: number): number {
+/** The summarizer's window, discounted for prompt scaffolding and tokenizer differences. */
+function summaryUsableTokens(model: Model): number {
 	const window = model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
 	// 0.8, not "window minus reserves": provider tokenizers disagree with the
 	// local cl100k estimate by a few percent, and being wrong here is a hard
 	// 400 on the one call that is supposed to rescue an oversized session.
-	return Math.max(1, Math.floor(window * 0.8) - maxTokens);
+	return Math.floor(window * 0.8);
+}
+
+/** Input for one call, carried summary included, beside `outputRoom` tokens of output. */
+function summaryInputBudgetTokens(model: Model, outputRoom: number): number {
+	return Math.max(minSummaryInputTokens(model), summaryUsableTokens(model) - outputRoom);
 }
 
 /**
@@ -998,7 +996,12 @@ export async function generateSummary(
 	previousSummary?: string,
 	options?: SummaryOptions,
 ): Promise<string> {
-	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
+	const { limit, room: outputRoom } = regularSummaryOutput(model, reserveTokens, options);
+	let outputLimit = limit;
+	const contextWindow =
+		model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
+	// The call a retry replaces; a retry must ask for less.
+	let rejected: { error: unknown; promptTokens: number; maxTokens: number; ceiling: number } | undefined;
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
@@ -1008,8 +1011,9 @@ export async function generateSummary(
 	const tokenizer = new Tokenizer(model);
 	let carriedSummary = previousSummary;
 	let start = 0;
-	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
+	const catalogBudget = summaryInputBudgetTokens(model, outputRoom);
 	let inputBudget = catalogBudget;
+	let windowFloor = minSummaryInputTokens(model);
 	let messageTokens: number[] | undefined;
 	function nextWindow(budgetTokens: number) {
 		// Most histories fit without a per-message sizing pass.
@@ -1039,51 +1043,100 @@ export async function generateSummary(
 			end--;
 		}
 	}
-	do {
+	/** Re-plans a rejected or too-large window smaller; false when it cannot shrink. */
+	function shrinkInput(
+		planned: { text: string; budget: { tokens: number; exact: boolean }; end: number },
+		budgetTokens: number,
+		carriedTokens: number,
+		canDropMessage: boolean,
+	): boolean {
+		// Halve what was actually SENT, not the budget it was planned against:
+		// the rejection proves the plan was fiction, so converging on the real
+		// cap must not spend a call per level of an imaginary ladder. The cheap
+		// fit path never counted this window, so pay for the exact size here —
+		// one tokenization is nothing against the provider round trip already lost.
+		const windowTokens = planned.budget.exact ? planned.budget.tokens : tokenizer.countTokens(planned.text, "strict");
+		const sent = Math.min(budgetTokens, windowTokens);
+		if (sent > minSummaryInputTokens(model)) {
+			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+		} else if (canDropMessage && planned.end > start + 1) {
+			// Below the input floor, the retry drops at least the last whole message.
+			windowFloor = sent - 1;
+			inputBudget = carriedTokens + windowFloor;
+		} else {
+			return false;
+		}
+		return true;
+	}
+	for (;;) {
 		// Cancellation ends the fold: no window starts on an aborted signal.
 		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
 		// this window, not the remaining windows against a hypothetical cap.
-		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
-		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
-		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
-		const { text, budget, end } = nextWindow(budgetTokens);
-		try {
-			carriedSummary = await summarizeConversationWindow(
-				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
-				escapedSummary,
-				model,
-				maxTokens,
-				apiKey,
-				signal,
-				customInstructions,
-				options,
+		const head = carriedSummary
+			? `<previous-summary>\nSummary of the earlier work in this conversation:\n\n${escapeSummaryBoundaryTags(carriedSummary)}\n</previous-summary>\n\n`
+			: "";
+		const carriedTokens = head ? tokenizer.countTokens(head, "strict") : 0;
+		const budgetTokens = Math.max(windowFloor, inputBudget - carriedTokens);
+		const planned = nextWindow(budgetTokens);
+		const { text, budget, end } = planned;
+		const inputTokens = carriedTokens + Math.min(budget.tokens, budgetTokens);
+		const promptText = summaryPromptText(
+			head + (budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens)),
+			customInstructions,
+			options,
+		);
+		const promptTokens = tokenizer.countTokens(`${SUMMARIZATION_SYSTEM_PROMPT}\n${promptText}`, "strict");
+		const retryCeiling = rejected ? rejected.ceiling - 1 : Number.POSITIVE_INFINITY;
+		// All output, thinking a provider adds on top included, stays inside the window; a remote endpoint has its own.
+		const ceiling = options?.remoteEndpoint
+			? retryCeiling
+			: Math.min(model.maxTokens || Number.POSITIVE_INFINITY, contextWindow - promptTokens, retryCeiling);
+		const most = Math.min(outputLimit, rejected?.maxTokens ?? Number.POSITIVE_INFINITY, retryCeiling);
+		const maxTokens = Math.min(most, ceiling, Math.max(1_024, summaryUsableTokens(model) - inputTokens));
+		// A remote endpoint adds no thinking, so its output is its maxTokens alone.
+		const notSmaller =
+			rejected !== undefined &&
+			(promptTokens + maxTokens >= rejected.promptTokens + rejected.maxTokens ||
+				(!options?.remoteEndpoint && promptTokens + ceiling >= rejected.promptTokens + rejected.ceiling));
+		// A retry no smaller than its rejected call, or too little room for a summary: shrink without a call.
+		if (notSmaller || maxTokens < Math.min(1_024, most)) {
+			if (shrinkInput(planned, budgetTokens, carriedTokens, true)) continue;
+			if (rejected && notSmaller) throw rejected.error;
+		}
+		if (ceiling < 1) {
+			throw AIError.attach(
+				new Error(
+					`Summarization prompt is too long: ${promptTokens} tokens leave no output room in the ${contextWindow}-token context window`,
+				),
+				AIError.create(AIError.Flag.ContextOverflow),
 			);
+		}
+		try {
+			const callModel =
+				ceiling < (model.maxTokens || Number.POSITIVE_INFINITY) ? { ...model, maxTokens: ceiling } : model;
+			carriedSummary = await summarizeConversationWindow(promptText, callModel, maxTokens, apiKey, signal, options);
 		} catch (error) {
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
 			// Halve and re-plan rather than failing the whole compaction on a
 			// window size only the provider can tell us is wrong.
-			// Halve what was actually SENT, not the budget it was planned against:
-			// the rejection proves the plan was fiction, so converging on the real
-			// cap must not spend a call per level of an imaginary ladder. The cheap
-			// fit path never counted this window, so pay for the exact size here —
-			// one tokenization is nothing against the provider round trip already lost.
-			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
-			const sent = Math.min(budgetTokens, sentTokens);
+			const outputCanShrink = maxTokens > outputRoom;
 			if (
 				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				sent <= minSummaryInputTokens(model)
+				!(shrinkInput(planned, budgetTokens, carriedTokens, !outputCanShrink) || outputCanShrink)
 			) {
 				throw error;
 			}
-			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+			outputLimit = outputRoom;
+			rejected = { error, promptTokens, maxTokens, ceiling };
 			continue;
 		}
+		rejected = undefined;
 		start = end;
-	} while (start < llmMessages.length);
-	return carriedSummary ?? "";
+		if (start >= llmMessages.length) return carriedSummary ?? "";
+	}
 }
 
 /** Summarizes `promptText` through the configured remote compaction endpoint. */
@@ -1160,34 +1213,32 @@ function completeSummaryPrompt(
 	);
 }
 
-/** One summarization call over a single conversation window. */
-async function summarizeConversationWindow(
+/** The user prompt of one summarization call over a single conversation window. */
+function summaryPromptText(
 	conversationText: string,
-	escapedPreviousSummary: string | undefined,
-	model: Model,
-	maxTokens: number,
-	apiKey: ApiKey,
-	signal: AbortSignal | undefined,
 	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
-): Promise<string> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (options?.promptOverride) {
-		basePrompt = options.promptOverride;
-	}
+): string {
+	let basePrompt = options?.promptOverride || SUMMARIZATION_PROMPT;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}
 
-	// Build the prompt with conversation wrapped in tags
 	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (escapedPreviousSummary) {
-		promptText += `<previous-summary>\n${escapedPreviousSummary}\n</previous-summary>\n\n`;
-	}
 	promptText += formatAdditionalContext(options?.extraContext);
 	promptText += basePrompt;
+	return promptText;
+}
 
+/** One summarization call over a single conversation window. */
+async function summarizeConversationWindow(
+	promptText: string,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions | undefined,
+): Promise<string> {
 	if (options?.remoteEndpoint) {
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
 	}

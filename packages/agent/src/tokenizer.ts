@@ -14,14 +14,14 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import {
 	dropsForeignReasoningPayload,
-	dropsForeignThinking,
 	isSameModelTurn,
+	refusesForeignThinking,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { isImageBlock } from "@oh-my-pi/pi-ai/types";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
-import type { CatalogPolicyInputs, ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
+import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
 import { isRecord, materializeString, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -132,8 +132,11 @@ function reasoningReplayReader(model: TokenizerModel | null | undefined): ModelI
 	return filtersReasoningHistory(model) ? undefined : modelIdentity(model);
 }
 
+/** Whether a request replays opaque reasoning summaries; `optional` when its reasoning effort decides. */
+type OpaqueReplayPolicy = "none" | "optional" | "always";
+
 /** Unknown request effort reserves summary tokens if either compat view can replay them. */
-function opaqueReplayPolicy(model: TokenizerModel | null | undefined): "none" | "optional" | "always" {
+function opaqueReplayPolicy(model: TokenizerModel | null | undefined): OpaqueReplayPolicy {
 	const compat = (model?.compat ?? model?.compatConfig) as
 		| { reasoningOpaqueReplay?: boolean; whenThinking?: { reasoningOpaqueReplay?: boolean } }
 		| undefined;
@@ -152,10 +155,13 @@ function hasOpaqueThinkingSignature(turn: AssistantMessage): boolean {
 	return false;
 }
 
+function readerKey(reader: ModelIdentity | undefined): string {
+	return reader ? `${reader.api}\0${reader.provider}\0${reader.id}` : "";
+}
+
 /** Identity of the reader whose replayed reasoning a {@link Tokenizer} counts; equal keys count it alike. */
 export function reasoningReplayKey(model: TokenizerModel | null | undefined): string {
-	const reader = reasoningReplayReader(model);
-	return reader ? `${reader.api}\0${reader.provider}\0${reader.id}` : "";
+	return readerKey(reasoningReplayReader(model));
 }
 
 /** Request state a {@link Tokenizer} counts for, beyond its model. */
@@ -173,6 +179,100 @@ export interface TokenizerOptions {
 	 * overcounted by the rest.
 	 */
 	imagePlaceholder?: string;
+}
+
+/**
+ * Everything a {@link Tokenizer} reads from its model and options, read once when it is built: it reads neither
+ * again, so a model changed in place later does not change what a built Tokenizer counts.
+ */
+interface CountingInputs {
+	readonly encoding: natives.Encoding | null;
+	readonly frameBilling: snapcompact.FrameBilling;
+	readonly reasoningReader: ModelIdentity | undefined;
+	readonly model: ModelIdentity | undefined;
+	readonly filtersReasoningHistory: boolean;
+	readonly rebuiltThinkingTurns: RebuiltThinkingTurns | null;
+	readonly dropsOllamaThinking: boolean;
+	readonly dropsCompletionsThinking: boolean;
+	readonly opaqueReplayPolicy: OpaqueReplayPolicy;
+	readonly readsDeploymentSignatures: boolean;
+	readonly factoryGeminiWire: boolean;
+	readonly refusesForeignThinking: boolean;
+	readonly thinkingReplayTokens: ThinkingReplayTokens;
+	readonly nativeHistoryReplay: boolean;
+	readonly imagePlaceholder: string | undefined;
+}
+
+function countingInputs(model: TokenizerModel | null | undefined, options?: TokenizerOptions): CountingInputs {
+	const compat = model?.compat;
+	return {
+		encoding: tokenizerEncodingForModel(model),
+		frameBilling: snapcompact.frameBilling(model ?? undefined),
+		reasoningReader: reasoningReplayReader(model),
+		model: modelIdentity(model),
+		filtersReasoningHistory: filtersReasoningHistory(model),
+		rebuiltThinkingTurns: rebuiltThinkingTurns(model),
+		dropsOllamaThinking: ollamaChatDropsOwnThinking(model),
+		dropsCompletionsThinking: completionsDropsOwnThinking(model),
+		opaqueReplayPolicy: opaqueReplayPolicy(model),
+		readsDeploymentSignatures:
+			model?.api === "anthropic-messages" &&
+			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint === true) ||
+				model.thinking?.prefixBinding === true),
+		factoryGeminiWire:
+			model?.api === "factory-droid-agent" &&
+			model.id !== undefined &&
+			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId }),
+		refusesForeignThinking: tokenizerRefusesForeignThinking(model),
+		thinkingReplayTokens: resolveThinkingReplayTokens(model ?? {}),
+		nativeHistoryReplay: options?.nativeHistoryReplay ?? true,
+		imagePlaceholder: options?.imagePlaceholder,
+	};
+}
+
+/** Whether a {@link Tokenizer} for `model` drops every other model's thinking (`dropsForeignThinking`). */
+export function tokenizerRefusesForeignThinking(model: TokenizerModel | null | undefined): boolean {
+	const identity = modelIdentity(model);
+	return (
+		identity !== undefined &&
+		refusesForeignThinking({
+			...identity,
+			reasoning: model?.reasoning === true,
+			requestModelId: model?.requestModelId,
+			thinking: model?.thinking,
+			providerType: model?.providerType,
+			compat: model?.compat,
+		})
+	);
+}
+
+function countingKey(inputs: CountingInputs): string {
+	const fields = (reader: ModelIdentity | undefined) => (reader ? [reader.api, reader.provider, reader.id] : null);
+	return JSON.stringify([
+		inputs.encoding,
+		snapcompact.frameBillingKey(inputs.frameBilling),
+		fields(inputs.reasoningReader),
+		fields(inputs.model),
+		inputs.filtersReasoningHistory,
+		inputs.rebuiltThinkingTurns,
+		inputs.dropsOllamaThinking,
+		inputs.dropsCompletionsThinking,
+		inputs.opaqueReplayPolicy,
+		inputs.readsDeploymentSignatures,
+		inputs.factoryGeminiWire,
+		inputs.refusesForeignThinking,
+		inputs.thinkingReplayTokens,
+		inputs.nativeHistoryReplay,
+		inputs.imagePlaceholder ?? null,
+	]);
+}
+
+/**
+ * Identity of what a {@link Tokenizer} built for `model` with `options` counts: Tokenizers with equal keys count
+ * every message alike ({@link Tokenizer.countingKey}).
+ */
+export function tokenizerCountingKey(model: TokenizerModel | null | undefined, options?: TokenizerOptions): string {
+	return countingKey(countingInputs(model, options));
 }
 
 /**
@@ -377,21 +477,25 @@ export class Tokenizer {
 	readonly #rebuiltThinkingTurns: RebuiltThinkingTurns | null;
 	readonly #dropsOllamaThinking: boolean;
 	readonly #dropsCompletionsThinking: boolean;
-	readonly #opaqueReplayPolicy: "none" | "optional" | "always";
+	readonly #opaqueReplayPolicy: OpaqueReplayPolicy;
 	/** Signature-binding hosts may preserve kept blocks from the same deployment. */
 	readonly #readsDeploymentSignatures: boolean;
 	/** Factory's Gemini generate wire, whose replay pass keeps only Google-origin reasoning. */
 	readonly #factoryGeminiWire: boolean;
 	readonly reasoningReplayKey: string;
-	/** The target whose classifier decides whether another model's thinking replays. */
-	readonly #thinkingReader: (CatalogPolicyInputs & { compat?: Model["compat"] }) | undefined;
+	/** The counted model, when it drops every other model's thinking (`dropsForeignThinking`). */
+	readonly #foreignThinkingRefuser: ModelIdentity | undefined;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
+	/** Whether the counted model drops every other model's thinking ({@link tokenizerRefusesForeignThinking}). */
+	readonly refusesForeignThinking: boolean;
 	/** Whether the counted request replays native Responses history; see {@link TokenizerOptions}. */
 	readonly nativeHistoryReplay: boolean;
 	/** What the counted input carries in place of each image. */
 	readonly imagePlaceholder: string | undefined;
 	readonly #imagePlaceholderTokens: number | undefined;
+	/** What this Tokenizer counts ({@link tokenizerCountingKey}): another with an equal key counts every message alike. */
+	readonly countingKey: string;
 
 	/**
 	 * Prices one message off its JS object; the walk, the string reads and
@@ -424,42 +528,26 @@ export class Tokenizer {
 	 * that compat set.
 	 */
 	constructor(model?: TokenizerModel | null, options?: TokenizerOptions) {
-		this.#encoding = tokenizerEncodingForModel(model);
-		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
-		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
-		this.#reasoningReader = reasoningReplayReader(model);
-		this.#model = modelIdentity(model);
-		this.#filtersReasoningHistory = filtersReasoningHistory(model);
-		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
-		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
-		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
-		this.#opaqueReplayPolicy = opaqueReplayPolicy(model);
-		const compat = model?.compat;
-		this.#readsDeploymentSignatures =
-			model?.api === "anthropic-messages" &&
-			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint) ||
-				model.thinking?.prefixBinding === true);
-		this.#factoryGeminiWire =
-			model?.api === "factory-droid-agent" &&
-			model.id !== undefined &&
-			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId });
-		this.#thinkingReader =
-			model?.api && model.provider && model.id
-				? {
-						api: model.api,
-						provider: model.provider,
-						id: model.id,
-						reasoning: model.reasoning === true,
-						requestModelId: model.requestModelId,
-						thinking: model.thinking,
-						providerType: model.providerType,
-						compat: model.compat,
-					}
-				: undefined;
-		this.reasoningReplayKey = reasoningReplayKey(model);
-		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
-		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
-		this.imagePlaceholder = options?.imagePlaceholder;
+		const inputs = countingInputs(model, options);
+		this.#encoding = inputs.encoding;
+		this.#frameBilling = inputs.frameBilling;
+		this.frameBillingKey = snapcompact.frameBillingKey(inputs.frameBilling);
+		this.#reasoningReader = inputs.reasoningReader;
+		this.#model = inputs.model;
+		this.#filtersReasoningHistory = inputs.filtersReasoningHistory;
+		this.#rebuiltThinkingTurns = inputs.rebuiltThinkingTurns;
+		this.#dropsOllamaThinking = inputs.dropsOllamaThinking;
+		this.#dropsCompletionsThinking = inputs.dropsCompletionsThinking;
+		this.#opaqueReplayPolicy = inputs.opaqueReplayPolicy;
+		this.#readsDeploymentSignatures = inputs.readsDeploymentSignatures;
+		this.#factoryGeminiWire = inputs.factoryGeminiWire;
+		this.#foreignThinkingRefuser = inputs.refusesForeignThinking ? inputs.model : undefined;
+		this.reasoningReplayKey = readerKey(inputs.reasoningReader);
+		this.thinkingReplayTokens = inputs.thinkingReplayTokens;
+		this.refusesForeignThinking = inputs.refusesForeignThinking;
+		this.nativeHistoryReplay = inputs.nativeHistoryReplay;
+		this.imagePlaceholder = inputs.imagePlaceholder;
+		this.countingKey = countingKey(inputs);
 		this.#imagePlaceholderTokens =
 			this.imagePlaceholder === undefined ? undefined : this.countTokens(this.imagePlaceholder);
 		this.#counter = createMessageCounter(
@@ -714,7 +802,10 @@ export class Tokenizer {
 	 * native count to apply block by block.
 	 */
 	#replayPlan(message: AssistantMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): natives.ReplayPlan {
-		const dropsThinking = this.#thinkingReader !== undefined && dropsForeignThinking(message, this.#thinkingReader);
+		// The request carries none of another model's thinking that this reader drops
+		// (`dropsForeignThinking`, the rule `transformMessages` applies).
+		const refuser = this.#foreignThinkingRefuser;
+		const dropsThinking = refuser !== undefined && !isSameModelTurn(message, refuser);
 		// Replayed native Responses reasoning is billed as input at the turn's
 		// reported reasoning tokens, not at its ~3x larger ciphertext size, so it
 		// is a token price and counts in both arms. Its thinking signature never
@@ -822,18 +913,6 @@ export class Tokenizer {
 
 	/** Whether a Tokenizer built for `model` with `options` would count every message as this one does. */
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
-		return (
-			tokenizerEncodingForModel(model) === this.#encoding &&
-			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
-			reasoningReplayKey(model) === this.reasoningReplayKey &&
-			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&
-			rebuiltThinkingTurns(model) === this.#rebuiltThinkingTurns &&
-			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
-			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
-			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
-			opaqueReplayPolicy(model) === this.#opaqueReplayPolicy &&
-			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay &&
-			options?.imagePlaceholder === this.imagePlaceholder
-		);
+		return tokenizerCountingKey(model, options) === this.countingKey;
 	}
 }

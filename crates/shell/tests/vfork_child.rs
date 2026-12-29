@@ -131,6 +131,7 @@ const fn plain<'a>(argv: &'a [*const c_char], envp: &'a [*const c_char]) -> vfor
 		closed:  &[],
 		ignored: 0,
 		limits:  &[],
+		host:    None,
 	}
 }
 
@@ -147,8 +148,9 @@ fn spawns_neither_allocate_nor_lock() {
 	let closed = [2];
 	let limits = [(libc::RLIMIT_CORE, libc::rlimit { rlim_cur: 0, rlim_max: 0 })];
 	let envp = [ptr::null()];
-	// The launcher's start allocates: before the lock.
+	// These allocate: before the lock.
 	vfork::prepare().unwrap();
+	let host = omp_builtins::HostFiles::list(&[]);
 	for (program, expected) in [(c"/bin/sh", Ok(7)), (c"/nonexistent/program", Err(libc::ENOENT))] {
 		let argv = [program.as_ptr(), c"-c".as_ptr(), c"exit 7".as_ptr(), ptr::null()];
 		let child = vfork::Child {
@@ -158,6 +160,7 @@ fn spawns_neither_allocate_nor_lock() {
 			closed: &closed,
 			ignored: 1 << (libc::SIGPIPE - 1),
 			limits: &limits,
+			host: Some(&host),
 			..plain(&argv, &envp)
 		};
 		// SAFETY: `child`'s strings and arrays outlive the spawn.
