@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""The real omp in a real terminal: the user returns from a subagent's view to the main session, and during that switch the
+main session gets two replies and is compacted. The first reply is then behind the compaction's divider and must not stand
+below it. LT_VARIANT names the build, LT_OMP is its argv as JSON.
+
+A main session of some 40 MB, reopened from its newest compaction, loads its history on the first return, which makes the
+switch long enough to hit. The model server holds the first reply until the probe releases it, `offset` seconds after Esc.
+"""
+import http.server
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("probe4", HERE / "probe4.py")
+p4 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(p4)
+RES, VARIANT, OMP, say = p4.RES, p4.VARIANT, p4.OMP, p4.say
+rows = []
+
+
+class Model:
+    def __init__(self):
+        self.log, self.release, self.mode = [], threading.Event(), "set-up"
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_error(404)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                tools = {t["function"]["name"]: t["function"].get("parameters") or {} for t in body.get("tools", [])}
+                last, asked = body["messages"][-1], json.dumps(body["messages"])
+                results = sum(m["role"] == "tool" for m in body["messages"])
+                call, text, tokens = None, "SUBAGENT-DONE", 2000
+                if outer.mode == "set-up" and "SPAWN-IT" in asked:
+                    one = {"name": "Helper", "task": "Say done.", "solutionSpace": "one fixed answer"}
+                    batch = "tasks" in ((tools.get("task") or {}).get("properties") or {})
+                    if results == 0:
+                        call = ("task", {"context": "# Goal\nSay done.", "tasks": [one]} if batch else one)
+                    elif "wait" in tools and results < 4:
+                        call = ("wait", {})
+                    else:
+                        text = "MAIN-DONE"
+                elif outer.mode == "race":
+                    if last["role"] == "tool":
+                        text, tokens = "KEPT-REPLY", 98000
+                    elif "GO-NOW" in json.dumps(last.get("content")) and "read" in tools:
+                        outer.log.append({"at": time.time(), "held": True})
+                        outer.release.wait(120)
+                        text, call = "BEHIND-THE-DIVIDER", ("read", {"path": "note.txt"})
+                    else:
+                        text = "SUMMARY-OF-THE-RACE"
+                outer.log.append({"at": time.time(), "last": last["role"], "said": json.dumps(last.get("content"))[-120:], "answer": call[0] if call else text})
+                parts = [({"role": "assistant", "content": text if not call or outer.mode == "race" else ""}, None)]
+                if call:
+                    parts.append(({"tool_calls": [{"index": 0, "id": f"call_{len(outer.log)}", "type": "function",
+                                                   "function": {"name": call[0], "arguments": json.dumps(call[1])}}]}, None))
+                parts.append(({}, "tool_calls" if call else "stop"))
+                chunk = lambda d, f: {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices": [{"index": 0, "delta": d, "finish_reason": f}]}
+                usage = {**chunk({}, None), "choices": [], "usage": {"prompt_tokens": tokens, "completion_tokens": 5, "total_tokens": tokens + 5}}
+                out = "".join("data: " + json.dumps(x) + "\n\n" for x in [*(chunk(d, f) for d, f in parts), usage]) + "data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-length", str(len(out.encode())))
+                self.end_headers()
+                try:
+                    self.wfile.write(out.encode())
+                except OSError:
+                    pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+def add(case, **k):
+    rows.append({"variant": VARIANT, "case": case, **k})
+    say("ROW", json.dumps(rows[-1]))
+
+
+def configure(home, port):
+    agent = home / ".omp" / "agent"
+    models = json.loads((agent / "models.yml").read_text())
+    provider = models["providers"]["fake"]
+    provider["baseUrl"] = f"http://127.0.0.1:{port}/v1"
+    provider["models"][0].update(contextWindow=100000)
+    (agent / "models.yml").write_text(json.dumps(models))
+    (agent / "config.yml").write_text(json.dumps({
+        "modelRoles": {"default": "fake/m"}, "retry": {"enabled": False}, "startup": {"quiet": True},
+        "compaction": {"enabled": True, "methodOrder": ["soft"], "asyncEnabled": False, "autoContinue": False, "keepRecentTokens": 1}}))
+
+
+def stored(home):
+    """The main session's own file: its subagents' files are in a directory of its name."""
+    return [f for f in (home / ".omp" / "agent" / "sessions").rglob("*.jsonl") if f.parent.parent.name == "sessions"]
+
+
+def attempt(template, model, offset):
+    t = p4.Term(f"race{offset}", {})
+    shutil.rmtree(t.home)
+    shutil.copytree(template.home, t.home, symlinks=True)
+    # The session belongs to a working directory: use the template's.
+    t.work = template.work
+    model.release.clear()
+    model.log.clear()
+    try:
+        t.start()
+        t.omp()
+        t.wait("the main session", lambda: "AFTER-THE-CUT" in t.screen(), 90)
+        time.sleep(1.5)
+        t.keys("GO-NOW", literal=True)
+        t.keys("Enter")
+        t.wait("the request that is held", lambda: any(x.get("held") for x in model.log), 60)
+        t.keys("C-s")
+        t.wait("the hub", lambda: "Helper" in t.screen(), 30)
+        t.keys("/")
+        time.sleep(0.4)
+        t.keys("Helper", literal=True)
+        time.sleep(0.4)
+        t.keys("Enter")
+        time.sleep(0.5)
+        t.keys("Enter")
+        t.wait("the subagent's view", lambda: "SUBAGENT-DONE" in t.screen() and "AFTER-THE-CUT" not in t.screen(), 40)
+        time.sleep(1)
+        if offset < 0:
+            model.release.set()
+            time.sleep(-offset)
+        pressed = t.keys("Escape")
+        if offset >= 0:
+            time.sleep(max(0, pressed + offset - time.time()))
+            model.release.set()
+        released = time.time()
+        t.wait("the main session again", lambda: "KEPT-REPLY" in t.everything(), 60, 0.02)
+        shown = time.time()
+        time.sleep(4)
+        t.quiet()
+        text = t.everything()
+        lines = text.splitlines()
+        dividers = [n for n, x in enumerate(lines) if "compacted" in x]
+        file = stored(t.home)[0]
+        types = [json.loads(x).get("type") for x in file.read_text().splitlines()[-12:]]
+        below = "\n".join(lines[dividers[-1]:]) if dividers else ""
+        got = {"offset": offset, "released_after_esc": round(released - pressed, 2), "main_view_after_esc": round(shown - pressed, 2),
+               "dividers": len(dividers), "last_entries": types, "BEHIND above the last divider": text.count("BEHIND-THE-DIVIDER") - below.count("BEHIND-THE-DIVIDER"),
+               "BEHIND below the last divider": below.count("BEHIND-THE-DIVIDER"), "KEPT below or above": text.count("KEPT-REPLY"),
+               "answers": [x["answer"] for x in model.log if "answer" in x]}
+        if below.count("BEHIND-THE-DIVIDER") or offset in (-3, 0):
+            (RES / f"race-{VARIANT}-{offset}.txt").write_text("\n".join(lines[max(0, len(lines) - 120):]))
+        return got
+    except RuntimeError as e:
+        (RES / f"race-{VARIANT}-{offset}-stuck.txt").write_text(t.screen())
+        return {"offset": offset, "error": str(e)[:700], "answers": [x["answer"] for x in model.log if "answer" in x]}
+    finally:
+        model.release.set()
+        t.stop()
+        shutil.rmtree(t.home, ignore_errors=True)
+
+
+def main():
+    (RES / "logs").mkdir(parents=True, exist_ok=True)
+    model = Model()
+    template = p4.Term("template", {})
+    (template.work / "note.txt").write_text("a note\n")
+    configure(template.home, model.port)
+    try:
+        p = subprocess.run([*OMP, "--no-title", "--no-lsp", "--no-extensions", "-p", "SPAWN-IT"], env=template.env, cwd=template.work,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+        say("first run:", p.returncode, p.stdout[-300:], p.stderr[-600:])
+        files = stored(template.home)
+        if len(files) != 1:
+            raise RuntimeError(f"UNKNOWN: {len(files)} main sessions: {files}")
+        g = subprocess.run([p4.BUN, str(HERE / "grow-session.ts"), p4.TREE, str(files[0]), "600"], env=template.env, cwd=template.work,
+                           capture_output=True, text=True)
+        if g.returncode:
+            raise RuntimeError(f"UNKNOWN: the long session was not made: {g.stderr[-600:]}")
+        add("set-up", **json.loads(g.stdout.strip().splitlines()[-1]), bytes=files[0].stat().st_size)
+        model.mode = "race"
+        tries = []
+        for offset in (-3, 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.3, 1.6, 2.0, 3.0):
+            tries.append(attempt(template, model, offset))
+            say("   ", json.dumps(tries[-1]))
+        done = [x for x in tries if "error" not in x and x["dividers"]]
+        add("two replies and a compaction around a return to the main session", tries=len(tries), read=len(done),
+            with_a_message_below_the_divider=sum(x["BEHIND below the last divider"] > 0 for x in done), each=tries)
+    except Exception as e:
+        add("set-up", error=f"UNKNOWN: {type(e).__name__}: {e}"[:1800], log=model.log[-8:])
+    (RES / f"probe7-{VARIANT}.json").write_text(json.dumps(rows, indent=1))
+
+
+main()

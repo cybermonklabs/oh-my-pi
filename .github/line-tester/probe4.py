@@ -334,6 +334,51 @@ def case_start_resize():
         over_3_s=sum(h > 3 for h in held), each=tries)
 
 
+def case_start_drag():
+    """a start with --continue while the window is dragged (a new width every 40 ms), then Ctrl+G right after the last
+    width: the drag holds back the frame with the transcript, so the handoff has it still to write"""
+    tries = []
+    for k in range(8):
+        t = Term(f"startdrag{k}", {})
+        try:
+            t.stored()
+            t.start()
+            t.rate.write_text(str(SLOW))
+            t.omp()
+            time.sleep(0.3)
+            base = t.passed()
+            t.wait("omp's first bytes", lambda: t.passed() > base, 60, 0.004)
+            began, n = time.time(), 0
+            while time.time() - began < 0.9 + 0.15 * k:
+                n += 1
+                t.tmux("resize-window", "-x", str(100 + n % 2), "-y", "32")
+                time.sleep(0.03)
+            before = t.passed()
+            pressed = time.time()
+            t.tmux("resize-window", "-x", "90", "-y", "32", ";", "send-keys", "C-g")
+            one = {"dragged": round(pressed - began, 2), "widths": n, "read_when_pressed": before - base}
+            try:
+                t.wait("an editor", lambda: t.editors(), 45, 0.02)
+                one["held"] = round(float(t.editors()[0][1]) - pressed, 2)
+                one["read_while_held"] = t.passed() - before
+                t.rate.write_text("0")
+                edit(t, "TYPED-IN-VIM")
+                t.quiet()
+                one["edited_text_back"] = "TYPED-IN-VIM" in "\n".join(t.composer())
+                one["rows"] = t.counted()
+            except RuntimeError as e:
+                one.setdefault("held", "no editor in 45 s")
+                one["error"] = str(e)[:300]
+            tries.append(one)
+        except RuntimeError as e:
+            tries.append({"error": str(e)[:300]})
+        finally:
+            t.stop()
+    held = [x["held"] for x in tries if isinstance(x.get("held"), float)]
+    row("Ctrl+G right after a drag during a start", tries=len(tries), with_an_editor=len(held), longest=max(held, default="UNKNOWN"),
+        over_3_s=sum(h > 3 for h in held), each=tries)
+
+
 def case_resize():
     """a resize followed at once by Ctrl+G, at a slow and at an unlimited terminal"""
     for label, rate in (("slow terminal", SLOW), ("terminal at full speed", 0)):
@@ -430,7 +475,7 @@ def case_xterm():
 def main():
     (RES / "logs").mkdir(parents=True, exist_ok=True)
     only = os.environ.get("LT_CASES")
-    for fn in (case_history_redraw, case_start, case_start_suspend, case_start_resize, case_resize, case_image_paste, case_xterm):
+    for fn in (case_history_redraw, case_start, case_start_suspend, case_start_resize, case_start_drag, case_resize, case_image_paste, case_xterm):
         if only and fn.__name__ not in only.split(","):
             continue
         say(f"\n== {fn.__name__}: {fn.__doc__}")

@@ -29,12 +29,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The alias again: how long after the gateway's list omp takes it, a pick after that and one before it.
-          - { probe: alias, variant: before, commit: 78336002de121fc411670a514fe871a7a4fe900c, plan: "", cases: "" }
-          - { probe: alias, variant: after, commit: 2a4835303dd0b362fcab9aaf8c888129d793e3d7, plan: "", cases: "" }
-          - { probe: alias, variant: merged, commit: 35c34633fcce62c51c4bfb257652525aa6fce751, plan: "", cases: "", pick: 2a4835303dd0b362fcab9aaf8c888129d793e3d7 }
-          - { probe: alias, variant: published, commit: 2a4835303dd0b362fcab9aaf8c888129d793e3d7, plan: "", cases: "" }
-          - { probe: focus, variant: published, commit: d3bfd02ce773e8cce2cb939fc3f10212564d001e, plan: "", cases: "" }
+          # Ctrl+G right after a window drag during a start; a compaction during the return from a subagent's view.
+          - { probe: handoff, variant: before, commit: 61f9906b8466b0a2b4f2a157df8269f9b1e753a5, plan: "", cases: "case_start_drag" }
+          - { probe: handoff, variant: later, commit: 54de5cfd0985b7caf1b9e0488b7936050f34b1c1, plan: "", cases: "case_start_drag" }
+          - { probe: handoff, variant: newest, commit: 35c34633fcce62c51c4bfb257652525aa6fce751, plan: "", cases: "case_start_drag" }
+          - { probe: handoff, variant: published, commit: 35c34633fcce62c51c4bfb257652525aa6fce751, plan: "", cases: "case_start_drag" }
+          - { probe: race, variant: before, commit: 26f8931237c844f114fdf1cac4929ed61b0978b1, plan: "", cases: "" }
+          - { probe: race, variant: newest, commit: 35c34633fcce62c51c4bfb257652525aa6fce751, plan: "", cases: "" }
+          - { probe: race, variant: published, commit: 35c34633fcce62c51c4bfb257652525aa6fce751, plan: "", cases: "" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -73,7 +75,7 @@ jobs:
           bash tool/.github/sami-checks/bun.sh chrome
           PUPPETEER_EXECUTABLE_PATH=$(sed -n 's/^PUPPETEER_EXECUTABLE_PATH=//p' "$GITHUB_ENV" | tail -n 1) bash tool/.github/line-tester/setup-browsers.sh
       - name: Terminals and an editor
-        if: matrix.probe == 'handoff' || matrix.probe == 'focus'
+        if: matrix.probe == 'handoff' || matrix.probe == 'focus' || matrix.probe == 'race'
         run: |
           sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q tmux xterm xdotool vim imagemagick fonts-dejavu-core xvfb > "$RUNNER_TEMP/apt.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt.log"; exit 1; }
@@ -94,6 +96,11 @@ jobs:
       - name: Real omp at a gateway that lists an alias
         if: matrix.probe == 'alias'
         run: python3 -I tool/.github/line-tester/probe8.py
+      - name: A compaction during the return to the main session
+        if: matrix.probe == 'race'
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          python3 -I tool/.github/line-tester/probe7.py
       - name: Workers that are closed while they start
         if: matrix.probe == 'workers'
         run: |
