@@ -1712,7 +1712,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#restoreLostReportRow(ref: AsyncJobResultRef): AsyncJob | undefined {
 		const job = this.#resultRow(ref);
-		if (!job || this.#jobs.has(job.id)) return job;
+		if (!job) return undefined;
+		const live = this.#jobs.get(job.id);
+		// A later job under the same id keeps its own row: this result goes when the report ends ({@link
+		// #reportEnded}), so the owner is told the result went with the row.
+		if (live) return live === job ? job : undefined;
 		this.#jobs.set(job.id, job);
 		this.#scheduleEviction(job.id);
 		return job;

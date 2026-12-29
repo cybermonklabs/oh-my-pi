@@ -98,3 +98,74 @@ for (const check of ["row-state", "warned", "told"] as const) {
 		30_000,
 	);
 }
+
+/**
+ * A later job takes the id of the row retention evicted while the report was out. The result the manager kept for
+ * that report goes when the report ends, since another row holds the id now, so the notice promises the owner no
+ * `wait`: it says the result is gone. Red while the restore puts the old row back under an id another row holds.
+ */
+test("a lost report whose id a later job took promises the owner nothing", async () => {
+	const manager = new AsyncJobManager({ retentionMs: 1_000 });
+	const ownerId = "Owner";
+	const { live } = rows.session({ model: rows.sol, answer: () => ({ content: ["ok"] }) });
+	AgentRegistry.global().register({
+		id: ownerId,
+		kind: "main",
+		displayName: ownerId,
+		status: "idle",
+		session: live,
+	});
+	vi.spyOn(live, "deliverIrcMessage").mockRejectedValue(new Error("owner admission failed"));
+	const bus = IrcBus.global();
+	const send = bus.send.bind(bus);
+	const told = Promise.withResolvers<IrcSend>();
+	let dropped = false;
+	vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+		if (dropped && args[0].to === ownerId) told.resolve(args[0]);
+		return send(...args);
+	});
+	try {
+		const id = manager.publishCompleted(
+			"task",
+			"child result",
+			{ text: "one kept result" },
+			{
+				id: "report-job",
+				agentId: "Child",
+				ownerId,
+				ownerInstanceId: "previous-instance",
+				ownerConversation: { instanceId: "previous-instance" },
+			},
+		);
+		const registration = manager.getJob(id)?.registration;
+		expect(manager.resultClaimHolder(id, registration)).toBe("reporting");
+		// The manager's own retention timer runs on real time: it evicts the row while the report waits unread.
+		await Bun.sleep(1_800);
+		expect(manager.getJob(id)).toBeUndefined();
+		// A later job of another owner takes the id the evicted row had.
+		manager.publishCompleted(
+			"task",
+			"later child result",
+			{ text: "the later result" },
+			{
+				id,
+				agentId: "Child",
+				ownerId: "OtherOwner",
+			},
+		);
+		expect(manager.getJob(id)?.registration).not.toBe(registration);
+		dropped = true;
+		AgentRegistry.global().setStatus(ownerId, "parked");
+		const notice = await withTimeout(told.promise, 5_000, "the owner was not told the report was lost");
+		expect(notice.body).toContain(`Job ${id} no longer keeps its result`);
+		// Control: the later job's row is the one the id names, and the lost result is no longer there to take.
+		expect(manager.getJob(id)?.ownerId).toBe("OtherOwner");
+		const claim = manager.claimResult(
+			{ id, registration },
+			{ route: "snapshot", instanceId: live.instanceId, holdsEntry: undefined },
+		);
+		expect(claim.won ? claim.payload.text : claim.reason).not.toBe("one kept result");
+	} finally {
+		await manager.dispose?.();
+	}
+}, 30_000);
