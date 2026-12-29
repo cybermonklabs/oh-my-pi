@@ -455,6 +455,17 @@ describe("bracketed paste into the composer", () => {
 		expect(t.handleImagePaste).not.toHaveBeenCalled();
 	});
 
+	it("keeps image paths it cannot attach apart when one paste holds several", async () => {
+		using dir = TempDir.createSync("@omp-image-paths-");
+		const paths = ["one.png", "two.png", "three.png"].map(name => path.join(dir.path(), name));
+		for (const file of paths) await Bun.write(file, ""); // resolves, but is no image
+		const t = wired();
+		t.paste(paths.join(" "));
+		while (t.fn.showStatus.mock.calls.length < paths.length) await nextCall(t.fn.showStatus);
+		expect(t.editor.text()).toBe(paths.join(" "));
+		expect(t.editor.pendingImages).toEqual([]);
+	});
+
 	it.each(["bracketed paste", "OSC 5522"])(
 		"pastes plain text instead of the staged RTFD path from %s",
 		async source => {

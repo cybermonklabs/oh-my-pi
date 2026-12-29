@@ -433,10 +433,11 @@ export interface RenderInitialMessagesOptions {
 	 */
 	renew?: boolean;
 	/**
-	 * Called synchronously, once, with the session context the committed transcript was built from.
-	 * Not called when a newer replay supersedes this one.
+	 * Called synchronously, once, with the session context the committed transcript was built from
+	 * and how many of the session's entries it read. Not called when a newer replay supersedes
+	 * this one.
 	 */
-	onCommit?: (context: SessionContext) => void;
+	onCommit?: (context: SessionContext, entriesRead: number) => void;
 }
 
 /** How {@link InteractiveModeContext.showStatus} shows a notice. */

@@ -516,6 +516,8 @@ export class Composer {
 	readonly #border = signal<string | undefined>(undefined);
 	readonly #borderFaint = signal(false);
 	readonly #disableSubmit: Signal<boolean>;
+	/** The document revision a submission was refused at while {@link setDisableSubmit} held them. */
+	#refusedSubmit: number | undefined;
 	readonly #caret: Signal<"drawn" | "terminal">;
 	readonly #slots = signal<ComposerSlots>({});
 	readonly #imeSafeCursor: Signal<boolean>;
@@ -1135,6 +1137,16 @@ export class Composer {
 	insertText(text: string): void {
 		this.#closeCompletion();
 		this.#insert(text);
+	}
+
+	/** Insert pasted `text` at the caret: like {@link insertText}, a file path set apart from the word before it. */
+	pasteText(text: string): void {
+		this.insertText(`${this.#pasteGap(text, this.#selectionRange().from)}${text}`);
+	}
+
+	/** The space a pasted file path gets when it would run into the word before `at`; empty for any other paste. */
+	#pasteGap(text: string, at: number): string {
+		return /^[/~.]/.test(text) && /\w/.test(this.#text().charAt(at - 1)) ? " " : "";
 	}
 
 	/** Move the caret to UTF-16 offset `offset` (clamped). */
@@ -2173,6 +2185,8 @@ export class Composer {
 		this.#jump = undefined;
 		const text = this.#text();
 		if (event.len !== text.length) return false;
+		const gap = event.paste ? this.#pasteGap(event.text, event.from) : "";
+		if (gap) event = { ...event, text: `${gap}${event.text}`, cursor: event.cursor + gap.length };
 		if (event.from === event.to && event.text === "") {
 			const before = { text, cursor: this.#cursor() };
 			if (event.cursor !== before.cursor) this.#closeCompletion();
@@ -2470,7 +2484,10 @@ export class Composer {
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
-		if (this.#disableSubmit()) return;
+		if (this.#disableSubmit()) {
+			if (this.#text().trim() !== "") this.#refusedSubmit = this.#revision;
+			return;
+		}
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
@@ -2579,8 +2596,16 @@ export class Composer {
 		this.#imeSafeCursor.set(enabled);
 	}
 
+	/**
+	 * Refuse submissions while the app cannot take one (startup). Lifting it sends the draft when an Enter
+	 * was refused and the draft is still the one it was pressed on.
+	 */
 	setDisableSubmit(disabled: boolean): void {
 		this.#disableSubmit.set(disabled);
+		if (disabled) return;
+		const refused = this.#refusedSubmit;
+		this.#refusedSubmit = undefined;
+		if (refused === this.#revision) this.submit();
 	}
 
 	/** The app's status facts in the native composer. */

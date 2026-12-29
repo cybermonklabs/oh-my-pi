@@ -103,15 +103,6 @@ fn alive(pid: i32) -> bool {
 	proc::info(pid).is_some_and(|p| p.state != proc::ProcState::Zombie)
 }
 
-/// Waits (bounded) for `pid` to be gone; whether it is.
-async fn gone(pid: i32, within: Duration) -> bool {
-	let start = Instant::now();
-	while alive(pid) && start.elapsed() < within {
-		tokio::time::sleep(Duration::from_millis(20)).await;
-	}
-	!alive(pid)
-}
-
 /// Waits for `pid` to have ended (a zombie counts, since under a PID 1 that
 /// reaps nothing but its own child an orphan stays one), however long that
 /// takes: the tests' processes never end by themselves while a test runs, so
@@ -279,7 +270,7 @@ async fn timeout_kills_what_its_command_leaves_running() {
 		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
 		let pid = pid_in(&file).await;
 		let _reap = Reap(pid);
-		assert!(gone(pid, Duration::from_secs(2)).await, "{command}: sleep {pid} survived");
+		ends(pid).await;
 	}
 }
 

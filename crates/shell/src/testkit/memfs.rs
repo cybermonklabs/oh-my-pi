@@ -962,19 +962,24 @@ mod tests {
 			}
 		}
 
-		let mut p = Delayed::start(Ok(()), 0);
-		// The timer thread is gone: it marked the answer ready, with no waker
-		// to take.
-		while Arc::strong_count(&p.waker) > 1 {
-			thread::yield_now();
+		for answer in [Ok(()), Err(io::ErrorKind::NotFound)] {
+			let mut p = Delayed::start(answer.map_err(io::Error::from), 0);
+			// The timer thread is gone: it marked the answer ready, with no waker
+			// to take.
+			while Arc::strong_count(&p.waker) > 1 {
+				thread::yield_now();
+			}
+			std::sync::atomic::fence(Ordering::Acquire);
+			let wakes = Arc::new(Count(AtomicU64::new(0)));
+			let waker = Waker::from(Arc::clone(&wakes));
+			let mut cx = Context::from_waker(&waker);
+			assert!(p.poll(&mut cx).is_pending(), "{answer:?}");
+			assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "the poller is told to come back");
+			let Poll::Ready(got) = p.poll(&mut cx) else {
+				panic!("{answer:?} is not there at the second poll");
+			};
+			assert_eq!(got.map_err(|error| error.kind()), answer);
 		}
-		std::sync::atomic::fence(Ordering::Acquire);
-		let wakes = Arc::new(Count(AtomicU64::new(0)));
-		let waker = Waker::from(Arc::clone(&wakes));
-		let mut cx = Context::from_waker(&waker);
-		assert!(p.poll(&mut cx).is_pending());
-		assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "the poller is told to come back");
-		assert!(matches!(p.poll(&mut cx), Poll::Ready(Ok(()))));
 	}
 
 	#[test]
