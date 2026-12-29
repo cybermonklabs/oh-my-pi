@@ -13,6 +13,7 @@ use windows::{
 		Storage::FileSystem::{
 			BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, MOVE_FILE_FLAGS, MoveFileExW,
 		},
+		System::Com::CoTaskMemFree,
 	},
 	core::PCWSTR,
 };
@@ -25,6 +26,7 @@ use windows_sys::Win32::{
 		TOKEN_QUERY, TOKEN_USER, TokenUser,
 	},
 	System::Threading::{GetCurrentProcess, OpenProcessToken},
+	UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath},
 };
 
 use super::{AnchorState, EntryKind, Identity, Probe};
@@ -323,15 +325,47 @@ fn sid_string(sid: *mut c_void) -> io::Result<String> {
 	Ok(value)
 }
 
+/// `%ProgramData%`, or the folder the shell names where the environment does
+/// not: a process started with a cleared environment block has no
+/// `ProgramData` variable, and the anchor is a real directory all the same.
+pub fn program_data() -> Option<PathBuf> {
+	match std::env::var_os("ProgramData") {
+		Some(base) if !base.is_empty() => Some(PathBuf::from(base)),
+		_ => known_program_data(),
+	}
+}
+
+/// `FOLDERID_ProgramData` from the shell, for a process whose environment does
+/// not name it.
+fn known_program_data() -> Option<PathBuf> {
+	let folder = FOLDERID_ProgramData;
+	let mut text = ptr::null_mut::<u16>();
+	// SAFETY: `folder` outlives the call; a null token means this process's
+	// user; `text` receives a CoTaskMemAlloc'd string, freed below.
+	let status =
+		unsafe { SHGetKnownFolderPath(&raw const folder, 0, ptr::null_mut(), &raw mut text) };
+	if status < 0 || text.is_null() {
+		return None;
+	}
+	let mut length = 0;
+	// SAFETY: `text` is NUL-terminated; reading stops at the terminator.
+	while unsafe { *text.add(length) } != 0 {
+		length += 1;
+	}
+	// SAFETY: `length` UTF-16 units precede the terminator.
+	let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+	// SAFETY: `text` was allocated by SHGetKnownFolderPath and is freed once.
+	unsafe { CoTaskMemFree(Some(text.cast::<c_void>().cast_const())) };
+	if value.is_empty() {
+		return None;
+	}
+	Some(PathBuf::from(value))
+}
+
 /// `%ProgramData%\omp\session-locks\<SID>` and the SID.
 pub fn anchor_location() -> io::Result<(Option<PathBuf>, String)> {
 	let sid = current_user_sid()?;
-	let path = std::env::var_os("ProgramData").map(|base| {
-		PathBuf::from(base)
-			.join("omp")
-			.join("session-locks")
-			.join(&sid)
-	});
+	let path = program_data().map(|base| base.join("omp").join("session-locks").join(&sid));
 	Ok((path, sid))
 }
 

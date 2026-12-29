@@ -215,6 +215,53 @@ fn anchor_missing_is_reported() {
 	let _ = fs::remove_dir_all(&root);
 }
 
+/// The anchor has a location even where the environment does not name
+/// `ProgramData`: the shell's own folder answers, so no Windows host reads
+/// `unsupported`. A child of this test binary runs with the variable removed
+/// from its environment block and locates the same anchor.
+#[cfg(windows)]
+#[test]
+fn anchor_location_does_not_rest_on_the_environment() {
+	if env::var(CHILD_ROLE).is_ok() {
+		assert!(
+			env::var_os("ProgramData").is_none(),
+			"the child was given ProgramData, so it proves nothing"
+		);
+		let (path, account) = platform::anchor_location().expect("child locates anchor");
+		let path = path.expect("the Windows anchor has a location with no ProgramData");
+		println!("{MARK}path={}", path.display());
+		println!("{MARK}account={account}");
+		return;
+	}
+	let (path, account) = platform::anchor_location().expect("locate anchor");
+	let path = path.expect("the Windows anchor has a location");
+	assert!(path.ends_with(&account), "{} does not end with {account}", path.display());
+	// Control: this process has the variable, and the anchor rests under its
+	// value.
+	let from_env = PathBuf::from(env::var_os("ProgramData").expect("the host names ProgramData"));
+	assert!(path.starts_with(&from_env), "{} is not under {}", path.display(), from_env.display());
+	// The child, whose environment block names no ProgramData, reads the same
+	// location from the shell.
+	let mut child = Command::new(env::current_exe().expect("test binary"))
+		.args([
+			"--exact",
+			"journal_ns::tests::anchor_location_does_not_rest_on_the_environment",
+			"--nocapture",
+			"--test-threads=1",
+		])
+		.env(CHILD_ROLE, "no-program-data")
+		.env_remove("ProgramData")
+		.stdout(Stdio::piped())
+		.spawn()
+		.expect("spawn child test process");
+	let mut lines = BufReader::new(child.stdout.take().expect("child stdout")).lines();
+	let child_path = next_mark(&mut lines);
+	let child_account = next_mark(&mut lines);
+	child.wait().expect("child ends");
+	assert_eq!(child_path, format!("path={}", path.display()));
+	assert_eq!(child_account, format!("account={account}"));
+}
+
 #[cfg(unix)]
 #[test]
 fn anchor_mode_and_owner_are_checked() {
