@@ -889,28 +889,32 @@ describe("RpcPromptResults", () => {
 		expect(frames).toEqual([outcome("req_old", "aborted"), outcome("req_new")]);
 	});
 
-	test("reports a stopped attempt's prompt aborted, and a later error of the same millisecond as an error", async () => {
-		const attempt = (errorMessage: string): AssistantMessage => ({
+	test("reports a stopped attempt's prompt aborted, and an equal later error as an error", async () => {
+		const attempt = (): AssistantMessage => ({
 			...createAssistantMessage(""),
 			content: [],
 			timestamp: 1,
 			stopReason: "error",
-			errorMessage,
+			errorMessage: "529 overloaded",
 		});
+		const stopped = attempt();
 		const frames: object[] = [];
 		const results = new RpcPromptResults(fakeSettleSession(), frame => frames.push(frame), undefined, {
-			stoppedTurn: () => attempt("529 overloaded"),
+			isStoppedAttempt: message => message === stopped,
 		});
-		for (const errorMessage of ["529 overloaded", "400 bad request"]) {
-			const ticket = results.begin(errorMessage);
+		for (const [id, message] of [
+			["stopped", stopped],
+			["later", attempt()],
+		] as const) {
+			const ticket = results.begin(id);
 			results.observe(agentStart);
-			results.observe(agentEnd([attempt(errorMessage)]));
+			results.observe(agentEnd([message]));
 			results.settle(ticket);
 		}
 		await flushFrames();
 		expect(frames).toMatchObject([
-			{ id: "529 overloaded", status: "aborted" },
-			{ id: "400 bad request", status: "error", error: { message: "400 bad request" } },
+			{ id: "stopped", status: "aborted" },
+			{ id: "later", status: "error", error: { message: "529 overloaded" } },
 		]);
 	});
 

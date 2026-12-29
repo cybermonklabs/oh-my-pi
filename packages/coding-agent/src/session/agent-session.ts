@@ -5904,9 +5904,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.rateLimitEnd;
 	}
 
-	/** The failed attempt of the latest turn that a stop ended during its wait for a retry; RPC mode reports that turn as aborted. */
-	get stoppedTurn(): AssistantMessage | undefined {
-		return this.#recovery.stoppedTurn;
+	/**
+	 * Whether `message`, as a run's end carries it, is the failed attempt of the latest turn that a stop ended during
+	 * its wait for a retry; RPC mode reports that turn as aborted.
+	 */
+	isStoppedAttempt(message: AssistantMessage): boolean {
+		const stopped = this.#recovery.stoppedTurn;
+		return stopped !== undefined && (stopped === message || this.#loopAnswers.get(stopped) === message);
 	}
 
 	/** Records and announces a refused request of this session's own agent loop. */
@@ -6956,6 +6960,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Track last assistant message for auto-compaction check
 	#lastAssistantMessage: AssistantMessage | undefined = undefined;
 	/**
+	 * The loop's own object for the last answer of each ended loop, by the copy live history holds. A history rewrite
+	 * can change that copy's content, so only the pair tells which answer a loop's end carries.
+	 */
+	readonly #loopAnswers = new WeakMap<AssistantMessage, AssistantMessage>();
+	/**
 	 * Tool calls emitted by assistant turns of the current agent run. A mid-turn
 	 * transcript rebuild keeps only these unpaired calls live; calls left unpaired
 	 * by earlier runs (interrupted, host restarted) must not be revived as active.
@@ -7102,9 +7111,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// (`#lastAssistantMessage`, the copy live history and the transcript hold), not the loop's own
 		// object in `event.messages`: recovery edits that turn and finds it in live history by identity.
 		// Taken now, before a newer loop's `message_end` replaces it.
-		const lastAssistantMessage =
-			this.#lastAssistantMessage ??
-			event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+		const loopAnswer = event.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const lastAssistantMessage = this.#lastAssistantMessage ?? loopAnswer;
+		if (lastAssistantMessage && loopAnswer) this.#loopAnswers.set(lastAssistantMessage, loopAnswer);
 		this.#lastAssistantMessage = undefined;
 		const endSnapshot: DeferredAgentEnd = {
 			event,

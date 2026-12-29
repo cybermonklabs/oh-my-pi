@@ -4,11 +4,12 @@ import { readLines, TempDir } from "@oh-my-pi/pi-utils";
 
 /**
  * The `prompt_result` of a prompt to an RPC process whose model refuses each request with a 429 that states 3 s.
- * `abortInWait`: the client aborts as soon as omp says that it waits to try again.
+ * `abortInWait`: the client aborts as soon as omp says that it waits to try again. `shakeInWait`: the refusal comes
+ * after a thought and the start of an answer, and the client drops the thought from the history before it aborts.
  */
 async function refusedPromptResult(
 	settings: Record<string, unknown>,
-	abortInWait = false,
+	{ abortInWait = false, shakeInWait = false } = {},
 ): Promise<{ status: string; error?: Record<string, unknown> }> {
 	const dir = await TempDir.create("@rpc-rate-limit-end-");
 	const child = Bun.spawn(
@@ -16,6 +17,7 @@ async function refusedPromptResult(
 			process.execPath,
 			path.join(import.meta.dir, "fixtures", "rate-limit-end-rpc-agent.ts"),
 			JSON.stringify(settings),
+			...(shakeInWait ? ["partial"] : []),
 		],
 		{
 			cwd: dir.path(),
@@ -34,8 +36,16 @@ async function refusedPromptResult(
 				child.stdin.write(`${JSON.stringify({ type: "prompt", id: "refused", message: "Answer." })}\n`);
 				await child.stdin.flush();
 			}
-			if (frame.type === "auto_retry_start" && abortInWait) {
-				child.stdin.write(`${JSON.stringify({ type: "abort", id: "stop" })}\n`);
+			if (frame.type === "auto_retry_start" && (abortInWait || shakeInWait)) {
+				const next = shakeInWait
+					? { type: "prompt", id: "shake", message: "/shake thinking" }
+					: { type: "abort", id: "stop" };
+				child.stdin.write(`${JSON.stringify(next)}\n`);
+				await child.stdin.flush();
+			}
+			if (frame.type === "response" && frame.id === "shake") {
+				expect(frame).toMatchObject({ success: true, data: { agentInvoked: false } });
+				child.stdin.write(`${JSON.stringify({ type: "abort_retry", id: "stop" })}\n`);
 				await child.stdin.flush();
 			}
 			if (frame.type === "prompt_result") {
@@ -65,13 +75,20 @@ describe("an RPC prompt aborted while omp waits to try its refused request again
 	])(
 		"reports aborted and no error, $name",
 		async ({ settings }) => {
-			const result = await refusedPromptResult(settings, true);
+			const result = await refusedPromptResult(settings, { abortInWait: true });
 
 			expect(result.status).toBe("aborted");
 			expect(result.error).toBeUndefined();
 		},
 		60_000,
 	);
+
+	it("reports aborted when the history lost the attempt's thought during the wait", async () => {
+		const result = await refusedPromptResult({ "retry.rateLimitMaxTotalDelayMs": 60_000 }, { shakeInWait: true });
+
+		expect(result.status).toBe("aborted");
+		expect(result.error).toBeUndefined();
+	}, 60_000);
 });
 
 describe("the error of an RPC prompt whose turn ends after a provider's rate limit", () => {
