@@ -10,10 +10,13 @@ describe("Extension Loader Graph Read Dedup", () => {
 	let tempDir: TempDir;
 	let reads: Map<string, number>;
 	let fileSpy: Mock<typeof Bun.file>;
+	/** Runs once a counted read of a file has returned its bytes, with the file's real path. */
+	let afterRead: ((realPath: string) => void) | undefined;
 
 	beforeEach(() => {
 		tempDir = TempDir.createSync("@pi-ext-dedup-");
 		reads = new Map<string, number>();
+		afterRead = undefined;
 
 		const realBunFile = Bun.file.bind(Bun);
 
@@ -32,7 +35,9 @@ describe("Extension Loader Graph Read Dedup", () => {
 							if (typeof original === "function") {
 								return (...methodArgs: unknown[]): unknown => {
 									bump();
-									return original.apply(target, methodArgs);
+									const result = original.apply(target, methodArgs);
+									const after = afterRead;
+									return after ? Promise.resolve(result).then(value => (after(key), value)) : result;
 								};
 							}
 						}
@@ -54,36 +59,46 @@ describe("Extension Loader Graph Read Dedup", () => {
 		}
 	});
 
-	it("should read each extension module from disk exactly once", async () => {
-		const cwd = tempDir.absolute();
-		const extDir = path.join(cwd, "ext");
+	/** A fixture extension: an entry importing a chain of `count` modules, registering one tool named `tool`. */
+	function writeChainExtension(
+		extDir: string,
+		count: number,
+		tool: string,
+	): { entryPath: string; entrySource: string } {
 		fs.mkdirSync(extDir, { recursive: true });
-
-		// Deduplication is depth-independent; a moderate chain catches repeated traversal without making fixture I/O the test.
-		const numModules = 16;
-		for (let i = 0; i < numModules; i++) {
+		for (let i = 0; i < count; i++) {
 			const modPath = path.join(extDir, `mod-${i}.ts`);
 			let content = `export const v${i} = ${i};\n`;
-			if (i < numModules - 1) {
+			if (i < count - 1) {
 				content += `import "./mod-${i + 1}.ts";\n`;
 			}
 			fs.writeFileSync(modPath, content, "utf-8");
 		}
 
 		const entryPath = path.join(extDir, "index.ts");
-		const entryContent = `import "./mod-0.ts";
+		const entrySource = `import "./mod-0.ts";
 export default function(pi) {
     const { Type } = pi.typebox;
     pi.registerTool({
-        name: "dedup-tool",
-        label: "dedup-tool",
+        name: "${tool}",
+        label: "${tool}",
         description: "Test tool",
         parameters: Type.Object({}),
         execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
     });
 }
 `;
-		fs.writeFileSync(entryPath, entryContent, "utf-8");
+		fs.writeFileSync(entryPath, entrySource, "utf-8");
+		return { entryPath, entrySource };
+	}
+
+	it("should read each extension module from disk exactly once", async () => {
+		const cwd = tempDir.absolute();
+		const extDir = path.join(cwd, "ext");
+
+		// Deduplication is depth-independent; a moderate chain catches repeated traversal without making fixture I/O the test.
+		const numModules = 16;
+		const { entryPath } = writeChainExtension(extDir, numModules, "dedup-tool");
 
 		const result = await loadExtensions([{ path: entryPath, scope: "explicit" }], cwd);
 
@@ -99,6 +114,62 @@ export default function(pi) {
 		for (let i = 0; i < numModules; i++) {
 			checkReadCount(path.join(extDir, `mod-${i}.ts`));
 		}
+	});
+
+	it("reads each extension module from disk once when the extension is loaded again", async () => {
+		// If this regresses, every `/reload` and every later session that loads an extension reads its entry and each
+		// module it imports twice: once for the graph walk and once more when the import evaluates it.
+		const cwd = tempDir.absolute();
+		const extDir = path.join(cwd, "ext");
+		const numModules = 4;
+		const { entryPath } = writeChainExtension(extDir, numModules, "reload-tool");
+		const first = await loadExtensions([{ path: entryPath, scope: "explicit" }], cwd);
+		expect(first.errors).toHaveLength(0);
+
+		reads.clear();
+		const again = await loadExtensions([{ path: entryPath, scope: "explicit" }], cwd);
+		expect(again.errors).toHaveLength(0);
+		expect(again.extensions[0].tools.has("reload-tool")).toBe(true);
+		const counts = [entryPath, ...Array.from({ length: numModules }, (_, i) => path.join(extDir, `mod-${i}.ts`))].map(
+			file => [path.basename(file), reads.get(fs.realpathSync(file)) ?? 0],
+		);
+		expect(counts).toEqual(counts.map(([name]) => [name, 1]));
+	});
+
+	it("loads the entry bytes its module hash names when the file changes while it is loaded again", async () => {
+		// If this regresses, a re-import compiles the entry from a second read of the file, so an edit landing between
+		// the graph walk's read and the import runs the new code under the old code's hash: a session reducer or carry
+		// rule record built under the old code is then trusted for the new code.
+		const cwd = tempDir.absolute();
+		const extDir = path.join(cwd, "ext");
+		const { entryPath, entrySource: before } = writeChainExtension(extDir, 1, "hash-before");
+		const first = await loadExtensions([{ path: entryPath, scope: "explicit" }], cwd);
+		expect(first.errors).toHaveLength(0);
+
+		const after = before.replaceAll("hash-before", "hash-after");
+		const entryRealPath = fs.realpathSync(entryPath);
+		afterRead = realPath => {
+			if (realPath !== entryRealPath) return;
+			afterRead = undefined;
+			fs.writeFileSync(entryPath, after, "utf-8");
+		};
+		const again = await loadExtensions([{ path: entryPath, scope: "explicit" }], cwd);
+		expect(again.errors).toHaveLength(0);
+		const [extension] = again.extensions;
+		const compiledFrom = extension.tools.has("hash-before")
+			? "before"
+			: extension.tools.has("hash-after")
+				? "after"
+				: "neither";
+		const hashNames =
+			{
+				[new Bun.CryptoHasher("sha256").update(before).digest("hex")]: "before",
+				[new Bun.CryptoHasher("sha256").update(after).digest("hex")]: "after",
+			}[extension.moduleHash ?? ""] ?? "neither";
+		expect(compiledFrom).not.toBe("neither");
+		expect({ compiledFrom, hashNames }).toEqual({ compiledFrom, hashNames: compiledFrom });
+		// The edit did land on disk, so a later load picks it up.
+		expect(fs.readFileSync(entryPath, "utf-8")).toBe(after);
 	});
 
 	it("should read graph modules skipped by the initial import from disk at import time", async () => {
