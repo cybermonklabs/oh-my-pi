@@ -129,13 +129,30 @@ junit=$res/logs/gv-builtins-$who.junit.xml
 : > "$log"
 # pass TMPDIR FILTERSET JUNIT: one nextest run as WHO; returns its exit code.
 pass() {
+	# Only this attempt's own report is the unit's evidence (nextest.sh's rule): the copy an earlier
+	# attempt left at JUNIT is removed before this one runs, as are the producer's reports below, and a
+	# producer's report older than this attempt's start (a removal that did not take) is not read.
+	local stamp
+	stamp=$(mktemp /scratch/attempt.XXXXXX)
+	rm -f "$3"
+	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
+	echo "nextest filterset: $2" >> "$log"
 	rm -f "${junits[@]}"
 	(cd "$SC_TREE" && "${as[@]}" env -i "${envv[@]}" TMPDIR="$1" CARGO_TERM_COLOR=never \
 		cargo-nextest nextest run --binaries-metadata /sc/meta/binaries-metadata.json --cargo-metadata /sc/meta/cargo-metadata.json \
 		--workspace-remap "$SC_TREE" --target-dir-remap "$CARGO_TARGET_DIR" --tool-config-file "sami-checks:$cfg" \
 		-E "$2" --no-fail-fast) >> "$log" 2>&1 < /dev/null
 	local rc=$? j
-	for j in "${junits[@]}"; do [ -f "$j" ] && cp "$j" "$3" && break; done
+	for j in "${junits[@]}"; do
+		[ -f "$j" ] || continue
+		if [ "$j" -ot "$stamp" ]; then
+			echo "::error::gvisor-run.sh: $j is older than this attempt of gv-builtins-$who, so this attempt did not write it; it is not read"
+			continue
+		fi
+		cp "$j" "$3"
+		break
+	done
+	rm -f "$stamp"
 	return "$rc"
 }
 # Where names fold: the host's casefold ext4 (gvisor-host.sh), bind-mounted at /scratch/fold. Whether
@@ -184,6 +201,9 @@ for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$res/logs/gv-builtins-$who.retry$try.xml
 	unit "$rj"
+	rrc=$?
+	# A retry that exited 94 or 4 ran nothing: the unit reads UNKNOWN, whatever report it left.
+	python3 "$tool/sc.py" ran-nothing "$res/gv-builtins.json" "$try" "$rrc" "$log" > /dev/null
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$res/gv-builtins.json" "$t" "$rj" "the unit again: nextest, nextest's threads ($(nproc) CPUs), as $who, gVisor runsc")
@@ -192,5 +212,8 @@ for try in 1 2; do
 	done
 	flaky=(${left[@]+"${left[@]}"})
 done
+# A run that exited 94 or 4 ran no test of a filterset: the unit reads UNKNOWN, and lends no pass (read
+# here, after its retries, as the result is final; nextest.sh reads it at once).
+python3 "$tool/sc.py" ran-nothing "$res/gv-builtins.json" 0 "$rc" "$log" > /dev/null
 echo "ROW gv-builtins-$who: nextest exit $rc in ${secs}s; $(grep -E '^ *Summary ' "$log" | tr -s ' \n' ' ')"
 tail -n 40 "$log"

@@ -50,17 +50,29 @@ fi
 # PI_VFS_TEST_KERNEL: the kernel the tests run on, as set.sh names it, and for the same reason (a
 # GitHub-hosted ubuntu VM runs this script in no container); pi-vfs's FIFO read-open tests read it.
 pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its exit code
-	sudo rm -f "${junits[@]}"
+	# Only this attempt's own report is the unit's evidence: the reports at the producer's paths and the
+	# copy an earlier attempt left at the copy's path are removed before this one runs, and a producer's
+	# report older than this attempt's start (a removal that did not take) is not read. Without this, a
+	# retry that wrote no report (nextest exit 94 or 4) was read from the report left at its path.
+	local stamp
+	stamp=$(mktemp "$SC/attempt.XXXXXX")
+	sudo rm -f "${junits[@]}" "$3"
+	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
+	echo "nextest filterset: $2" >> "$4"
 	"${run[@]}" "${envv[@]}" TMPDIR="$1" PATH="$SC_TEST_PATH:$(dirname "$nx")" RUST_BACKTRACE=1 RSYNC_REFERENCE_REQUIRED=1 \
 		PI_TEST_STICKY_FIFO="$SC_STICKY_FIFO" PI_VFS_TEST_KERNEL=linux CARGO_TERM_COLOR=never \
 		"$nx" nextest run "${args[@]}" -E "$2" >> "$4" 2>&1 < /dev/null
 	local rc=$? j
 	for j in "${junits[@]}"; do
-		if sudo test -f "$j"; then
-			sudo cat "$j" > "$3"
-			break
+		sudo test -f "$j" || continue
+		if sudo test "$j" -ot "$stamp"; then
+			echo "::error::nextest.sh: $j is older than this attempt of $row $unit $who, so this attempt did not write it; it is not read"
+			continue
 		fi
+		sudo cat "$j" > "$3"
+		break
 	done
+	rm -f "$stamp"
 	return "$rc"
 }
 unit() { # <JUnit report> <log>: the unit's run, one pass or two with SC_FOLDED; returns its exit
@@ -93,6 +105,8 @@ unit "$SC/res/logs/$safe.junit.xml" "$log"
 rc=$?
 secs=$(($(date +%s) - s))
 python3 "$tool/sc.py" nextest "$SC/res/logs/$safe.junit.xml" "$rc" "$secs" "$row" "$unit" "$who" > "$SC/res/$safe.json"
+# A run that exited 94 or 4 ran no test of a filterset: the unit reads UNKNOWN, and lends no pass.
+python3 "$tool/sc.py" ran-nothing "$SC/res/$safe.json" 0 "$rc" "$log" > /dev/null
 # When a test that known-failures.txt names `flaky: ` fails, the whole unit runs again (the same
 # filter, partition, passes, threads and user), at most twice, while such a test has not passed;
 # the summary reads its failure KNOWN only when it passed in such a retry.
@@ -101,6 +115,9 @@ for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$SC/res/logs/$safe.retry$try.xml
 	unit "$rj" "$SC/res/logs/$safe.retry$try.log"
+	rrc=$?
+	# A retry that exited 94 or 4 ran nothing: the unit reads UNKNOWN, whatever report it left.
+	python3 "$tool/sc.py" ran-nothing "$SC/res/$safe.json" "$try" "$rrc" "$SC/res/logs/$safe.retry$try.log" > /dev/null
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" \
