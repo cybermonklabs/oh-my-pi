@@ -26,6 +26,7 @@ import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-u
 import { buildSessionData } from "../src/export/html";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal } from "./helpers/mode-terminal";
+import { nativeShell } from "./helpers/native-shell";
 import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
 import { transcriptText } from "./helpers/transcript-text";
 import { disableStartupChrome } from "./helpers/Ucodingagen27";
@@ -170,6 +171,21 @@ async function until(ready: () => boolean, timeoutMs = 5_000): Promise<void> {
 	}
 }
 
+/** Runs `/debug transcript` on `mode`; the text of the file it wrote, which is removed. */
+async function debugTranscript(mode: InteractiveMode): Promise<string> {
+	const status = vi.spyOn(mode, "showStatus").mockImplementation(() => {});
+	try {
+		await mode.handleDebugTranscriptCommand();
+		const dumpPath = String(status.mock.calls.at(-1)?.[0] ?? "").match(/^Debug transcript written to:\n(.+)$/)?.[1];
+		if (!dumpPath) throw new Error("debug transcript path missing");
+		const dump = await Bun.file(dumpPath).text();
+		await fs.unlink(dumpPath);
+		return dump;
+	} finally {
+		status.mockRestore();
+	}
+}
+
 const closers: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
@@ -181,7 +197,7 @@ afterEach(async () => {
  * a compaction keeping one prompt, then the live tail, painted as a resumed session's first transcript. `prelude`
  * writes before the turns and `after` after them, `job` writes a job turn before the stored turn at `jobAt` (default:
  * after the last), `tail` writes after the live tail, and `frames` reach the session before it is shown. `running`
- * stands in for the session's job snapshot.
+ * stands in for the session's job snapshot, and `native` shows the session in a Tern terminal instead.
  */
 async function showSession(options: {
 	turns: number;
@@ -195,6 +211,7 @@ async function showSession(options: {
 	jobs?: AsyncJobManager;
 	running?: readonly RunningJobStub[];
 	frames?: readonly AgentEvent[];
+	native?: boolean;
 }) {
 	const state = beginSettingsTest();
 	const agentRoot = TempDir.createSync("@omp-history-cap-");
@@ -272,7 +289,8 @@ async function showSession(options: {
 			await until(() => test.session.toolExecutionUpdate(frame.toolCallId) !== undefined);
 		}
 	}
-	await mode.init({ suppressWelcomeIntro: true });
+	const tern = options.native ? await nativeShell(mode.shell) : undefined;
+	if (!tern) await mode.init({ suppressWelcomeIntro: true });
 	await mode.renderInitialMessages({ preserveExistingChat: true });
 	const reads = (): number => sessionManager.coldStoreStats().materializations;
 	const text = (): string => transcriptText(mode.shell);
@@ -283,6 +301,16 @@ async function showSession(options: {
 		sessionFile,
 		close,
 		text,
+		/** What the terminal holds, scrollback and screen, once its output has settled. */
+		written: async (): Promise<string> => {
+			await term.settle();
+			return term.text();
+		},
+		/** The transcript as Tern holds it, in its document's JSON. */
+		ternTranscript: (): string => {
+			if (!tern) throw new Error("the session is not shown in a Tern terminal");
+			return JSON.stringify(tern.surface().main.map(node => tern.tree(node.id)));
+		},
 		/** Entries of the stored history that are cold. */
 		coldEntries: (): number => sessionManager.coldStoreStats().coldEntries,
 		/**
@@ -338,6 +366,16 @@ describe("display.historyReplayMessages", () => {
 		});
 	}, 180_000);
 
+	it("gives a Tern terminal the turns before the compaction too, up to the cap", async () => {
+		const shown = await showSession({ turns: 10, limit: 8, native: true });
+		const transcript = shown.ternTranscript();
+		expect({
+			opens: /\bHISTORY-8\b/.test(transcript),
+			before: /\b(HISTORY|RESULT|REPLY)-7\b/.test(transcript),
+			tail: transcript.includes(LIVE_TAIL),
+		}).toEqual({ opens: true, before: false, tail: true });
+	}, 60_000);
+
 	it("rebuilds the whole history with the cap at 0, reading every stored turn back", async () => {
 		const capped = await showSession({ turns: 300, limit: 20 });
 		const cappedReads = capped.rebuild();
@@ -356,12 +394,7 @@ describe("display.historyReplayMessages", () => {
 	it("keeps the debug transcript, export, /tree and a resumed session whole under the cap", async () => {
 		const shown = await showSession({ turns: 30, limit: 8 });
 		shown.rebuild();
-		const status = vi.spyOn(shown.mode, "showStatus").mockImplementation(() => {});
-		await shown.mode.handleDebugTranscriptCommand();
-		const dumpPath = String(status.mock.calls.at(-1)?.[0] ?? "").match(/^Debug transcript written to:\n(.+)$/)?.[1];
-		if (!dumpPath) throw new Error("debug transcript path missing");
-		const dump = await Bun.file(dumpPath).text();
-		await fs.unlink(dumpPath);
+		const dump = await debugTranscript(shown.mode);
 		const exported = JSON.stringify(buildSessionData(shown.sessionManager).entries);
 		let treeNodes = 0;
 		const walk = (nodes: readonly SessionTreeNode[]): void => {
@@ -404,6 +437,73 @@ describe("display.historyReplayMessages", () => {
 			tail: text.includes(LIVE_TAIL),
 		}).toEqual({ opens: true, before: false, first: false, tail: true });
 	}, 120_000);
+
+	it("leaves one copy of the prompt the shown history opens at in the terminal after a clearing rebuild", async () => {
+		const shown = await showSession({ turns: 30, limit: 20 });
+		/** How often the terminal holds each turn's prompt. */
+		const prompts = async () => {
+			const written = await shown.written();
+			const count = (index: number): number => written.match(new RegExp(`HISTORY-${index}\\b`, "g"))?.length ?? 0;
+			return { before: count(24), opening: count(25), last: count(29) };
+		};
+		const painted = await prompts();
+		shown.rebuild();
+		expect({ painted, rebuilt: await prompts() }).toEqual({
+			painted: { before: 0, opening: 1, last: 1 },
+			rebuilt: { before: 0, opening: 1, last: 1 },
+		});
+	}, 120_000);
+
+	it("reports a debug transcript whose read of the stored history fails, writes no file, and writes it on a retry", async () => {
+		const shown = await showSession({ turns: 10, limit: 8 });
+		const errors = vi.spyOn(shown.mode, "showError").mockImplementation(() => {});
+		const status = vi.spyOn(shown.mode, "showStatus").mockImplementation(() => {});
+		const writes = vi.spyOn(Bun, "write");
+		const build = shown.session.buildTranscriptSessionContext.bind(shown.session);
+		// Only the read of the whole history fails, not the one of the part on screen.
+		const failing = vi.spyOn(shown.session, "buildTranscriptSessionContext").mockImplementation(options => {
+			if (options?.transcriptFromEntryId === undefined) throw new Error("forced history read failure");
+			return build(options);
+		});
+		try {
+			await shown.mode.handleDebugTranscriptCommand();
+			expect({
+				errors: errors.mock.calls.map(([message]) => message),
+				status: status.mock.calls,
+				files: writes.mock.calls.filter(([target]) => String(target).endsWith("-tmp.txt")),
+			}).toEqual({
+				errors: ["Failed to write debug transcript: forced history read failure"],
+				status: [],
+				files: [],
+			});
+		} finally {
+			failing.mockRestore();
+			writes.mockRestore();
+			status.mockRestore();
+		}
+		const retried = await debugTranscript(shown.mode);
+		expect({ first: /\bHISTORY-0\b/.test(retried), tail: retried.includes(LIVE_TAIL) }).toEqual({
+			first: true,
+			tail: true,
+		});
+	}, 60_000);
+
+	it("writes the history of two compactions to the debug transcript in its order, each prompt once", async () => {
+		const shown = await showSession({
+			turns: 10,
+			limit: 8,
+			prelude: writer => {
+				writer.appendMessage(userMsg("FIRST-PROMPT"));
+				writer.appendMessage(assistantMsg("FIRST-REPLY"));
+				writer.appendCompaction("first summary", undefined, writer.getEntries().at(-1)!.id, 100);
+				writer.appendMessage(userMsg("BETWEEN-PROMPT"));
+			},
+		});
+		const dump = await debugTranscript(shown.mode);
+		const markers = ["FIRST-PROMPT", "FIRST-REPLY", "BETWEEN-PROMPT", "HISTORY-0", "HISTORY-9", "KEPT", LIVE_TAIL];
+		const found = [...dump.matchAll(new RegExp(`\\b(?:${markers.join("|")})\\b`, "g"))].map(([marker]) => marker);
+		expect(found).toEqual(markers);
+	}, 60_000);
 
 	it("reads no tool start marker of a branch a rewind left past the transcript's start, however long that branch", async () => {
 		const short = await showSession({ turns: 30, limit: 8, after: abandonTurns(5) });
@@ -455,7 +555,7 @@ describe("display.historyReplayMessages", () => {
 	}, 180_000);
 
 	it("finds where a capped transcript opens without reading back the agent notices it passes", async () => {
-		/** The reads of each notice's body in a rebuild under `limit`, and whether the transcript opens at the notices' prompt. */
+		/** The reads of each notice's body in a rebuild under `limit`, and whether the transcript shows the notices' prompt and the turn before it. */
 		const noticeReads = async (limit: number) => {
 			const shown = await showSession({
 				turns: 4,
@@ -472,14 +572,26 @@ describe("display.historyReplayMessages", () => {
 			const reads = countReads(notices, "content");
 			shown.rebuild();
 			const text = shown.text();
-			const result = { notices: notices.length, reads: reads(), opens: /\bHISTORY-3\b/.test(text) };
+			const result = {
+				notices: notices.length,
+				reads: reads(),
+				prompt: text.includes("NOTICE-PROMPT"),
+				before: /\bHISTORY-3\b/.test(text),
+			};
 			await shown.close();
 			return result;
 		};
 		const whole = await noticeReads(0);
-		expect({ capped: await noticeReads(20), readsSome: whole.reads.every(reads => reads > 0) }).toEqual({
-			capped: { notices: 40, reads: whole.reads, opens: false },
+		const capped = await noticeReads(20);
+		expect({
+			capped,
+			readsSome: whole.reads.every(reads => reads > 0),
+			// The search for the start passes the oldest notice and never reaches the newest.
+			oldestAsNewest: capped.reads[0] === capped.reads[39],
+		}).toEqual({
+			capped: { notices: 40, reads: whole.reads, prompt: true, before: false },
 			readsSome: true,
+			oldestAsNewest: true,
 		});
 	}, 180_000);
 
@@ -597,6 +709,27 @@ describe("a running background job's card after the transcript", () => {
 		}, 60_000);
 	}
 
+	for (const [what, running] of [
+		["a bash job", { id: "job-1", type: "bash" }],
+		["an eval agent's job", { id: "eval-1", type: "task", agentId: "eval-agent" }],
+		["a workpool's job", { id: "pool-1", type: "task", agentId: "pool-3" }],
+	] as const) {
+		it(`reads no stored entry for ${what} that runs with no frame`, async () => {
+			const jobs: RunningJobStub[] = [running];
+			const shown = await showSession({
+				turns: 30,
+				limit: 8,
+				running: jobs,
+				jobAt: 0,
+				job: writer => writeJobTurn(writer, "frameless-call", "job-1"),
+			});
+			const reads = shown.rebuild();
+			const row = shown.text().includes("Background job running");
+			jobs.length = 0;
+			expect({ row, reads }).toEqual({ row: true, reads: shown.rebuild() });
+		}, 60_000);
+	}
+
 	it("puts the card of a job's first frame in place of its row", async () => {
 		const job = bashJob();
 		try {
@@ -624,15 +757,20 @@ describe("a running background job's card after the transcript", () => {
 				tail: writer => writeJobTurn(writer, "tail-call", job.id),
 				frames: [bashFrame("tail-call", job.id, "running", "TAIL-FRAME")],
 			});
-			shown.rebuild();
+			const reads = shown.rebuild();
 			const rebuilt = shown.text();
 			await shown.frame(bashFrame("tail-call", job.id, "running", "TAIL-LATER"), "TAIL-LATER");
+			const parked = shown.mode.pendingTools.has("tail-call");
+			const later = shown.text().split("TAIL-LATER").length - 1;
+			await job.end("end");
+			await until(() => !shown.mode.pendingTools.has("tail-call"));
 			expect({
 				call: rebuilt.includes("JOB-PROMPT"),
 				cards: rebuilt.split("TAIL-FRAME").length - 1,
-				parked: shown.mode.pendingTools.has("tail-call"),
-				later: shown.text().split("TAIL-LATER").length - 1,
-			}).toEqual({ call: true, cards: 1, parked: true, later: 1 });
+				parked,
+				later,
+				reads,
+			}).toEqual({ call: true, cards: 1, parked: true, later: 1, reads: shown.rebuild() });
 		} finally {
 			await job.end("end");
 			await job.dispose();
@@ -841,23 +979,26 @@ describe("a running background job's card after the transcript", () => {
 		],
 		["after the one its frames record has ended", [{ id: "job-2", type: "task", agentId: "Bg-2" }]],
 	] as const) {
-		it(`keeps a batch's card updating for the job of its second agent, ${which}`, async () => {
+		it(`keeps a batch's card updating for the job of its second agent, reading no stored entry, ${which}`, async () => {
+			const jobs: RunningJobStub[] = [...running];
 			const shown = await showSession({
 				turns: 30,
 				limit: 8,
-				running,
+				running: jobs,
 				jobAt: 0,
 				job: writer => writeJobTurn(writer, "batch-call", "job-1"),
 				frames: [batchFrame("BATCH-MARKER")],
 			});
-			shown.rebuild();
+			const reads = shown.rebuild();
 			const rebuilt = shown.text();
 			await shown.frame(batchFrame("LATER-MARKER"), "LATER-MARKER");
+			jobs.length = 0;
 			expect({
 				card: rebuilt.includes("BATCH-MARKER"),
 				call: rebuilt.includes("JOB-PROMPT"),
 				row: rebuilt.includes("Background job running"),
-			}).toEqual({ card: true, call: false, row: false });
+				reads,
+			}).toEqual({ card: true, call: false, row: false, reads: shown.rebuild() });
 		}, 60_000);
 	}
 
@@ -962,6 +1103,67 @@ describe("a running background job's card after the transcript", () => {
 		expect({ first, second: state() }).toEqual({
 			first: { card: true, row: false, parked: true },
 			second: { card: true, row: false, parked: true },
+		});
+	}, 60_000);
+});
+
+describe("a running background job whose call is far behind the cap", () => {
+	it("keeps its old prompt out of the terminal, and reads no stored entry after an in-place update of its result", async () => {
+		const shown = await showSession({
+			turns: 2_000,
+			limit: 8,
+			running: [{ id: "job-1", type: "task", agentId: "Bg" }],
+			jobAt: 0,
+			job: writer => writeJobTurn(writer, "batch-call", "job-1"),
+			frames: [batchFrame("BATCH-MARKER")],
+		});
+		const reads = shown.rebuild();
+		const result = shown.sessionManager
+			.getBranch()
+			.find(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "toolResult" &&
+					entry.message.toolCallId === "batch-call",
+			);
+		if (result === undefined) throw new Error("the job's call has no stored result");
+		shown.sessionManager.updateEntryBody(result.id, entry => {
+			if (entry.type === "message" && entry.message.role === "toolResult") {
+				entry.message.details = { async: { state: "running", jobId: "stored-job", type: "bash" } };
+			}
+		});
+		const readsAfterUpdate = shown.rebuild();
+		const written = await shown.written();
+		expect({
+			prompt: written.includes("JOB-PROMPT"),
+			card: written.includes("BATCH-MARKER"),
+			tail: written.includes(LIVE_TAIL),
+			readsAfterUpdate,
+		}).toEqual({ prompt: false, card: true, tail: true, readsAfterUpdate: reads });
+	}, 120_000);
+
+	it("is in the debug transcript once, while it runs and after it ended with no rebuild since", async () => {
+		const jobs: RunningJobStub[] = [{ id: "job-1", type: "bash" }];
+		const shown = await showSession({
+			turns: 10,
+			limit: 8,
+			running: jobs,
+			jobAt: 0,
+			job: writer => writeJobTurn(writer, "strip-call", "job-1"),
+			frames: [bashFrame("strip-call", "job-1", "running", "FRAME-ONE")],
+		});
+		/** How often the debug transcript holds the prompt of the job, of the first and the last turn and of the tail. */
+		const dumped = async () => {
+			const dump = await debugTranscript(shown.mode);
+			const count = (marker: string): number => dump.match(new RegExp(`${marker}\\b`, "g"))?.length ?? 0;
+			return ["JOB-PROMPT", "HISTORY-0", "HISTORY-9", LIVE_TAIL].map(count);
+		};
+		const whileRunning = await dumped();
+		jobs.length = 0;
+		await shown.frame(bashFrame("strip-call", "job-1", "completed", "FRAME-LAST"), "FRAME-LAST");
+		expect({ whileRunning, afterEnd: await dumped() }).toEqual({
+			whileRunning: [1, 1, 1, 1],
+			afterEnd: [1, 1, 1, 1],
 		});
 	}, 60_000);
 });
