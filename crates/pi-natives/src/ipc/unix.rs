@@ -741,9 +741,9 @@ mod tests {
 		// make the unlink fail. A row that checks nothing must not read PASS: it
 		// ends with a panic whose first line is the UNKNOWN marker, which the
 		// report's classifier (.github/platform-checks/pc.py) reads as a row that
-		// could not check what it is for, so the leg reads UNKNOWN and never PASS.
-		// Printing the marker and returning left the leg reading PASS: nextest
-		// keeps no passing test's output in its report.
+		// could not check what it is for, so the leg reads UNKNOWN and never
+		// PASS. Printing the marker and returning left the leg reading PASS:
+		// nextest keeps no passing test's output in its report.
 		assert!(
 			euid() != 0,
 			"UNKNOWN: as root the unlink of the sidecar does not fail; this row checked nothing"
