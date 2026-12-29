@@ -77,6 +77,7 @@ function createHost(
 	// The session's router: the record site asks it which route the next run takes and records the failed one.
 	const router = new ModelRouter({ registry: modelRegistry, settings });
 	return {
+		awaitManualHistoryWriter: () => undefined,
 		agent: {
 			state: agentState,
 			replaceMessages(messages: AgentMessage[]) {

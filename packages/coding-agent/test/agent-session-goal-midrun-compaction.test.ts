@@ -15,6 +15,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -218,6 +219,88 @@ describe("AgentSession mid-run threshold compaction", () => {
 		expect(observedContexts.length).toBeGreaterThanOrEqual(2);
 		expect(observedContexts[1].join("\n")).toContain("MID-RUN-COMPACTED");
 	});
+
+	it("waits for the manual handoff before the next tool-loop provider request", async () => {
+		const nextCall = Promise.withResolvers<void>();
+		const { session, sessionManager, observedContexts } = await createHarness(
+			{ "compaction.asyncEnabled": false, "compaction.keepRecentTokens": 1 },
+			{
+				onProviderCall: index => {
+					if (index === 1) nextCall.resolve();
+				},
+			},
+		);
+		for (let index = 0; index < 4; index++) {
+			sessionManager.appendMessage({
+				role: "user",
+				content: `earlier request ${index} ${"earlier turn ".repeat(20)}`,
+				timestamp: index * 2 + 1,
+			});
+			sessionManager.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: `earlier response ${index}` }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: highUsage(16),
+				stopReason: "stop",
+				timestamp: index * 2 + 2,
+			});
+		}
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		const historyReady = Promise.withResolvers<void>();
+		const bothReading = Promise.withResolvers<void>();
+		const yieldObserved = Promise.withResolvers<boolean>();
+		const finishHandoff = Promise.withResolvers<string>();
+		const summary = "## Goal\nManual tool-loop summary";
+		let handoff: Promise<unknown> | undefined;
+		let reads = 0;
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => finishHandoff.promise);
+		mockCompaction("Automatic tool-loop summary");
+		const compact = SessionMaintenance.prototype.runAutoCompaction;
+		vi.spyOn(SessionMaintenance.prototype, "runAutoCompaction").mockImplementation(async function (
+			this: SessionMaintenance,
+			...args
+		) {
+			if (args[0] !== "threshold" || args[2]?.phase !== "mid_turn" || handoff) return compact.apply(this, args);
+			const loaded = vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+			const load = vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+				if (++reads === 2) bothReading.resolve();
+				await historyReady.promise;
+				loaded.mockRestore();
+				load.mockRestore();
+			});
+			const automatic = compact.apply(this, args);
+			handoff = session.handoff("handoff during tool-loop maintenance");
+			void handoff.catch(() => {});
+			const result = await automatic;
+			yieldObserved.resolve(result.manualWriterOwnsSession === true);
+			return result;
+		});
+		const turn = session.prompt("Run the tool and answer from the current context");
+		try {
+			expect(await raceWithTimeout(bothReading.promise, 2_000, "history read was not shared")).toBeUndefined();
+			historyReady.resolve();
+			expect(await yieldObserved.promise).toBe(true);
+			expect(
+				await raceWithTimeout(
+					nextCall.promise.then(() => true),
+					300,
+					false,
+				),
+			).toBe(false);
+			finishHandoff.resolve(summary);
+			await handoff;
+			await turn;
+			await session.waitForIdle();
+			expect(observedContexts).toHaveLength(2);
+			expect(observedContexts[1]?.join("\n")).toContain("Manual tool-loop summary");
+		} finally {
+			historyReady.resolve();
+			finishHandoff.resolve(summary);
+			await Promise.allSettled([turn, handoff]);
+		}
+	}, 12_000);
 
 	it("compacts in place between tool-call turns during an active goal run", async () => {
 		const { session, observedContexts } = await createHarness();

@@ -1554,18 +1554,20 @@ describe("AgentSession auto-compaction queue resume", () => {
 		});
 	}
 
-	it("lets an abort settle while a launch completion waits out idle compaction, and delivers it afterwards", async () => {
+	it("delivers a queued launch completion after abort cancels idle compaction with its hook held", async () => {
 		const held = await holdIdleCompaction();
 		const delivered = queueLaunchCompletion(session);
-		// The idle flush reaches the barrier first; abort() must not wait for the compaction behind it.
 		await scheduler.yield();
+		expect(held.order).toEqual([]);
 		let aborted = false;
 		const aborting = session.abort().then(() => {
 			aborted = true;
 		});
 		try {
-			await until(() => aborted, "the abort to settle while idle compaction holds");
-			expect(held.order).toEqual([]);
+			await until(() => aborted, "abort to settle with the compaction hook held");
+			await until(() => held.order.includes("agent_start"), "the launch completion to start its turn");
+			expect(held.order).toEqual(["compaction ended", "agent_start"]);
+			expect(held.compactedAtRequest).toEqual([false]);
 		} finally {
 			await held.finish();
 			await aborting;
@@ -1617,25 +1619,26 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(session.ircWakesPending).toBe(false);
 	});
 
-	it("still wakes for an IRC message held by idle compaction when an abort lands meanwhile", async () => {
+	it("wakes for a queued IRC message after abort cancels idle compaction with its hook held", async () => {
 		const held = await holdIdleCompaction();
 		await session.deliverIrcMessage({ id: "m1", from: "peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() });
 		await scheduler.yield();
+		expect(held.order).toEqual([]);
 		let aborted = false;
 		const aborting = session.abort().then(() => {
 			aborted = true;
 		});
 		try {
-			await until(() => aborted, "the abort to settle while idle compaction holds");
-			expect(held.order).toEqual([]);
+			await until(() => aborted, "abort to settle with the compaction hook held");
+			await until(() => held.order.includes("agent_start"), "the IRC wake to start its turn");
+			expect(held.order).toEqual(["compaction ended", "agent_start"]);
+			expect(held.compactedAtRequest).toEqual([false]);
 		} finally {
 			await held.finish();
 			await aborting;
 		}
-		await until(() => held.order.includes("agent_start"), "the IRC wake to start its turn");
 		await session.waitForIdle();
 		await flushEventLoop();
-		// The abort cancelled the pass itself too; what matters is that the wake ran once it had ended.
 		expect(held.order).toEqual(["compaction ended", "agent_start"]);
 		expect(held.compactedAtRequest).toHaveLength(1);
 		expect(session.ircWakesPending).toBe(false);

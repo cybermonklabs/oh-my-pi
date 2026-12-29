@@ -620,6 +620,7 @@ import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
+	type PostTurnCompactionOwner,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
 } from "./session-maintenance";
@@ -1985,6 +1986,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#visibleCompactionRecoveryGeneration: number | undefined;
 	/** Monotonic count of `agent_start` events emitted on this session; detects attempts that end without starting a run. */
 	#runEpoch = 0;
+	#runMaintenanceAbortController = new AbortController();
 	/**
 	 * Whether the `agent.continue()` run currently starting still needs a wake preparation if no delivered batch
 	 * prepared it before its first model call. Cleared once that first call is prepared or when the attempt ends.
@@ -2206,6 +2208,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		},
 	};
 	#promptSequence = 0;
+	#promptAdmissionAbortController = new AbortController();
 	#postTurnHandoffSpeculation: { timestamp: number; completion: Promise<void> } | undefined;
 	#pendingAgentEndEmit: AgentSessionEvent | undefined;
 	#inFlightSettledCallbacks: Array<() => void | Promise<void>> = [];
@@ -3782,6 +3785,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			maybeAutoRedeemReset: activeBlockUnblockAtMs => this.#maybeAutoRedeemReset(activeBlockUnblockAtMs),
 			runAutoCompaction: (reason, willRetry, options) =>
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
+			awaitManualHistoryWriter: () => this.#maintenance.awaitManualHistoryWriter(),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
 		};
@@ -4502,6 +4506,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isStreaming: () => this.isStreaming,
 			isGeneratingHandoff: () => this.isGeneratingHandoff,
 			promptGeneration: () => this.#promptGeneration,
+			capturePostTurnOwner: () => {
+				const generation = this.#promptGeneration;
+				const sequence = this.#promptSequence;
+				const runEpoch = this.#runEpoch;
+				const sessionId = this.sessionId;
+				return {
+					signal: AbortSignal.any([
+						this.#postPromptTasksAbortController.signal,
+						this.#promptAdmissionAbortController.signal,
+						this.#runMaintenanceAbortController.signal,
+						this.#disposeAbortController.signal,
+					]),
+					isCurrent: () =>
+						!this.#abortInProgress &&
+						!this.#isDisposed &&
+						this.sessionId === sessionId &&
+						this.#runEpoch === runEpoch &&
+						this.#promptGeneration === generation &&
+						this.#promptSequence === sequence,
+				};
+			},
 			sessionId: () => this.sessionId,
 			messages: () => this.messages,
 			baseSystemPrompt: () => this.#tools.baseSystemPrompt,
@@ -4589,13 +4614,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// request, so a separately transformed prefix can differ. The prefix
 				// counts as an owned dialect sends it (a run of tool results is one message).
 				const prefixLength = this.agent.encodeDialectHistory(
-					await this.convertMessagesToLlm(history, signal, model),
+					await untilAborted(signal, () => this.convertMessagesToLlm(history, signal, model)),
 					model,
 				).length;
-				const live = await this.agent.buildSideRequestContext(
-					await this.convertMessagesToLlm([...history, ...retained], signal, model),
-					{ model },
+				const messages = await untilAborted(signal, () =>
+					this.convertMessagesToLlm([...history, ...retained], signal, model),
 				);
+				const live = await untilAborted(signal, () => this.agent.buildSideRequestContext(messages, { model }));
+				signal?.throwIfAborted();
 				// Date/cwd reminder controls are the only messages the transforms
 				// insert: count past them, and leave out any at the cut, so the kept
 				// turns follow the summarized range directly.
@@ -5682,7 +5708,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * to fit `to` when it does not, before the run's first request. When no compaction can fit it, the run
 	 * ends before any request with `context_overflow`. The requested model stays as it was.
 	 */
-	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<AgentRouteStop | undefined> {
+	async #installRoute({
+		from,
+		to,
+		signal,
+	}: {
+		from: Model;
+		to: Model;
+		signal: AbortSignal;
+	}): Promise<AgentRouteStop | undefined> {
 		const previousEditMode = this.#routeFromEditMode ?? this.#tools.resolveActiveEditMode();
 		this.#routeFromEditMode = undefined;
 		const passedOver = this.#routePassReason;
@@ -5712,7 +5746,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		};
 		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept, passedOver);
-		if (await this.#maintenance.fitContextToRoute(to)) {
+		const fits = await this.#maintenance.fitContextToRoute(to, signal);
+		if (signal.aborted) return undefined;
+		if (fits) {
 			// The hook's choice read `to`'s usage health (`TurnRecovery.routeRequest`): the run's first call reads it
 			// no second time.
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
@@ -6506,7 +6542,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const generation = this.#activeAgentPromptGeneration;
 		const promptSequence = this.#promptSequence;
 		// The core appends a newer run's messages to this array while this run's maintenance can still be running.
-		const endSnapshot = { messages: [...this.agent.state.messages], turnId: Math.max(0, this.#turnIndex - 1) };
+		const endSnapshot = {
+			messages: [...this.agent.state.messages],
+			turnId: Math.max(0, this.#turnIndex - 1),
+			lastAssistantMessage: this.#lastAssistantMessage,
+			postTurnOwner: this.#maintenance.capturePostTurnCompactionOwner(),
+		};
+		this.#lastAssistantMessage = undefined;
 		const stopState = this.#agentRunStopState;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#trackPostPromptTask(promise);
@@ -7109,7 +7151,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#processAgentEvent = async (
 		event: AgentEvent,
-		endSnapshot?: { messages: AgentMessage[]; turnId: number },
+		endSnapshot?: {
+			messages: AgentMessage[];
+			turnId: number;
+			lastAssistantMessage: AssistantMessage | undefined;
+			postTurnOwner: PostTurnCompactionOwner;
+		},
 	): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
 		const stopState = this.#agentRunStopState;
@@ -7132,6 +7179,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
 			this.#runEpoch++;
+			const previousRunMaintenance = this.#runMaintenanceAbortController;
+			this.#runMaintenanceAbortController = new AbortController();
+			previousRunMaintenance.abort();
 			this.#agentRunStopState.deferredEnd = undefined;
 			stopState.hiddenContinuationEnd = undefined;
 			this.#agentRunStopState = {};
@@ -7572,8 +7622,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const fallbackAssistant = settledMessages.findLast(
 				(message): message is AssistantMessage => message.role === "assistant",
 			);
-			const msg = this.#lastAssistantMessage ?? fallbackAssistant;
-			this.#lastAssistantMessage = undefined;
+			const msg = endSnapshot.lastAssistantMessage ?? fallbackAssistant;
 			const end: DeferredAgentEnd = {
 				event,
 				messages: endSnapshot.messages,
@@ -7745,7 +7794,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							? "successful-yield-active-goal-checkCompaction"
 							: "post-yield-trailing-stop-active-goal-checkCompaction",
 					);
-					const compactionTask = this.#maintenance.checkCompaction(successfulYieldMessage);
+					const compactionTask = this.#maintenance.checkCompaction(
+						successfulYieldMessage,
+						endSnapshot.postTurnOwner,
+					);
 					this.#trackPostPromptTask(compactionTask);
 					await compactionTask;
 				} else if (successfulYieldMessage) {
@@ -7800,7 +7852,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				maintenanceRoute("active-goal-pre-empt-checkCompaction");
-				const compactionTask = this.#maintenance.checkCompaction(msg);
+				const compactionTask = this.#maintenance.checkCompaction(msg, endSnapshot.postTurnOwner);
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 				checkedCompaction = true;
@@ -7814,7 +7866,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					// Like the error tail it skips: a dead end that took the stored turn out of the live context
 					// records the drop, so a rebuild drops the turn too.
-					await this.#recovery.recordDroppedTurn(msg);
+					await this.#recovery.recordDroppedTurn(msg, endSnapshot.postTurnOwner.signal);
 					maintenanceRoute("active-goal-pre-empt-compaction-handled", {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
@@ -7944,7 +7996,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (!checkedCompaction) {
 				maintenanceRoute("bottom-checkCompaction");
-				const compactionTask = this.#maintenance.checkCompaction(msg);
+				const compactionTask = this.#maintenance.checkCompaction(msg, endSnapshot.postTurnOwner);
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 			}
@@ -7953,7 +8005,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A dead end or a terminal timeout that took the stored turn out of the live context leaves no retry to
 			// record it: record the drop, so a rebuild drops the turn too.
-			await this.#recovery.recordDroppedTurn(msg);
+			await this.#recovery.recordDroppedTurn(msg, endSnapshot.postTurnOwner.signal);
 			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
 			if (compactionResult.continuationScheduled) {
 				await settleContinuing({ willContinue: true });
@@ -14222,6 +14274,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// deliberately do not claim it.
 		const generation = this.#promptGeneration;
 		this.#promptSequence++;
+		const previousAdmission = this.#promptAdmissionAbortController;
+		this.#promptAdmissionAbortController = new AbortController();
+		previousAdmission.abort();
 		const setupAbort = new AbortController();
 		this.#turnSetupAbortControllers.add(setupAbort);
 		// What this prompt's preparation committed, until the prompt's run goes live.
@@ -14366,7 +14421,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				if (preparation.replaceSystemPromptPrefix) this.#visibleCompactionRecoveryGeneration = generation;
 				try {
-					await this.#maintenance.checkCompaction(lastAssistant, false, false);
+					await this.#maintenance.checkCompaction(
+						lastAssistant,
+						this.#maintenance.capturePostTurnCompactionOwner(),
+						false,
+						false,
+					);
 				} finally {
 					if (this.#visibleCompactionRecoveryGeneration === generation) {
 						this.#visibleCompactionRecoveryGeneration = undefined;
@@ -14470,9 +14530,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				maintenanceMessages.splice(hiddenNoticeIndex, 0, previewXdevMountNotice.notice);
 			}
 			await logger.time("prompt:prePromptCompaction", () =>
-				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages),
+				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages, setupAbort.signal),
 			);
-			if (this.#promptGeneration !== generation) {
+			if (setupAbort.signal.aborted || this.#promptGeneration !== generation) {
 				return false;
 			}
 			// Auto thinking: classify this real user turn and set the effective level

@@ -1679,13 +1679,8 @@ describe("prompt and triggered custom message run admission", () => {
 				const check = SessionMaintenance.prototype.checkCompaction;
 				const checkSpy = vi
 					.spyOn(SessionMaintenance.prototype, "checkCompaction")
-					.mockImplementationOnce(async function (
-						this: SessionMaintenance,
-						assistantMessage: AssistantMessage,
-						skipAbortedCheck?: boolean,
-						autoContinue?: boolean,
-					) {
-						const result = await check.call(this, assistantMessage, skipAbortedCheck, autoContinue);
+					.mockImplementationOnce(async function (this: SessionMaintenance, ...args: Parameters<typeof check>) {
+						const result = await check.apply(this, args);
 						session.beginDispose();
 						return result;
 					});

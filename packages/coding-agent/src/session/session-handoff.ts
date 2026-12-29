@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { generateHandoffFromContext, renderHandoffPrompt } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { obfuscateProviderContext } from "../secrets/message-transform";
@@ -154,11 +154,16 @@ export class SessionHandoff {
 					timestamp: Date.now(),
 				},
 			];
-			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model);
+			const handoffLlmMessages = await untilAborted(handoffSignal, () =>
+				this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model),
+			);
 			// The system prompt the agent holds, a per-turn `before_agent_start` override included: the one the
 			// live turn sent, so the request reads the turn's cached system prompt and conversation; built for the
 			// route chosen above.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, { model });
+			const handoffContext = await untilAborted(handoffSignal, () =>
+				this.#host.agent.buildSideRequestContext(handoffLlmMessages, { model }),
+			);
+			throwIfHandoffAborted(handoffSignal);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
@@ -215,9 +220,10 @@ export class SessionHandoff {
 				if (artifactsDir) {
 					const handoffFilePath = path.join(artifactsDir, createHandoffFileName());
 					try {
-						await Bun.write(handoffFilePath, `${handoffText}\n`);
+						await untilAborted(handoffSignal, () => Bun.write(handoffFilePath, `${handoffText}\n`));
 						savedPath = handoffFilePath;
 					} catch (error) {
+						throwIfHandoffAborted(handoffSignal);
 						logger.warn("Failed to save handoff document to disk", {
 							path: handoffFilePath,
 							error: error instanceof Error ? error.message : String(error),
@@ -228,6 +234,7 @@ export class SessionHandoff {
 				}
 			}
 
+			throwIfHandoffAborted(handoffSignal);
 			return { document: handoffText, savedPath };
 		} catch (error) {
 			// Only a genuine cancellation (user Esc or an unreasoned source-signal

@@ -2555,6 +2555,7 @@ export class SessionManager {
 	#moveOffOwed: { file: string; sessionId: string } | undefined;
 	/** How many times {@link close} has begun: a file-lease wait that began before a close ends without the claim. */
 	#closes = 0;
+	#closeAbortController = new AbortController();
 	/** A subagent transcript's follow of its parent session to the sibling it moved to (see {@link #followParentMove}). */
 	#parentMoveFollow: Promise<void> | undefined;
 	/** The transcript {@link #parentMoveFollow} was started for (see {@link #parentMoveFollowOfThisFile}). */
@@ -8939,6 +8940,11 @@ export class SessionManager {
 		}
 	}
 
+	/** Cancels work that belongs to the current open journal when closing begins. */
+	get closeSignal(): AbortSignal {
+		return this.#closeAbortController.signal;
+	}
+
 	/**
 	 * Write the entries storage is missing, then close the append writer and,
 	 * unless a clone still holds it, the store of older entry bodies, so its
@@ -8956,6 +8962,9 @@ export class SessionManager {
 	 */
 	async close(): Promise<void> {
 		this.#closes++;
+		const closing = this.#closeAbortController;
+		this.#closeAbortController = new AbortController();
+		closing.abort();
 		await this.#pendingDrop?.settled.promise;
 		if (this.#scopeLoad) await this.#scopeSettled();
 		if (!this.#persist) {
