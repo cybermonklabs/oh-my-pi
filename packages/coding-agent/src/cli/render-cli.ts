@@ -170,6 +170,15 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 		});
 		// The render reads the whole session: those entries before a newest compaction's cut are read too.
 		await sessionManager.loadHistory();
+		// A record the loader could not read (a partial last record of an append still in flight when the copy was
+		// taken, or a damaged one) is left out of everything below: say so, and leave a non-zero status, rather than
+		// present the records before it as the whole session.
+		const unreadable = sessionManager.loadedMalformedRecords;
+		if (unreadable > 0) {
+			process.stderr.write(
+				`${sourcePath}: ${unreadable} record${unreadable === 1 ? "" : "s"} could not be read and ${unreadable === 1 ? "is" : "are"} not shown: the last one may be a record still being written. Nothing was changed.\n`,
+			);
+		}
 		const openMs = performance.now() - openStart;
 
 		const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
@@ -249,7 +258,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 			}
 			process.stderr.write(`${report.join("\n")}\n`);
 		}
-		return 0;
+		return unreadable > 0 ? 1 : 0;
 	} finally {
 		try {
 			mode?.stop();
