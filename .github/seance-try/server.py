@@ -34,7 +34,8 @@ class H(http.server.BaseHTTPRequestHandler):
         json.dump(body, open(os.path.join(LOGDIR, f"{n:03d}.json"), "w"), indent=1)
         ms = body.get("messages", [])
         at = max((i for i, m in enumerate(ms) if m["role"] == "user" and "[[" in text(m) or m["role"] == "user" and "ASK" in text(m)), default=len(ms) - 1)
-        calls = (CALL.findall(text(ms[at])) or INNER.findall(text(ms[at])) or INNER2.findall(text(ms[at]))) if ms else []
+        handoff = bool(ms) and "handoff document" in text(ms[-1]) and "Write a" in text(ms[-1])
+        calls = [] if handoff else (CALL.findall(text(ms[at])) or INNER.findall(text(ms[at])) or INNER2.findall(text(ms[at]))) if ms else []
         done = sum(len(m.get("tool_calls") or []) for m in ms[at + 1:])
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
@@ -46,6 +47,8 @@ class H(http.server.BaseHTTPRequestHandler):
         else:
             known = any(WORD in text(m) for m in ms[:at])
             say = f"The code word is {WORD}." if "REMEMBER" in text(ms[at]) else f"ANSWER known={'yes' if known else 'no'} earlier_messages={at}"
+            if handoff:
+                say = f"## Goal\nHANDOFF-SUMMARY of the source session. The code word is {WORD}.\n\n## Progress\n" + "- one more step was done and its result was written down\n" * 12 + "\n## Next Steps\n1. None.\n"
             delta, stop = {"role": "assistant", "content": say}, "stop"
         base = {"id": f"r{n}", "object": "chat.completion.chunk", "created": 1, "model": body.get("model")}
         for ch in ({"index": 0, "delta": delta, "finish_reason": None}, {"index": 0, "delta": {}, "finish_reason": stop}):

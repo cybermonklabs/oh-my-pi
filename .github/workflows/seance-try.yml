@@ -39,6 +39,13 @@ jobs:
         run: bash tree/.github/seance-try/setup.sh "$GITHUB_WORKSPACE/tree"
       - name: published release
         run: bash tree/.github/seance-try/published.sh
+      - name: types of the extension against omp's own
+        if: ${{ always() }}
+        run: |
+          cd tree/packages/coding-agent
+          cp ../../.github/seance-try/seance/index.ts src/seance-types-check.ts
+          bunx tsgo -p tsconfig.json --noEmit 2>&1 | tee "$RUNNER_TEMP/types.txt" | tail -n 20 || true
+          rm src/seance-types-check.ts
       - name: the two tries
         run: |
           export TRY_OLD=$OMP_PUBLISHED TRY_NEW="[\"$(command -v bun)\",\"$GITHUB_WORKSPACE/tree/packages/coding-agent/src/cli.ts\"]"

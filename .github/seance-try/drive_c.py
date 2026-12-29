@@ -233,7 +233,7 @@ def case_compaction():
         compacted = any('"type":"compaction"' in open(p).read() for p in own)
         print(f"  {name}: compaction in the consult's file {compacted}; requests", [brief(k)[-1] for k in kids])
         if name == "control":
-            check("control: without the refusal the consult compacts itself", compacted)
+            check("control: without the refusal omp compacts the consult", compacted and any("handoff document" in text(k["messages"][-1]) for k in kids))
         else:
             check("past its threshold the consult does not compact, and answers", not compacted and len(kids) == 3 and any("known=yes" in g for g in got))
 
