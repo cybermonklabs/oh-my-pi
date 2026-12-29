@@ -92,9 +92,9 @@ registerMessageCacheInvalidator(() => {
  * `invalidateMessageCache` or the manager's `bodyRevision`, and a whole read of the session bumps its
  * `loadRevision`, so a scan made before any of those, of another array, under another tokenizer, or of an array cut
  * below its last scanned message is started again. Other in-place stamps, such as an anchor's `contextSnapshot`,
- * are read live on each call. Each call still takes the copied branch from the cut (`getBranchFromCut`), walks it
- * back to the newest anchor or compaction, recounts the messages after the anchor and the unsettled ones. It holds
- * the array and its messages only weakly, so a compaction still frees the context it replaced.
+ * are read live on each call. Each call still walks the branch from the cut (`getBranchFromCut`) back to the newest
+ * anchor or compaction, recounts the messages after the anchor and the unsettled ones. It holds the array and its
+ * messages only weakly, so a compaction still frees the context it replaced.
  */
 interface TranscriptScan {
 	messages: WeakRef<readonly AgentMessage[]>;

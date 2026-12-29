@@ -608,7 +608,7 @@ export function compactionContextStart(
 }
 
 export function buildSessionContext(
-	entries: SessionEntry[],
+	entries: readonly SessionEntry[],
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 	options?: BuildSessionContextOptions,

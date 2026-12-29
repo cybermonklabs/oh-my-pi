@@ -5507,7 +5507,9 @@ export class SessionMaintenance {
 	 * Current branch context tokens in the same `buildSessionContext` +
 	 * {@link #countProjectedMessages} domain as {@link #projectCompactionContextTokens}.
 	 */
-	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getBranchFromCut()): number {
+	#projectCurrentBranchContextTokens(
+		branch: readonly SessionEntry[] = this.#host.sessionManager.getBranchFromCut(),
+	): number {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -6387,7 +6389,7 @@ export class SessionMaintenance {
 	 * ({@link #archiveEntry}) keeps them ({@link snapcompact.archiveIncludesThinking}), decided once per archive
 	 * among that archive's views ({@link #viewsOf}). The lookup reads `getLoadedBranch()`, the manager's branch
 	 * memo: never fenced, so a session read from its newest compaction on loads no older history, and the same
-	 * array until the branch changes, which marks the branch. `getBranchFromCut()` copies on every call.
+	 * array until the branch changes, which marks the branch.
 	 */
 	#mayReplayThinking(message: CompactionSummaryMessage): boolean {
 		if (snapcompact.summaryIncludesThinking(message.summary)) return true;

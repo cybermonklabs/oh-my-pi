@@ -97,6 +97,7 @@ import {
 	type KeptWholeKind,
 	keptWholeKindOf,
 	newestKeptOnPath,
+	type ReadCompactions,
 	readCompactions,
 	streamedKeptStart,
 } from "./cold-entry-policy";
@@ -934,6 +935,13 @@ interface BranchMemo extends BranchFacts {
 	 * the index only ever adds siblings and user turns.
 	 */
 	fork: number | undefined;
+	/** The part of `branch` from a cut on ({@link SessionEntryIndex.branchViewFrom}), and what it was taken at. */
+	fromCut?: {
+		readonly start: number;
+		readonly compactions: ReadCompactions["distinct"];
+		readonly revision: number;
+		readonly view: SessionEntry[];
+	};
 }
 
 /** The facts of {@link BranchMemo} found by a walk over `branch`. */
@@ -1102,6 +1110,8 @@ export class SessionEntryIndex {
 		let extended = false;
 		if (current && nextLeaf === entry.id && entry.parentId === previousLeaf && entry.parentId !== null) {
 			const position = cache.branch.push(entry) - 1;
+			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
+			cache.fromCut?.view.push(entry);
 			cache.positions.set(entry.id, position);
 			if (entry.type === "compaction") cache.compactions.push(position);
 			const kind = keptWholeKindOf(entry);
@@ -1360,6 +1370,30 @@ export class SessionEntryIndex {
 	 */
 	branchView(fenced = true): readonly SessionEntry[] {
 		return this.#memo(fenced).branch;
+	}
+
+	/**
+	 * `branchView(false)` from `start`, the cut `compactions` give on it, to the leaf. The same array while the branch
+	 * view, `start`, `compactions` and `revision` (the entries' body revision) hold; an insert that extends the branch
+	 * view grows it at its end in the same step, so a holder sees what a holder of `branchView()` sees. A change of any
+	 * of them gives a new array, and an array handed out changes only by that growth. Read-only for callers, as
+	 * `branchView()`'s.
+	 */
+	branchViewFrom(start: number, compactions: ReadCompactions, revision: number): readonly SessionEntry[] {
+		const memo = this.#memo(false);
+		const { distinct } = compactions;
+		const kept = memo.fromCut;
+		if (
+			kept?.start === start &&
+			kept.revision === revision &&
+			kept.compactions.length === distinct.length &&
+			kept.compactions.every((compaction, index) => compaction?.entry === distinct[index]?.entry)
+		) {
+			return kept.view;
+		}
+		const view = memo.branch.slice(start);
+		memo.fromCut = { start, compactions: distinct, revision, view };
+		return view;
 	}
 
 	/**
@@ -13782,12 +13816,18 @@ export class SessionManager {
 	 * than the one the context starts from), so a reader of the recent turns
 	 * reads no older body.
 	 * The whole branch when the context uses no compaction.
+	 * The array is the manager's memo, as `getBranchView()`'s is: never mutate it, and copy it to keep what it holds
+	 * across an await. It stays the same array while the branch view, the cut, the compactions the cut comes from and
+	 * the body revision hold, and an entry that extends the leaf is pushed onto it in the same step as onto the branch
+	 * view. Once any of them changes, a call returns a new array; the one handed out grows only with the branch view it
+	 * was taken from, until a call replaces it or that view is dropped.
 	 */
-	getBranchFromCut(): SessionEntry[] {
+	getBranchFromCut(): readonly SessionEntry[] {
 		if (this.#history) this.readReducer(modelContextReducer, { model: this.#coldCutModel });
 		const branch = this.#index.branchView(false);
 		const facts = this.#index.branchFacts();
-		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel, facts), facts));
+		const compactions = readCompactions(branch, this.#coldCutModel, facts);
+		return this.#index.branchViewFrom(coldCutPathIndex(branch, compactions, facts), compactions, this.#bodyRevision);
 	}
 
 	/**
