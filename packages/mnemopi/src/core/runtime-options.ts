@@ -25,7 +25,15 @@ export interface MnemopiLlmCompleteOptions {
 export type MnemopiLlmCompletion = (
 	prompt: string,
 	opts?: MnemopiLlmCompleteOptions,
-) => string | null | Promise<string | null>;
+) => MnemopiLlmCompletionReply | Promise<MnemopiLlmCompletionReply>;
+
+/**
+ * What a completion answers: its text, or null for none. A fact extraction's completion (`opts.task`) may answer as a
+ * host's remote extraction ends instead ({@link MnemopiRemoteExtractionOutcome}): a host that built the extraction's
+ * input again gives that `input`, which Mnemopi's local fallback then reads, and one that dropped the extraction gives
+ * `dropped`: no facts, and no fallback.
+ */
+export type MnemopiLlmCompletionReply = string | null | MnemopiRemoteExtractionOutcome;
 
 /**
  * What an embedding provider's `embed` returns: the embedding matrix streamed as async batches,

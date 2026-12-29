@@ -2,7 +2,7 @@ import { isRecord, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { getDiagnostics, safeForLog } from "./extraction/diagnostics";
 import { callHostLlm, getHostLlmBackend } from "./llm-backends";
 import {
-	callConfiguredCompletion,
+	callConfiguredExtraction,
 	callLocalLlm,
 	callRemoteLlm,
 	cleanOutput,
@@ -385,11 +385,19 @@ export async function extractFactCategories(
 	// (temperature 0) so re-ingesting the same content does not create near-dupes.
 	if (configuredLlmWillHandleCall()) {
 		diag.recordAttempt("host");
+		// The input the local fallback reads: the call's own, or the one the host built again after a stale refusal.
+		let fallbackInput = input;
 		try {
-			const raw = await callConfiguredCompletion(prompt, 0, {
-				maxTokens: llmMaxTokens(),
-				task: { kind: "memory-extraction", input },
-			});
+			const outcome = await callConfiguredExtraction(prompt, input);
+			// The host dropped the extraction (no conversation entry left, or a second stale refusal): no facts, and
+			// no local extraction over text a transition left.
+			if (outcome.dropped !== undefined) {
+				diag.recordFailure("host", undefined, "host_dropped_extraction");
+				diag.recordCall({ succeeded: false });
+				return emptyFactCategories();
+			}
+			if (outcome.input !== undefined) fallbackInput = outcome.input;
+			const raw = outcome.text;
 			if (typeof raw === "string" && raw.trim() !== "") {
 				const extracted = parseExtractedFactCategories(raw);
 				const count = countExtractedFactCategories(extracted);
@@ -406,7 +414,9 @@ export async function extractFactCategories(
 			console.warn(`extractFacts: configured completion raised: ${safeForLog(exc)}`);
 			return emptyFactCategories();
 		}
-		return localFallback(prompt, input, diag);
+		if (fallbackInput === input) return localFallback(prompt, input, diag);
+		const rebuiltPrompt = withLoopPhase("mnemopi.extract", () => buildExtractionPrompt(fallbackInput));
+		return localFallback(rebuiltPrompt, fallbackInput, diag);
 	}
 
 	try {

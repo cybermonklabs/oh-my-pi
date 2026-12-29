@@ -587,7 +587,10 @@ const STALE = Symbol("stale");
  * The completion Mnemopi calls for every memory request, over the memory role's `candidates` in order. A retained
  * turn's fact extraction (`turn-extraction.ts`) sends with the session ticket its retention took; after a stale refusal
  * it is built again once from the turn's entries still on the committed branch, and dropped when none is left or a
- * second refusal comes. An extraction of a retained transcript with no ticket is refused, never sent without one.
+ * second refusal comes. It answers Mnemopi as a host's extraction ends (`MnemopiLlmCompletionReply`): a dropped one
+ * gives `dropped`, so Mnemopi stores no facts and extracts nothing locally; a rebuilt one gives its `input`, the only
+ * text Mnemopi's local fallback may then read. An extraction of a retained transcript with no ticket is refused, never
+ * sent without one.
  * Every other request (consolidation, a `retain` tool's text) carries no conversation text: it goes out on the
  * session's side stream (`sideStream`) with {@link NO_CONVERSATION}.
  */
@@ -753,17 +756,21 @@ export function createMemoryCompletion(
 		const { request: rebuilt, input, dropped } = await rebuildRetainedTurn(turn);
 		if (!rebuilt || input === undefined) {
 			logger.warn("Mnemopi: dropped a retained turn's fact extraction after a stale refusal", { cause: dropped });
-			return null;
+			return { dropped: dropped ?? "the turn could not be built again" };
 		}
 		const second = await pass(
 			resolveMemoryCompletionInput(prompt, { ...opts, task: { kind: "memory-extraction", input } }),
 			sessionMemorySend(rebuilt),
 		);
-		if (second !== STALE) return second;
-		logger.warn("Mnemopi: dropped a retained turn's fact extraction after a second stale refusal", {
-			cause: rebuilt.refusal()?.message,
-		});
-		return null;
+		if (second !== STALE) {
+			if (!second?.trim()) {
+				logger.warn("Mnemopi: a retained turn's rebuilt fact extraction gave no text; extracting it locally");
+			}
+			return { text: second, input };
+		}
+		const cause = rebuilt.refusal()?.message ?? "the rebuilt request was refused as stale";
+		logger.warn("Mnemopi: dropped a retained turn's fact extraction after a second stale refusal", { cause });
+		return { dropped: cause };
 	};
 }
 

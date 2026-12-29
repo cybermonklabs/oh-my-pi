@@ -689,3 +689,45 @@ function nearDuplicateLoop(paragraphs: number): string {
 	}
 	return out.join("\n\n\n");
 }
+
+// The managed (`llmMode: smol`) extraction's local fallback after a stale refusal. With no transition it reads the turn
+// (control). After a move it reads only the rebuilt input; after a drop (no entry left, or a second stale refusal) it
+// stores nothing.
+describe("facts after managed extraction refuses a stale ticket", () => {
+	it.each(["no transition", "all removed", "second stale", "rebuilt no output"] as const)(
+		"uses only the committed branch: %s",
+		async mode => {
+			const manager = SessionManager.inMemory();
+			manager.appendMessage(user("I work at Bronze Atelier."));
+			const root = manager.appendMessage({ ...reply("Understood."), timestamp: Date.now() });
+			manager.appendMessage(user("I live in Violet Junction."));
+			manager.appendMessage({ ...reply("Noted."), timestamp: Date.now() });
+			const first = fakeSend(async () => {
+				if (mode === "no transition") return reply("");
+				if (mode === "all removed") manager.resetLeaf();
+				else manager.branch(root);
+				throw stale();
+			});
+			const second = fakeSend(async () => {
+				if (mode === "second stale") throw stale();
+				return reply("");
+			});
+			const { state, requestSend } = startSession(manager, [first.send, second.send]);
+			await endTurn(state);
+			const facts = state.memory.db
+				.query<{ value: string }, []>(
+					"SELECT value FROM memoria_facts WHERE value LIKE '%Violet Junction%' OR value LIKE '%Bronze Atelier%' ORDER BY value",
+				)
+				.all()
+				.map(row => row.value);
+			expect(requestSend).toHaveBeenCalledTimes(mode === "no transition" || mode === "all removed" ? 1 : 2);
+			expect(facts).toEqual(
+				mode === "no transition"
+					? ["The user lives in Violet Junction", "The user works at Bronze Atelier"]
+					: mode === "rebuilt no output"
+						? ["The user works at Bronze Atelier"]
+						: [],
+			);
+		},
+	);
+});

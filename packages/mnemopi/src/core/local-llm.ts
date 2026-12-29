@@ -22,6 +22,8 @@ import {
 	isPiAiModel,
 	type MnemopiLlmCompleteOptions,
 	type MnemopiLlmCompletion,
+	type MnemopiLlmCompletionReply,
+	type MnemopiRemoteExtractionOutcome,
 } from "./runtime-options";
 
 const ENV_MODEL_REPO = process.env.MNEMOPI_LLM_REPO ?? "";
@@ -159,11 +161,12 @@ export function buildPrompt(memories: readonly string[], source = ""): string {
 	return `/no_think\n${header}\n\n${memoryLines(memories)}\n\nSummary:`;
 }
 
-export async function callConfiguredCompletion(
+/** What the configured completion answered `prompt`: a custom completion's reply as it gave it. */
+async function configuredReply(
 	prompt: string,
 	temperature: number,
-	opts: MnemopiLlmCompleteOptions = {},
-): Promise<string | null> {
+	opts: MnemopiLlmCompleteOptions,
+): Promise<MnemopiLlmCompletionReply> {
 	const completion = activeCustomCompletion();
 	if (completion !== undefined) {
 		const raw = await completion(prompt, {
@@ -175,8 +178,38 @@ export async function callConfiguredCompletion(
 			task: opts.task,
 			beforeDispatch: activeDispatchHold(),
 		});
-		return typeof raw === "string" ? raw : null;
+		return typeof raw === "string" || (typeof raw === "object" && raw !== null) ? raw : null;
 	}
+	return await piAiCompletion(prompt, temperature, opts);
+}
+
+export async function callConfiguredCompletion(
+	prompt: string,
+	temperature: number,
+	opts: MnemopiLlmCompleteOptions = {},
+): Promise<string | null> {
+	const reply = await configuredReply(prompt, temperature, opts);
+	return typeof reply === "string" || reply === null ? reply : reply.dropped === undefined ? reply.text : null;
+}
+
+/**
+ * The configured completion's fact extraction of `input` (prompt `prompt`), as a host's extraction ends: its text, the
+ * input a host built again, or the host's reason for dropping it ({@link MnemopiLlmCompletionReply}).
+ */
+export async function callConfiguredExtraction(prompt: string, input: string): Promise<MnemopiRemoteExtractionOutcome> {
+	const reply = await configuredReply(prompt, 0, {
+		maxTokens: llmMaxTokens(),
+		task: { kind: "memory-extraction", input },
+	});
+	return typeof reply === "string" || reply === null ? { text: reply } : reply;
+}
+
+/** A pi-ai model's completion of `prompt`, when the runtime scope configured one; null for none. */
+async function piAiCompletion(
+	prompt: string,
+	temperature: number,
+	opts: MnemopiLlmCompleteOptions,
+): Promise<string | null> {
 	const model = activePiAiModel();
 	if (model === undefined) {
 		return null;
