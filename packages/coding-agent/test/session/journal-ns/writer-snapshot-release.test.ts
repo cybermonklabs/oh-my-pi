@@ -1,6 +1,7 @@
 /**
- * Snapshot stability (D.7): a snapshot yields only its version's bytes; its read proves the version as it streams,
- * so a title edit after the binding was released (in this process or another) is never read through it.
+ * Snapshot stability (D.7): a snapshot yields only its version's bytes; it proves each chunk against the version
+ * before it yields that chunk, so a title edit after the binding was released (in this process or another) is never
+ * read through it.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";

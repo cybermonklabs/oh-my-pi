@@ -22,6 +22,7 @@ import {
 	updateTitleOwned,
 	type WriterBinding,
 } from "../../../src/session/journal-ns";
+import { sealedMode } from "../../../src/session/journal-ns/domain";
 import { __setJournalNsNativeForTests, defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import {
 	encodeSpendSidecar,
@@ -124,6 +125,9 @@ describe("journal-ns spend", () => {
 		expect(fs.readFileSync(sidecar, "latin1")).toBe(encodeSpendSidecar(1.25, stateOf(file))!);
 		expect(spendOf(file)).toBe(1.25);
 		expect(fs.lstatSync(sidecar).nlink).toBe(1);
+		// A summary is replaced by a plain rename, which a host with a read-only attribute refuses over a sealed
+		// name. The summary is never sealed: it is published writable and nothing seals it afterwards.
+		expect(sealedMode(fs.lstatSync(sidecar).mode & 0o777)).toBe(false);
 		expect(spend(file, receipt, 1.25, "fresh")).toEqual({ kind: "already-valid" });
 		expect(leftovers()).toEqual([]);
 

@@ -257,10 +257,14 @@ describe("journal-ns private stages", () => {
 		fs.chmodSync(to, 0o400);
 		const chmodSync = spyOn(fs, "chmodSync");
 		try {
-			// A POSIX host renames over a read-only name: the directory's own rights govern the rename.
-			renameOverSealed(fresh("second\n"), to, "linux");
-			expect(chmodSync).not.toHaveBeenCalled();
-			expect(fs.readFileSync(to, "utf8")).toBe("second\n");
+			// A POSIX host renames over a read-only name: the directory's own rights govern the rename. The subcase
+			// runs the host's own rename, so it runs only where the host keeps POSIX modes; Windows refuses that
+			// rename with EPERM, which is the rule the next subcase states.
+			if (process.platform !== "win32") {
+				renameOverSealed(fresh("second\n"), to, "linux");
+				expect(chmodSync).not.toHaveBeenCalled();
+				expect(fs.readFileSync(to, "utf8")).toBe("second\n");
+			}
 			// Windows refuses that rename, so the destination's seal is cleared first.
 			fs.chmodSync(to, 0o400);
 			chmodSync.mockClear();
