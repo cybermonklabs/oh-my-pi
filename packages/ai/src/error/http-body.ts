@@ -54,6 +54,24 @@ export interface ResponseFailure {
 	code: string | undefined;
 }
 
+/** What a caller lets {@link responseFailure} read beyond its default rules. */
+export interface ResponseFailureOptions {
+	/**
+	 * Read the body's own `code` as a refusal when it is exactly `cyber_policy`, case aside, even beside an error
+	 * object that names another code. A Responses `response.failed` event carries the refusal there while its
+	 * `response.error` reads as a transient outage, and only the handler of that event asks for this: every other
+	 * caller keeps the default, where the first error object's code wins and only a refusal SENTENCE outranks it.
+	 */
+	flatRefusalCode?: boolean;
+	/**
+	 * Read the body as if it named no refusal: a refusal sentence decides nothing and a refusal token is passed over
+	 * in the code selection, so the answer is the code the body would have named without it. The in-band status
+	 * reader asks for this to find what the TRANSPORT said behind a refusal, which names a judgement and no status
+	 * of its own. It is exclusive of {@link flatRefusalCode}, which it overrides.
+	 */
+	ignoreRefusals?: boolean;
+}
+
 /** A body's own code, when it is a usable string. */
 function usableCode(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -88,8 +106,10 @@ function bodyErrors(parsed: Record<string, unknown>): unknown[] {
  * error carries it on so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included.
  * OpenAI can name its refusal by its sentence alone: the error's message is read by the shared message classifier,
  * and a refusal is `cyber_policy` whatever other code the body names. The message itself never leaves this reader.
+ * `options` adds nothing to that default: {@link ResponseFailureOptions.flatRefusalCode} is the one caller-chosen
+ * rule, and without it this reader answers exactly as it did before the option existed.
  */
-export function responseFailure(body: unknown): ResponseFailure | undefined {
+export function responseFailure(body: unknown, options?: ResponseFailureOptions): ResponseFailure | undefined {
 	let parsed: unknown = body;
 	if (typeof body === "string") {
 		try {
@@ -105,15 +125,29 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 	// does. Both messages are read, so a refusal sentence in either still wins over that code.
 	const coded = errors.find(isRecord);
 	const messages = [isRecord(error) ? error.message : (error ?? parsed.message), coded?.message];
-	const refused = messages.some(message => typeof message === "string" && isCyberPolicyRefusal(message));
-	const code = refused ? "cyber_policy" : (usableCode(coded?.code) ?? usableCode(parsed.code));
+	// The body's own `code`, exactly `cyber_policy`, is a refusal for a caller that asks for it ({@link
+	// ResponseFailureOptions.flatRefusalCode}); by default only a refusal sentence names one. The flat code is read
+	// only where it is needed, as the base's `??` read it, so no caller sees a member read it never caused.
+	const refused =
+		options?.ignoreRefusals !== true &&
+		(messages.some(message => typeof message === "string" && isCyberPolicyRefusal(message)) ||
+			(options?.flatRefusalCode === true && isCyberPolicyRefusal({ code: usableCode(parsed.code) })));
+	// {@link ResponseFailureOptions.ignoreRefusals} passes over a refusal token in the selection as well, so the
+	// answer is the code this body would have named without the refusal.
+	const code = refused
+		? "cyber_policy"
+		: options?.ignoreRefusals === true
+			? [usableCode(coded?.code), usableCode(parsed.code)].find(
+					candidate => candidate !== undefined && !isCyberPolicyRefusal({ code: candidate }),
+				)
+			: (usableCode(coded?.code) ?? usableCode(parsed.code));
 	const failed = parsed.status === "failed" || error !== undefined;
 	return failed || code ? { code } : undefined;
 }
 
 /** The machine code of a failed provider response body ({@link responseFailure}), for callers that need only it. */
-export function responseErrorCode(body: unknown): string | undefined {
-	return responseFailure(body)?.code;
+export function responseErrorCode(body: unknown, options?: ResponseFailureOptions): string | undefined {
+	return responseFailure(body, options)?.code;
 }
 
 /**

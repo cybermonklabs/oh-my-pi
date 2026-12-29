@@ -61,6 +61,111 @@ describe("the shared reader of a provider response body", () => {
 			code: undefined,
 		});
 	});
+
+	// A `response.failed` event can name OpenAI's refusal in its own flat `code` while its `response.error` reads as a
+	// transient outage. Only the handler of that event asks for the flat code to win; every other caller keeps the
+	// default, where the first error object's code does.
+	const flatRefusalBesideOutage = {
+		type: "response.failed",
+		code: "cyber_policy",
+		response: {
+			id: "resp_refused",
+			status: "failed",
+			error: { code: "server_error", message: "Service temporarily unavailable." },
+		},
+	};
+
+	it("leaves the body's own refusal code to the first error object's, by default", () => {
+		expect(responseFailure(flatRefusalBesideOutage)).toEqual({ code: "server_error" });
+		expect(responseErrorCode(JSON.stringify(flatRefusalBesideOutage))).toBe("server_error");
+	});
+
+	it("reads the body's own cyber_policy code as a refusal for a caller that asks for it", () => {
+		expect(responseFailure(flatRefusalBesideOutage, { flatRefusalCode: true })).toEqual({ code: "cyber_policy" });
+		expect(responseErrorCode(JSON.stringify(flatRefusalBesideOutage), { flatRefusalCode: true })).toBe(
+			"cyber_policy",
+		);
+	});
+
+	it("matches the refusal code exactly, case aside, and trims it", () => {
+		const withCode = (code: unknown) => ({ ...flatRefusalBesideOutage, code });
+		expect(responseFailure(withCode("CYBER_POLICY"), { flatRefusalCode: true })).toEqual({ code: "cyber_policy" });
+		expect(responseFailure(withCode("  cyber_policy  "), { flatRefusalCode: true })).toEqual({
+			code: "cyber_policy",
+		});
+		// Not a refusal: a code that merely contains the token, or names something else.
+		expect(responseFailure(withCode("cyber_policy_violation"), { flatRefusalCode: true })).toEqual({
+			code: "server_error",
+		});
+		expect(responseFailure(withCode("rate_limit_error"), { flatRefusalCode: true })).toEqual({
+			code: "server_error",
+		});
+	});
+
+	it("leaves every other rule of the reader where it was, with the option on", () => {
+		// The first error object still wins when the body names no refusal of its own.
+		expect(
+			responseFailure({ error: { code: "cyber_policy" }, code: "server_error" }, { flatRefusalCode: true }),
+		).toEqual({ code: "cyber_policy" });
+		// A refusal sentence still outranks a code, option or no option.
+		expect(
+			responseFailure(
+				{ error: { code: "server_error", message: "This content was flagged for possible cybersecurity risk." } },
+				{ flatRefusalCode: true },
+			),
+		).toEqual({ code: "cyber_policy" });
+		// A body that is no failure stays none.
+		expect(
+			responseFailure({ id: "resp", status: "completed", output: [], error: null }, { flatRefusalCode: true }),
+		).toBeUndefined();
+	});
+
+	// The default reads the body's own `code` only where it decides the answer, as it always did: a caller that
+	// passes no options must cause no member read the reader did not cause before.
+	it("does not read the body's own code when the first error object names one", () => {
+		let flatReads = 0;
+		const body = {
+			error: { code: "server_error", message: "Service temporarily unavailable." },
+			get code() {
+				flatReads++;
+				return "cyber_policy";
+			},
+		};
+		expect(responseFailure(body)).toEqual({ code: "server_error" });
+		expect(flatReads).toBe(0);
+		expect(responseFailure(body, { flatRefusalCode: true })).toEqual({ code: "cyber_policy" });
+		expect(flatReads).toBe(1);
+	});
+
+	// `ignoreRefusals` answers what the body would have named without the refusal, for the in-band status reader:
+	// a refusal names a judgement and no status, and it must not hide the status the other token implies.
+	it("passes over a refusal, sentence or token, when the caller asks it to", () => {
+		const sentence = "This content was flagged for possible cybersecurity risk.";
+		expect(responseFailure({ error: { code: "rate_limit_error", message: sentence } })).toEqual({
+			code: "cyber_policy",
+		});
+		expect(
+			responseFailure({ error: { code: "rate_limit_error", message: sentence } }, { ignoreRefusals: true }),
+		).toEqual({ code: "rate_limit_error" });
+		// The flat code is passed over too: nothing else names this body a failure, so it reads as none at all.
+		expect(responseFailure({ code: "cyber_policy", message: sentence }, { ignoreRefusals: true })).toBeUndefined();
+		expect(responseFailure({ code: "cyber_policy", error: { message: sentence } }, { ignoreRefusals: true })).toEqual(
+			{ code: undefined },
+		);
+		expect(
+			responseFailure(
+				{ code: "overloaded_error", error: sentence, response: { error: { code: "insufficient_quota" } } },
+				{ ignoreRefusals: true },
+			),
+		).toEqual({ code: "insufficient_quota" });
+		// It overrides the flat-refusal opt-in rather than competing with it.
+		expect(
+			responseFailure(
+				{ code: "cyber_policy", error: { code: "server_error" } },
+				{ flatRefusalCode: true, ignoreRefusals: true },
+			),
+		).toEqual({ code: "server_error" });
+	});
 });
 
 // The one-line reason and code a provider error built from a failed response body carries: the code through the
