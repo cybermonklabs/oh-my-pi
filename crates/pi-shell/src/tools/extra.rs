@@ -601,7 +601,7 @@ fn has_separator(name: &OsStr) -> bool {
 /// The file at `path` and whether it can be executed; `None` for nothing
 /// (or a directory).
 #[cfg(unix)]
-fn executable(path: PathBuf) -> Option<(PathBuf, bool)> {
+pub(super) fn executable(path: PathBuf) -> Option<(PathBuf, bool)> {
 	use std::os::unix::fs::PermissionsExt as _;
 	let meta = std::fs::metadata(&path)
 		.ok()
@@ -616,7 +616,7 @@ fn executable(path: PathBuf) -> Option<(PathBuf, bool)> {
 /// starts a program by the path it is given, and `CreateProcessW` adds no
 /// extension to it.
 #[cfg(not(unix))]
-fn executable(path: PathBuf) -> Option<(PathBuf, bool)> {
+pub(super) fn executable(path: PathBuf) -> Option<(PathBuf, bool)> {
 	if path.is_file() {
 		return Some((path, true));
 	}

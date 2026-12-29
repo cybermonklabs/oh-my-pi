@@ -341,6 +341,50 @@ async fn a_session_env_path_spelled_path_finds_programs() {
 	assert_eq!(run(format!("{};{host_path}", bin.display())).await, "7 7");
 }
 
+/// With `PI_GIT_GUARD` on, `git` is pi's tool, which runs the git binary on
+/// the command's `PATH` by absolute path. On Windows that binary is
+/// `git.exe`, and the tool runs that file: `exec` adds no extension to a
+/// path. The probe's `git.exe` is a copy of `cmd.exe`, so `git /c exit 7`
+/// exits 7 when it runs (the guard judges only git's own subcommands). With
+/// the tool off, the shell's own search runs the same file.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_git_tool_runs_a_windows_git_by_its_file() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let bin = dir.path().join("bin");
+	fs::create_dir(&bin).expect("bin directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), bin.join("git.exe")).expect("copy cmd.exe");
+	let path = format!("{};{}", bin.display(), std::env::var("Path").unwrap_or_default());
+	let out = dir.path().join("code");
+	let command = format!(
+		"git /c exit 7; printf '%s' \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let run = async |guard: &str| {
+		let config = ShellConfig {
+			session_env:   Some(HashMap::from([
+				("PATH".to_owned(), path.clone()),
+				("PI_GIT_GUARD".to_owned(), guard.to_owned()),
+				("PI_SMART_GIT".to_owned(), "0".to_owned()),
+			])),
+			snapshot_path: None,
+			minimizer:     None,
+			filesystem:    Fs::native(),
+			seed:          None,
+		};
+		let mut session = create_session(&config).await.expect("create_session");
+		let _ = fs::remove_file(&out);
+		session
+			.run_test(command.clone(), &TestStdio::null())
+			.await
+			.expect("run probe");
+		fs::read_to_string(&out).expect("probe output")
+	};
+	assert_eq!(run("0").await, "7", "control: the shell's own search runs the probe");
+	assert_eq!(run("1").await, "7");
+}
+
 /// The per-run env is the command's only: exported to what it runs, then
 /// every name is back to what it was, and shell-owned names are not
 /// overridden.
