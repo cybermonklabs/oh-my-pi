@@ -46,6 +46,8 @@ jobs:
           cp ../../.github/seance-try/seance/index.ts src/seance-types-check.ts
           "$HOME/.bun/bin/bun" run check:types > "$RUNNER_TEMP/types.txt" 2>&1 || true
           echo "TYPES: $(grep -c 'seance-types-check' "$RUNNER_TEMP/types.txt" || true) lines name the extension; last lines:"; tail -n 25 "$RUNNER_TEMP/types.txt"
+          echo 'const wrong: number = "x"; void wrong;' >> src/seance-types-check.ts
+          "$HOME/.bun/bin/bun" run check:types 2>&1 | grep -c 'seance-types-check' | sed 's/^/CONTROL with a planted type error, lines that name the file: /' || true
           rm src/seance-types-check.ts
       - name: the two tries
         run: |

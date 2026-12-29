@@ -46,6 +46,8 @@ const text = (content: unknown): string =>
 export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): void {
 	if (loadBundledAgents().some(agent => agent.name === AGENT)) return;
 	const omp = pi.pi;
+	// The only way for an extension to supply an agent that the `task` tool lists. It holds for the life of the
+	// session: a later edit of the `extensions` setting takes effect in the next one.
 	const roots = cfgExtensions.get(omp.settings);
 	if (!roots.includes(AGENT_ROOT)) cfgExtensions.override(omp.settings, [...roots, AGENT_ROOT]);
 
