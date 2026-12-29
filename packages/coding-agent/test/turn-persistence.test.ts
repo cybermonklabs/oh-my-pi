@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { convertToColdEntry, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
@@ -120,7 +120,7 @@ describe("TurnPersistenceIndex", () => {
 	// A copy holds the message object of its original, so an edit of either is one of both. If this regresses, the
 	// branch's message at its new time is taken as not stored and written again, and one at the old time as stored.
 	describe("over a message an entry shares with its copy", () => {
-		const at = (timestamp: number): AgentMessage => ({ role: "user", content: "repeat", timestamp });
+		const at = (timestamp: number): UserMessage => ({ role: "user", content: "repeat", timestamp });
 		const moveTo = (session: SessionManager, id: string, timestamp: number) =>
 			session.updateEntryBody(id, entry => {
 				if (entry.type === "message") entry.message.timestamp = timestamp;

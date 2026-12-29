@@ -134,6 +134,10 @@ describe("report bundle logs", () => {
 				const excluded = `${root}${path.sep}odd${path.sep}..${path.sep}session-main${path.sep}Excluded.jsonl`;
 				await storage.writeText(excluded, '{"type":"session","version":3,"id":"excluded-session","cwd":"/"}\n');
 				await storage.load?.({ paths: [excluded] });
+				await storage.writeText(
+					path.join(root, "session-main", "Back\\slash.jsonl"),
+					'{"type":"session","version":3,"id":"backslash-session","cwd":"/"}\n',
+				);
 			}
 			await storage.writeText(
 				path.join(root, "session-main", "local", "copied.jsonl"),
@@ -151,6 +155,7 @@ describe("report bundle logs", () => {
 				...Array.from({ length: 1500 }, (_, i) => record(`filler ${i}`)),
 				record("main late", "main-session"),
 				record("excluded alias", "excluded-session"),
+				record("not a subagent path", "backslash-session"),
 			];
 			await writeLog(`omp.${localDay(new Date())}.4242.log`, `${lines.join("\n")}\n`);
 

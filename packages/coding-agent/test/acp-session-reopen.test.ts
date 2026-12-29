@@ -450,54 +450,50 @@ describe.each(LEASE_BACKENDS)("reopening a session of a shared $adapter store fr
 		return copy;
 	}
 
-	test(
-		"ACP resumes the newer indexed external copy at .omp-sessions/work",
-		async () => {
-			const world = await createSharedWorld();
-			const { db, storage, sessionId } = world;
-			const copy = world.join(".omp-sessions", "work");
-			await fs.mkdir(path.dirname(copy));
-			await storeNewerCopy(world, copy);
-			await db.sql(`INSERT INTO ${db.table}_ids (path, session_id) VALUES (@1, @2)`, [copy, sessionId]);
-			const original = await storage.readText(copy);
-			const last = JSON.parse(original.trimEnd().split("\n").at(-1)!);
-			const time = Date.parse(last.timestamp) + 60_000;
-			const turn = {
-				type: "message",
-				id: "backup-only",
-				parentId: last.id,
-				timestamp: new Date(time).toISOString(),
-				message: { role: "user", content: "backup-only life", timestamp: time },
-			};
-			const backup = `${copy}.1.bak`;
-			await storage.writeText(backup, `${original}${JSON.stringify(turn)}\n`);
-			const rows = await db.sql(`SELECT path FROM ${db.table}_ids WHERE session_id = @1`, [sessionId]);
-			expect(rows.map(row => row.path).sort()).toEqual([world.file, copy, backup].sort());
-			const sent: SentStatement[] = [];
-			let lookup = false;
-			const reader = await db.open({
-				claims: false,
-				createTable: false,
-				load: false,
-				wrap: client => recordingClient(client, sent, { recording: () => lookup }),
-			});
-			setDefaultSessionStorage(reader);
-			const host = world.start(undefined, () => {
-				lookup = false;
-			});
-			lookup = true;
-			await host.agent.resumeSession({ sessionId, cwd: world.dirA, mcpServers: [] });
+	test("ACP resumes the newer indexed external copy at .omp-sessions/work", async () => {
+		const world = await createSharedWorld();
+		const { db, storage, sessionId } = world;
+		const copy = world.join(".omp-sessions", "work");
+		await fs.mkdir(path.dirname(copy));
+		await storeNewerCopy(world, copy);
+		await db.sql(`INSERT INTO ${db.table}_ids (path, session_id) VALUES (@1, @2)`, [copy, sessionId]);
+		const original = await storage.readText(copy);
+		const last = JSON.parse(original.trimEnd().split("\n").at(-1)!);
+		const time = Date.parse(last.timestamp) + 60_000;
+		const turn = {
+			type: "message",
+			id: "backup-only",
+			parentId: last.id,
+			timestamp: new Date(time).toISOString(),
+			message: { role: "user", content: "backup-only life", timestamp: time },
+		};
+		const backup = `${copy}.1.bak`;
+		await storage.writeText(backup, `${original}${JSON.stringify(turn)}\n`);
+		const rows = await db.sql(`SELECT path FROM ${db.table}_ids WHERE session_id = @1`, [sessionId]);
+		expect(rows.map(row => row.path).sort()).toEqual([world.file, copy, backup].sort());
+		const sent: SentStatement[] = [];
+		let lookup = false;
+		const reader = await db.open({
+			claims: false,
+			createTable: false,
+			load: false,
+			wrap: client => recordingClient(client, sent, { recording: () => lookup }),
+		});
+		setDefaultSessionStorage(reader);
+		const host = world.start(undefined, () => {
 			lookup = false;
-			expect(host.session().sessionManager.getSessionFile()).toBe(copy);
-			expect(sent.filter(({ sql }) => /^SELECT path, mtime_ms, byte_len FROM \S+$/.test(sql))).toEqual([]);
-			expect(sent.filter(({ sql }) => sql.startsWith("SELECT f.path AS path, "))).toHaveLength(1);
-			await host.prompt(sessionId, "next life");
-			expect(world.requests.at(-1)).toContain("first life");
-			expect(world.requests.at(-1)).toContain("later life");
-			expect(world.requests.at(-1)).not.toContain("backup-only life");
-		},
-		30_000,
-	);
+		});
+		lookup = true;
+		await host.agent.resumeSession({ sessionId, cwd: world.dirA, mcpServers: [] });
+		lookup = false;
+		expect(host.session().sessionManager.getSessionFile()).toBe(copy);
+		expect(sent.filter(({ sql }) => /^SELECT path, mtime_ms, byte_len FROM \S+$/.test(sql))).toEqual([]);
+		expect(sent.filter(({ sql }) => sql.startsWith("SELECT f.path AS path, "))).toHaveLength(1);
+		await host.prompt(sessionId, "next life");
+		expect(world.requests.at(-1)).toContain("first life");
+		expect(world.requests.at(-1)).toContain("later life");
+		expect(world.requests.at(-1)).not.toContain("backup-only life");
+	}, 30_000);
 
 	it.skipIf(backend.adapter !== "postgres" || backend.url === undefined).each(["id row", "own directory"] as const)(
 		"an externally provisioned ACP lookup opens the newest copy from its %s without a session-table scan",

@@ -282,6 +282,7 @@ async function collectSessionIds(
 		for (const [relative, file] of selectedTranscripts) {
 			let current = relative;
 			while (isSubSessionTranscriptName(path.basename(current)) && selectedTranscripts.has(current)) {
+				if (path.basename(current).includes("\\")) break;
 				const parent = path.dirname(current);
 				if (parent === ".") {
 					const loaded = await loadSessionFile(file, storage).catch(() => undefined);

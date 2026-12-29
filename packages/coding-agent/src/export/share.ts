@@ -41,6 +41,7 @@ import { collectJsonRegexSecretValues, mapJsonStrings } from "../secrets/placeho
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "../session/append-only-system-prompt";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
 import { isBlobRef } from "../session/blob-store";
+import { dropOldResumeRecord, holdsOldResumeRecord } from "../session/old-resume-records";
 import type { SessionManager } from "../session/session-manager";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { SubSession } from "../session/sub-sessions";
@@ -117,7 +118,11 @@ function omitShareReplayProvenance(data: SessionData, obfuscated: boolean): void
 	// The viewer does not need local replay provenance. Replace entries in the snapshot's array, not in the journal.
 	for (let index = 0; index < data.entries.length; index++) {
 		const entry = data.entries[index];
-		if (entry.type === "message" && entry.message.role === "assistant") {
+		if (holdsOldResumeRecord(entry)) {
+			const shared = { ...entry };
+			dropOldResumeRecord(shared);
+			data.entries[index] = shared;
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
 			if (!Object.hasOwn(entry.message, "responsesReasoningEpoch")) continue;
 			const { responsesReasoningEpoch: _localEpoch, ...message } = entry.message;
 			data.entries[index] = { ...entry, message };

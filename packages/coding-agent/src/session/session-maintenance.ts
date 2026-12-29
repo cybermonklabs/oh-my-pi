@@ -5756,9 +5756,6 @@ export class SessionMaintenance {
 				: -1;
 			const sentMessages =
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
-			// The reader can stand on a compaction before the active model's cut, whose archive entry the branch from
-			// that cut leaves out. The loaded branch holds it: on a partial manager the read above refuses a reader
-			// whose context reads an entry from before the loaded part.
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
 				tokenizer.countMessages(

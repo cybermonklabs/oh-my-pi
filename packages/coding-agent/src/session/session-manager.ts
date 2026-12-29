@@ -11097,10 +11097,6 @@ export class SessionManager {
 		}
 	}
 
-	/**
-	 * {@link #noteChanged} for a change a write's publication makes (a patch record emptied, a compaction's resume
-	 * record set): it leaves the values the cold rules read as they were, so the cut holds.
-	 */
 	#notePublished(changed: SessionEntry): void {
 		this.#recoolCandidates.add(changed);
 		for (const index of this.#entryIndexes.values()) index.changed?.(changed);

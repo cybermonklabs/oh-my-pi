@@ -254,7 +254,7 @@ export interface SessionBlobTier {
 	markReferencesComplete?(): Promise<void>;
 	/**
 	 * Add references without claiming the session: a backfill must cover sessions another process holds too.
-	 * Only hashes the tier holds are referenced, with the same blob-row locks as an ordinary reference write.
+	 * Every hash is referenced, including one the tier lacks. Existing blob rows take the ordinary reference-write locks.
 	 */
 	backfillReferences?(sessionPath: string, hashes: readonly string[]): Promise<void>;
 	/** Of `hashes`, those named by any reference. */

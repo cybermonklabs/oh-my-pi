@@ -422,6 +422,15 @@ describe("buildShareSnapshot", () => {
 			"u1",
 			{ cwd: tempDir.path() },
 		);
+		for (const obfuscator of [undefined, redactor(secret)]) {
+			const flat = JSON.stringify(
+				buildShareSnapshot(manager({ header, entries: [...entries], leafId: "u1" }), { obfuscator }),
+			);
+			expect(flat).not.toContain(secret);
+			expect(flat).not.toContain('"resume"');
+			expect(flat).toContain("what came before");
+			expect(compaction).toHaveProperty("resume");
+		}
 		const file = tempDir.join("old.jsonl");
 		const stored = `${[header, ...entries].map(record => JSON.stringify(record)).join("\n")}\n`;
 		await Bun.write(file, stored);

@@ -3,7 +3,7 @@
  * (`session-entry-indexes.ts`): they answer from memory until the session announces a change that may reach them. A
  * change that names an entry drops that entry's marks, and a change that names none drops the marks of every entry
  * the instance noted; the first read of a dropped mark records the entry's marks again from its fields. A new entry
- * list (an open, a reload, a splice of older history, a fork copy, a rollback) changes no entry's content, so the
+ * list (an open, a reload, a fork copy, a rollback) changes no entry's content, so the
  * marks stay. The session manager imports this module, so every manager has the index from its creation.
  */
 import { dropChangedColdMarks } from "./cold-entries";

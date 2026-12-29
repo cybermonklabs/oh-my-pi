@@ -1230,10 +1230,10 @@ export interface SessionStorage {
 	sessionClaimHolder?(sessionId: string): Promise<SessionClaimHolder | undefined>;
 	/**
 	 * End each write to `sessionPath`'s wait for its claim by `until`, a `performance.now()` time, or as before with
-	 * `undefined`. After its wait for a lapsed claim's next heartbeat the write runs, and the lease check in its
-	 * transaction still decides; after its wait for a lock that keeps an unanswered claim out it is refused. It lets a
-	 * session that sends a refused write again end by one deadline (see {@link SessionLeaseFenceTimeoutError}). Only
-	 * backends whose claims can lapse implement it.
+	 * `undefined`. After its wait for a lapsed claim's next heartbeat the lease check in its transaction still decides;
+	 * on PostgreSQL the store first confirms the claim under its advisory lock, and refuses the write while it cannot.
+	 * A lock that keeps an unanswered claim out also refuses the write. A session retrying a refused write can thus
+	 * end by one deadline (see {@link SessionLeaseFenceTimeoutError}). Only backends whose claims can lapse implement it.
 	 */
 	boundLeaseWait?(sessionPath: string, until: number | undefined): void;
 	/**
