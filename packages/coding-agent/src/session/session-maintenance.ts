@@ -4752,7 +4752,16 @@ export class SessionMaintenance {
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 		};
 		const projected = [...branch, pending];
-		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
+		// `branch` is the session's branch and `pending` links to its leaf, so the projection is the path the build would
+		// walk, and the build reads it as it is. Not when an entry of the branch already has the projection's id (an
+		// imported session can hold one): the walk from `pending` then stops at that entry, and the build walks. Nor when
+		// the leaf's id is empty: the walk follows no empty parent id, so it stops at `pending`.
+		const isPath =
+			leaf.id !== "" && branch.every(entry => entry.id !== pending.id) && branch[0]?.parentId !== pending.id;
+		const rebuilt = buildSessionContext(projected, undefined, undefined, {
+			...this.#contextBuildOptions,
+			...(isPath ? { branch: projected } : {}),
+		});
 		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
 	}
 
