@@ -661,6 +661,18 @@ function obfuscateAnthropicCompactionFiles(
 	return { ...payload, filesText, retainedFiles };
 }
 
+/**
+ * Whether `message` is one whose content the outbound boundary masks: a user message, a tool result
+ * or a developer message. A developer message carries custom and hook messages, among them text no
+ * one in the session wrote: a background job's output (`async-result`), a peer's IRC message, an
+ * extension's message. Only a system prompt change and a tool declaration pass as they are, as the
+ * system prompt and the tool schemas do.
+ */
+function masksContent(message: Message): message is UserFacingMessage {
+	if (message.role === "user" || message.role === "toolResult") return true;
+	return message.role === "developer" && message.promptChange !== true && message.additionalTools === undefined;
+}
+
 function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages: Message[]): SecretValueSet {
 	const values = new SecretValueSet();
 	const addText = (text: string | undefined): void => {
@@ -693,14 +705,8 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
 			}
 			continue;
 		}
-		if (
-			message.role !== "user" &&
-			message.role !== "toolResult" &&
-			!(message.role === "developer" && message.attribution === "user")
-		) {
-			continue;
-		}
-		const target = message as UserFacingMessage;
+		if (!masksContent(message)) continue;
+		const target = message;
 		if (typeof target.content === "string") {
 			addText(target.content);
 			continue;
@@ -713,8 +719,8 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
 }
 
 /**
- * Redact secrets from outbound messages. User messages, tool results, and
- * user-authored developer messages (e.g. `@file` mentions) are obfuscated.
+ * Redact secrets from outbound messages. User messages, tool results and developer messages are
+ * obfuscated, except a system prompt change and a tool declaration (see {@link masksContent}).
  * Assistant replay content is re-obfuscated too, because session restoration
  * expands keyed placeholders locally before the next provider request. Inline
  * image bytes are never walked.
@@ -748,18 +754,14 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
 				current = replay;
 			}
 		}
-		if (
-			current.role !== "user" &&
-			current.role !== "toolResult" &&
-			!(current.role === "developer" && current.attribution === "user")
-		) {
+		if (!masksContent(current)) {
 			if (current.role !== "assistant") return current;
 			const content = obfuscateAssistantContentForReplay(obfuscator, current.content, sharedRegexSecretValues);
 			if (content === current.content) return current;
 			changed = true;
 			return { ...current, content };
 		}
-		const target = current as UserFacingMessage;
+		const target = current;
 		if (typeof target.content === "string") {
 			const content = obfuscator.obfuscate(target.content, sharedRegexSecretValues);
 			if (content === target.content) return current;

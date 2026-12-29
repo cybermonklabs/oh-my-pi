@@ -418,13 +418,12 @@ describe("SecretObfuscator regex behavior", () => {
 			toolResultMsg,
 		]);
 
-		// User-facing content and assistant replay fields are redacted.
+		// User-facing content, developer messages and assistant replay fields are redacted.
 		expect(JSON.stringify(obfuscated[0])).not.toContain(secret);
+		expect(JSON.stringify(obfuscated[1])).not.toContain(secret);
 		expect(JSON.stringify(obfuscated[2])).not.toContain(secret);
 		expect(JSON.stringify(obfuscated[3])).not.toContain(secret);
 		expect(JSON.stringify(obfuscated[4])).not.toContain(secret);
-		// System developer reminders remain untouched.
-		expect(obfuscated[1]).toBe(systemDeveloperMsg);
 	});
 
 	it("obfuscates file metadata on a replayed compaction payload but keeps the block verbatim", () => {
