@@ -6024,6 +6024,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			admits: requests.some(request => request.admits)
 				? (candidate, signal) => listedBy.get(candidate)?.admits?.(candidate, signal) ?? true
 				: undefined,
+			defers: candidate => listedBy.get(candidate)?.defers?.(candidate),
 		};
 	}
 
