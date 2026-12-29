@@ -1108,7 +1108,7 @@ async function withinBound(
 		clearTimeout(timer);
 	}
 	const waits = await Promise.all(fixtures.map(async db => `Fixture ${db.table}: ${await db.waits()}`));
-	const cause = `${hook} ran out its ${boundMs} ms bound. ${waits.join(" ") || "It had opened no fixture yet."}`;
+	const cause = `UNKNOWN: ${hook} ran out its ${boundMs} ms bound. ${waits.join(" ") || "It had opened no fixture yet."}`;
 	console.error(cause);
 	const stopped = await Promise.allSettled(fixtures.map(db => db.stop()));
 	const failures = stopped.flatMap(outcome => (outcome.status === "rejected" ? [messageOf(outcome.reason)] : []));
@@ -1141,8 +1141,9 @@ function together(hook: string, failures: ReadonlyArray<readonly [what: string, 
  * The fixtures whose tables a row's hooks make before the row and drop after it, so that the row's own timeout and
  * windows cover only the lock waits it asserts: a CREATE or DROP TABLE waits for the server to flush its data
  * dictionary, which on a node busy with I/O took seconds a table. Each hook runs under `boundMs`. One that runs it out
- * logs and throws the statements it waits on and whose locks those are, and stops its fixtures, so that none of its
- * statements runs on into the next row. Give either hook {@link RowTables.hookMs} as Bun's timeout.
+ * logs and throws, as UNKNOWN (its row's own bound did not decide it), the statements it waits on and whose locks
+ * those are, and stops its fixtures, so that none of its statements runs on into the next row. Give either hook
+ * {@link RowTables.hookMs} as Bun's timeout.
  */
 export class RowTables {
 	readonly #name: string;

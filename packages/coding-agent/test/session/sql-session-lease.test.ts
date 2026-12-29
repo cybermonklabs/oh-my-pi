@@ -687,112 +687,128 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 30_000);
 
-		it("ends a claim's validity at its heartbeat's send time plus the self-fence, however late the answer", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const lease = { expiryMs: 4000, heartbeatMs: 500 };
-			const validityMs = lease.expiryMs - lease.heartbeatMs;
-			const answerDelayMs = 5000;
-			let delaying = false;
-			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
-			// A write's fence: the first statement that reads its lease row inside its transaction.
-			const fence = new RegExp(`^SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id`);
-			/** When the first write from `delaying` on sent its fence. */
-			let fenceSentAt: number | undefined;
-			// The heartbeat reaches the database at once; only its answer is late.
-			const lateAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
-				const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-					async unsafe(query, values) {
-						const delay = delaying && heartbeat.test(query);
-						if (delaying && fence.test(query)) fenceSentAt ??= Date.now();
-						const result = await executor.unsafe(query, values);
-						if (delay) await Bun.sleep(answerDelayMs);
-						return result;
-					},
-				});
-				return {
-					options: client.options,
-					unsafe: late(client).unsafe,
-					transaction: callback => client.transaction(transaction => callback(late(transaction))),
-					end: () => client.end?.() ?? Promise.resolve(),
-					...reserveWrapped(client, late),
-				};
-			};
-			const storage = await db.open({ lease, wrap: lateAnswers });
-			const first = sessionFile(db);
-			const second = sessionFile(db, OTHER_ID);
-			const releases = [
-				await storage.acquireSessionClaim?.(ID, first),
-				await storage.acquireSessionClaim?.(OTHER_ID, second),
-			];
-			await storage.writeText(first, transcript(ID, "one"));
-			await storage.writeText(second, transcript(OTHER_ID, "two"));
-			await Bun.sleep(lease.heartbeatMs * 3);
-
-			const t0 = Date.now();
-			delaying = true;
-			// Within the validity the last answered heartbeat gave, a write goes out at once: it sends its fence without
-			// waiting for a heartbeat. The bound ends at the fence, not at the write's end: a durable server's log flush
-			// held a COMMIT for up to 2 s, and a fence waits for a heartbeat's COMMIT that holds the lease row.
-			await storage.writeText(first, transcript(ID, "early"));
-			if (fenceSentAt === undefined) throw new Error("UNKNOWN: the early write sent no fence this row could see");
-			expect(fenceSentAt - t0).toBeLessThan(1000);
-
-			// Every heartbeat sent from t0 on is answered 5 s late, so validity ends by t0 + 3.5 s + 0.5 s.
-			await Bun.sleep(t0 + validityMs + lease.heartbeatMs + 200 - Date.now());
-			const late = storage.writeText(second, transcript(OTHER_ID, "late"));
-			// By now a heartbeat sent after t0 has been answered; its answer did not extend the validity.
-			await Bun.sleep(t0 + lease.heartbeatMs + answerDelayMs + 1000 - Date.now());
-			expect((await db.row(second))?.content).not.toContain("late");
-			delaying = false;
-			await late;
-			expect((await db.row(second))?.content).toContain("late");
-			for (const release of releases) release?.();
-		}, 30_000);
-
-		it("keeps its claim when its own heartbeat's answer is slow: on PostgreSQL the heartbeat's one query carried its COMMIT, so its row lock is gone before its answer arrives; on MySQL the heartbeat runs outside a transaction and holds no lock", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const lease = { expiryMs: 20_000, heartbeatMs: 500 };
-			const answerDelayMs = 4000;
-			let delaying = false;
-			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
-			// Each heartbeat reaches the database at once; its answer comes back 4 s later, as on a slow network.
-			// On PostgreSQL the heartbeat's whole transaction, COMMIT included, is one query, so the server frees the
-			// row lock when it commits, before the 4 s delay. On MySQL the heartbeat is two autocommit statements, so
-			// the row lock is freed at once and the delay is network-only.
-			const slowAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
-				const slow = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-					async unsafe(query, values) {
-						const delay = delaying && heartbeat.test(query);
-						const result = await executor.unsafe(query, values);
-						if (delay) await Bun.sleep(answerDelayMs);
-						return result;
-					},
-				});
-				return {
-					options: client.options,
-					unsafe: slow(client).unsafe,
-					transaction: callback => client.transaction(transaction => callback(slow(transaction))),
-					end: () => client.end?.() ?? Promise.resolve(),
-					...reserveWrapped(client, slow),
-				};
-			};
-			const storage = await db.open({ lease, wrap: slowAnswers });
-			const file = sessionFile(db);
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			delaying = true;
-			// A heartbeat is out, its answer still on the way back.
-			await Bun.sleep(lease.heartbeatMs * 2);
-			const outcome = await storage.writeText(file, transcript(ID, "during the slow answer")).then(
-				() => "written",
-				(err: unknown) => String(err),
+		// The two rows' tables are made before each row and dropped after it (see {@link RowTables}), so their 30 s holds
+		// the heartbeat answers they delay, not a store's first open or its drop. On MariaDB both ran out their 30 s, one
+		// after the other, in one run of the file whose rows took 239 s against 104 to 126 s in its five repeats (the rows
+		// took 9.8 to 11.3 s and 1.1 to 1.6 s there; 20261229T020104Z-f49d769f-9994).
+		describe("with their tables made before the heartbeats", () => {
+			const tables = new RowTables(`lease rows (${adapter}) > heartbeat answers`, TABLES_BOUND_MS);
+			let db: LeaseDb;
+			beforeEach(
+				() =>
+					tables.make(async open => {
+						db = await open(adapter, url ?? "");
+						await db.open({ lease: STILL });
+					}),
+				tables.hookMs,
 			);
-			delaying = false;
-			expect({ outcome, lost: storage.sessionClaimLost?.(ID) }).toEqual({ outcome: "written", lost: false });
-			expect((await db.row(file))?.content).toBe(transcript(ID, "during the slow answer"));
-			release?.();
-		}, 30_000);
+			afterEach(() => tables.drop(), tables.hookMs);
+
+			it("ends a claim's validity at its heartbeat's send time plus the self-fence, however late the answer", async () => {
+				const lease = { expiryMs: 4000, heartbeatMs: 500 };
+				const validityMs = lease.expiryMs - lease.heartbeatMs;
+				const answerDelayMs = 5000;
+				let delaying = false;
+				const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
+				// A write's fence: the first statement that reads its lease row inside its transaction.
+				const fence = new RegExp(`^SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id`);
+				/** When the first write from `delaying` on sent its fence. */
+				let fenceSentAt: number | undefined;
+				// The heartbeat reaches the database at once; only its answer is late.
+				const lateAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
+					const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+						async unsafe(query, values) {
+							const delay = delaying && heartbeat.test(query);
+							if (delaying && fence.test(query)) fenceSentAt ??= Date.now();
+							const result = await executor.unsafe(query, values);
+							if (delay) await Bun.sleep(answerDelayMs);
+							return result;
+						},
+					});
+					return {
+						options: client.options,
+						unsafe: late(client).unsafe,
+						transaction: callback => client.transaction(transaction => callback(late(transaction))),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, late),
+					};
+				};
+				const storage = await db.open({ lease, wrap: lateAnswers });
+				const first = sessionFile(db);
+				const second = sessionFile(db, OTHER_ID);
+				const releases = [
+					await storage.acquireSessionClaim?.(ID, first),
+					await storage.acquireSessionClaim?.(OTHER_ID, second),
+				];
+				await storage.writeText(first, transcript(ID, "one"));
+				await storage.writeText(second, transcript(OTHER_ID, "two"));
+				await Bun.sleep(lease.heartbeatMs * 3);
+
+				const t0 = Date.now();
+				delaying = true;
+				// Within the validity the last answered heartbeat gave, a write goes out at once: it sends its fence without
+				// waiting for a heartbeat. The bound ends at the fence, not at the write's end: a durable server's log flush
+				// held a COMMIT for up to 2 s, and a fence waits for a heartbeat's COMMIT that holds the lease row.
+				await storage.writeText(first, transcript(ID, "early"));
+				if (fenceSentAt === undefined) throw new Error("UNKNOWN: the early write sent no fence this row could see");
+				expect(fenceSentAt - t0).toBeLessThan(1000);
+
+				// Every heartbeat sent from t0 on is answered 5 s late, so validity ends by t0 + 3.5 s + 0.5 s.
+				await Bun.sleep(t0 + validityMs + lease.heartbeatMs + 200 - Date.now());
+				const late = storage.writeText(second, transcript(OTHER_ID, "late"));
+				// By now a heartbeat sent after t0 has been answered; its answer did not extend the validity.
+				await Bun.sleep(t0 + lease.heartbeatMs + answerDelayMs + 1000 - Date.now());
+				expect((await db.row(second))?.content).not.toContain("late");
+				delaying = false;
+				await late;
+				expect((await db.row(second))?.content).toContain("late");
+				for (const release of releases) release?.();
+			}, 30_000);
+
+			it("keeps its claim when its own heartbeat's answer is slow: on PostgreSQL the heartbeat's one query carried its COMMIT, so its row lock is gone before its answer arrives; on MySQL the heartbeat runs outside a transaction and holds no lock", async () => {
+				const lease = { expiryMs: 20_000, heartbeatMs: 500 };
+				const answerDelayMs = 4000;
+				let delaying = false;
+				const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
+				// Each heartbeat reaches the database at once; its answer comes back 4 s later, as on a slow network.
+				// On PostgreSQL the heartbeat's whole transaction, COMMIT included, is one query, so the server frees the
+				// row lock when it commits, before the 4 s delay. On MySQL the heartbeat is two autocommit statements, so
+				// the row lock is freed at once and the delay is network-only.
+				const slowAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
+					const slow = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+						async unsafe(query, values) {
+							const delay = delaying && heartbeat.test(query);
+							const result = await executor.unsafe(query, values);
+							if (delay) await Bun.sleep(answerDelayMs);
+							return result;
+						},
+					});
+					return {
+						options: client.options,
+						unsafe: slow(client).unsafe,
+						transaction: callback => client.transaction(transaction => callback(slow(transaction))),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, slow),
+					};
+				};
+				const storage = await db.open({ lease, wrap: slowAnswers });
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				delaying = true;
+				// A heartbeat is out, its answer still on the way back.
+				await Bun.sleep(lease.heartbeatMs * 2);
+				const outcome = await storage.writeText(file, transcript(ID, "during the slow answer")).then(
+					() => "written",
+					(err: unknown) => String(err),
+				);
+				delaying = false;
+				expect({ outcome, lost: storage.sessionClaimLost?.(ID) }).toEqual({ outcome: "written", lost: false });
+				expect((await db.row(file))?.content).toBe(transcript(ID, "during the slow answer"));
+				release?.();
+			}, 30_000);
+		});
 		it.skipIf(adapter !== "postgres")(
 			"holds no lease row lock while its process is stalled: its transaction committed in its one round trip",
 			async () => {
@@ -995,13 +1011,26 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await storage.drain();
 				// As a pooled server connection another client set read-only and never reset.
 				await single.unsafe("SET default_transaction_read_only = on");
-				await Bun.sleep(lease.heartbeatMs * 5);
-				const [refreshed] = await db.leases(ID);
+				// A refresh is a heartbeat that commits after the SET: it moves the row's heartbeat_at. The row polls the real
+				// server for one, for as long as the lease lasts without it, and asserts no heartbeat age: on a node short of
+				// CPU or I/O the server recorded no heartbeat for 0.9 to 1.6 s with the lease held
+				// (20261229T020056Z-1297e492-6d62).
+				const heartbeatAt = async (): Promise<string> => {
+					const [row] = await db.sql(`SELECT heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
+					return String(row?.heartbeat_at);
+				};
+				const before = await heartbeatAt();
+				let after = before;
+				const until = performance.now() + lease.expiryMs;
+				while (after === before && refusedStatements === 0 && performance.now() < until) {
+					await Bun.sleep(lease.heartbeatMs);
+					after = await heartbeatAt();
+				}
 				expect({
-					refreshedWithin: (refreshed?.ageMs ?? Number.POSITIVE_INFINITY) < lease.heartbeatMs * 3,
+					refreshed: after !== before,
 					lost: storage.sessionClaimLost?.(ID),
 					refusedStatements,
-				}).toEqual({ refreshedWithin: true, lost: false, refusedStatements: 0 });
+				}).toEqual({ refreshed: true, lost: false, refusedStatements: 0 });
 				release?.();
 				await storage.drain();
 				await single.end();
@@ -1593,39 +1622,59 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}, 60_000);
 		});
 
-		it(`refuses a write past the fence's lock bound and ${adapter === "postgres" ? "keeps" : "loses"} the claim`, async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			const unlock = await db.lockLeaseRow(ID);
-			let outcome: unknown;
-			let elapsedMs = 0;
-			try {
-				const started = performance.now();
-				outcome = await Promise.race([
-					storage.writeText(file, transcript(ID, "while the row is locked")).then(
-						() => "written",
-						(err: unknown) => err,
-					),
-					Bun.sleep(10_000).then(() => "still waiting"),
-				]);
-				elapsedMs = performance.now() - started;
-			} finally {
-				await unlock();
-			}
-			expect({
-				refused: adapter === "postgres" ? isSessionStoreOutage(outcome) : outcome instanceof SessionLeaseLostError,
-				withinBound: elapsedMs < LOCK_SLACK_MS,
-				lost: storage.sessionClaimLost?.(ID),
-			}).toEqual({ refused: true, withinBound: true, lost: adapter !== "postgres" });
-			if (adapter === "postgres") expect(outcome).toMatchObject({ cause: { errno: "55P03" } });
-			await storage.drain().catch(() => undefined);
-			expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
-			release?.();
-		}, 30_000);
+		// The row's tables are made before it and dropped after it (see {@link RowTables}), so its 30 s holds the fence's
+		// lock wait and not a store's first open: one copy ran out the 30 s with no other sign, while the store's first
+		// open took up to 13.8 s on a node busy with I/O (20261229T015252Z-1297e492-32d9, 20261229T041119Z-1729d404-4828).
+		describe("with its tables made before the locked write", () => {
+			const tables = new RowTables(
+				`lease rows (${adapter}) > refuses a write past the fence's lock bound`,
+				TABLES_BOUND_MS,
+			);
+			let db: LeaseDb;
+			beforeEach(
+				() =>
+					tables.make(async open => {
+						db = await open(adapter, url ?? "");
+						await db.open({ lease: STILL });
+					}),
+				tables.hookMs,
+			);
+			afterEach(() => tables.drop(), tables.hookMs);
+
+			it(`refuses a write past the fence's lock bound and ${adapter === "postgres" ? "keeps" : "loses"} the claim`, async () => {
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const unlock = await db.lockLeaseRow(ID);
+				let outcome: unknown;
+				let elapsedMs = 0;
+				try {
+					const started = performance.now();
+					outcome = await Promise.race([
+						storage.writeText(file, transcript(ID, "while the row is locked")).then(
+							() => "written",
+							(err: unknown) => err,
+						),
+						Bun.sleep(10_000).then(() => "still waiting"),
+					]);
+					elapsedMs = performance.now() - started;
+				} finally {
+					await unlock();
+				}
+				expect({
+					refused:
+						adapter === "postgres" ? isSessionStoreOutage(outcome) : outcome instanceof SessionLeaseLostError,
+					withinBound: elapsedMs < LOCK_SLACK_MS,
+					lost: storage.sessionClaimLost?.(ID),
+				}).toEqual({ refused: true, withinBound: true, lost: adapter !== "postgres" });
+				if (adapter === "postgres") expect(outcome).toMatchObject({ cause: { errno: "55P03" } });
+				await storage.drain().catch(() => undefined);
+				expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
+				release?.();
+			}, 30_000);
+		});
 
 		it.skipIf(adapter !== "postgres")(
 			"opens, claims, heartbeats, writes and releases as a login that owns none of the tables",
