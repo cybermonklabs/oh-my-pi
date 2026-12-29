@@ -7,13 +7,15 @@ import {
 } from "@oh-my-pi/pi-tui/tools/bash";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
-import type {
-	AgentTool,
-	AgentToolContext,
-	AgentToolResult,
-	AgentToolUpdateCallback,
-	ToolApprovalDecision,
-	ToolTier,
+import {
+	type AgentTool,
+	type AgentToolContext,
+	type AgentToolResult,
+	type AgentToolUpdateCallback,
+	type ToolApprovalDecision,
+	type ToolTier,
+	toolErrorDetails,
+	withToolErrorDetails,
 } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { PipeStreams, type RunTraceHistory } from "@oh-my-pi/pi-natives";
@@ -471,6 +473,36 @@ async function settleBashTraceArtifacts(
 	return undefined;
 }
 
+/** The trace fields of a bash result's details ({@link bashTraceDetails}). */
+type BashTraceDetails = Pick<BashToolDetails, "trace" | "traceArtifact" | "traceIndex" | "traceArtifactError">;
+
+/**
+ * The trace fields of a settled run's details: its bounded trace, the trace artifact and its seek index once the run
+ * sealed them (`traceArtifacts`, from {@link settleBashTraceArtifacts}), or why the artifact could not be saved
+ * (`traceArtifactError`, from the executor's `onTraceArtifactError`; nothing then names its files, which are removed).
+ * A finished, timed-out or stopped run's result carries the same; a stopped run's rides on the error it throws
+ * ({@link withToolErrorDetails}), so the agent loop gives it to the call's result.
+ */
+function bashTraceDetails(
+	result: BashResult | BashInteractiveResult,
+	traceArtifacts: BashTraceArtifacts | undefined,
+	traceArtifactError: string | undefined,
+): BashTraceDetails {
+	const trace = "trace" in result ? result.trace : undefined;
+	return {
+		...(trace ? { trace } : {}),
+		...(trace && traceArtifacts
+			? { traceArtifact: `artifact://${traceArtifacts.traceId}`, traceIndex: `artifact://${traceArtifacts.indexId}` }
+			: {}),
+		...(traceArtifactError ? { traceArtifactError } : {}),
+	};
+}
+
+/** `error`, carrying `details` when they hold anything: the result of the call that threw it shows them. */
+function withStoppedRunDetails<E extends Error>(error: E, details: BashTraceDetails): E {
+	return Object.keys(details).length > 0 ? withToolErrorDetails(error, details) : error;
+}
+
 const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
 
 const bashSchemaBase = type({
@@ -869,6 +901,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		timeoutSec: number | undefined,
 		outputText: string,
 		traceArtifactId: string | undefined,
+		traceDetails: BashTraceDetails,
 	): void {
 		const captureNotice = result.artifactError ? `\n\n[${formatArtifactErrorNotice(result.artifactError)}]` : "";
 		const artifactNotices = formatUnfinishedArtifactNotices(result, traceArtifactId);
@@ -878,16 +911,25 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// the latter.
 			const out = normalizeResultOutput(result);
 			const annotated = out.startsWith("[Command cancelled]") ? out : out ? `${out}\n\n[Command aborted]` : out;
-			throw new ToolError(`${annotated || "Command aborted"}${captureNotice}${artifactNotices}`);
+			throw withStoppedRunDetails(
+				new ToolError(`${annotated || "Command aborted"}${captureNotice}${artifactNotices}`),
+				traceDetails,
+			);
 		}
 		if (result.timedOut === true) {
 			const out = normalizeResultOutput(result);
 			const message =
 				timeoutSec === undefined ? "Command timed out" : `Command timed out after ${timeoutSec} seconds`;
-			throw new ToolError(`${out ? `${out}\n\n[${message}]` : message}${captureNotice}`);
+			throw withStoppedRunDetails(
+				new ToolError(`${out ? `${out}\n\n[${message}]` : message}${captureNotice}`),
+				traceDetails,
+			);
 		}
 		if (result.exitCode === undefined) {
-			throw new ToolError(`${outputText}\n\nCommand failed: missing exit status${captureNotice}${artifactNotices}`);
+			throw withStoppedRunDetails(
+				new ToolError(`${outputText}\n\nCommand failed: missing exit status${captureNotice}${artifactNotices}`),
+				traceDetails,
+			);
 		}
 	}
 
@@ -906,6 +948,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			toolCallId?: string;
 			/** The run's trace artifact and its seek index, when the run sealed them (`settleBashTraceArtifacts`). */
 			traceArtifacts?: BashTraceArtifacts;
+			/** Why the run's trace artifact could not be saved (the executor's `onTraceArtifactError`). */
+			traceArtifactError?: string;
 		},
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const exitCode = result.exitCode;
@@ -958,12 +1002,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
 		// The executor bounds the settled trace (`settleRunTrace`): the result keeps it for the conversation's life,
 		// and a replay reads the whole run from the trace artifact the run sealed when that preview starts mid-run.
-		const trace = "trace" in result ? result.trace : undefined;
-		if (trace) details.trace = trace;
-		if (trace && options.traceArtifacts) {
-			details.traceArtifact = `artifact://${options.traceArtifacts.traceId}`;
-			details.traceIndex = `artifact://${options.traceArtifacts.indexId}`;
-		}
+		const traceDetails = bashTraceDetails(result, options.traceArtifacts, options.traceArtifactError);
+		Object.assign(details, traceDetails);
 
 		// Final-defense inline cap config, shared by the timeout and normal
 		// completion paths. The sink already bounds inline bodies to the spill
@@ -998,8 +1038,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			return timeoutBuilder.error().done();
 		}
 
-		// Non-timeout cancellations and missing exit status still propagate as thrown errors.
-		this.#throwIfUnfinished(result, timeoutSec, outputText, options.traceArtifacts?.traceId);
+		// Non-timeout cancellations and missing exit status still propagate as thrown errors, carrying the trace details.
+		this.#throwIfUnfinished(result, timeoutSec, outputText, options.traceArtifacts?.traceId, traceDetails);
 		await invalidateGithubCacheForBashResult(options.command, options.cwd, result);
 
 		// No-op for already-bounded output; see `inlineCap` above.
@@ -1191,6 +1231,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// The run's trace artifacts, allocated before it; settled (named or removed) once it returns.
 				let allocatedTrace: BashTraceArtifacts | undefined;
 				let traceSealed = false;
+				let traceArtifactError: string | undefined;
 				let traceSettled = false;
 				// Inside the try: every way out of the run settles `completion`, which a cancelled foreground wait awaits.
 				try {
@@ -1235,6 +1276,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						onTraceSealed: () => {
 							traceSealed = true;
 						},
+						onTraceArtifactError: error => {
+							traceArtifactError = error;
+						},
 						onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
 						streams,
 						onStart: probe => {
@@ -1259,6 +1303,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						replies: backgrounded ? undefined : replies,
 						toolCallId: options.toolCallId,
 						traceArtifacts,
+						traceArtifactError,
 					});
 					const finalText = this.#extractTextResult(finalResult);
 					latestText = finalText;
@@ -1286,9 +1331,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					if (!traceSettled) await settleBashTraceArtifacts(allocatedTrace, false);
 					const message = error instanceof Error ? error.message : String(error);
 					completion.resolve({ kind: "failed", error });
+					// A stopped run's last frame keeps what its error carries: the trace, its sealed artifact, or why it
+					// was not saved.
+					const stopped = toolErrorDetails(error);
 					// Only a cancel aborts the job's own signal (deadlines end in a timed-out result).
 					await report(message, {
 						...latestProgressDetails,
+						...(typeof stopped === "object" && stopped !== null ? stopped : {}),
 						async: { state: runSignal.aborted ? "cancelled" : "failed", jobId, type: "bash" },
 					});
 					throw error;
@@ -1657,8 +1706,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// cancel. A released job is never listed or delivered, so this call's error is the one place to name them.
 				const settled = await job.completion.promise;
 				autoBgManager.releaseForegroundJob(job.jobId);
-				throw new ToolAbortError(
-					settled.kind === "failed" ? renderError(settled.error) : job.getLatestText() || "Command aborted",
+				// Its result keeps the stopped run's trace and its sealed artifact, as a finished run's does.
+				throw withToolErrorDetails(
+					new ToolAbortError(
+						settled.kind === "failed" ? renderError(settled.error) : job.getLatestText() || "Command aborted",
+					),
+					settled.kind === "failed" ? toolErrorDetails(settled.error) : settled.result.details,
 				);
 			}
 			if (waitResult.kind !== "promoted") {
@@ -2011,6 +2064,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			!interactiveUi && emitFrame !== undefined && cfgDisplayShellVisualization.get(this.session.settings);
 		const allocatedTrace = showTrace ? await allocateBashTraceArtifacts(this.session) : undefined;
 		let traceSealed = false;
+		let traceArtifactError: string | undefined;
 		const wallTimeStart = performance.now();
 		let result: BashResult | BashInteractiveResult;
 		try {
@@ -2062,6 +2116,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						onTraceSealed: () => {
 							traceSealed = true;
 						},
+						onTraceArtifactError: error => {
+							traceArtifactError = error;
+						},
 						onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
 						onSessionShellBusy: () => pendingNotices.push(SESSION_SHELL_BUSY_NOTICE),
 					});
@@ -2090,10 +2147,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						: "Command aborted";
 				if (result.artifactError) message += `\n\n[${formatArtifactErrorNotice(result.artifactError)}]`;
 				message += formatUnfinishedArtifactNotices(result, traceArtifacts?.traceId);
+				// The error carries the stopped run's trace details: the call's result names its sealed artifact.
+				const traceDetails = bashTraceDetails(result, traceArtifacts, traceArtifactError);
 				if (signal?.aborted) {
-					throw new ToolAbortError(message);
+					throw withStoppedRunDetails(new ToolAbortError(message), traceDetails);
 				}
-				throw new ToolError(message);
+				throw withStoppedRunDetails(new ToolError(message), traceDetails);
 			}
 		}
 		return this.#buildCompletedResult(result, timeoutSec, {
@@ -2105,6 +2164,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			replies,
 			toolCallId,
 			traceArtifacts,
+			traceArtifactError,
 		});
 	}
 }

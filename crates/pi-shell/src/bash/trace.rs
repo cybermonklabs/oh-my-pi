@@ -13,6 +13,7 @@
 //! offset and byte length select its source from the original script.
 
 pub mod artifact;
+pub mod artifact_read;
 pub mod history;
 mod nodes;
 pub mod syntax;
@@ -274,7 +275,8 @@ pub struct Snapshot {
 	pub diags:             Vec<Diag>,
 	/// Bounded, ordered journal for replay and per-producer output.
 	pub history:           Vec<history::HistoryEvent>,
-	/// At least one journal entry/output byte was evicted by the caps.
+	/// `history` starts after the run's first entry: an entry was lost for
+	/// good, or the trace artifact holds it (`historySpilled`).
 	#[serde(rename = "historyTruncated", skip_serializing_if = "std::ops::Not::not")]
 	pub history_truncated: bool,
 	/// The entries lost for good, per limit that dropped them.
@@ -288,6 +290,14 @@ pub struct Snapshot {
 		serialize_with = "history::decimal::serialize"
 	)]
 	pub history_spilled:   u64,
+	/// Processes and runs whose parent link fell out of the trace's bounded
+	/// lineage tables; no entry is lost. A decimal string, absent when 0.
+	#[serde(
+		rename = "lineageDropped",
+		skip_serializing_if = "is_zero_u64",
+		serialize_with = "history::decimal::serialize"
+	)]
+	pub lineage_dropped:   u64,
 }
 
 /// A unit as the fold keeps it.
@@ -313,27 +323,32 @@ struct UnitState {
 
 #[derive(Debug)]
 struct Inner {
-	script:       BString,
-	seq:          u64,
-	status:       Option<i32>,
-	t_ns:         u64,
+	script:          BString,
+	seq:             u64,
+	status:          Option<i32>,
+	t_ns:            u64,
 	/// `t_ns` of the root `RunStart`, never a nested run's start.
-	origin:       Option<u64>,
-	run:          Option<RunId>,
-	root_vpid:    Option<Vpid>,
+	origin:          Option<u64>,
+	run:             Option<RunId>,
+	root_vpid:       Option<Vpid>,
 	/// Exact membership learned from engine fork events. Engine forks
 	/// emit `run: None`; API-created subshells have their own `RunId`.
-	vpids:        HashSet<Vpid>,
-	vpid_order:   VecDeque<Vpid>,
-	runs:         HashSet<RunId>,
-	run_order:    VecDeque<RunId>,
-	units:        Vec<UnitState>,
-	by_id:        HashMap<Vpid, HashMap<(Option<u32>, UnitId), u32>>,
-	diags:        Vec<Diag>,
-	journal:      history::Journal,
-	segment:      Option<SegmentState>,
-	next_segment: u32,
-	viz_cache:    viz::printer::Cache,
+	vpids:           HashSet<Vpid>,
+	vpid_order:      VecDeque<Vpid>,
+	runs:            HashSet<RunId>,
+	run_order:       VecDeque<RunId>,
+	units:           Vec<UnitState>,
+	by_id:           HashMap<Vpid, HashMap<(Option<u32>, UnitId), u32>>,
+	diags:           Vec<Diag>,
+	journal:         history::Journal,
+	/// Lineage table evictions: see [`Snapshot::lineage_dropped`].
+	lineage_dropped: u64,
+	/// What [`RunTrace::seal_history`] returned; once set, the trace takes
+	/// no more events.
+	sealed:          Option<Result<Option<u64>, String>>,
+	segment:         Option<SegmentState>,
+	next_segment:    u32,
+	viz_cache:       viz::printer::Cache,
 }
 
 /// Exact original byte region of one minimizer-planned segment. The
@@ -368,6 +383,9 @@ impl EventSink for SegmentObserver {
 
 	fn run_submitted(&self, run: RunId) {
 		let mut inner = self.trace.inner.lock();
+		if inner.sealed.is_some() {
+			return;
+		}
 		inner.run = Some(run);
 		inner.status = None;
 		inner.root_vpid = None;
@@ -410,24 +428,26 @@ impl RunTrace {
 	pub fn with_history(script: impl Into<BString>, sink: Option<artifact::HistorySink>) -> Self {
 		Self {
 			inner:   Mutex::new(Inner {
-				script:       script.into(),
-				seq:          0,
-				status:       None,
-				t_ns:         0,
-				origin:       None,
-				run:          None,
-				root_vpid:    None,
-				vpids:        HashSet::new(),
-				vpid_order:   VecDeque::new(),
-				runs:         HashSet::new(),
-				run_order:    VecDeque::new(),
-				units:        Vec::new(),
-				by_id:        HashMap::new(),
-				diags:        Vec::new(),
-				journal:      history::Journal::new(sink),
-				segment:      None,
-				next_segment: 0,
-				viz_cache:    viz::printer::Cache::default(),
+				script:          script.into(),
+				seq:             0,
+				status:          None,
+				t_ns:            0,
+				origin:          None,
+				run:             None,
+				root_vpid:       None,
+				vpids:           HashSet::new(),
+				vpid_order:      VecDeque::new(),
+				runs:            HashSet::new(),
+				run_order:       VecDeque::new(),
+				units:           Vec::new(),
+				by_id:           HashMap::new(),
+				diags:           Vec::new(),
+				journal:         history::Journal::new(sink),
+				lineage_dropped: 0,
+				sealed:          None,
+				segment:         None,
+				next_segment:    0,
+				viz_cache:       viz::printer::Cache::default(),
 			}),
 			version: AtomicU64::new(0),
 		}
@@ -447,6 +467,9 @@ impl RunTrace {
 	/// outcome and drained output. Real segment `RunEnds` remain in history.
 	pub fn finish_segments(&self, status: i32) {
 		let mut inner = self.inner.lock();
+		if inner.sealed.is_some() {
+			return;
+		}
 		inner.status = Some(status);
 		let root = inner.root_vpid;
 		for entry in inner.journal.entries.iter_mut().rev() {
@@ -484,35 +507,61 @@ impl RunTrace {
 		for unit in &mut inner.units {
 			derive_states(&mut unit.nodes, &unit.kids, ended);
 		}
-		serde_json::to_string(&SnapshotJson { inner: &inner, trailer: false })
+		serde_json::to_string(&SnapshotJson { inner: &inner, trailer: false, cut: 0 })
 			.expect("the snapshot serializes")
 	}
 
-	/// Complete the trace artifact: append the journal's retained entries
-	/// after the evicted ones, then the snapshot's other fields (without
-	/// `history` and `historySpilled`), and close it and its index. `None`
-	/// when no artifact was configured; otherwise the artifact's event count,
-	/// the same on each call.
+	/// The first write error of the trace artifact or its index
+	/// (`"trace artifact: <io error>"` or `"trace index: <io error>"`),
+	/// during the run or at seal; `None` while every write succeeded or when
+	/// no artifact was configured.
+	pub fn history_error(&self) -> Option<String> {
+		self.inner.lock().journal.error()
+	}
+
+	/// Complete the trace artifact: after the entries the journal appended
+	/// while the run went (its head), the newest retained entries that keep
+	/// the artifact and its index within the sink's `max_bytes` (its tail, at
+	/// least one entry), then the snapshot's other fields (without `history`
+	/// and `historySpilled`); close it and its index. Retained entries the
+	/// tail leaves out leave the journal and count under `artifactBytes`.
+	/// `None` when no artifact was configured; otherwise the artifact's event
+	/// count, the same on each call.
+	///
+	/// Once it returns, whatever the outcome, the trace takes no more events:
+	/// [`Self::snapshot`] is the sealed state, with the trailer's `seq`.
 	///
 	/// # Errors
-	/// A write failed, now or during the run: the artifact cannot be read,
-	/// and the entries it held count as dropped.
+	/// A write failed, now or during the run ([`Self::history_error`]): the
+	/// artifact cannot be read, the entries it held count as dropped under
+	/// the limits that evicted them, and the retained entries stay. A later
+	/// call returns the same error.
 	pub fn seal_history(&self) -> Result<Option<u64>, String> {
 		let mut inner = self.inner.lock();
+		if let Some(sealed) = &inner.sealed {
+			return sealed.clone();
+		}
 		let ended = inner.status.is_some();
 		for unit in &mut inner.units {
 			derive_states(&mut unit.nodes, &unit.kids, ended);
 		}
-		let trailer = serde_json::to_vec(&SnapshotJson { inner: &inner, trailer: true })
-			.map_err(|error| error.to_string())?;
-		inner.journal.seal(&trailer)
+		let model: &Inner = &inner;
+		let cut = model
+			.journal
+			.seal_cut(|cut| trailer_json(model, cut).len() as u64);
+		let trailer = trailer_json(model, cut);
+		let sealed = inner.journal.seal(cut, &trailer);
+		inner.sealed = Some(sealed.clone());
+		// The snapshot is the sealed state now, still at the trailer's `seq`.
+		self.version.fetch_add(1, Ordering::AcqRel);
+		sealed
 	}
 }
 
 impl EventSink for RunTrace {
 	fn run_submitted(&self, run: RunId) {
 		let mut inner = self.inner.lock();
-		if inner.run.is_none() {
+		if inner.run.is_none() && inner.sealed.is_none() {
 			inner.run = Some(run);
 		}
 	}
@@ -542,6 +591,9 @@ impl EventSink for RunTrace {
 
 	fn event(&self, ev: &Event<'_>) {
 		let mut inner = self.inner.lock();
+		if inner.sealed.is_some() {
+			return;
+		}
 		if inner.origin.is_none() {
 			if !matches!(ev.data, EventData::RunStart { .. })
 				|| ev.run().is_none()
@@ -580,6 +632,9 @@ impl EventSink for RunTrace {
 			return;
 		}
 		let mut inner = self.inner.lock();
+		if inner.sealed.is_some() {
+			return;
+		}
 		// The writer is bound to this capture generation. Child vprocs'
 		// genuine engine tags carry run=0 (their run queue is empty), so
 		// comparing tag.run with the root RunId would discard their bytes.
@@ -594,6 +649,9 @@ impl EventSink for RunTrace {
 
 	fn output_end(&self, t_ns: u64, fd: i32) {
 		let mut inner = self.inner.lock();
+		if inner.sealed.is_some() {
+			return;
+		}
 		let seq = inner.seq + 1;
 		let t = t_ns.saturating_sub(inner.origin.unwrap_or(t_ns));
 		if inner.journal.finish_output(seq, t, fd) {
@@ -628,7 +686,7 @@ impl Inner {
 			{
 				self.vpids.remove(&old);
 				self.by_id.remove(&old);
-				self.journal.truncated = true;
+				self.lineage_dropped = self.lineage_dropped.saturating_add(1);
 			}
 		}
 	}
@@ -640,7 +698,7 @@ impl Inner {
 				&& let Some(old) = self.run_order.pop_front()
 			{
 				self.runs.remove(&old);
-				self.journal.truncated = true;
+				self.lineage_dropped = self.lineage_dropped.saturating_add(1);
 			}
 		}
 	}
@@ -1126,22 +1184,31 @@ impl Inner {
 			history_truncated: self.journal.starts_late(),
 			history_dropped:   self.journal.drops(),
 			history_spilled:   self.journal.spilled(),
+			lineage_dropped:   self.lineage_dropped,
 		}
 	}
 }
 
 /// Borrowed JSON view: polling never clones the retained journal/output.
 /// The trailer form, which seals the trace artifact, leaves out `history`
-/// and `historySpilled`: the artifact holds the whole history before it.
+/// and `historySpilled` (the artifact holds the history before it), and
+/// counts the `cut` oldest retained entries the seal leaves out.
 struct SnapshotJson<'a> {
 	inner:   &'a Inner,
 	trailer: bool,
+	cut:     u64,
+}
+
+/// The trailer that seals the trace artifact when the seal leaves out the
+/// `cut` oldest retained entries.
+fn trailer_json(inner: &Inner, cut: u64) -> Vec<u8> {
+	serde_json::to_vec(&SnapshotJson { inner, trailer: true, cut }).expect("the snapshot serializes")
 }
 
 impl Serialize for SnapshotJson<'_> {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		let inner = self.inner;
-		let mut out = serializer.serialize_struct("Snapshot", 11)?;
+		let mut out = serializer.serialize_struct("Snapshot", 12)?;
 		out.serialize_field("v", &VERSION)?;
 		out.serialize_field("seq", &inner.seq)?;
 		if let Some(status) = inner.status {
@@ -1156,8 +1223,9 @@ impl Serialize for SnapshotJson<'_> {
 		if !inner.diags.is_empty() {
 			out.serialize_field("diags", &inner.diags)?;
 		}
+		let cut = if self.trailer { self.cut } else { 0 };
 		let truncated = if self.trailer {
-			inner.journal.truncated
+			inner.journal.lost() || cut != 0
 		} else {
 			out.serialize_field("history", &inner.journal.entries)?;
 			inner.journal.starts_late()
@@ -1165,13 +1233,16 @@ impl Serialize for SnapshotJson<'_> {
 		if truncated {
 			out.serialize_field("historyTruncated", &true)?;
 		}
-		let dropped = inner.journal.drops();
+		let dropped = inner.journal.drops_with(cut);
 		if !dropped.is_empty() {
 			out.serialize_field("historyDropped", &dropped)?;
 		}
 		let spilled = inner.journal.spilled();
 		if !self.trailer && spilled != 0 {
 			out.serialize_field("historySpilled", &spilled.to_string())?;
+		}
+		if inner.lineage_dropped != 0 {
+			out.serialize_field("lineageDropped", &inner.lineage_dropped.to_string())?;
 		}
 		out.end()
 	}

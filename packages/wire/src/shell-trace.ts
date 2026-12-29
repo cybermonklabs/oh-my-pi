@@ -227,6 +227,12 @@ export interface ShellTraceHistoryDrop {
 	max: ShellTraceCount;
 	/** How many records it lost. */
 	events: ShellTraceCount;
+	/**
+	 * Only on an `artifactBytes` drop: decimal count of the events the trace artifact keeps before the ones it lost
+	 * (its head). `"0"`, or absent in an artifact written before this field, when the loss comes before the artifact's
+	 * first event.
+	 */
+	after?: string;
 }
 
 export interface ShellTrace {
@@ -249,6 +255,11 @@ export interface ShellTrace {
 	history?: ShellTraceHistoryEvent[];
 	/** True when any replay record or output byte was evicted. */
 	historyTruncated?: boolean;
+	/**
+	 * Decimal count of the processes and runs whose parent the trace forgot when its lineage tables were full. No event
+	 * is lost: a replay names nothing for them. Absent when 0.
+	 */
+	lineageDropped?: string;
 	/**
 	 * The records the native journal lost for good, per limit that lost them: evicted with no trace artifact to save
 	 * them to, past the artifact's size, or not written; absent when it lost none. A replay names their count and limit
@@ -510,7 +521,13 @@ function historyLimit(value: unknown): value is ShellTraceHistoryLimit {
 }
 
 function historyDrop(value: unknown): value is ShellTraceHistoryDrop {
-	return record(value) && historyLimit(value.limit) && traceCount(value.max) && traceCount(value.events);
+	return (
+		record(value) &&
+		historyLimit(value.limit) &&
+		traceCount(value.max) &&
+		traceCount(value.events) &&
+		optional(value, "after", decimalCount)
+	);
 }
 
 /** Validate an untrusted persisted/native trace, including nested nodes and replay entries.
@@ -533,6 +550,7 @@ export function isShellTrace(value: unknown): value is ShellTrace {
 		) &&
 		optional(value, "history", items => Array.isArray(items) && items.every(historyEntry)) &&
 		optional(value, "historyTruncated", boolean) &&
+		optional(value, "lineageDropped", decimalCount) &&
 		optional(value, "historyDropped", items => Array.isArray(items) && items.every(historyDrop)) &&
 		optional(value, "historyCut", decimalCount) &&
 		optional(value, "historySpilled", decimalCount)
@@ -554,9 +572,12 @@ function grouped(value: bigint): string {
 	return out;
 }
 
-/** An exact count, or `more than 18,446,744,073,709,551,615` for a sum past what a trace counts. */
+/**
+ * An exact count, or `more than 18,446,744,073,709,551,615` for one that reaches what a trace counts: the native
+ * journal saturates its counts at 2^64 - 1, so a count or sum there may stand for more.
+ */
 function countText(value: bigint): string {
-	return value > MAX_TRACE_COUNT ? `more than ${grouped(MAX_TRACE_COUNT)}` : grouped(value);
+	return value >= MAX_TRACE_COUNT ? `more than ${grouped(MAX_TRACE_COUNT)}` : grouped(value);
 }
 
 function eventsText(value: bigint): string {
@@ -600,11 +621,17 @@ const PREVIEW_TEXT = "this result's preview left out";
 /** How a replay reads the trace it names (see {@link shellTraceReplayNotice}). */
 export interface ShellTraceReplayNoticeOptions {
 	/**
-	 * The trace is a sealed trace artifact whose history starts at the run's first event. The events the artifact
-	 * dropped at its size limit (`artifactBytes`) are a gap inside the replay, not before its first event: the notice
-	 * names them as a skip, in a sentence of their own.
+	 * The trace is a sealed trace artifact whose history starts at the run's first event, so it never warns that the
+	 * replay starts mid-trace. The events the artifact dropped at its size limit (`artifactBytes`) after its head
+	 * (`after` above 0) are a gap inside the replay: the notice names them as a skip, in a sentence of their own. With no
+	 * head (`after` "0" or absent) they come before the artifact's first event: the replay starts after them.
 	 */
 	fromStart?: boolean;
+	/**
+	 * The run ended (a final result): the events its live journal saved to the run's trace artifact
+	 * ({@link ShellTrace.historySpilled}) do not replay from this copy of the trace.
+	 */
+	ended?: boolean;
 }
 
 /** A drop of {@link ShellTrace.historyDropped} with its counts read exactly. */
@@ -617,41 +644,60 @@ interface CountedDrop {
 /** `at its limit of X` for one drop, `at its limits of X (a) and Y (b)` for several, each limit named by `name`. */
 function limitsText(drops: readonly CountedDrop[], name: (drop: CountedDrop) => string): string {
 	if (drops.length === 1) return `at its limit of ${name(drops[0])}`;
-	const each = drops.map(drop => `${name(drop)} (${grouped(drop.events)})`);
+	const each = drops.map(drop => `${name(drop)} (${countText(drop.events)})`);
 	return `at its limits of ${each.join(" and ")}`;
+}
+
+/** The events before the replayed trace's first one, by why they are not there; see {@link headNotice}. */
+interface HeadCuts {
+	/** The journal's drops. */
+	journal: CountedDrop[];
+	/** The drops of a sealed trace artifact at its size limit before its first event (`fromStart`, no head). */
+	artifact: CountedDrop[];
+	spilled: bigint;
+	cut: bigint;
 }
 
 /**
  * What a replay of `trace` names at its head: every event before its first history event, by why it is not there.
  * The journal's drops per limit ({@link ShellTrace.historyDropped}), the events a live journal saved to the run's
  * trace artifact ({@link ShellTrace.historySpilled}) and the ones a result's preview left out
- * ({@link ShellTrace.historyCut}), each exact. A total past 2^64 - 1 reads "more than 18,446,744,073,709,551,615".
- * A trace cut before the counts existed (`historyTruncated` and none of the three) says it did not record how many.
+ * ({@link ShellTrace.historyCut}), each exact. A count or total that reaches 2^64 - 1 reads "more than
+ * 18,446,744,073,709,551,615". A trace cut before the counts existed (`historyTruncated` and none of the three) says
+ * it did not record how many, except with `fromStart`.
  * With `fromStart` (a sealed trace artifact, whose history starts at the run's first event), the drops at the
- * artifact's own limit are a gap the replay skips: `Replay skips 12,345 events the trace artifact dropped at its limit
- * of 16 MiB`, joined to the rest of the notice with ` · `.
+ * artifact's own limit after its head are a gap the replay skips: `Replay skips 12,345 events the trace artifact
+ * dropped at its limit of 16 MiB`, joined to the rest of the notice with ` · `; with no head the replay starts after
+ * them. With `ended`, the saved events read as ones this copy cannot replay.
  * Undefined when the trace starts at its first event and skips none.
  */
 export function shellTraceReplayNotice(trace: ShellTrace, options?: ShellTraceReplayNoticeOptions): string | undefined {
+	const fromStart = options?.fromStart === true;
+	// A sealed artifact holds the run from its first event: a loss it did not count (an artifact written before the
+	// counts, or a lineage table that overflowed before `lineageDropped`) is not a start mid-trace.
+	const uncounted = fromStart ? undefined : UNCOUNTED_REPLAY_NOTICE;
 	const { historyDropped, historySpilled, historyCut } = trace;
 	if (historyDropped === undefined && historySpilled === undefined && historyCut === undefined)
-		return trace.historyTruncated === true ? UNCOUNTED_REPLAY_NOTICE : undefined;
-	const drops: CountedDrop[] = [];
+		return trace.historyTruncated === true ? uncounted : undefined;
+	const journal: CountedDrop[] = [];
+	const artifact: CountedDrop[] = [];
 	const skips: CountedDrop[] = [];
 	for (const drop of historyDropped ?? []) {
 		const max = countOf(drop.max);
 		const events = countOf(drop.events);
-		if (max === undefined || events === undefined || !historyLimit(drop.limit)) return UNCOUNTED_REPLAY_NOTICE;
+		if (max === undefined || events === undefined || !historyLimit(drop.limit)) return uncounted;
 		if (events === 0n) continue;
 		const counted = { limit: drop.limit, max, events };
-		if (options?.fromStart === true && drop.limit === "artifactBytes") skips.push(counted);
-		else drops.push(counted);
+		if (!fromStart || drop.limit !== "artifactBytes") journal.push(counted);
+		else if (drop.after !== undefined && !decimalCount(drop.after)) return uncounted;
+		else if (drop.after !== undefined && BigInt(drop.after) > 0n) skips.push(counted);
+		else artifact.push(counted);
 	}
 	const spilled = historySpilled === undefined ? 0n : countOf(historySpilled);
 	const cut = historyCut === undefined ? 0n : countOf(historyCut);
-	if (spilled === undefined || cut === undefined) return UNCOUNTED_REPLAY_NOTICE;
+	if (spilled === undefined || cut === undefined) return uncounted;
 	const parts: string[] = [];
-	const head = headNotice(drops, spilled, cut);
+	const head = headNotice({ journal, artifact, spilled, cut }, options?.ended === true);
 	if (head !== undefined) parts.push(head);
 	const skipped = skips.reduce((sum, skip) => sum + skip.events, 0n);
 	if (skipped !== 0n) {
@@ -661,23 +707,32 @@ export function shellTraceReplayNotice(trace: ShellTrace, options?: ShellTraceRe
 	return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
-/** The `Replay starts after ...` sentence for the journal's `drops`, the `spilled` and `cut` events; undefined at 0. */
-function headNotice(drops: readonly CountedDrop[], spilled: bigint, cut: bigint): string | undefined {
-	const dropped = drops.reduce((sum, drop) => sum + drop.events, 0n);
+/**
+ * The `Replay starts after ...` sentence for `cuts`; undefined when they count none. The saved events read as ones
+ * that replay once the run ends, or, when it `ended`, as ones this copy cannot replay.
+ */
+function headNotice(cuts: HeadCuts, ended: boolean): string | undefined {
 	const parts: { count: bigint; text: string }[] = [];
+	const dropped = cuts.journal.reduce((total, drop) => total + drop.events, 0n);
 	if (dropped !== 0n) {
-		const limits = limitsText(drops, drop => limitText(drop.limit, drop.max));
+		const limits = limitsText(cuts.journal, drop => limitText(drop.limit, drop.max));
 		parts.push({ count: dropped, text: `the trace journal dropped ${limits}` });
 	}
-	if (spilled !== 0n) parts.push({ count: spilled, text: SAVED_TEXT });
-	if (cut !== 0n) parts.push({ count: cut, text: PREVIEW_TEXT });
+	const artifactDropped = cuts.artifact.reduce((total, drop) => total + drop.events, 0n);
+	if (artifactDropped !== 0n) {
+		const limits = limitsText(cuts.artifact, drop => bytesText(drop.max));
+		parts.push({ count: artifactDropped, text: `the trace artifact dropped ${limits}` });
+	}
+	if (cuts.spilled !== 0n)
+		parts.push({ count: cuts.spilled, text: ended ? `${SAVED_TEXT}, which this result cannot replay` : SAVED_TEXT });
+	if (cuts.cut !== 0n) parts.push({ count: cuts.cut, text: PREVIEW_TEXT });
 	if (parts.length === 0) return undefined;
 	if (parts.length === 1) {
 		const [only] = parts;
 		const later = only.text === SAVED_TEXT ? "; they replay once the run ends" : "";
 		return `Replay starts after ${eventsText(only.count)} ${only.text}${later}`;
 	}
-	const total = parts.reduce((sum, part) => sum + part.count, 0n);
+	const total = parts.reduce((all, part) => all + part.count, 0n);
 	const named = parts.map(part => `${countText(part.count)} ${part.text}`);
 	return `Replay starts after ${eventsText(total)}: ${named.slice(0, -1).join(", ")}, and ${named[named.length - 1]}`;
 }

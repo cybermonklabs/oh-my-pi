@@ -84,10 +84,12 @@ impl HistoryLimit {
 }
 
 /// Entries lost for good, oldest first, while the journal was over one
-/// limit: evicted with no trace artifact to take them, or refused by it.
+/// limit: evicted with no trace artifact to take them, refused by it, or
+/// left out between its head and its tail.
 ///
-/// `max` and `events` serialize as decimal strings, so no count rounds in
-/// a JavaScript number; they deserialize from a string or a number.
+/// `max`, `events` and `after` serialize as decimal strings, so no count
+/// rounds in a JavaScript number; they deserialize from a string or a
+/// number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryDrop {
 	/// The limit the journal was over.
@@ -98,6 +100,10 @@ pub struct HistoryDrop {
 	/// How many entries it dropped.
 	#[serde(with = "decimal")]
 	pub events: u64,
+	/// [`HistoryLimit::ArtifactBytes`] only: the artifact's events before
+	/// the dropped ones (its head; 0 when they come before its first).
+	#[serde(default, skip_serializing_if = "Option::is_none", with = "decimal::option")]
+	pub after:  Option<u64>,
 }
 
 /// A `u64` as a decimal string, read back from a string or a number.
@@ -148,6 +154,36 @@ pub(super) mod decimal {
 			}
 		}
 		deserializer.deserialize_any(Visitor)
+	}
+
+	/// A `u64` that may be absent, as a decimal string when present.
+	pub mod option {
+		use serde::{Deserializer, Serializer};
+
+		/// Write `value` as a decimal string, or nothing.
+		///
+		/// # Errors
+		/// The serializer's.
+		#[allow(clippy::ref_option, reason = "serde `serialize_with` signature")]
+		pub fn serialize<S: Serializer>(
+			value: &Option<u64>,
+			serializer: S,
+		) -> Result<S::Ok, S::Error> {
+			match value {
+				Some(value) => super::serialize(value, serializer),
+				None => serializer.serialize_none(),
+			}
+		}
+
+		/// Read a present value as [`super::deserialize`] does.
+		///
+		/// # Errors
+		/// As [`super::deserialize`].
+		pub fn deserialize<'de, D: Deserializer<'de>>(
+			deserializer: D,
+		) -> Result<Option<u64>, D::Error> {
+			super::deserialize(deserializer).map(Some)
+		}
 	}
 }
 
@@ -395,9 +431,6 @@ impl HistoryData {
 #[derive(Debug, Default)]
 pub(super) struct Journal {
 	pub entries:    VecDeque<HistoryEvent>,
-	/// Entries or output were lost for good: dropped, or a producer or
-	/// partial scalar fell out of its bounded table.
-	pub truncated:  bool,
 	/// Entries lost for good, indexed as [`HistoryLimit::ALL`].
 	dropped:        [u64; 4],
 	/// Entries the artifact took and [`Self::trim`] then evicted, indexed as
@@ -444,11 +477,25 @@ impl Journal {
 	/// The entries lost for good so far, per limit that dropped them; empty
 	/// when none was.
 	pub fn drops(&self) -> Vec<HistoryDrop> {
+		self.drops_with(0)
+	}
+
+	/// [`Self::drops`] as they stand once a seal leaves out the `cut` oldest
+	/// retained entries, which count under [`HistoryLimit::ArtifactBytes`].
+	pub fn drops_with(&self, cut: u64) -> Vec<HistoryDrop> {
+		let mut dropped = self.dropped;
+		let gap = &mut dropped[HistoryLimit::ArtifactBytes as usize];
+		*gap = gap.saturating_add(cut);
 		HistoryLimit::ALL
 			.into_iter()
-			.zip(self.dropped)
+			.zip(dropped)
 			.filter(|&(_, events)| events != 0)
-			.map(|(limit, events)| HistoryDrop { limit, max: self.limit_max(limit), events })
+			.map(|(limit, events)| HistoryDrop {
+				limit,
+				max: self.limit_max(limit),
+				events,
+				after: (limit == HistoryLimit::ArtifactBytes).then(|| self.head()),
+			})
 			.collect()
 	}
 
@@ -463,6 +510,16 @@ impl Journal {
 		}
 	}
 
+	/// The trace artifact's head: the entries it took while the run went; 0
+	/// once a write failed, as the artifact then holds none.
+	fn head(&self) -> u64 {
+		self
+			.artifact
+			.as_ref()
+			.filter(|artifact| artifact.error().is_none())
+			.map_or(0, ArtifactWriter::head)
+	}
+
 	/// Entries the trace artifact holds that the journal no longer does.
 	pub fn spilled(&self) -> u64 {
 		self
@@ -471,26 +528,59 @@ impl Journal {
 			.fold(0, |sum, &count| sum.saturating_add(count))
 	}
 
+	/// Whether an entry was lost for good.
+	pub fn lost(&self) -> bool {
+		self.dropped.iter().any(|&count| count != 0)
+	}
+
 	/// Whether `entries` starts after the run's first entry: lost for good
 	/// or held in the trace artifact.
 	pub fn starts_late(&self) -> bool {
-		self.truncated || self.spilled() != 0
+		self.lost() || self.spilled() != 0
 	}
 
-	/// Append the retained entries and `trailer` (the snapshot object
-	/// without `history`) to the trace artifact and close it. `None` when no
-	/// artifact was configured; otherwise its event count, the same on each
-	/// call.
+	/// The first write error of the trace artifact or its index.
+	pub fn error(&self) -> Option<String> {
+		Some(self.artifact.as_ref()?.error()?.to_owned())
+	}
+
+	/// How many of the oldest retained entries a seal leaves out so the
+	/// trace artifact stays within its `max_bytes`
+	/// ([`ArtifactWriter::tail_cut`]; `trailer_len(cut)` is the trailer's
+	/// length after that cut).
+	pub fn seal_cut(&self, trailer_len: impl Fn(u64) -> u64) -> u64 {
+		self
+			.artifact
+			.as_ref()
+			.map_or(0, |artifact| artifact.tail_cut(&self.entries, trailer_len))
+	}
+
+	/// Leave out the `cut` oldest retained entries, append the others and
+	/// `trailer` (the snapshot object without `history`, as it stands after
+	/// the cut) to the trace artifact and close it. The entries left out
+	/// count under [`HistoryLimit::ArtifactBytes`]. `None` when no artifact
+	/// was configured; otherwise its event count, the same on each call.
 	///
 	/// # Errors
-	/// A write failed, now or before: the artifact cannot be read, and the
-	/// entries it held count as dropped.
-	pub fn seal(&mut self, trailer: &[u8]) -> Result<Option<u64>, String> {
+	/// A write failed, now or before: the artifact cannot be read, the
+	/// entries it held count as dropped, and every retained entry stays.
+	pub fn seal(&mut self, cut: u64, trailer: &[u8]) -> Result<Option<u64>, String> {
 		let Some(artifact) = self.artifact.as_mut() else {
 			return Ok(None);
 		};
-		match artifact.seal(self.entries.iter(), trailer) {
-			Ok(events) => Ok(Some(events)),
+		let cut = usize::try_from(cut)
+			.unwrap_or(usize::MAX)
+			.min(self.entries.len());
+		match artifact.seal(self.entries.iter().skip(cut), trailer) {
+			Ok(events) => {
+				for old in self.entries.drain(..cut) {
+					self.output_bytes -= old.data.output_len();
+					self.retained_bytes -= old.data.retained_bytes();
+				}
+				let gap = &mut self.dropped[HistoryLimit::ArtifactBytes as usize];
+				*gap = gap.saturating_add(cut as u64);
+				Ok(Some(events))
+			},
 			Err(error) => {
 				self.lose_spilled();
 				Err(error)
@@ -504,7 +594,6 @@ impl Journal {
 		for (dropped, spilled) in self.dropped.iter_mut().zip(&mut self.spilled) {
 			*dropped = dropped.saturating_add(std::mem::take(spilled));
 		}
-		self.truncated |= self.dropped.iter().any(|&count| count != 0);
 	}
 
 	/// Hand `old`, evicted over `limit`, to the trace artifact, or count it
@@ -527,7 +616,6 @@ impl Journal {
 			},
 			Some(Refused::Closed) | None => limit,
 		};
-		self.truncated = true;
 		let dropped = &mut self.dropped[limit as usize];
 		*dropped = dropped.saturating_add(1);
 	}
@@ -638,11 +726,13 @@ impl Journal {
 			}
 		}
 		if pending.len != 0 {
+			// A stream pushed out of the table ends its partial scalar as its
+			// EOF would: no byte is lost unseen.
 			if self.pending_text.len() == HISTORY_EVENTS
 				&& let Some(old) = self.pending_text.keys().next().copied()
+				&& let Some(evicted) = self.pending_text.remove(&old)
 			{
-				self.pending_text.remove(&old);
-				self.truncated = true;
+				self.output_pending(seq, t_ns, old, &evicted, evicted.len, "\u{fffd}".as_bytes());
 			}
 			self.pending_text.insert(fd, pending);
 		}

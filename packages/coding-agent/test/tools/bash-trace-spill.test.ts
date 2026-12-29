@@ -36,7 +36,7 @@ const blocks = `s=y; for k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do s="$s$s
 const blockLine = (i: number) => `block-${String(i).padStart(4, "0")}-${BLOCK}\n`;
 const blocksOutput = Array.from({ length: BLOCKS }, (_, i) => blockLine(i)).join("");
 
-type Drop = { limit: string; max: string; events: string };
+type Drop = { limit: string; max: string; events: string; after?: string };
 type Event = { kind: string; seq: number; t_ns: number; text?: string } & Record<string, unknown>;
 type Snapshot = ShellTrace & { historySpilled?: string; historyDropped?: Drop[] };
 /** A sealed artifact, parsed: its history is the run's events. */
@@ -262,41 +262,67 @@ describe("trace journal spill", () => {
 	);
 
 	it(
-		"(d) past maxBytes the sealed artifact holds the run's head, then its retained tail, and counts the gap exactly",
+		"(d) past maxBytes the artifact and its index hold the run's head, then the newest events that fit, and count the gap exactly",
 		async () => {
 			seal();
-			// The cap falls 300 bytes into the uncapped run's first Output event past its 40th event (about 400 bytes
-			// of JSON): the artifact refuses that event with room left for the smaller events after it, and takes none
-			// of them.
+			// The head (the events the journal spills while the run goes, after the 12-byte prefix, each with the comma
+			// before it and its 32-byte record) may take half of maxBytes. That half falls 300 bytes into the uncapped
+			// run's first Output event past its 400th (about 430 bytes with its record): the artifact refuses that event
+			// with room left for the smaller events after it, and takes none of them. The other half holds the trailer
+			// and the newest retained events that fit.
 			const room = 300;
 			const uncapped = records(long.indexPath);
-			const refused = sealed.history.findIndex((event, at) => at >= 40 && event.kind === "Output");
-			expect(uncapped[refused].len).toBeGreaterThan(room);
-			const maxBytes = uncapped.slice(0, refused).reduce((sum, record) => sum + record.len, 0) + room;
+			const refused = sealed.history.findIndex((event, at) => at >= 400 && event.kind === "Output");
+			expect(uncapped[refused].len + 33).toBeGreaterThan(room);
+			const headBytes =
+				'{"history":['.length + uncapped.slice(0, refused).reduce((sum, record) => sum + record.len + 1 + 32, -1);
+			const maxBytes = 2 * (headBytes + room);
+			const half = Math.floor(maxBytes / 2);
 			const capped = await run(loop(LONG), maxBytes);
-			const drops = capped.live.historyDropped;
-			expect(drops).toBeDefined();
-			expect(drops?.length).toBe(1);
-			const [drop] = drops ?? [];
-			expect(drop.limit).toBe("artifactBytes");
-			expect(drop.max).toBe(String(maxBytes));
+			const refusals = capped.live.historyDropped;
+			expect(refusals?.length).toBe(1);
+			const [refusal] = refusals ?? [];
+			expect(refusal.limit).toBe("artifactBytes");
+			expect(refusal.max).toBe(String(maxBytes));
+			// This run's clocks differ from the uncapped run's by a few digits per event, so its head may end an event
+			// before or after `refused`; it is what `after` says.
 			const spilled = Number(capped.live.historySpilled);
 			expect(spilled).toBeGreaterThan(0);
-			const tail = capped.live.history as unknown as Event[];
-			// Every event of the run is in exactly one place: the head the artifact took, the gap it refused, or the
-			// journal's retained tail. The gap is the artifactBytes count, as a decimal string.
-			const gap = sealed.history.length - spilled - tail.length;
-			expect(gap).toBeGreaterThan(0);
-			expect(drop.events).toBe(String(gap));
+			expect(refusal.after).toBe(String(spilled));
+			const retained = capped.live.history as unknown as Event[];
+			// While the run goes, every event of it is in the head, among the refusals, or retained.
+			expect(refusal.events).toBe(String(sealed.history.length - spilled - retained.length));
 
-			expect(capped.trace.sealHistory()).toBe(String(spilled + tail.length));
+			const count = capped.trace.sealHistory();
+			// The snapshot after the seal is the sealed state: its history is the tail the artifact ends with.
+			const state = JSON.parse(capped.trace.snapshot()) as Snapshot;
+			const tail = state.history as unknown as Event[];
+			// The seal keeps the newest retained events that fit in the rest of the cap, and leaves out the others.
+			expect(tail.length).toBeGreaterThan(0);
+			expect(tail.length).toBeLessThan(retained.length);
+			expect(tail).toEqual(retained.slice(-tail.length));
+			expect(count).toBe(String(spilled + tail.length));
+			// Every event of the run is in exactly one place: the head, the gap (counted once, as a decimal string, after
+			// the head's events), or the tail.
+			const gap = sealed.history.length - spilled - tail.length;
+			const drop = {
+				limit: "artifactBytes" as const,
+				max: String(maxBytes),
+				events: String(gap),
+				after: String(spilled),
+			};
+			expect(state.historyDropped).toEqual([drop]);
+			expect(state.historySpilled).toBe(String(spilled));
 			const text = fs.readFileSync(capped.historyPath, "utf8");
 			const document = JSON.parse(text) as Sealed;
 			expect(isShellTrace(document)).toBe(true);
-			expect(document.historyDropped).toEqual([
-				{ limit: "artifactBytes", max: String(maxBytes), events: String(gap) },
-			]);
+			expect(document.historyDropped).toEqual([drop]);
 			expect(document.historyTruncated).toBe(true);
+			expect(document.seq).toBe(state.seq);
+			// The artifact and its index, trailer included, stay within maxBytes.
+			expect(fs.statSync(capped.historyPath).size + fs.statSync(capped.indexPath).size).toBeLessThanOrEqual(
+				maxBytes,
+			);
 			// The history is the run's first `spilled` events, then its last `tail.length`: the same script's whole run
 			// (`sealed`), clocks aside, without the gap's events.
 			expect(document.history.length).toBe(spilled + tail.length);
@@ -310,9 +336,16 @@ describe("trace journal spill", () => {
 			expect(outputText(head) + missing + outputText(tail)).toBe(loopOutput(LONG));
 
 			const index = expectIndexed(capped.historyPath, capped.indexPath, document.history);
-			expect(index.slice(0, spilled).reduce((sum, record) => sum + record.len, 0)).toBeLessThanOrEqual(maxBytes);
+			const last = index[spilled - 1];
+			const headSize = last.offset + last.len + 32 * spilled;
+			expect(headSize).toBeLessThanOrEqual(half);
+			// The head's next event (its size from the uncapped run, give or take its clock's digits) did not fit in the
+			// half...
+			expect(headSize + uncapped[spilled].len + 33).toBeGreaterThan(half - 16);
+			// ...though a smaller later one would have: once the artifact refuses an event, its head takes none after it.
+			expect(uncapped.slice(spilled + 1).some(record => headSize + record.len + 33 + 16 <= half)).toBe(true);
 			// The gap leaves no bytes: the tail's first event follows the head's last after one comma.
-			expect(index[spilled].offset).toBe(index[spilled - 1].offset + index[spilled - 1].len + 1);
+			expect(index[spilled].offset).toBe(last.offset + last.len + 1);
 			const replay = new natives.ShellHistoryReplay(capped.historyPath, capped.indexPath);
 			expect(replay.length).toBe(spilled + tail.length);
 			expect(replay.present(options(replay.length))).toBe(

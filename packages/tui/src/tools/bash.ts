@@ -100,6 +100,12 @@ export interface BashToolDetails {
 	 */
 	traceIndex?: string;
 	/**
+	 * Why the run's trace artifact could not be saved: its first failed write (`trace artifact: <error>` or
+	 * `trace index: <error>`), or a seal that threw. Then neither {@link traceArtifact} nor {@link traceIndex} is set,
+	 * and {@link trace} counts the events the artifact lost as dropped.
+	 */
+	traceArtifactError?: string;
+	/**
 	 * Working directory the command ran in when the call set one, explicitly or by the
 	 * executor hoisting a leading `cd <dir>`; absent when it ran in the session cwd.
 	 * Pairs with {@link trace}: the traced script is the command after hoisting.

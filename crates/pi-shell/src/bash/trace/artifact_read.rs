@@ -1,0 +1,847 @@
+//! Reading a run's trace artifact: validating its seek index, and rebuilding
+//! an index that is absent or damaged.
+//!
+//! [`ArtifactSource::open`] takes a sealed artifact and its index as given. A
+//! bounded read backward from the artifact's end finds its trailer (the
+//! history's `]`, then `,"v":` and the trace's other fields), never reading
+//! below where the index says the events end; then every index record is
+//! checked against the artifact. It reads no event.
+//!
+//! [`ArtifactSource::open_or_rebuild`] does the same; when the index is
+//! absent, empty or damaged, or the artifact was saved before seek indexes
+//! (one `ShellTrace` object, `history` at any key position), one streaming
+//! pass over the artifact writes a new index into an unlinked temporary file
+//! and collects the trace's other fields. The pass holds a read buffer, one
+//! event and those fields, never the history.
+
+use std::{
+	fs::{self, File, OpenOptions},
+	io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+	ops::Range,
+	path::{Path, PathBuf},
+	sync::atomic::{AtomicU64, Ordering},
+	time::{SystemTime, UNIX_EPOCH},
+};
+
+use super::{
+	artifact::{PREFIX, RECORD_BYTES, Record},
+	history::HistoryEvent,
+};
+
+/// Index records read at once.
+const RECORD_PAGE: u64 = 1024;
+/// Event bytes read at once (one event alone may be longer).
+const EVENT_PAGE: u64 = 1024 * 1024;
+/// Artifact bytes read at once backward from its end, finding the trailer.
+const TRAILER_PAGE: u64 = 16 * 1024;
+/// How the trailer starts: the history's `]`, then the trace's first field,
+/// `v`, which the writer always puts first.
+const BOUNDARY: &[u8] = b"],\"v\":";
+/// Most bytes of the trace's fields besides `history`: the trailer, or the
+/// fields a rebuild collects.
+pub const FIELDS_LIMIT: u64 = 64 * 1024 * 1024;
+/// Most bytes of one event's JSON.
+pub const EVENT_LIMIT: u64 = 16 * 1024 * 1024;
+/// Most bytes of one field name a rebuild reads.
+const KEY_LIMIT: u64 = 64 * 1024;
+/// Read buffer of the rebuild's streaming pass.
+const STREAM_BUFFER: usize = 1024 * 1024;
+/// Write buffer of a rebuilt index.
+const INDEX_BUFFER: usize = 64 * 1024;
+/// Why an index was rebuilt when the artifact predates seek indexes.
+pub const PRE_INDEX: &str = "pre-index artifact";
+
+/// Why an artifact and its index did not open as given.
+#[derive(Debug)]
+pub enum OpenError {
+	/// The artifact is unreadable, or is not a sealed trace artifact: its
+	/// start, or the trailer after its history.
+	Artifact(String),
+	/// The index is unreadable or does not describe the artifact.
+	Index(String),
+}
+
+impl OpenError {
+	/// The error as a message naming the file it is about.
+	pub fn message(&self, history_path: &Path, index_path: &Path) -> String {
+		match self {
+			Self::Artifact(what) => format!("trace artifact {}: {what}", history_path.display()),
+			Self::Index(what) => format!("trace index {}: {what}", index_path.display()),
+		}
+	}
+}
+
+/// A trace artifact read through a seek index: the trace's other fields
+/// once, index records and events one bounded page at a time.
+#[derive(Debug)]
+pub struct ArtifactSource {
+	history: File,
+	index:   File,
+	/// Events in the artifact.
+	length:  u64,
+	/// Where the events lie: from the first one's `{` to the byte after the
+	/// last one.
+	events:  Range<u64>,
+	/// The trace as a JSON object without `history`.
+	header:  String,
+	/// Why the index was rebuilt; `None` when the given one was used.
+	rebuilt: Option<String>,
+}
+
+fn read_at(mut file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+	file.seek(SeekFrom::Start(offset))?;
+	file.read_exact(buf)
+}
+
+/// Up to `count` records of `index` from `start`.
+fn read_records(index: &File, start: u64, count: u64) -> io::Result<Vec<Record>> {
+	let mut bytes = vec![0; (count * RECORD_BYTES) as usize];
+	read_at(index, start * RECORD_BYTES, &mut bytes)?;
+	let (records, _) = bytes.as_chunks::<{ RECORD_BYTES as usize }>();
+	Ok(records.iter().map(Record::decode).collect())
+}
+
+const fn is_space(byte: u8) -> bool {
+	matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+impl ArtifactSource {
+	/// Open a sealed artifact through its index as given. A bounded read
+	/// backward from the artifact's end finds the trailer, never below where
+	/// the index says the events end (so an empty index never makes it read
+	/// the events); then every index record is checked: record 0 starts right
+	/// after the prefix, each next one a byte (the comma) after the one before
+	/// ends, `seq` never decreases, and the last one ends where the trailer
+	/// starts. `t_ns` is not checked: an output callback's clock can read a
+	/// little before the engine event the journal took just before it. Reads
+	/// no event.
+	///
+	/// # Errors
+	/// [`OpenError::Artifact`] when the artifact is unreadable or its start or
+	/// trailer is malformed; [`OpenError::Index`] when the index is unreadable
+	/// or a record does not match the artifact.
+	pub fn open(history_path: &Path, index_path: &Path) -> Result<Self, OpenError> {
+		let history =
+			File::open(history_path).map_err(|error| OpenError::Artifact(error.to_string()))?;
+		let index = File::open(index_path).map_err(|error| OpenError::Index(error.to_string()))?;
+		Self::validated(history, index)
+	}
+
+	/// As [`Self::open`]; when the index is absent (`None`, or no file),
+	/// empty or damaged, or the artifact was saved before seek indexes, one
+	/// streaming pass over the artifact rebuilds the index into an unlinked
+	/// temporary file ([`Self::rebuilt`] says why).
+	///
+	/// # Errors
+	/// The artifact is unreadable or is not one whole trace; the message
+	/// names the damage.
+	pub fn open_or_rebuild(history_path: &Path, index_path: Option<&Path>) -> Result<Self, String> {
+		let artifact = |what: &dyn std::fmt::Display| {
+			format!("trace artifact {}: {what}", history_path.display())
+		};
+		let reason = match index_path.map(File::open) {
+			None => "absent".to_owned(),
+			Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => "absent".to_owned(),
+			Some(Err(error)) => error.to_string(),
+			Some(Ok(index)) => {
+				let history = File::open(history_path).map_err(|error| artifact(&error))?;
+				match Self::validated(history, index) {
+					Ok(source) => return Ok(source),
+					Err(OpenError::Index(what) | OpenError::Artifact(what)) => what,
+				}
+			},
+		};
+		let history = File::open(history_path).map_err(|error| artifact(&error))?;
+		let rebuilt = rebuild(&history, history_path).map_err(|what| artifact(&what))?;
+		Ok(Self {
+			history,
+			index: rebuilt.index,
+			length: rebuilt.length,
+			events: rebuilt.events,
+			header: rebuilt.header,
+			rebuilt: Some(if rebuilt.sealed {
+				reason
+			} else {
+				PRE_INDEX.to_owned()
+			}),
+		})
+	}
+
+	fn validated(history: File, index: File) -> Result<Self, OpenError> {
+		let history_len = history
+			.metadata()
+			.map_err(|error| OpenError::Artifact(error.to_string()))?
+			.len();
+		let first = PREFIX.len() as u64;
+		let mut prefix = [0; PREFIX.len()];
+		if history_len < first || read_at(&history, 0, &mut prefix).is_err() || prefix != PREFIX {
+			return Err(OpenError::Artifact("does not start with {\"history\":[".into()));
+		}
+		let index_len = index
+			.metadata()
+			.map_err(|error| OpenError::Index(error.to_string()))?
+			.len();
+		if !index_len.is_multiple_of(RECORD_BYTES) {
+			return Err(OpenError::Index(format!(
+				"index is {index_len} bytes, not a multiple of {RECORD_BYTES}"
+			)));
+		}
+		let length = index_len / RECORD_BYTES;
+		let claimed = match length.checked_sub(1) {
+			None => first,
+			Some(last) => read_records(&index, last, 1)
+				.map_err(|error| OpenError::Index(error.to_string()))?[0]
+				.end(),
+		};
+		let (trailer_at, header) = trailer(&history, history_len, claimed, length)?;
+		check_records(&index, length, first, trailer_at)?;
+		Ok(Self { history, index, length, events: first..trailer_at, header, rebuilt: None })
+	}
+
+	/// Events in the artifact.
+	pub const fn len(&self) -> u64 {
+		self.length
+	}
+
+	/// Whether the artifact holds no events.
+	pub const fn is_empty(&self) -> bool {
+		self.length == 0
+	}
+
+	/// The trace as a `ShellTrace` JSON object without `history`.
+	pub fn header(&self) -> &str {
+		&self.header
+	}
+
+	/// Why the index was rebuilt (`"absent"`, `"empty"`, the damage, or
+	/// [`PRE_INDEX`]); `None` when the given index was used.
+	pub fn rebuilt(&self) -> Option<&str> {
+		self.rebuilt.as_deref()
+	}
+
+	/// Index record `index`.
+	///
+	/// # Errors
+	/// `index` is past the end, or the read fails.
+	pub fn record(&self, index: u64) -> io::Result<Record> {
+		let mut records = self.records(index, 1)?;
+		records.pop().ok_or_else(|| {
+			io::Error::other(format!("event {index} is past the trace's {} events", self.length))
+		})
+	}
+
+	/// Up to `count` index records from `start`.
+	///
+	/// # Errors
+	/// `start` is past the end, or the read fails.
+	pub fn records(&self, start: u64, count: u64) -> io::Result<Vec<Record>> {
+		if start >= self.length {
+			return Err(io::Error::other(format!(
+				"event {start} is past the trace's {} events",
+				self.length
+			)));
+		}
+		read_records(&self.index, start, count.min(self.length - start))
+	}
+
+	/// Visit events `start..end` in order, reading one bounded page at a
+	/// time, until `visit` returns `false`.
+	///
+	/// # Errors
+	/// A read fails, a record lies outside the artifact's events or overlaps
+	/// the one before it, or an event does not parse.
+	pub fn visit(
+		&self,
+		start: u64,
+		end_at: u64,
+		mut visit: impl FnMut(HistoryEvent) -> bool,
+	) -> io::Result<()> {
+		let end_at = end_at.min(self.length);
+		let mut next = start;
+		let mut buffer = Vec::new();
+		while next < end_at {
+			let records = self.records(next, RECORD_PAGE.min(end_at - next))?;
+			let mut group = 0;
+			while group < records.len() {
+				let first = records[group];
+				let mut stop = group + 1;
+				while stop < records.len()
+					&& records[stop].end().saturating_sub(first.offset) <= EVENT_PAGE
+				{
+					stop += 1;
+				}
+				let mut previous_end = first.offset;
+				for &record in &records[group..stop] {
+					if record.offset < previous_end
+						|| record.offset < self.events.start
+						|| record.end() > self.events.end
+					{
+						return Err(io::Error::other(format!(
+							"index record at offset {} lies outside the trace's events",
+							record.offset
+						)));
+					}
+					previous_end = record.end();
+				}
+				buffer.resize((previous_end - first.offset) as usize, 0);
+				read_at(&self.history, first.offset, &mut buffer)?;
+				for record in &records[group..stop] {
+					let at = (record.offset - first.offset) as usize;
+					let event: HistoryEvent =
+						serde_json::from_slice(&buffer[at..at + record.len as usize])
+							.map_err(io::Error::other)?;
+					if !visit(event) {
+						return Ok(());
+					}
+				}
+				group = stop;
+			}
+			next += records.len() as u64;
+		}
+		Ok(())
+	}
+}
+
+/// Find the trailer by reading backward from the artifact's end, never
+/// below `claimed` (where the index's events end, or the prefix's end for an
+/// empty index), and return where it starts and the trace's other fields as
+/// one JSON object. Past the first page, it reads on only when the bytes at
+/// `claimed` start a trailer.
+fn trailer(
+	history: &File,
+	history_len: u64,
+	claimed: u64,
+	records: u64,
+) -> Result<(u64, String), OpenError> {
+	let mismatch = |at: Option<u64>| {
+		OpenError::Index(match (records.checked_sub(1), at) {
+			(None, _) => "empty".to_owned(),
+			(Some(last), Some(at)) => {
+				format!("record {last} ends at byte {claimed}, but the trailer starts at byte {at}")
+			},
+			(Some(last), None) => {
+				format!("record {last} ends at byte {claimed}, where the trailer does not start")
+			},
+		})
+	};
+	let artifact = |error: io::Error| OpenError::Artifact(error.to_string());
+	if claimed > history_len {
+		return Err(mismatch(None));
+	}
+	let floor = claimed.max(history_len.saturating_sub(FIELDS_LIMIT));
+	let mut scan = Reverse::new();
+	// The pages read, the artifact's last one first.
+	let mut pages: Vec<Vec<u8>> = Vec::new();
+	let mut page_end = history_len;
+	let found = loop {
+		let page_start = page_end.saturating_sub(TRAILER_PAGE).max(floor);
+		let mut page = vec![0; (page_end - page_start) as usize];
+		read_at(history, page_start, &mut page).map_err(artifact)?;
+		let mut boundary = None;
+		for (at, &byte) in page.iter().enumerate().rev() {
+			let position = page_start + at as u64;
+			if scan
+				.step(byte)
+				.map_err(|what| OpenError::Artifact(format!("the trailer {what} (byte {position})")))?
+			{
+				boundary = Some(at);
+				break;
+			}
+		}
+		if let Some(at) = boundary {
+			page.drain(..at);
+			pages.push(page);
+			break Some(page_start + at as u64);
+		}
+		pages.push(page);
+		if page_start == floor {
+			break None;
+		}
+		if pages.len() == 1 {
+			let mut start = [0; BOUNDARY.len()];
+			if claimed + BOUNDARY.len() as u64 > history_len
+				|| read_at(history, claimed, &mut start).is_err()
+				|| start != BOUNDARY
+			{
+				return Err(mismatch(None));
+			}
+		}
+		page_end = page_start;
+	};
+	let Some(at) = found else {
+		return Err(if scan.trailing {
+			OpenError::Artifact("the trailer does not end with `}`".into())
+		} else if floor > claimed {
+			OpenError::Artifact(format!("the trailer is longer than {FIELDS_LIMIT} bytes"))
+		} else {
+			mismatch(None)
+		});
+	};
+	let mut header = Vec::with_capacity((history_len - at) as usize);
+	for page in pages.iter().rev() {
+		header.extend_from_slice(page);
+	}
+	// `],"v":...}` becomes `{"v":...}`: the trailer's own `],` is not a field.
+	header.remove(0);
+	header[0] = b'{';
+	let header = String::from_utf8(header)
+		.map_err(|error| OpenError::Artifact(format!("the trailer is not UTF-8: {error}")))?;
+	serde_json::from_str::<serde::de::IgnoredAny>(&header)
+		.map_err(|error| OpenError::Artifact(format!("the trailer does not parse: {error}")))?;
+	if at != claimed {
+		return Err(mismatch(Some(at)));
+	}
+	Ok((at, header))
+}
+
+/// Check every index record against the artifact: record 0 starts at
+/// `first`, each next one a byte (the comma) after the one before ends,
+/// `seq` never decreases (`t_ns` may), and the last one ends at
+/// `trailer_at`.
+fn check_records(index: &File, length: u64, first: u64, trailer_at: u64) -> Result<(), OpenError> {
+	let mut previous: Option<Record> = None;
+	let mut start = 0;
+	while start < length {
+		let count = RECORD_PAGE.min(length - start);
+		let records =
+			read_records(index, start, count).map_err(|error| OpenError::Index(error.to_string()))?;
+		for (offset, record) in records.into_iter().enumerate() {
+			let at = start + offset as u64;
+			let damage = if record.len < 2 || record.len > EVENT_LIMIT {
+				Some(format!("record {at} is {} bytes long, not an event's length", record.len))
+			} else {
+				match previous {
+					None if record.offset != first => {
+						Some(format!("record 0 starts at byte {}, not {first}", record.offset))
+					},
+					Some(before) if record.offset != before.end().saturating_add(1) => Some(format!(
+						"record {at} starts at byte {}, not one byte after record {} ends at byte {}",
+						record.offset,
+						at - 1,
+						before.end()
+					)),
+					Some(before) if record.seq < before.seq => Some(format!(
+						"record {at} has seq {}, less than record {}'s {}",
+						record.seq,
+						at - 1,
+						before.seq
+					)),
+					_ => None,
+				}
+			};
+			if let Some(damage) = damage {
+				return Err(OpenError::Index(damage));
+			}
+			previous = Some(record);
+		}
+		start += count;
+	}
+	if let Some(last) = previous
+		&& last.end() != trailer_at
+	{
+		return Err(OpenError::Index(format!(
+			"record {} ends at byte {}, but the trailer starts at byte {trailer_at}",
+			length - 1,
+			last.end()
+		)));
+	}
+	Ok(())
+}
+
+/// Where a backward scan of JSON text is, relative to strings.
+#[derive(Clone, Copy)]
+enum Text {
+	Outside,
+	Inside,
+	/// A `"` inside a string, then this many backslashes before it: an even
+	/// count makes it the string's opening quote.
+	Quote(u32),
+}
+
+/// A backward scan of a JSON document's end, byte by byte, which finds where
+/// the trailer starts: the `]` that closes an array at the top level and is
+/// followed by `,"v":`. It rejects bytes that cannot be JSON as it goes.
+struct Reverse {
+	/// Still in the whitespace after the closing `}`.
+	trailing: bool,
+	/// Containers the scan is in, from the end; 1 once past the closing `}`.
+	depth:    u32,
+	text:     Text,
+	/// The bytes after the current one, nearest first.
+	ahead:    [u8; BOUNDARY.len() - 1],
+}
+
+impl Reverse {
+	const fn new() -> Self {
+		Self {
+			trailing: true,
+			depth:    0,
+			text:     Text::Outside,
+			ahead:    [0; BOUNDARY.len() - 1],
+		}
+	}
+
+	/// Take the byte before the last one taken; `true` when it is the `]`
+	/// that starts the trailer.
+	fn step(&mut self, byte: u8) -> Result<bool, String> {
+		let boundary = self.classify(byte)?;
+		self.ahead.copy_within(..BOUNDARY.len() - 2, 1);
+		self.ahead[0] = byte;
+		Ok(boundary)
+	}
+
+	fn classify(&mut self, byte: u8) -> Result<bool, String> {
+		if self.trailing {
+			if is_space(byte) {
+				return Ok(false);
+			}
+			if byte != b'}' {
+				return Err("does not end with `}`".into());
+			}
+			self.trailing = false;
+			self.depth = 1;
+			return Ok(false);
+		}
+		if let Text::Quote(backslashes) = self.text {
+			if byte == b'\\' {
+				self.text = Text::Quote(backslashes + 1);
+				return Ok(false);
+			}
+			self.text = if backslashes.is_multiple_of(2) {
+				Text::Outside
+			} else {
+				Text::Inside
+			};
+		}
+		match self.text {
+			Text::Inside if byte == b'"' => self.text = Text::Quote(0),
+			Text::Inside if byte < 0x20 => {
+				return Err(format!("holds control byte {byte:#04x} inside a string"));
+			},
+			Text::Inside | Text::Quote(_) => {},
+			Text::Outside => match byte {
+				b'"' => self.text = Text::Inside,
+				b']' if self.depth == 1 && self.ahead == BOUNDARY[1..] => return Ok(true),
+				b']' | b'}' => self.depth += 1,
+				b'[' | b'{' => {
+					self.depth -= 1;
+					if self.depth == 0 {
+						return Err("holds no `],\"v\":` after the history".into());
+					}
+				},
+				b',' | b':' | b'-' | b'+' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'E' => {},
+				byte if is_space(byte) => {},
+				_ => return Err(format!("holds byte {byte:#04x} outside a string")),
+			},
+		}
+		Ok(false)
+	}
+}
+
+/// An index a streaming pass built.
+struct Rebuilt {
+	/// The unlinked temporary file holding it.
+	index:  File,
+	length: u64,
+	events: Range<u64>,
+	/// The trace's other fields, as one JSON object.
+	header: String,
+	/// The artifact has the sealed layout: `history` first, right after
+	/// `{`, and `v` next.
+	sealed: bool,
+}
+
+/// What a byte where `wanted` belongs says about the artifact.
+fn unexpected(found: Option<u8>, at: u64, wanted: &str) -> String {
+	match found {
+		Some(byte) => format!("holds byte {byte:#04x} at byte {at}, where {wanted} belongs"),
+		None => format!("ends at byte {at}, before {wanted}"),
+	}
+}
+
+/// The artifact read front to back through one buffer, at a known offset.
+struct Stream<'f> {
+	file:   &'f File,
+	buffer: Vec<u8>,
+	/// File offset of `buffer[0]`.
+	base:   u64,
+	/// The next byte in `buffer`.
+	at:     usize,
+	/// Bytes of `buffer` read.
+	filled: usize,
+}
+
+impl<'f> Stream<'f> {
+	fn new(file: &'f File) -> Result<Self, String> {
+		let mut rewind = file;
+		rewind
+			.seek(SeekFrom::Start(0))
+			.map_err(|error| error.to_string())?;
+		Ok(Self { file, buffer: vec![0; STREAM_BUFFER], base: 0, at: 0, filled: 0 })
+	}
+
+	const fn position(&self) -> u64 {
+		self.base + self.at as u64
+	}
+
+	fn peek(&mut self) -> Result<Option<u8>, String> {
+		if self.at == self.filled {
+			self.base += self.filled as u64;
+			self.at = 0;
+			let mut file = self.file;
+			self.filled = loop {
+				match file.read(&mut self.buffer) {
+					Ok(read) => break read,
+					Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+					Err(error) => return Err(error.to_string()),
+				}
+			};
+		}
+		Ok((self.at < self.filled).then(|| self.buffer[self.at]))
+	}
+
+	fn next(&mut self) -> Result<Option<u8>, String> {
+		let byte = self.peek()?;
+		if byte.is_some() {
+			self.at += 1;
+		}
+		Ok(byte)
+	}
+
+	fn skip_space(&mut self) -> Result<(), String> {
+		while let Some(byte) = self.peek()? {
+			if !is_space(byte) {
+				break;
+			}
+			self.at += 1;
+		}
+		Ok(())
+	}
+
+	fn expect(&mut self, want: u8, wanted: &str) -> Result<(), String> {
+		let at = self.position();
+		match self.next()? {
+			Some(byte) if byte == want => Ok(()),
+			found => Err(unexpected(found, at, wanted)),
+		}
+	}
+
+	/// Copy one JSON value, its first byte next, to `out`: an object or an
+	/// array whole, a string, or a scalar. serde validates what it copied;
+	/// this only finds where the value ends.
+	fn value(&mut self, out: &mut Vec<u8>, limit: u64, what: &str) -> Result<(), String> {
+		let start = self.position();
+		let first = out.len();
+		let mut depth: u32 = 0;
+		let mut string = false;
+		let mut escaped = false;
+		loop {
+			let at = self.position();
+			let Some(byte) = self.peek()? else {
+				return if depth == 0 && !string && out.len() > first {
+					Ok(())
+				} else {
+					Err(format!("ends at byte {at}, inside {what} that starts at byte {start}"))
+				};
+			};
+			if string {
+				if escaped {
+					escaped = false;
+				} else if byte == b'\\' {
+					escaped = true;
+				} else if byte == b'"' {
+					string = false;
+				}
+			} else if depth == 0
+				&& out.len() > first
+				&& (matches!(byte, b',' | b'}' | b']') || is_space(byte))
+			{
+				// The end of a scalar.
+				return Ok(());
+			} else {
+				match byte {
+					b'"' => string = true,
+					b'{' | b'[' => depth += 1,
+					b'}' | b']' => {
+						depth = depth
+							.checked_sub(1)
+							.ok_or_else(|| unexpected(Some(byte), at, what))?;
+					},
+					_ => {},
+				}
+			}
+			out.push(byte);
+			self.at += 1;
+			if (out.len() - first) as u64 > limit {
+				return Err(format!("{what} at byte {start} is longer than {limit} bytes"));
+			}
+			if depth == 0 && !string && matches!(byte, b'}' | b']' | b'"') {
+				return Ok(());
+			}
+		}
+	}
+}
+
+/// Rebuild the index of the artifact `history` by one streaming pass: each
+/// event of its `history` array (at any key position) gets a record in an
+/// unlinked temporary file; the other fields make the header.
+fn rebuild(history: &File, near: &Path) -> Result<Rebuilt, String> {
+	let index =
+		unlinked_temp(near).map_err(|error| format!("cannot make a temporary index: {error}"))?;
+	let mut writer = BufWriter::with_capacity(INDEX_BUFFER, index);
+	let mut stream = Stream::new(history)?;
+	let mut header = vec![b'{'];
+	let mut key = Vec::new();
+	// The history's key position, its event count and where its events lie.
+	let mut found: Option<(usize, (u64, Range<u64>))> = None;
+	let mut array_at = 0;
+	let mut v_next = false;
+	let mut keys = 0;
+	stream.skip_space()?;
+	stream.expect(b'{', "the trace's `{`")?;
+	stream.skip_space()?;
+	if stream.peek()? == Some(b'}') {
+		return Err("holds no history".into());
+	}
+	loop {
+		stream.skip_space()?;
+		let at = stream.position();
+		if stream.peek()? != Some(b'"') {
+			return Err(unexpected(stream.peek()?, at, "a field name"));
+		}
+		key.clear();
+		stream.value(&mut key, KEY_LIMIT, "a field name")?;
+		let name: String = serde_json::from_slice(&key)
+			.map_err(|error| format!("the field name at byte {at} does not parse: {error}"))?;
+		stream.skip_space()?;
+		stream.expect(b':', "`:`")?;
+		stream.skip_space()?;
+		if name == "history" {
+			if found.is_some() {
+				return Err(format!("holds a second history at byte {at}"));
+			}
+			array_at = stream.position();
+			found = Some((keys, events(&mut stream, &mut writer)?));
+		} else {
+			if let Some((history_key, ..)) = found
+				&& history_key + 1 == keys
+			{
+				v_next = name == "v";
+			}
+			if header.len() > 1 {
+				header.push(b',');
+			}
+			header.extend_from_slice(&key);
+			header.push(b':');
+			let room = FIELDS_LIMIT.saturating_sub(header.len() as u64);
+			stream.value(&mut header, room, "the trace's other fields")?;
+		}
+		keys += 1;
+		stream.skip_space()?;
+		let at = stream.position();
+		match stream.next()? {
+			Some(b',') => {},
+			Some(b'}') => break,
+			found => return Err(unexpected(found, at, "`,` or `}` after a field")),
+		}
+	}
+	stream.skip_space()?;
+	if stream.peek()?.is_some() {
+		return Err(format!("holds bytes past the trace's end, from byte {}", stream.position()));
+	}
+	let Some((history_key, (length, events))) = found else {
+		return Err("holds no history".into());
+	};
+	header.push(b'}');
+	let header =
+		String::from_utf8(header).map_err(|error| format!("its fields are not UTF-8: {error}"))?;
+	serde_json::from_str::<serde::de::IgnoredAny>(&header)
+		.map_err(|error| format!("its fields besides history do not parse: {error}"))?;
+	writer
+		.flush()
+		.map_err(|error| format!("cannot write the temporary index: {error}"))?;
+	let index = writer
+		.into_inner()
+		.map_err(|error| format!("cannot write the temporary index: {}", error.error()))?;
+	let sealed = history_key == 0 && array_at + 1 == PREFIX.len() as u64 && v_next;
+	Ok(Rebuilt { index, length, events, header, sealed })
+}
+
+/// Read the history array (its `[` next): a record for each event, written
+/// to `writer`. Returns the event count and where the events lie.
+fn events(
+	stream: &mut Stream<'_>,
+	writer: &mut BufWriter<File>,
+) -> Result<(u64, Range<u64>), String> {
+	stream.expect(b'[', "the history's `[`")?;
+	let mut events = stream.position()..stream.position();
+	let mut length: u64 = 0;
+	let mut event = Vec::new();
+	stream.skip_space()?;
+	if stream.peek()? == Some(b']') {
+		stream.at += 1;
+		return Ok((0, events));
+	}
+	loop {
+		stream.skip_space()?;
+		let offset = stream.position();
+		event.clear();
+		stream.value(&mut event, EVENT_LIMIT, "an event")?;
+		let parsed: HistoryEvent = serde_json::from_slice(&event).map_err(|error| {
+			format!("event {length} at byte {offset} is not a trace event: {error}")
+		})?;
+		let record = Record { offset, len: event.len() as u64, t_ns: parsed.t_ns, seq: parsed.seq };
+		writer
+			.write_all(&record.encode())
+			.map_err(|error| format!("cannot write the temporary index: {error}"))?;
+		if length == 0 {
+			events.start = offset;
+		}
+		events.end = record.end();
+		length += 1;
+		stream.skip_space()?;
+		let at = stream.position();
+		match stream.next()? {
+			Some(b',') => {},
+			Some(b']') => return Ok((length, events)),
+			found => return Err(unexpected(found, at, "`,` or `]` after an event")),
+		}
+	}
+}
+
+/// A new file that no other process can open: created in the temporary
+/// directory (else beside `near`) and unlinked at once.
+fn unlinked_temp(near: &Path) -> io::Result<File> {
+	static NEXT: AtomicU64 = AtomicU64::new(0);
+	let nanos = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map_or(0, |elapsed| elapsed.subsec_nanos());
+	let mut last = io::Error::other("no directory for a temporary index");
+	let beside = near.parent().map(Path::to_path_buf);
+	for dir in [Some(std::env::temp_dir()), beside].into_iter().flatten() {
+		for _ in 0..8 {
+			let path: PathBuf = dir.join(format!(
+				".omp-trace-index-{}-{}-{nanos}",
+				std::process::id(),
+				NEXT.fetch_add(1, Ordering::Relaxed)
+			));
+			match OpenOptions::new()
+				.read(true)
+				.write(true)
+				.create_new(true)
+				.open(&path)
+			{
+				Ok(file) => {
+					fs::remove_file(&path)?;
+					return Ok(file);
+				},
+				Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last = error,
+				Err(error) => {
+					last = error;
+					break;
+				},
+			}
+		}
+	}
+	Err(last)
+}

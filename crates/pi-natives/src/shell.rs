@@ -4,7 +4,7 @@ pub mod vfs;
 
 use std::{
 	collections::HashMap,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
@@ -139,19 +139,19 @@ fn whole(value: f64, name: &str) -> Result<u64> {
 	}
 }
 
-/// A sealed trace artifact (`RunTrace.sealHistory`) replayed through its
-/// seek index.
+/// A trace artifact (`RunTrace.sealHistory`) replayed through its seek
+/// index.
 ///
 /// Events and output are read one bounded page at a time, and the replay
-/// state at the last cursor is kept, so the whole history is never in
-/// memory.
+/// state at the last cursor is kept with a few checkpoints, so the whole
+/// history is never in memory.
 #[napi]
 pub struct ShellHistoryReplay {
 	inner: Option<viz::HistoryReplay>,
 }
 
 impl ShellHistoryReplay {
-	fn open(&self) -> Result<&viz::HistoryReplay> {
+	fn replay(&self) -> Result<&viz::HistoryReplay> {
 		self
 			.inner
 			.as_ref()
@@ -159,7 +159,7 @@ impl ShellHistoryReplay {
 	}
 
 	fn index(&self, index: f64) -> Result<u64> {
-		let replay = self.open()?;
+		let replay = self.replay()?;
 		let index = whole(index, "index")?;
 		if index >= replay.len() {
 			return Err(Error::from_reason(format!(
@@ -176,11 +176,16 @@ fn viz_error(error: viz::VizError) -> Error {
 }
 
 #[napi]
+#[allow(clippy::use_self, reason = "napi return types must name the exported class")]
 impl ShellHistoryReplay {
-	/// Open a sealed trace artifact through its index. Reads the index size
-	/// and the artifact's trailer (the JSON after the last event:
-	/// `],"v":1,...}`), never the events. Throws when either file is
-	/// unreadable or malformed.
+	/// Open a sealed trace artifact through its index, on the calling
+	/// thread. First a bounded read from the artifact's end rejects a
+	/// malformed trailer (an empty index never makes it read the events);
+	/// then every index record is checked: record 0 starts right after the
+	/// prefix, each next one a byte (the comma) after the one before ends,
+	/// `seq` never decreases (`t_ns` may), the last one ends where the trailer
+	/// starts. Reads the index and bounded windows of the artifact, no
+	/// event. Throws naming the damage.
 	#[napi(constructor)]
 	pub fn new(history_path: String, index_path: String) -> Result<Self> {
 		Ok(Self {
@@ -191,38 +196,69 @@ impl ShellHistoryReplay {
 		})
 	}
 
+	/// On a libuv worker, off the JS thread: as the constructor; when the
+	/// index is absent (null, undefined or no file), empty or damaged, or the
+	/// artifact was saved before seek indexes (one `ShellTrace` object,
+	/// `history` at any key position), one streaming pass over the artifact
+	/// rebuilds the index into an unlinked temporary file (bounded memory: a
+	/// read buffer and one event, never the history) and collects the trace's
+	/// other fields. Rejects only when the artifact is not one whole trace,
+	/// naming the damage.
+	#[napi(ts_return_type = "Promise<ShellHistoryReplay>")]
+	pub fn open(
+		history_path: String,
+		index_path: Option<String>,
+	) -> task::Promise<ShellHistoryReplay> {
+		task::blocking("shell.history_replay.open", (), move |_| {
+			let replay = viz::HistoryReplay::open_rebuilding(
+				Path::new(&history_path),
+				index_path.as_deref().map(Path::new),
+			)
+			.map_err(viz_error)?;
+			Ok(Self { inner: Some(replay) })
+		})
+	}
+
 	/// Events in the artifact.
 	#[napi(getter)]
 	pub fn length(&self) -> Result<f64> {
-		Ok(self.open()?.len() as f64)
+		Ok(self.replay()?.len() as f64)
 	}
 
-	/// The trailer as a `ShellTrace` JSON without `history` (script, seq,
+	/// Why the index was rebuilt: `"absent"`, `"empty"`, the damage (e.g.
+	/// `"record 2048 is 1 bytes long, ..."`), or `"pre-index artifact"`;
+	/// null when the given index was used.
+	#[napi(getter)]
+	pub fn index_rebuilt(&self) -> Result<Option<String>> {
+		Ok(self.replay()?.index_rebuilt().map(str::to_owned))
+	}
+
+	/// The trace as a `ShellTrace` JSON without `history` (script, seq,
 	/// units, historyDropped, ...).
 	#[napi]
 	pub fn header(&self) -> Result<String> {
-		Ok(self.open()?.header().to_owned())
+		Ok(self.replay()?.header().to_owned())
 	}
 
 	/// Measured ns since `RunStart` of event `index`.
 	#[napi]
 	pub fn t_ns(&self, index: f64) -> Result<f64> {
 		let index = self.index(index)?;
-		Ok(self.open()?.t_ns(index).map_err(viz_error)? as f64)
+		Ok(self.replay()?.t_ns(index).map_err(viz_error)? as f64)
 	}
 
 	/// The trace revision of event `index`.
 	#[napi]
 	pub fn seq(&self, index: f64) -> Result<f64> {
 		let index = self.index(index)?;
-		Ok(self.open()?.seq(index).map_err(viz_error)? as f64)
+		Ok(self.replay()?.seq(index).map_err(viz_error)? as f64)
 	}
 
 	/// How many events have seq <= `seq` (binary search over the index).
 	#[napi]
 	pub fn count_through_seq(&self, seq: f64) -> Result<f64> {
 		let seq = whole(seq, "seq")?;
-		Ok(self.open()?.count_through_seq(seq).map_err(viz_error)? as f64)
+		Ok(self.replay()?.count_through_seq(seq).map_err(viz_error)? as f64)
 	}
 
 	/// From `cursor`, the cursor past every following event whose `t_ns` <=
@@ -230,14 +266,16 @@ impl ShellHistoryReplay {
 	#[napi]
 	pub fn advance(&self, cursor: f64, ns: f64) -> Result<f64> {
 		let (cursor, ns) = (whole(cursor, "cursor")?, whole(ns, "ns")?);
-		Ok(self.open()?.advance(cursor, ns).map_err(viz_error)? as f64)
+		Ok(self.replay()?.advance(cursor, ns).map_err(viz_error)? as f64)
 	}
 
 	/// As `ShellVisualization.present`; `cursor` counts events of the whole
-	/// artifact. Reduces incrementally (forward moves apply only the new
-	/// events; a backward move reduces again from event 0), reading events
-	/// one page at a time; the presentation's `output` is the newest 2 MiB
-	/// (`HISTORY_OUTPUT_BYTES`).
+	/// artifact. Reduces incrementally, reading events one page at a time: a
+	/// forward move applies only the events it passes; a backward one starts
+	/// from the nearest of at most 8 checkpoints at or before its cursor
+	/// (spaced length / 8 events apart, at least 4,096; together at most
+	/// 32 MiB), so it reduces at most one spacing. The presentation's
+	/// `output` is the newest 2 MiB (`HISTORY_OUTPUT_BYTES`).
 	#[napi]
 	pub fn present(&mut self, options: ShellVizOptions) -> Result<String> {
 		let options = options.try_into()?;
@@ -247,6 +285,12 @@ impl ShellHistoryReplay {
 			.ok_or_else(|| Error::from_reason("ShellHistoryReplay is closed"))?
 			.presentation_json(&options)
 			.map_err(viz_error)
+	}
+
+	/// Events the last `present` reduced (applied to the replay state).
+	#[napi(getter)]
+	pub fn reduced(&self) -> Result<f64> {
+		Ok(self.replay()?.reduced() as f64)
 	}
 
 	/// Drop file handles and buffers; later calls throw.
@@ -399,10 +443,14 @@ pub struct RunTraceHistory {
 	pub history_path: String,
 	/// Its seek index.
 	pub index_path:   String,
-	/// Most bytes of event JSON the artifact takes (`tools.artifactMaxBytes`);
-	/// 0 = unbounded. Evicted events past it are dropped and counted under
-	/// limit "artifactBytes"; `sealHistory` still appends the retained events
-	/// after them, so the artifact holds the run's head, then its tail.
+	/// Most bytes the trace artifact and its index take together, trailer
+	/// included (`tools.artifactMaxBytes`); 0 = unbounded. The events the
+	/// journal appends while the run goes (the head) take at most half of it;
+	/// the evictions past that are dropped. `sealHistory` then appends the
+	/// newest retained events that fit in the rest, at least one (a cap smaller
+	/// than the trailer and one event is exceeded by them). The events between
+	/// head and tail count once under limit "artifactBytes", whose `after` is
+	/// the head's event count.
 	pub max_bytes:    Option<f64>,
 }
 
@@ -425,11 +473,15 @@ impl RunTrace {
 		Ok(Self { inner: Arc::new(pi_shell::bash::trace::RunTrace::with_history(script, sink)) })
 	}
 
-	/// Append the journal's retained events and the snapshot's other fields
-	/// after the evicted ones and close the artifact and index. Returns the
-	/// artifact's event count (decimal string), or null when nothing was
-	/// configured or a write failed (logged; events it could not write are
-	/// counted in historyDropped). Idempotent.
+	/// Complete the trace artifact: after the events the journal appended while
+	/// the run went, the newest retained events that keep the artifact and its
+	/// index within `maxBytes`, then the snapshot's other fields; close the
+	/// artifact and index. Retained events it leaves out leave the journal and
+	/// count under "artifactBytes". Returns the artifact's event count (decimal
+	/// string), or null when nothing was configured or a write failed (logged
+	/// and named by `historyError`; the events the artifact held count in
+	/// historyDropped). Idempotent. Once it returns, the trace takes no more
+	/// events: `snapshot()` is the sealed state, with the trailer's `seq`.
 	#[napi]
 	pub fn seal_history(&self) -> Option<String> {
 		match self.inner.seal_history() {
@@ -441,20 +493,32 @@ impl RunTrace {
 		}
 	}
 
+	/// The first write error of the trace artifact or its index, during the run
+	/// or at the seal: "trace artifact: <OS error>" or "trace index: <OS
+	/// error>"; null while every write succeeded or when none was configured.
+	#[napi]
+	pub fn history_error(&self) -> Option<String> {
+		self.inner.history_error()
+	}
+
 	/// Revision of semantic events, assignments and visible output; unchanged
 	/// means `snapshot()` is unchanged, even when adjacent output coalesces.
+	/// Sealing bumps it once.
 	#[napi]
 	pub fn version(&self) -> f64 {
 		self.inner.version() as f64
 	}
 
 	/// The `ShellTrace` JSON with byte-offset layout, current node states and
-	/// ordered replay `history`. The newest 20,000 records retain at most
-	/// 2 MiB visible output and 8 MiB payload; `historyTruncated` explicitly
-	/// reports eviction, `historyDropped` counts the records lost for good per
-	/// limit and `historySpilled` the records the trace artifact holds before
-	/// `history` (decimal strings). History timestamps are measured ns since
-	/// `RunStart`;
+	/// ordered replay `history`. The newest 20,000 records retain at most 2 MiB
+	/// visible output and 8 MiB payload; `historyTruncated` reports that
+	/// `history` starts after the run's first record (lost for good, or in the
+	/// trace artifact), `historyDropped` counts the records lost for good per
+	/// limit (on "artifactBytes", `after` counts the artifact's records before
+	/// them), `historySpilled` the records the trace artifact holds before
+	/// `history`, and `lineageDropped` the processes and runs whose parent link
+	/// fell out of the trace's lineage tables, which loses no record (decimal
+	/// strings). History timestamps are measured ns since `RunStart`;
 	/// output identifies its real producer (`u`, `n`, `command`) when known.
 	/// Semantic entries carry their actual `vpid`; `rootVpid` distinguishes
 	/// root lifecycle from owned tool children even after journal trimming.

@@ -5,8 +5,9 @@
  * index `details.traceIndex`). With no store (an in-memory session, a subagent without a session file), the journal
  * drops what it evicts and counts it per limit (`historyDropped`), and the result's preview counts what it left out
  * itself (`historyCut`): a replay of the stored trace names both at its head, exactly (`shellTraceReplayNotice`).
- * At the artifact's size limit (`tools.artifactMaxBytes`), the artifact keeps the run's head, counts the events it
- * then dropped (`artifactBytes`), and the seal appends the journal's tail: a replay from its start skips that gap.
+ * At the artifact's size limit (`tools.artifactMaxBytes`), the artifact and its index together stay within it: the
+ * artifact keeps the run's head and the journal's newest tail, and counts the events between them (`artifactBytes`,
+ * `after` the head's events): a replay from its start skips that gap, and the result's preview, the tail, counts it.
  * Every count is checked against the loop's own events, measured at sizes the journal keeps whole.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -253,41 +254,54 @@ describe("a bash run that rolls the native trace journal", () => {
 	);
 
 	it(
-		"E: at the artifact's size limit, the sealed artifact keeps the run's head, counts the gap, and ends with the journal's tail",
+		"E: at the artifact's size limit, the artifact and its index stay within it: the run's head, the gap counted after it, and the tail",
 		async () => {
 			const { details } = await run(cwd, fileManager, LONG, SMALL, { "tools.artifactMaxBytes": ARTIFACT_MB });
 			expect(details.traceArtifact).toMatch(/^artifact:\/\/\d+$/);
 			expect(details.traceIndex).toMatch(/^artifact:\/\/\d+$/);
 			const whole = await sealedTrace(fileManager, details);
-			if (!whole.history) throw new Error("Expected the sealed history");
+			const trace = details.trace;
+			if (!whole.history || !trace?.history) throw new Error("Expected the sealed history and the stored trace");
+			const historyPath = await fileManager.getArtifactPath(
+				details.traceArtifact?.slice("artifact://".length) ?? "",
+			);
+			const indexPath = await fileManager.getArtifactPath(details.traceIndex?.slice("artifact://".length) ?? "");
+			if (!historyPath || !indexPath) throw new Error(`Expected ${details.traceArtifact} and its index to resolve`);
+			const artifactBytes = (await fs.stat(historyPath)).size;
+			const indexBytes = (await fs.stat(indexPath)).size;
 			const gap = emittedSmall - whole.history.length;
-			const info = `emitted ${emittedSmall}, artifact ${whole.history.length}, historyDropped ${JSON.stringify(whole.historyDropped)}`;
-			// The limit cut the artifact: it holds more than the journal's tail and less than the run.
+			// The stored preview is the artifact's tail (it fits the preview's budget whole): the head is before it.
+			const head = whole.history.length - trace.history.length;
+			const info = `emitted ${emittedSmall}, artifact ${whole.history.length} events in ${artifactBytes} bytes, index ${indexBytes} bytes, head ${head}, preview ${trace.history.length}, historyDropped ${JSON.stringify(whole.historyDropped)}`;
+			// The limit bounds the artifact and its index together, and cut the run: it holds a head and a tail.
+			expect(artifactBytes + indexBytes, info).toBeLessThanOrEqual(ARTIFACT_BYTES);
+			expect(indexBytes, info).toBe(whole.history.length * 32);
 			expect(gap, info).toBeGreaterThan(0);
-			expect(whole.history.length, info).toBeGreaterThan(JOURNAL_EVENTS);
+			expect(head, info).toBeGreaterThan(0);
 			expect(whole.historyDropped, info).toEqual([
-				{ limit: "artifactBytes", max: String(ARTIFACT_BYTES), events: String(gap) },
+				{ limit: "artifactBytes", max: String(ARTIFACT_BYTES), events: String(gap), after: String(head) },
 			]);
 			expect(whole.historySpilled, info).toBeUndefined();
 			// It replays from the run's first line, and its last.
 			const text = output(whole);
 			expect(text.slice(0, 10 + SMALL + 1), info).toBe(`line-0000-${"x".repeat(SMALL)}\n`);
 			expect(text.endsWith(`line-${LONG - 1}-${"x".repeat(SMALL)}\n`), info).toBe(true);
-			const indexPath = await fileManager.getArtifactPath(details.traceIndex?.slice("artifact://".length) ?? "");
-			if (!indexPath) throw new Error(`Expected ${details.traceIndex} to resolve`);
-			expect((await fs.stat(indexPath)).size, info).toBe(whole.history.length * 32);
-			// The stored preview is the newest of it, and counts every event before its first, the gap among them.
-			const trace = details.trace;
-			if (!trace?.history) throw new Error("Expected the stored trace");
+			// The preview is the newest of it, and counts every event before its first: the gap dropped, the head cut.
 			expect(trace.history).toEqual(whole.history.slice(-trace.history.length));
 			expect(trace.historyDropped, info).toEqual(whole.historyDropped);
-			expect(trace.historyCut, info).toBe(String(emittedSmall - gap - trace.history.length));
+			expect(trace.historyCut, info).toBe(String(head));
+			expect(dropped(trace) + BigInt(trace.historyCut ?? 0) + BigInt(trace.history.length), info).toBe(
+				BigInt(emittedSmall),
+			);
 			// A replay from the artifact's start skips the gap; a preview's replay starts after it.
 			expect(shellTraceReplayNotice(whole, { fromStart: true }), info).toBe(
 				`Replay skips ${fmt(gap)} events the trace artifact dropped at its limit of 64 KiB`,
 			);
 			expect(shellTraceReplayNotice(whole), info).toBe(
 				`${NOTICE} after ${fmt(gap)} events the trace journal dropped at its limit of 64 KiB of trace artifact`,
+			);
+			expect(shellTraceReplayNotice(trace), info).toBe(
+				`${NOTICE} after ${fmt(gap + head)} events: ${fmt(gap)} the trace journal dropped at its limit of 64 KiB of trace artifact, and ${fmt(head)} this result's preview left out`,
 			);
 		},
 		TIMEOUT_MS,

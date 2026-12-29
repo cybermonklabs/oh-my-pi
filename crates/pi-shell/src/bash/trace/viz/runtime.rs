@@ -104,6 +104,7 @@ impl Binding {
 }
 /// The newest value a binding set, owned so a reduction outlives the events
 /// it applied.
+#[derive(Clone)]
 struct Setter {
 	name:        BString,
 	value:       BString,
@@ -124,7 +125,7 @@ const fn scope_name(scope: AssignScope) -> &'static str {
 
 /// One node's state as the applied events set it, owned so the reduction
 /// keeps no event.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Observed {
 	state:          trace::State,
 	status:         Option<i32>,
@@ -185,6 +186,7 @@ impl Observed {
 /// A map that forgets its oldest key past [`HISTORY_EVENTS`] keys, so a
 /// table keyed by execution stays bounded however long the run. A journal
 /// held whole never has more keys than that.
+#[derive(Clone)]
 struct Fifo<K, V> {
 	map:   HashMap<K, V>,
 	order: VecDeque<K>,
@@ -237,6 +239,13 @@ impl<K: Clone + Eq + Hash, V> Fifo<K, V> {
 struct OutputTail {
 	text: String,
 }
+impl Clone for OutputTail {
+	/// The tail alone: [`Self::tail`] reads the same from the copy, now and
+	/// after any push.
+	fn clone(&self) -> Self {
+		Self { text: self.tail().to_owned() }
+	}
+}
 impl OutputTail {
 	fn push(&mut self, text: &str) {
 		self.text.push_str(text);
@@ -261,6 +270,7 @@ const fn tail_start(text: &str) -> usize {
 }
 
 /// What the event before the next one was, as the next one reads it.
+#[derive(Clone)]
 struct Previous {
 	vpid:   Option<Vpid>,
 	assign: Option<(BString, BString)>,
@@ -270,6 +280,7 @@ struct Previous {
 /// journal in memory and a paged trace artifact go through it alike. It
 /// owns every value it keeps, and every table keyed by execution is
 /// bounded, so its memory does not grow with the run's length.
+#[derive(Clone)]
 pub(crate) struct Reducer {
 	root_vpid:    Option<Vpid>,
 	applied:      usize,
@@ -312,6 +323,69 @@ impl Reducer {
 	/// Events applied so far: the cursor this state stands at.
 	pub const fn applied(&self) -> usize {
 		self.applied
+	}
+
+	/// Heap bytes this reduction holds, estimated from its tables' entries
+	/// and the text they own (not their spare capacity): what a copy of it
+	/// costs.
+	pub fn heap_bytes(&self) -> usize {
+		let text = |items: &[BString]| {
+			items
+				.iter()
+				.map(|item| size_of::<BString>() + item.len())
+				.sum::<usize>()
+		};
+		let pairs = |items: &[(BString, BString)]| {
+			items
+				.iter()
+				.map(|(name, value)| 2 * size_of::<BString>() + name.len() + value.len())
+				.sum::<usize>()
+		};
+		let observations: usize = self
+			.observations
+			.values()
+			.map(|observed| {
+				size_of::<(NodeKey, Observed)>()
+					+ text(observed.argv.as_slice())
+					+ pairs(observed.env.as_slice())
+					+ observed.pipeline.len() * size_of::<i32>()
+			})
+			.sum();
+		let setters: usize = self
+			.setters
+			.map
+			.iter()
+			.map(|((_, name), setter)| {
+				2 * size_of::<(Binding, BString)>()
+					+ size_of::<Setter>()
+					+ 2 * name.len()
+					+ setter.name.len()
+					+ setter.value.len()
+			})
+			.sum();
+		let frames: usize = self
+			.frames
+			.map
+			.values()
+			.map(|stack| {
+				2 * size_of::<Vpid>() + size_of::<Vec<u64>>() + stack.len() * size_of::<u64>()
+			})
+			.sum();
+		let previous = self
+			.previous
+			.as_ref()
+			.and_then(|previous| previous.assign.as_ref())
+			.map_or(0, |(name, value)| name.len() + value.len());
+		self.output.text.len()
+			+ observations
+			+ self.branches.len() * size_of::<(NodeKey, (bool, i32))>()
+			+ setters
+			+ self.producers.order.len() * (2 * size_of::<CmdTag>() + size_of::<NodeKey>())
+			+ frames
+			+ self.next_arm.order.len()
+				* 2
+				* size_of::<((Option<Vpid>, Option<u64>, NodeKey), usize)>()
+			+ previous
 	}
 
 	/// Apply the next event.

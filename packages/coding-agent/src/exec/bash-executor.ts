@@ -97,9 +97,16 @@ export interface BashExecutorOptions {
 	/**
 	 * Called once the run sealed the trace artifact {@link traceHistory} names (`RunTrace.sealHistory`), before the
 	 * result returns, with the artifact's event count (decimal): the result's trace starts mid-run, and the artifact
-	 * holds the whole run. Not called for a trace kept whole or a seal that failed.
+	 * holds the whole run. Not called for a trace kept whole, or one whose artifact could not be saved
+	 * ({@link onTraceArtifactError}).
 	 */
 	onTraceSealed?: (events: string) => void;
+	/**
+	 * Called instead of {@link onTraceSealed}, before the result returns, when the trace artifact {@link traceHistory}
+	 * names could not be saved, with why: its first failed write (`RunTrace.historyError`: `trace artifact: <error>` or
+	 * `trace index: <error>`), or a seal that threw. The result's trace counts the events the artifact lost as dropped.
+	 */
+	onTraceArtifactError?: (error: string) => void;
 	/**
 	 * Invoked once the embedded shell starts the command, with a probe of the
 	 * live pids it spawned (empty once the run ends). Not called on the
@@ -230,30 +237,45 @@ export interface SettledRunTrace {
 	trace?: ShellTrace;
 	/** The sealed trace artifact's event count (decimal), when the run sealed it. */
 	traceHistoryEvents?: string;
+	/** Why the seal threw (`trace artifact: <error>`), when it did. */
+	sealError?: string;
 }
 
 /**
  * What a settled run's result keeps of its trace `snapshot`: its newest history within
- * {@link SETTLED_TRACE_HISTORY_BYTES} ({@link boundSettledTrace}). When that starts mid-run (it left entries out, or
- * the journal saved earlier ones to the trace artifact), the run's journal seals the artifact (`seal`, which returns
- * its event count or null), so a replay reads the whole run from it. A trace kept whole seals nothing.
+ * {@link SETTLED_TRACE_HISTORY_BYTES} ({@link boundSettledTrace}). When that starts mid-run (it leaves entries out, or
+ * the journal saved earlier ones to the trace artifact), the run's journal seals the artifact first (`seal`, which
+ * returns its event count or null), so a replay reads the whole run from it. A trace kept whole seals nothing.
+ *
+ * The seal settles the trace: it takes no event after it, the events a failed seal lost count as the journal's drops,
+ * and a capped artifact's gap counts as its own. `sealed` takes the snapshot again after the seal, and the preview is
+ * built from that one, so the preview's counts and its last revision are the sealed artifact's (a run stopped while
+ * its events still arrive included). Without `sealed`, or when it returns nothing, the preview comes from `snapshot`.
  */
 export function settleRunTrace(
 	snapshot: ShellTrace | undefined,
 	seal: (() => string | null) | undefined,
+	sealed?: () => ShellTrace | undefined,
 ): SettledRunTrace {
 	if (!snapshot) return {};
 	const preview = boundSettledTrace(snapshot);
 	if (!seal || preview.historyCut === snapshot.historyCut) return { trace: preview };
 	let events: string | null = null;
+	let sealError: string | undefined;
 	try {
 		events = seal();
 	} catch (error) {
+		sealError = `trace artifact: ${error instanceof Error ? error.message : String(error)}`;
 		logger.warn("A shell trace's artifact could not be sealed; its result keeps the newest history only", {
-			error: error instanceof Error ? error.message : String(error),
+			error: sealError,
 		});
 	}
-	return events === null ? { trace: preview } : { trace: preview, traceHistoryEvents: events };
+	const after = sealed?.();
+	return {
+		trace: after ? boundSettledTrace(after) : preview,
+		...(events === null ? {} : { traceHistoryEvents: events }),
+		...(sealError === undefined ? {} : { sealError }),
+	};
 }
 
 /**
@@ -293,6 +315,23 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 			return latest;
 		},
 	};
+}
+
+/**
+ * `trace`'s snapshot now, unbound from the run: after its seal, the sealed state ({@link settleRunTrace}). Undefined,
+ * logged, when the native side returned an invalid one.
+ */
+function readRunTrace(trace: RunTrace): ShellTrace | undefined {
+	try {
+		const snapshot: unknown = JSON.parse(trace.snapshot());
+		if (isShellTrace(snapshot)) return snapshot;
+		logger.warn("Native shell returned an invalid execution trace after its seal");
+	} catch (error) {
+		logger.warn("Native shell's execution trace could not be read after its seal", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	return undefined;
 }
 
 export interface DirenvPreflightOptions {
@@ -1012,11 +1051,20 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		return finalTrace;
 	};
 	// What the result keeps of it, bounded, its trace artifact sealed once when that starts mid-run (`settleRunTrace`).
+	// Every way the run ends settles it the same way, a stop (abort, JS timeout) while events still arrive included:
+	// the seal comes first and freezes the trace, and the preview is the sealed state's, matching the artifact's header.
 	let settled: SettledRunTrace | undefined;
 	const settleTrace = (): Pick<BashResult, "trace"> => {
 		if (!settled) {
-			settled = settleRunTrace(stopTrace(), runTrace && traceHistory ? () => runTrace.sealHistory() : undefined);
-			if (settled.traceHistoryEvents !== undefined) options?.onTraceSealed?.(settled.traceHistoryEvents);
+			settled = settleRunTrace(
+				stopTrace(),
+				runTrace && traceHistory ? () => runTrace.sealHistory() : undefined,
+				runTrace ? () => readRunTrace(runTrace) : undefined,
+			);
+			// A failed write of the artifact or its index, mid-run or at the seal: the result names no artifact, and why.
+			const traceArtifactError = (traceHistory ? runTrace?.historyError() : undefined) ?? settled.sealError;
+			if (traceArtifactError) options?.onTraceArtifactError?.(traceArtifactError);
+			else if (settled.traceHistoryEvents !== undefined) options?.onTraceSealed?.(settled.traceHistoryEvents);
 		}
 		return settled.trace ? { trace: settled.trace } : {};
 	};

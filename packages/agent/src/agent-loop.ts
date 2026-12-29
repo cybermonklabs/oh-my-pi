@@ -558,6 +558,28 @@ export class RunRetiredError extends Error {
 	}
 }
 
+/** Where a thrown tool error keeps the details of the result it stands for ({@link withToolErrorDetails}). */
+const TOOL_ERROR_DETAILS: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/tool-error-details");
+
+/**
+ * `error` carrying `details`: the loop gives them to the call's error result instead of none
+ * ({@link toolErrorDetails}), so the result of a call that threw keeps what the call made before it stopped (a stopped
+ * bash run's sealed trace artifact). A wrapper that throws a new error for one it caught carries them over the same
+ * way. Not enumerable: a logged error does not print them. Returns `error`.
+ */
+export function withToolErrorDetails<E extends Error>(error: E, details: unknown): E {
+	if (details !== undefined) {
+		Object.defineProperty(error, TOOL_ERROR_DETAILS, { value: details, enumerable: false, configurable: true });
+	}
+	return error;
+}
+
+/** The result details a thrown tool error carries ({@link withToolErrorDetails}); undefined for any other value. */
+export function toolErrorDetails(error: unknown): unknown {
+	if (typeof error !== "object" || error === null || !(TOOL_ERROR_DETAILS in error)) return undefined;
+	return error[TOOL_ERROR_DETAILS];
+}
+
 /** Whether the provider's own message carries output: a non-empty text, thinking or tool-call block. */
 function carriesProviderOutput(message: AssistantMessage): boolean {
 	return message.content.some(
@@ -4988,7 +5010,8 @@ async function executeToolCalls(
 				caughtError = e;
 				result = {
 					content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
-					details: {},
+					// A tool that stopped (a cancel, a missing exit status) may say what it kept: its result shows it.
+					details: toolErrorDetails(e) ?? {},
 				};
 				isError = true;
 			}
