@@ -10,7 +10,7 @@
  * always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
  * `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -55,6 +55,20 @@ import {
 	userTurn,
 } from "./sql-session-lease-fixture";
 import { generateSession, KiB, MiB } from "./resume-tail-fixture";
+
+// 30 s for the cases that pass no timeout of their own; the ones that pass 30_000 or 60_000 to `it()` keep theirs.
+// Every case here waits on a real database - sqlite always, PostgreSQL or MySQL whenever the URL above names a server -
+// and the two limits such a case inherits otherwise are both wrong for it: a direct `bun test` gives bun's 5 s, and CI
+// gives 120 s (`scripts/ci-test-ts.ts` passes `--timeout` from OMP_TEST_TIMEOUT, which `.github/workflows/ci.yml` sets
+// to 120, and `.github/sami-checks/ts.sh` reads from there). A file default beats the runner's `--timeout` for the
+// cases that inherit it, so this line raises the direct-run limit and lowers the CI one.
+// What was measured, rather than reasoned: in paired runs under load (average 409-1,541), seven distinct cases here
+// died at exactly bun's default - "this test timed out after 5000ms" - costing 7 of 82 and 9 of 82 case runs, and the
+// file passes 82 of 82 with this line. Those same seven cases take 1-2 s on an idle box, the slowest 2,001 ms, so what
+// crosses 5 s is the box and not the work.
+// If those cases stop finishing in about 2 s on an idle box, the code under them got slower: measure before raising
+// this number.
+setDefaultTimeout(30_000);
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
 // runs on the database clock and the store's own interval timer, which no
