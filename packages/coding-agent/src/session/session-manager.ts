@@ -2940,11 +2940,11 @@ export class SessionManager {
 	#askedWhole = false;
 
 	/**
-	 * The unsaved entries a {@link newSession} refused to abandon, as the
-	 * entries generation and length then; a second call for the same entries
-	 * switches anyway.
+	 * What was unsaved when this session refused to be left: the entries generation and length then, and the in-place
+	 * edits ({@link #bodyRevision}); a second call for the same state leaves anyway. Without `revision`, which a failed
+	 * {@link dropSession} leaves out, an unsaved edit goes too. `logged`: the log names the edit it is left without.
 	 */
-	#refusedSessionSwitch: { generation: number; count: number } | undefined;
+	#refusedSessionSwitch: { generation: number; count: number; revision?: number; logged?: true } | undefined;
 	/**
 	 * Set while {@link dropSession} deletes the current session file. Until it
 	 * settles nothing writes that path: appends stay in memory past the
@@ -4125,17 +4125,27 @@ export class SessionManager {
 		})();
 	}
 
-	/** Whether the stop dropped an entry or left one outside the last confirmed write or load. */
-	#stopLeftEntriesUnsaved(stop: { dropped: boolean }): boolean {
+	/** Whether storage holds every entry, by its last confirmed write or by the load. */
+	#holdsEveryEntry(): boolean {
 		const stored = this.#storedEntries;
 		const durable = this.#durable;
-		const holdsAll =
+		return (
 			(durable?.generation === this.#entriesGeneration && durable.confirmed === this.#entries.length) ||
 			(stored !== undefined &&
 				stored.file === this.#sessionFile &&
 				stored.generation === this.#entriesGeneration &&
-				stored.count === this.#entries.length);
-		return stop.dropped || (!holdsAll && this.#shouldHaveSessionFile());
+				stored.count === this.#entries.length)
+		);
+	}
+
+	/** Whether entries that belong in the session file are not proven stored. */
+	#lacksEntries(): boolean {
+		return this.#hasUnsavedEntries() && !this.#holdsEveryEntry();
+	}
+
+	/** Whether the stop dropped an entry or left one outside the last confirmed write or load. */
+	#stopLeftEntriesUnsaved(stop: { dropped: boolean }): boolean {
+		return stop.dropped || (!this.#holdsEveryEntry() && this.#shouldHaveSessionFile());
 	}
 
 	/**
@@ -5816,6 +5826,11 @@ export class SessionManager {
 	#allEntriesHandedToStorage(): boolean {
 		const durable = this.#durable;
 		return durable?.generation === this.#entriesGeneration && durable.issued === this.#entries.length;
+	}
+
+	/** Whether a way out of the session has entries or an in-place edit to save first, which can refuse. */
+	holdsUnsavedChange(): boolean {
+		return this.#hasUnsavedEntries() || this.#owesEdit();
 	}
 
 	/** Whether entries that belong in the session file have not all been handed to storage. */
@@ -8921,7 +8936,7 @@ export class SessionManager {
 		}
 		const refused = this.#refusedSessionSwitch;
 		if (refused?.generation === generation) {
-			this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: refused.count + shift };
+			this.#refusedSessionSwitch = { ...refused, generation: this.#entriesGeneration, count: refused.count + shift };
 		}
 		for (const id of older.oversizedLines) this.#oversizedLines.add(id);
 		this.#history = undefined;
@@ -9290,9 +9305,10 @@ export class SessionManager {
 	 *
 	 * Entries the previous session's file is missing are appended first, and
 	 * entries that wait for the store to load that file are written once the
-	 * load lands (see {@link #writeEntriesWaitingForLoad}). When that fails,
-	 * this rejects with the failure and switches nothing; calling again for the
-	 * same unsaved entries switches anyway, abandoning them.
+	 * load lands (see {@link #writeEntriesWaitingForLoad}). An in-place edit a
+	 * store refused is written whole, except for a `drop`. When any of that
+	 * fails, this rejects with the failure and switches nothing; calling again
+	 * for the same unsaved state switches anyway, abandoning it.
 	 * An explicit persistent id is reserved before draining or resetting the outgoing session.
 	 * A caller that must tear down a live agent first can supply a claim from {@link reserveNewSessionId}.
 	 */
@@ -9304,10 +9320,68 @@ export class SessionManager {
 			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
 				? await this.resolveBranchOrigin(null)
 				: undefined;
+		await this.#saveOrRefuse(options);
+		if (options?.drop !== true) this.#logLostEdit();
+		this.#refusedSessionSwitch = undefined;
+		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
+		const sessionFile = this.#resetToNewSession(options, undefined, origin, nextClaim);
+		if (options?.drop !== true) await this.ensureOnDisk();
+		return sessionFile;
+	}
+
+	/**
+	 * What {@link newSession} asks first, for a caller that ends other parts of the session for the switch: it asks before
+	 * it does, and again before the switch.
+	 */
+	async saveBeforeNewSession(): Promise<void> {
+		try {
+			await this.#flushForLeaving();
+		} catch (error) {
+			if (this.#abandonsUnsaved()) return;
+			this.#refusedSessionSwitch = this.#unsavedState();
+			throw error;
+		}
+		await this.#saveOrRefuse();
+	}
+
+	/**
+	 * {@link flush}, for a caller that leaves the session for another one. flush() only appends to a file it knows. Where
+	 * it knows none (the whole write was refused, or the load owes one) and storage is not proven to hold every entry,
+	 * this writes the session whole.
+	 */
+	async #flushForLeaving(): Promise<void> {
+		let failure: unknown;
+		try {
+			await this.flush();
+		} catch (error) {
+			failure = error;
+		}
+		if (!this.#exclusiveStop && this.#durable?.generation !== this.#entriesGeneration && this.#lacksEntries()) {
+			await this.#rewriteAtomically();
+			return this.flush();
+		}
+		if (failure !== undefined) throw failure;
+	}
+
+	/** Whether a way out was refused for the unsaved state as it is now: the next call leaves it behind. */
+	#abandonsUnsaved(): boolean {
+		return this.#refusedSessionSwitch?.count === this.#entries.length && this.#refusedForTheseEdits();
+	}
+
+	/** Whether a way out was refused with the in-place edits as they are now, whatever entries came since. */
+	#refusedForTheseEdits(): boolean {
+		const refused = this.#refusedSessionSwitch;
+		return (
+			refused?.generation === this.#entriesGeneration &&
+			(refused.revision ?? this.#bodyRevision) === this.#bodyRevision
+		);
+	}
+
+	/** Save what this session has not stored, or refuse to leave it; the second call for the same leaves it behind. */
+	async #saveOrRefuse(options?: NewSessionOptions): Promise<void> {
 		// The outgoing session's queued whole rewrite settles before its state is read for the checks below.
 		await this.#pendingWholeRewrite;
-		const refused = this.#refusedSessionSwitch;
-		const abandoning = refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
+		const abandoning = this.#abandonsUnsaved();
 		// A load still running writes what waited for it when it lands: let it land in the session it belongs to. An
 		// abandoning call loads nothing again.
 		let loadFailure: Error | undefined;
@@ -9336,7 +9410,7 @@ export class SessionManager {
 			this.#durable?.generation === this.#entriesGeneration &&
 			this.#hasUnsavedEntries();
 		if ((loadFailure || unsaved || unsavedAfterDrain) && this.#hasUnsavedEntries()) {
-			this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: this.#entries.length };
+			this.#refusedSessionSwitch = this.#unsavedState();
 			throw (
 				loadFailure ??
 				failure ??
@@ -9345,11 +9419,7 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
-		this.#refusedSessionSwitch = undefined;
-		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
-		const sessionFile = this.#resetToNewSession(options, undefined, origin, nextClaim);
-		if (options?.drop !== true) await this.ensureOnDisk();
-		return sessionFile;
+		if (options?.drop !== true) await this.#writeOwedEdit();
 	}
 
 	/**
@@ -10478,6 +10548,66 @@ export class SessionManager {
 		return this.#flush(() => this.#storage.drain(this.#sessionFile));
 	}
 
+	/** Whether the session file lacks an in-place edit, which only a whole write carries ({@link #editsUnpublished}). */
+	#owesEdit(): boolean {
+		return (
+			this.#editsUnpublished &&
+			this.#persist &&
+			this.#sessionFile !== undefined &&
+			!this.#entriesReleased &&
+			!this.#exclusiveStop &&
+			this.#shouldHaveSessionFile()
+		);
+	}
+
+	/**
+	 * Write the session whole when it owes an in-place edit, before it is left for another session: nothing writes it
+	 * afterwards. Rejects while storage still lacks the edit, once for the same state: the next call tries the write
+	 * again and lets the session be left without the edit, so that no store can keep a person in it.
+	 */
+	async #writeOwedEdit(): Promise<void> {
+		if (!this.#owesEdit()) return;
+		let failure: unknown;
+		try {
+			await this.#rewriteAtomically();
+		} catch (error) {
+			failure = error;
+		}
+		if (!this.#owesEdit()) return;
+		const reason = toError(failure ?? this.#diskFailure ?? "the write was skipped").message;
+		// An entry that a refused call added itself, as plan and goal mode do, is no loss once it is stored.
+		if (this.#abandonsUnsaved() || (this.#refusedForTheseEdits() && this.#holdsEveryEntry())) return;
+		this.#refusedSessionSwitch = this.#unsavedState();
+		throw new Error(
+			`This session was not left, because a change to it could not be saved (${reason}). Repeat the command: it tries to save the change once more, and then leaves either way.`,
+			{ cause: failure },
+		);
+	}
+
+	/** What a refusal to leave this session names, for {@link #refusedSessionSwitch}. */
+	#unsavedState(): { generation: number; count: number; revision: number } {
+		return { generation: this.#entriesGeneration, count: this.#entries.length, revision: this.#bodyRevision };
+	}
+
+	/** Names an edit that the session is left without, after its refusal was answered by a second call. */
+	#logLostEdit(): void {
+		const refused = this.#refusedSessionSwitch;
+		if (refused?.logged || !this.#owesEdit()) return;
+		if (refused) refused.logged = true;
+		logger.warn("Left a session without an edit its storage refused", {
+			sessionId: this.#sessionId,
+			sessionFile: this.#sessionFile,
+			error: this.#diskFailure?.message,
+		});
+	}
+
+	/** Store the entries and an edit the session owes, for a caller that leaves it for another session. */
+	async flushBeforeLeaving(): Promise<void> {
+		await this.#flushForLeaving();
+		await this.#writeOwedEdit();
+		this.#logLostEdit();
+	}
+
 	/** {@link flush}, where `settle` waits for the writes that the store has queued. */
 	async #flush(settle: () => Promise<void>): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
@@ -10507,7 +10637,7 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
+		if (this.#diskFailure && !this.#allEntriesHandedToStorage() && !this.#holdsEveryEntry()) throw this.#diskFailure;
 	}
 
 	/**
