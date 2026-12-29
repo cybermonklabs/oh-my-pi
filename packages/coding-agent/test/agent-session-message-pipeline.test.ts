@@ -74,6 +74,7 @@ function createModelRegistryStub(key = "key") {
 		hasLazyRuntimeMetadata: vi.fn(() => false),
 		find: vi.fn(() => undefined),
 		selectorSuppression: vi.fn(() => undefined),
+		getAvailable: vi.fn(() => []),
 	};
 }
 
@@ -1421,6 +1422,7 @@ describe("AgentSession message pipeline", () => {
 				resolver,
 				find: () => undefined,
 				selectorSuppression: () => undefined,
+				getAvailable: () => [],
 			} as never,
 		});
 

@@ -23408,7 +23408,7 @@ exports[`compaction / claude-opus-5-5 1`] = `
             },
           ],
         },
-        "max_tokens": 15155,
+        "max_tokens": 128000,
         "messages": [
           {
             "content": [

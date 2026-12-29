@@ -1,10 +1,20 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import type { FileHandle } from "node:fs/promises";
+import * as os from "node:os";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 import { type ExecOptions, exec, spawnToolProcess } from "@oh-my-pi/pi-utils/ptree";
 import type { Subprocess } from "bun";
-import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore, spawnFailure } from "./helpers/tool-process";
+import {
+	BELOW_TOOL_NICE,
+	BELOW_TOOL_SCORE,
+	BELOW_TOOL_SCORE_TIMEOUT_MS,
+	belowToolScore,
+	SHELL_AND_CHILD_NICE,
+	spawnFailure,
+	threadNices,
+} from "./helpers/tool-process";
 
 const NAME = "OMP_PTREE_ENV_PROBE";
 
@@ -201,6 +211,28 @@ describe.skipIf(process.platform !== "linux")("exec of a tool process", () => {
 			});
 		},
 		BELOW_TOOL_SCORE_TIMEOUT_MS,
+	);
+
+	// Failure mode: a tool process, or what it starts, runs at this process's nice value, so its threads take CPU from
+	// Oh My Pi's own and stall them; or the spawn lowers the priority of one of this process's threads.
+	it.skipIf(!BELOW_TOOL_NICE)(
+		"spawns the tool and its child at the tool nice value for spawnToolProcess without changing the caller",
+		async () => {
+			const before = os.getPriority();
+			const proc = await spawnToolProcess(["/bin/sh", "-c", SHELL_AND_CHILD_NICE], {
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+			expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+			expect(stdout).toBe(`${TOOL_NICE}\n`.repeat(2));
+			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
+		},
+		RUN_TIMEOUT_MS,
 	);
 
 	// Failure mode: a bare program name is looked up on this process's `PATH` instead of the child's, or in the
@@ -441,7 +473,8 @@ describe.skipIf(process.platform !== "linux")("exec of a tool process", () => {
 		async () => {
 			using dir = TempDir.createSync("@omp-oom-fallback-");
 			const runs = dir.join("runs");
-			const command = ["/bin/sh", "-c", `echo ran >> ${runs}; echo out`];
+			// The file as an argument, so no path spelling (a space in `TMPDIR`) reaches the script.
+			const command = ["/bin/sh", "-c", 'echo ran >> "$1"; echo out', "sh", runs];
 			for (const [what, launcher] of [
 				["no launcher image", [dir.join("no-such-exe")]],
 				["a launcher that ends before its exec", ["/bin/sh", "-c", "exit 3"]],
@@ -463,6 +496,60 @@ describe.skipIf(process.platform !== "linux")("exec of a tool process", () => {
 				expect(spawned, what).toEqual([LAUNCHER, "/bin/sh"]);
 				expect(await Bun.file(runs).text(), what).toBe("ran\n");
 			}
+		},
+		RUN_TIMEOUT_MS,
+	);
+
+	// Failure mode: a program spawned itself because its launcher cannot start or run, or what it starts, runs at this
+	// process's nice value, so its threads take CPU from Oh My Pi's own; or the spawn lowers the priority of one of
+	// this process's threads. The program reads its value once a FIFO opens, which happens only after its spawn has
+	// returned and the caller ran on to its first await: as a program that starts slower than that does.
+	it.skipIf(!BELOW_TOOL_NICE)(
+		"spawns the program itself at the tool nice value where its launcher cannot start or run, without changing the caller",
+		async () => {
+			const before = os.getPriority();
+			using dir = TempDir.createSync("@omp-nice-fallback-");
+			const gate = dir.join("gate");
+			// The FIFO as an argument, so no path spelling reaches the script; a failed read stops the program.
+			const command = ["/bin/sh", "-c", `read -r _ < "$1" || exit 1; ${SHELL_AND_CHILD_NICE}`, "sh", gate];
+			const outputs: Record<string, string> = {};
+			for (const [what, launcher] of [
+				["no launcher image", [dir.join("no-such-exe")]],
+				["a launcher that ends before its exec", ["/bin/sh", "-c", "exit 3"]],
+			] as const) {
+				for (const via of ["exec", "spawnToolProcess"] as const) {
+					expect(Bun.spawnSync(["mkfifo", gate]).exitCode).toBe(0);
+					const children: Subprocess[] = [];
+					const spawn = Bun.spawn.bind(Bun);
+					const spawns = spyOn(Bun, "spawn").mockImplementation(((cmd: string[], options?: object) => {
+						const child = spawn(cmd[0] === LAUNCHER ? [...launcher] : cmd, options as never);
+						children.push(child);
+						if (cmd[0] !== LAUNCHER) queueMicrotask(() => void fs.promises.writeFile(gate, "go\n"));
+						return child;
+					}) as unknown as typeof Bun.spawn);
+					try {
+						if (via === "exec") {
+							outputs[`${what}, ${via}`] = (await exec(command, { toolOomScore: true })).stdout;
+						} else {
+							const proc = await spawnToolProcess(command, { stdout: "pipe" });
+							outputs[`${what}, ${via}`] = await new Response(proc.stdout).text();
+							await proc.exited;
+						}
+					} finally {
+						spawns.mockRestore();
+						await endAll(children);
+						await fs.promises.rm(gate, { force: true });
+					}
+				}
+			}
+			const atToolNice = `${TOOL_NICE}\n`.repeat(2);
+			expect(outputs).toEqual({
+				"no launcher image, exec": atToolNice,
+				"no launcher image, spawnToolProcess": atToolNice,
+				"a launcher that ends before its exec, exec": atToolNice,
+				"a launcher that ends before its exec, spawnToolProcess": atToolNice,
+			});
+			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
 		},
 		RUN_TIMEOUT_MS,
 	);

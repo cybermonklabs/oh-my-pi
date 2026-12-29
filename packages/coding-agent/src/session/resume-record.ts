@@ -124,7 +124,7 @@ interface Candidate {
 	/** A previous record's copy of an entry the session does not hold, in its stored form already. */
 	readonly stored: boolean;
 	/** The stored-line copy already made for this build's reducer fold. */
-	readonly copied?: SessionEntry;
+	copied?: SessionEntry;
 	/** Its carry, where the build's {@link CarriedCount} asked for it already: the selection does not ask again. */
 	carry?: EntryCarry;
 }
@@ -192,6 +192,13 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 		return undefined;
 	}
 }
+
+/**
+ * Adjacent span entries the store-mask walk of {@link buildRecord} asks in a row before it turns to the other end of
+ * the span. A run reads its cold records in order, so a store that keeps its one latest decompressed block
+ * decompresses each block of a run once.
+ */
+export const MASK_WALK_RUN = 1024;
 
 /** The record {@link buildResumeRecord} builds, whole, before its size cap and error policy: for measurement. */
 export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRecord | undefined {
@@ -271,18 +278,52 @@ function buildRecord(source: ResumeRecordSource, count: CarriedCount | undefined
 		candidates.push(candidate);
 		count?.ask(candidate, context);
 	}
-	const folded: SessionEntry[] = [];
-	for (let index = from; index < cut.fileIndex; index++) {
-		const entry = entries[index]!;
-		if (maskChanged?.(entry, "entry")) return undefined;
-		ids?.add(entry.id);
+	const copyEntry = (entry: SessionEntry): SessionEntry => {
 		const copied = copy(withoutRecord(entry));
 		const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
 		if (line) rememberStoredSessionLine(copied, line);
-		const candidate = { entry, onPath: onPath.has(entry.id), stored: false, copied };
+		return copied;
+	};
+	const candidateAt = (index: number): Candidate => {
+		const entry = entries[index]!;
+		return { entry, onPath: onPath.has(entry.id), stored: false };
+	};
+	// Ask every entry of the span before copying those the record may leave out: a change leaves the record out, and
+	// copies made before it would be thrown away. Ask from both ends, newest first, a run of adjacent entries at a
+	// time: on a 450,000-entry session a change near either end then ends the walk in under 0.2 s, where one direction
+	// took 8 s to reach a change at the other end, and each run reads its records in order, as a cold store's block
+	// cache needs. The runs from the oldest end go up in file order, so the count takes their entries as they are
+	// asked: a record past its cap ends the walk too, before it has read the whole span.
+	const counted: Candidate[] = [];
+	if (maskChanged) {
+		for (let newer = cut.fileIndex, older = from; older < newer;) {
+			const newerRunStart = Math.max(older, newer - MASK_WALK_RUN);
+			for (let index = newer - 1; index >= newerRunStart; index--) {
+				if (maskChanged(entries[index]!, "entry")) return undefined;
+			}
+			newer = newerRunStart;
+			const olderRunEnd = Math.min(newer, older + MASK_WALK_RUN);
+			for (let index = older; index < olderRunEnd; index++) {
+				if (maskChanged(entries[index]!, "entry")) return undefined;
+				if (!count) continue;
+				const candidate = candidateAt(index);
+				counted.push(candidate);
+				if (!count.carries(candidate, context)) continue;
+				candidate.copied = copyEntry(candidate.entry);
+				if (count.add(candidate, candidate.copied)) return undefined;
+			}
+			older = olderRunEnd;
+		}
+	}
+	const folded: SessionEntry[] = [];
+	for (let index = from; index < cut.fileIndex; index++) {
+		const asked = counted[index - from];
+		const candidate = asked ?? candidateAt(index);
+		ids?.add(candidate.entry.id);
+		const copied = (candidate.copied ??= copyEntry(candidate.entry));
 		candidates.push(candidate);
 		folded.push(copied);
-		if (count?.add(candidate, context)) return undefined;
+		if (!asked && count?.carries(candidate, context) && count.add(candidate, copied)) return undefined;
 	}
 	count?.rethrow();
 	const selected = selectCarried(candidates, context);
@@ -427,18 +468,20 @@ class CarriedCount {
 		return candidate.carry;
 	}
 
-	/**
-	 * Counts `candidate`, a copy of the span, where the record carries it whatever follows; true once the count passes
-	 * the cap.
-	 */
-	add(candidate: Candidate & { readonly copied: SessionEntry }, context: { sessionId: string; now: number }): boolean {
+	/** Whether the record carries `candidate`, an entry of the span, whatever follows it: its carry rule is asked here. */
+	carries(candidate: Candidate, context: { sessionId: string; now: number }): boolean {
 		const carry = this.ask(candidate, context);
 		if (!carry) return false;
 		const everyOne = carry.rule === "all" || (carry.rule === "all-on-path" && candidate.onPath);
-		if (!everyOne || !inForce(carry, context.now)) return false;
-		const bytes = jsonBytes({ entry: withoutRecord(candidate.copied), onPath: candidate.onPath });
+		return everyOne && inForce(carry, context.now);
+	}
+
+	/** Counts `copied`, the copy of a `candidate` the record {@link carries}; true once the count passes the cap. */
+	add(candidate: Candidate, copied: SessionEntry): boolean {
+		const kind = candidate.carry!.kind;
+		const bytes = jsonBytes({ entry: withoutRecord(copied), onPath: candidate.onPath });
 		this.bytes += bytes;
-		this.byKind.set(carry.kind, (this.byKind.get(carry.kind) ?? 0) + bytes);
+		this.byKind.set(kind, (this.byKind.get(kind) ?? 0) + bytes);
 		return this.passed;
 	}
 

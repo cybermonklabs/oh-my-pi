@@ -9,11 +9,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { PtySession } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 import { shellMounts, shellProcessCommand } from "../src/exec/shell-process";
 import type { ShellProcessSpec } from "../src/exec/shell-process-protocol";
 import type { Skill } from "../src/extensibility/skills";
 import type { ToolSession } from "../src/tools";
 import { quotePosixArgv } from "../src/utils/shell-quote";
+import { BELOW_TOOL_NICE, SHELL_AND_CHILD_NICE } from "../../utils/test/helpers/tool-process";
 
 /** Run `spec` as a shell process on pipes, feeding it `stdin`. */
 async function run(spec: ShellProcessSpec, stdin = ""): Promise<{ stdout: string; stderr: string; exitCode: number }> {
@@ -107,6 +109,20 @@ describe("shell process on pipes", () => {
 		expect(tools).toEqual({ stdout: "a b\ntimed\n", stderr: "", exitCode: 0 });
 		expect(failed).toEqual({ stdout: "before\n", stderr: "", exitCode: 7 });
 	}, 60_000);
+
+	// Failure mode: a named service's shell, which runs builtins on its own threads, keeps Oh My Pi's nice value, so it
+	// takes CPU from Oh My Pi's own threads.
+	it.skipIf(!BELOW_TOOL_NICE)(
+		"runs the shell itself and what it starts at the tool nice value",
+		async () => {
+			expect(await run({ command: SHELL_AND_CHILD_NICE })).toEqual({
+				stdout: `${TOOL_NICE}\n`.repeat(2),
+				stderr: "",
+				exitCode: 0,
+			});
+		},
+		60_000,
+	);
 
 	it.skipIf(process.platform === "win32")(
 		"writes more than a pipe holds without losing a line",
