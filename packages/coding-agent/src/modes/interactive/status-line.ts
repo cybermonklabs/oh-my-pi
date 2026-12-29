@@ -160,6 +160,8 @@ export class SessionStatusLine implements StatusLineModel {
 	 * place (`/resume`, `/move`, a fork) starts a fresh meter ({@link #meter}).
 	 */
 	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
+	/** One run-state listener per session with an open window: its run can end while another session is in view. */
+	readonly #openMeterWatchers = new Map<AgentViewSession, () => void>();
 	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
 	#pricingTimer: NodeJS.Timeout | undefined;
 	#pricingAt: number | undefined;
@@ -363,6 +365,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/** Zero the viewed session's active time; a running window is dropped too (its end then finds the meter idle). */
 	resetActiveTime(): void {
+		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.activeMs === 0 && meter.since === undefined) return;
 		meter.activeMs = 0;
@@ -372,22 +375,56 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityStart(): void {
+		const session = this.#session;
 		const meter = this.#meter();
 		if (meter.since !== undefined) return;
-		meter.since = Date.now();
-		this.#setBrandEdge(meter.since);
+		const now = Date.now();
+		meter.since = now;
+		this.#watchOpenMeter(session);
+		this.#setBrandEdge(now);
 		this.#syncClock();
 		this.refresh();
 	}
 
 	markActivityEnd(): void {
+		// The queued agent_end of an earlier run: the open window is the present run's.
+		if (this.#session.runStartedAt !== undefined) return;
+		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.since === undefined) return;
-		meter.activeMs += Math.max(0, Date.now() - meter.since);
+		const now = Date.now();
+		meter.activeMs += Math.max(0, now - meter.since);
 		meter.since = undefined;
-		this.#setBrandEdge(Date.now());
+		this.#setBrandEdge(now);
 		this.#syncClock();
 		this.refresh();
+	}
+
+	#watchOpenMeter(session: AgentViewSession): void {
+		if (this.#openMeterWatchers.has(session)) return;
+		const unsubscribe = session.subscribeRunState(state => {
+			if (state !== "idle") return;
+			this.#clearOpenMeterWatcher(session);
+			const current = this.#meters.get(session);
+			if (current && current.since !== undefined) {
+				const now = Date.now();
+				current.activeMs += Math.max(0, now - current.since);
+				current.since = undefined;
+				if (session === this.#session) {
+					this.#setBrandEdge(now);
+					this.#syncClock();
+					this.refresh();
+				}
+			}
+		});
+		this.#openMeterWatchers.set(session, unsubscribe);
+	}
+
+	#clearOpenMeterWatcher(session: AgentViewSession): void {
+		const unsubscribe = this.#openMeterWatchers.get(session);
+		if (!unsubscribe) return;
+		this.#openMeterWatchers.delete(session);
+		unsubscribe();
 	}
 
 	/**
@@ -463,7 +500,21 @@ export class SessionStatusLine implements StatusLineModel {
 		if (session !== this.#session) {
 			this.#session = session;
 			this.#startupContext = undefined;
+			const existing = this.#meters.get(session);
+			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
+				this.#clearOpenMeterWatcher(session);
+				existing.activeMs += Math.max(0, Date.now() - existing.since);
+				existing.since = undefined;
+			}
+			// A run first seen under way, or begun while another session was in view, counts from its own start.
+			const meter = this.#meter();
+			if (meter.since === undefined && session.runStartedAt !== undefined) {
+				meter.since = session.runStartedAt;
+				this.#watchOpenMeter(session);
+			}
 			this.#attach(session);
+			this.#clock.set(Date.now());
+			this.#syncClock();
 		}
 		this.refresh();
 	}
@@ -516,6 +567,8 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#disposed = true;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
+		for (const unsubscribe of this.#openMeterWatchers.values()) unsubscribe();
+		this.#openMeterWatchers.clear();
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);
 		clearTimeout(this.#usageTimer);
