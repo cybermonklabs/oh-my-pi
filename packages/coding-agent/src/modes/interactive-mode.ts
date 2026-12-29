@@ -6604,6 +6604,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Unsaved or failed persistence leaves scrollback as the transcript's only complete copy. The exit cannot wait
 	 * for a store read, so the store's loaded view answers ({@link SessionManager.persistenceView}): a file it holds
 	 * no view of (a session of another directory, after the close let go of it) is unknown, and flushes in full too.
+	 * Notices (errors, warnings) are never persisted, so a capped exit does not keep those older than the capped rows.
 	 */
 	#exitFlush(): HistoryFlushOptions {
 		if (

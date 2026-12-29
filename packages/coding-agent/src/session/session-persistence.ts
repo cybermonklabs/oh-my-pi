@@ -683,12 +683,14 @@ function isAtomicPersistenceNode(obj: object, key: string | undefined, scope: Pe
 	if (key === "anthropicCompaction" && "content" in obj && typeof obj.content === "string") return true;
 	if (typeof obj === "object" && "type" in obj) {
 		const typed = obj as Record<string, unknown>;
-		// Mirror the truncate guard exactly: only a block that passes
+		// Anthropic validates native web-search and tool-search history
+		// byte-for-byte on replay. Keep the complete typed block atomic,
+		// including opaque content. Only a block that passes
 		// isAnthropicServerToolHistoryBlock is atomic. An interrupted,
 		// corrupt, or forward-version block that FAILS validation falls
-		// through here (and in the main function) into the generic
-		// recursion, so oversized strings and jsonlEvents inside it are
-		// still truncated/stripped instead of bypassing size controls.
+		// through into the generic recursion, so oversized strings and
+		// jsonlEvents inside it are still truncated/stripped instead of
+		// bypassing size controls.
 		if (typed.type === "anthropicServerTool" && "block" in typed) {
 			const block = typed.block;
 			if (

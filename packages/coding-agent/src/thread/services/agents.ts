@@ -13,8 +13,8 @@
  *   the worker's peer handles read and command sessions homed elsewhere through it.
  * - keeps worker-homed adoptions as plain data naming the worker and its
  *   token-keyed revive-table entry; shared functions revive and drop entries.
- * - on worker death: adoptions carrying that worker's revivers are dropped
- *   (the next `ensureLive` cold-revives through the persisted factory), the
+ * - on worker death: every adoption that names that worker drops its warm
+ *   revive (the next `ensureLive` cold-revives through the persisted factory), the
  *   launch reservations it took are released, every registry ref holding a
  *   session homed there is detached and turns `parked` (session file on disk)
  *   or `aborted`, and the mirrors close, so in-flight commands reject with an

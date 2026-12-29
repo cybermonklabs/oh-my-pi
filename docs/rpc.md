@@ -801,7 +801,8 @@ The corresponding `get_state` result reports the same computed state:
 
 The RPC UI context checks the setting when extension `ui.askDialog` is
 accessed, so a handled `set_ask_dialog` can affect dialogs in a turn already
-running. The frame uses the ordinary serialized command queue rather than
+running. An extension handler that already runs keeps the setting from its
+start. The frame uses the ordinary serialized command queue rather than
 being answered out of band. An earlier serialized command — including one
 held for startup — delays when it takes effect; a backgrounded prompt does
 not block that queue. Send it before the prompt whose extensions need it:

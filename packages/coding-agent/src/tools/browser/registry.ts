@@ -71,7 +71,7 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	pid?: number;
 	/** OMP-owned temp Chromium profile directory removed on dispose (process-local headless launches). */
 	userDataDir?: string;
-	/** Daemon unit backing this handle; dispose disconnects instead of closing, kill routes to the daemon. */
+	/** Daemon unit backing this handle; dispose disconnects rather than stopping a shared browser, also with `kill`. */
 	sharedDaemon?: { name: string; projectDir: string };
 	/** Lease on the shared Chromium daemon unit this handle uses; released on dispose. */
 	daemonLease?: UnitLease;

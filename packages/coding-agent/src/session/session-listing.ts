@@ -531,7 +531,7 @@ function parseEntryPatchLine(line: string): EntryPatchRecord | undefined {
 }
 
 /**
- * The message of a complete `message` record line when it is a user or
+ * The entry of a complete `message` record line when it is a user or
  * assistant turn. JSON escapes quotes inside strings, so a bare `"user"` or
  * `"assistant"` can only be a key or value: lines without either skip the
  * parse, and large non-turn records (memory recall, tool results) cost one

@@ -752,8 +752,9 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 	// Startup-recorded selector state that does not survive as user intent
 	// once the draft is cleared. `mode_change` covers the `plan.defaultOnStartup`
 	// path (interactive-mode.ts enters plan mode before draft restoration) and
-	// `/plan` toggles that leave the session otherwise empty; entries carrying
-	// real conversation state — messages, compactions, branch summaries,
+	// `/plan` toggles that leave the session otherwise empty, and the session
+	// activation every process start records; entries carrying real
+	// conversation state — messages, compactions, branch summaries, other
 	// custom/custom_message, session_init, labels, title/tool selection — never
 	// reach this branch and always keep the file resumable.
 	switch (entry.type) {

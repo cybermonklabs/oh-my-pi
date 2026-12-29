@@ -1231,7 +1231,14 @@ export class RpcClient {
 	}
 
 	/**
-	 * Pi-compatible raw session tree plus the current leaf id.
+	 * Pi-compatible session tree plus the current leaf id.
+	 *
+	 * The session's `entry_patch` records are not listed: the children of a
+	 * record node take its place among its parent's children, with the
+	 * record's parent as their entries' parent, and a `leafId` that names a
+	 * record names that parent. The client does not apply the records, and
+	 * must not: the tree's entries are the server's live entries
+	 * (`SessionManager.getTree`), which already carry each record's fields.
 	 */
 	async getTree(): Promise<{ tree: SessionTreeNode[]; leafId: string | null }> {
 		const response = await this.#send({ type: "get_tree" });

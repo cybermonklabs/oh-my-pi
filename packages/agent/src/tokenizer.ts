@@ -593,7 +593,8 @@ export class Tokenizer {
 	 * (prune/shake/strip-images) calls `invalidateMessageCache`; streaming
 	 * assistants bypass the memo entirely (see the message-cache settle-gate
 	 * invariant). Image blocks charge {@link imageTokens}, the same estimate
-	 * the native remote-compaction probe applies.
+	 * the native remote-compaction probe applies, or the text of the
+	 * {@link imagePlaceholder} the counted input carries in their place.
 	 */
 	countMessage(message: AgentMessage, options?: MessageCountOptions): number {
 		const floored = options?.excludeEncryptedReasoning === true;

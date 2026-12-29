@@ -670,7 +670,7 @@ export interface SessionMaintenanceHost {
 	/** The thinking level the main loop's requests send, which a compaction request sends too. */
 	thinkingLevel(): ThinkingLevel | undefined;
 	isDisposed(): boolean;
-	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
+	/** Model fallback is disabled (a per-call `model` subagent) or held to one chain: no context promotion. */
 	modelFallbackDisabled?(): boolean;
 	isStreaming(): boolean;
 	isSessionTransitioning(): boolean;
@@ -4948,8 +4948,10 @@ export class SessionMaintenance {
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
 							: undefined,
 						beforeDispatch: this.#compactionDispatchHold(signal, preparation.settings),
-						// Route every summarization HTTP request through the
-						// session's side-stream transport so the provider
+						// Remote compaction requests fetch on their own and never
+						// reach `completeImpl`; `beforeDispatch` holds them for
+						// `/pause`. Route every other summarization request through
+						// the session's side-stream transport so the provider
 						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
 						// brackets compaction the same way it brackets the live
 						// agent turn — without this, multiple ollama-cloud
@@ -5891,8 +5893,7 @@ export class SessionMaintenance {
 	 * changed: for example a Claude route after OpenAI's remote compaction, which Claude cannot read, so
 	 * its context is the history behind that compaction. `model` is the active model already, so each
 	 * method and summary model is chosen for the model that reads the result, and the history behind
-	 * an unreadable compaction is what gets compacted; the cyber_policy hold holds every call the
-	 * compaction makes to an OpenAI route. The configured methods run in their order, with Auto-Compact
+	 * an unreadable compaction is what gets compacted. The configured methods run in their order, with Auto-Compact
 	 * off too, each handing on to the next when its result still does not fit. True when the context
 	 * fits `model`.
 	 */

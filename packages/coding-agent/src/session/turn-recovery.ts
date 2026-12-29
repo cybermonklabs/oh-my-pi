@@ -5217,11 +5217,10 @@ export class TurnRecovery {
 			!sameModelRefusalRetry &&
 			currentSelector
 		) {
-			// The retry budget bounds same-model retries against a failing provider. A
-			// classifier refusal is not that: retrying the same model reproduces a refusal
-			// of the request itself (the mid-stream kind is resampled above), and
-			// the next model in the chain is one request away and often answers. Stopping
-			// the walk at the budget ends the turn with models left untried.
+			// The retry budget bounds same-model retries against a failing provider. It does
+			// not bound a classifier refusal's walk: once the refused model's own retries above
+			// are spent, the next model in the chain is one request away and often answers, and
+			// stopping the walk at the budget would end the turn with models left untried.
 			//
 			// The budget was also what terminated the walk: `retryFallbackChainKeys`
 			// consults the current model's own chain as well as the pinned one, so chains

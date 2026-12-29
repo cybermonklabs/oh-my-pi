@@ -24,7 +24,11 @@
  *   compaction's stored summary is a placeholder for its encrypted history).
  *
  * A rewrite keeps every line without replay data byte for byte (the title slot
- * included) and the transcript's timestamps.
+ * included) and the transcript's timestamps. The latest replay turn is found
+ * with the transcript's `entry_patch` records applied, as a resume applies
+ * them, and a record that sets the `content` of a message outside that turn
+ * loses its replay data as the message's own line does: a resume sets that
+ * content over the stripped line. A record every reader skips stays as written.
  */
 import type { BigIntStats } from "node:fs";
 import * as fsSync from "node:fs";

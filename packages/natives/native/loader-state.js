@@ -946,7 +946,8 @@ export function missingNativeExportMessage(symbolName, addon = loadedAddon) {
 }
 
 /**
- * One-line notice for a workspace addon built from another release or source tree.
+ * One-line notice for a workspace addon built from another release or source tree. `stale` is any release or source
+ * difference, so the wording must not assume the addon is the older side.
  * @param {{ path: string; version: string | null; packageVersion: string; stale: boolean; builtFromOtherSources: boolean }} addon
  * @returns {string}
  */

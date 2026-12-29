@@ -469,6 +469,9 @@ function isProcessAlive(pid: number): boolean {
  * when the process is another account's or forbids inspection, as ssh-agent does. Such a process
  * keeps a directory only when its arguments name it, and is passed over otherwise, even if it uses
  * one: counted as a user of every directory, one ssh-agent would stop the sweep for as long as it runs.
+ * Command lines are normally readable by all accounts (`hidepid=0`). `hidepid=1` can block reads;
+ * `hidepid=2` can also hide `/proc/<pid>` directories from this account (proc(5)).
+ * The sweep may remove a temp directory if it cannot see that a live process uses it.
  */
 function namesInUse(names: readonly string[]): Set<string> {
 	const used = new Set<string>();
