@@ -135,6 +135,18 @@ function parseReleaseTitle(heading: string): string {
 	return match?.[1] ?? heading.replace(/^##\s+/, "").trim();
 }
 
+/** The version a release heading starts with, and its pre-release or build suffix if any. */
+const RELEASE_VERSION = /^##\s+\[?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/;
+
+/**
+ * The identity of a release heading: its version, whatever follows it. `## [1.5.0] - 2026-01-01`,
+ * `## 1.5.0` and `## 1.5.0 - 2026-01-01` are all release 1.5.0, so a date added to or changed on a
+ * heading leaves it the same release. A pre-release or build suffix (`1.5.0-rc.1`) is part of it.
+ */
+function releaseIdentity(releaseHeading: string): string {
+	return releaseHeading.match(RELEASE_VERSION)?.[1] ?? releaseHeading;
+}
+
 function parseSubsectionTitle(heading: string): string {
 	return heading.replace(/^###\s+/, "").trim();
 }
@@ -656,9 +668,10 @@ export function collapseChangelogTail(
 /**
  * Normalize a changelog. An item added since the baseline (`promotableAddedItemStartLines`) is
  * promoted to [Unreleased] only when the section it sits under in this content is a release that
- * was already released at the baseline (its title in `releasedAtBaseline`; every release when that
- * set is not given). Where Git put the release heading in the diff does not matter: the notes of a
- * release cut since the baseline stay in it, and a section that is no release keeps its notes.
+ * was already released at the baseline (its {@link releaseIdentity} in `releasedAtBaseline`; every
+ * release when that set is not given). Where Git put the release heading in the diff does not
+ * matter: the notes of a release cut since the baseline stay in it, and a section that is no release
+ * keeps its notes.
  */
 export function fixChangelogContent(
 	content: string,
@@ -674,7 +687,7 @@ export function fixChangelogContent(
 
 	for (const section of document.sections) {
 		if (!isReleaseHeading(section.heading)) continue;
-		if (releasedAtBaseline && !releasedAtBaseline.has(section.title)) continue;
+		if (releasedAtBaseline && !releasedAtBaseline.has(releaseIdentity(section.heading))) continue;
 
 		for (const subsection of section.subsections) {
 			const items = parseItems(subsection.lines).filter(item => promotableAddedItemStartLines.has(item.startLine));
@@ -925,7 +938,9 @@ async function collectHistoricalReleaseRecovery(
 			const document = parseChangelog(content);
 			let recovery = recoveryByPath.get(changelogPath);
 			for (const section of document.sections) {
-				if (section.title === "Unreleased" || !sectionHasContent(section)) continue;
+				// Only a release is history: a section that is no release (`## Upgrade notes`) is
+				// neither restored from a tag nor a reason to drop an [Unreleased] note.
+				if (!isReleaseHeading(section.heading) || !sectionHasContent(section)) continue;
 				if (!recovery) {
 					recovery = { itemKeys: new Set<string>(), sectionsByTitle: new Map<string, ReleaseSection>() };
 					recoveryByPath.set(changelogPath, recovery);
@@ -960,32 +975,62 @@ export async function changelogPaths(repoRoot: string): Promise<string[]> {
 	return paths;
 }
 
-async function changelogDiff(repoRoot: string, since: string, paths: readonly string[]): Promise<string> {
+/**
+ * The changelogs Git sees as renamed since `since`, each current path with the path it had there.
+ */
+async function changelogRenames(repoRoot: string, since: string): Promise<Map<string, string>> {
+	const renamedFrom = new Map<string, string>();
+	const output = await git(["diff", "--name-status", "-M", "-z", "--no-color", since, "--", CHANGELOG_GLOB], repoRoot);
+	const fields = output.split("\0");
+	for (let index = 0; index < fields.length; index++) {
+		const status = fields[index] ?? "";
+		if (status.startsWith("R")) {
+			renamedFrom.set(fields[index + 2] ?? "", fields[index + 1] ?? "");
+			index += 2;
+		} else if (status.startsWith("C")) {
+			index += 2;
+		} else if (status) {
+			index += 1;
+		}
+	}
+	return renamedFrom;
+}
+
+/** The diff since `since` of `paths`, with the earlier path of each one Git sees as renamed. */
+async function changelogDiff(
+	repoRoot: string,
+	since: string,
+	paths: readonly string[],
+	renamedFrom: ReadonlyMap<string, string>,
+): Promise<string> {
 	if (paths.length === 0) return "";
-	return git(["diff", "--unified=0", "--no-color", "--no-ext-diff", since, "--", ...paths], repoRoot);
+	const pathspecs = [...new Set([...paths, ...renamedFrom.values()])];
+	return git(["diff", "-M", "--unified=0", "--no-color", "--no-ext-diff", since, "--", ...pathspecs], repoRoot);
 }
 
 /**
- * The titles of the release sections `changelogPath` held at `since`; none when it did not exist
- * there (or git cannot read it), so then no item of it is promoted.
+ * The identities ({@link releaseIdentity}) of the releases the changelog held at `since`, read from
+ * `baselinePath`, its path there; none when it did not exist there (or git cannot read it), so then
+ * no item of it is promoted.
  */
-async function baselineReleaseTitles(repoRoot: string, since: string, changelogPath: string): Promise<Set<string>> {
-	const titles = new Set<string>();
-	const content = await gitMaybe(["show", `${since}:${changelogPath}`], repoRoot);
-	if (content === undefined) return titles;
+async function baselineReleaseIdentities(repoRoot: string, since: string, baselinePath: string): Promise<Set<string>> {
+	const identities = new Set<string>();
+	const content = await gitMaybe(["show", `${since}:${baselinePath}`], repoRoot);
+	if (content === undefined) return identities;
 	for (const section of parseChangelog(splitArchiveFooter(content).body).sections) {
-		if (isReleaseHeading(section.heading)) titles.add(section.title);
+		if (isReleaseHeading(section.heading)) identities.add(releaseIdentity(section.heading));
 	}
-	return titles;
+	return identities;
 }
 
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const since = await resolveSince(repoRoot, options.since);
 	const paths = await changelogPaths(repoRoot);
+	const renamedFrom = options.recover ? new Map<string, string>() : await changelogRenames(repoRoot, since);
 	const addedItemLines = options.recover
 		? new Map<string, Set<number>>()
-		: collectPromotableAddedItemLines(await changelogDiff(repoRoot, since, paths));
+		: collectPromotableAddedItemLines(await changelogDiff(repoRoot, since, paths, renamedFrom));
 	const historicalRecoveryByPath = options.recover
 		? await collectHistoricalReleaseRecovery(repoRoot, paths)
 		: new Map<string, HistoricalReleaseRecovery>();
@@ -1005,7 +1050,9 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			recoveredContent,
 			promotable ?? new Set<number>(),
 			historicalRecovery?.itemKeys ?? new Set<string>(),
-			promotable ? await baselineReleaseTitles(repoRoot, since, changelogPath) : undefined,
+			promotable
+				? await baselineReleaseIdentities(repoRoot, since, renamedFrom.get(changelogPath) ?? changelogPath)
+				: undefined,
 		);
 
 		let body = result.content;

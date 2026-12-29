@@ -873,4 +873,183 @@ describe("runChangelogFixer release headings", () => {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
 	});
+
+	for (const [kind, before, after] of [
+		["bracketed release whose heading gained a date", "## [1.0.0]", "## [1.0.0] - 2026-01-01"],
+		["bare release whose heading gained a date", "## 1.0.0", "## 1.0.0 - 2026-01-01"],
+		["bare release whose heading's date changed", "## 1.0.0 - 2025-12-31", "## 1.0.0 - 2026-01-01"],
+	] as const) {
+		it(`promotes a note added under a ${kind}`, async () => {
+			const changelogPath = "packages/foo/CHANGELOG.md";
+			const note = "- A note added after the release went out.";
+			const tagged = ["# Changelog", "", "## [Unreleased]", "", before, "", "### Fixed", "", "- Fix one.", ""].join(
+				"\n",
+			);
+			const repoRoot = await changelogRepo(changelogPath, tagged);
+			try {
+				await Bun.write(
+					path.join(repoRoot, changelogPath),
+					tagged.replace(before, after).replace("- Fix one.", `- Fix one.\n${note}`),
+				);
+				await gitIn(repoRoot)("commit", "-am", "date the release and add a note");
+
+				const result = await runChangelogFixer({ repoRoot });
+
+				expect(result.changedFiles.map(file => file.promotedItems)).toEqual([1]);
+				const written = await Bun.file(path.join(repoRoot, changelogPath)).text();
+				expect(written.split(after)[0]).toContain(note);
+			} finally {
+				await fs.rm(repoRoot, { recursive: true, force: true });
+			}
+		});
+	}
+
+	it("reads the baseline through a rename git recognizes, promoting only the new note", async () => {
+		const oldPath = "packages/old-name/CHANGELOG.md";
+		const newPath = "packages/new-name/CHANGELOG.md";
+		const note = "- A note added after the release went out.";
+		const released = Array.from({ length: 30 }, (_, index) => `- Shipped fix number ${index}.`).join("\n");
+		const tagged = ["# Changelog", "", "## [Unreleased]", "", "## [1.0.0]", "", "### Fixed", "", released, ""].join(
+			"\n",
+		);
+		const repoRoot = await changelogRepo(oldPath, tagged);
+		const git = gitIn(repoRoot);
+		try {
+			await fs.mkdir(path.dirname(path.join(repoRoot, newPath)), { recursive: true });
+			await fs.rename(path.join(repoRoot, oldPath), path.join(repoRoot, newPath));
+			await Bun.write(path.join(repoRoot, newPath), tagged.replace(released, `${released}\n${note}`));
+			await git("add", "-A");
+			await git("commit", "-m", "rename the package and add a note");
+			expect(await (await git("diff", "--name-status", "-M", "v1.0.0")).text()).toMatch(/^R\d+\t/);
+
+			const result = await runChangelogFixer({ repoRoot });
+
+			expect(result.changedFiles.map(file => file.promotedItems)).toEqual([1]);
+			const written = await Bun.file(path.join(repoRoot, newPath)).text();
+			expect(written.split("## [1.0.0]")[0]).toContain(note);
+			expect(written.split("## [1.0.0]")[1]).toContain("- Shipped fix number 29.");
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps every release of a changelog that is new, promoting nothing out of it", async () => {
+		const taggedPath = "packages/foo/CHANGELOG.md";
+		const newPath = "packages/bar/CHANGELOG.md";
+		const tagged = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [1.0.0]",
+			"",
+			"### Fixed",
+			"",
+			"- Fix one.",
+			"",
+		].join("\n");
+		const repoRoot = await changelogRepo(taggedPath, tagged);
+		try {
+			await Bun.write(path.join(repoRoot, newPath), tagged);
+			await gitIn(repoRoot)("add", "-A");
+			await gitIn(repoRoot)("commit", "-m", "add a second package");
+
+			const result = await runChangelogFixer({ repoRoot });
+
+			expect(result.changedFiles).toEqual([]);
+			expect(await Bun.file(path.join(repoRoot, newPath)).text()).toBe(tagged);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("runChangelogFixer --recover", () => {
+	const repeated = "- Restart the remote worker.";
+	const changelogPath = "packages/foo/CHANGELOG.md";
+	const withHistory = (heading: string) =>
+		["# Changelog", "", "## [Unreleased]", "", heading, "", "### Fixed", "", repeated, ""].join("\n");
+	const current = [
+		"# Changelog",
+		"",
+		"## [Unreleased]",
+		"",
+		"### Fixed",
+		"",
+		repeated,
+		"",
+		"## [2.0.0]",
+		"",
+		"### Fixed",
+		"",
+		"- Fix two.",
+		"",
+	].join("\n");
+
+	it("drops an Unreleased note a tagged release holds", async () => {
+		const repoRoot = await changelogRepo(changelogPath, withHistory("## [1.4.0]"));
+		try {
+			await Bun.write(path.join(repoRoot, changelogPath), current);
+			await gitIn(repoRoot)("commit", "-am", "add an unreleased note");
+
+			const result = await runChangelogFixer({ repoRoot, recover: true });
+
+			expect(result.changedFiles.map(file => file.droppedReleasedDuplicates)).toEqual([1]);
+			expect((await Bun.file(path.join(repoRoot, changelogPath)).text()).split("## [1.4.0]")[0]).not.toContain(
+				repeated,
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps an Unreleased note that only a tagged section which is no release holds", async () => {
+		const repoRoot = await changelogRepo(changelogPath, withHistory("## Upgrade notes"));
+		try {
+			await Bun.write(path.join(repoRoot, changelogPath), current);
+			await gitIn(repoRoot)("commit", "-am", "add an unreleased note");
+
+			const result = await runChangelogFixer({ repoRoot, recover: true });
+
+			expect(result.changedFiles.map(file => file.droppedReleasedDuplicates)).toEqual([]);
+			expect((await Bun.file(path.join(repoRoot, changelogPath)).text()).split("## [2.0.0]")[0]).toContain(repeated);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps the current notes of a section which is no release, not its tagged copy", async () => {
+		const later = "- Drain the queue before an upgrade.";
+		const tagged = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## Upgrade notes",
+			"",
+			"### Fixed",
+			"",
+			repeated,
+			"",
+			"## [1.0.0]",
+			"",
+			"### Fixed",
+			"",
+			"- Fix one.",
+			"",
+		].join("\n");
+		const repoRoot = await changelogRepo(changelogPath, tagged);
+		try {
+			await Bun.write(path.join(repoRoot, changelogPath), tagged.replace(repeated, `${repeated}\n${later}`));
+			await gitIn(repoRoot)("commit", "-am", "add an upgrade note");
+
+			const result = await runChangelogFixer({ repoRoot, recover: true });
+
+			expect(result.changedFiles.map(file => file.droppedReleasedDuplicates)).toEqual([]);
+			const written = await Bun.file(path.join(repoRoot, changelogPath)).text();
+			expect(written.split("## Upgrade notes")[1]?.split("## [1.0.0]")[0]).toContain(later);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
 });

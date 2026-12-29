@@ -3,8 +3,10 @@
  * the same CHANGELOG.md: a release `/changelog` shows is a release to the formatter, so the
  * formatter neither drops its notes nor counts another heading in its place. A note stays under the
  * heading it sits under, whatever hunk git put it in, and a section that is no release (such as
- * `## Upgrade notes`) keeps its notes. These rows run in the gate (the coding-agent suite); the
- * formatter's own tests (scripts/fix-changelogs.test.ts) do not.
+ * `## Upgrade notes`) keeps its notes, also under `--recover`. A release is the same release when a
+ * date on its heading is added or changed, and a changelog git sees as renamed keeps its releases.
+ * These rows run in the gate (the coding-agent suite); the formatter's own tests
+ * (scripts/fix-changelogs.test.ts) do not.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -19,8 +21,15 @@ const changelogPath = "packages/coding-agent/CHANGELOG.md";
 
 type Git = (...args: string[]) => Promise<{ text(): string }>;
 
-/** A one-commit repository holding `content` at coding-agent's CHANGELOG path, tagged as a release. */
-async function withChangelogRepo(content: string, run: (repoRoot: string, file: string, git: Git) => Promise<void>) {
+/**
+ * A one-commit repository holding `content` at `taggedPath` (coding-agent's CHANGELOG path unless
+ * given), tagged as a release; `file` is coding-agent's CHANGELOG path in it.
+ */
+async function withChangelogRepo(
+	content: string,
+	run: (repoRoot: string, file: string, git: Git) => Promise<void>,
+	taggedPath = changelogPath,
+) {
 	const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "changelog-parity-"));
 	try {
 		const git: Git = async (...args: string[]) =>
@@ -38,7 +47,7 @@ async function withChangelogRepo(content: string, run: (repoRoot: string, file: 
 				});
 		const file = path.join(repoRoot, changelogPath);
 		await git("init", "-b", "main");
-		await Bun.write(file, content);
+		await Bun.write(path.join(repoRoot, taggedPath), content);
 		await git("add", "-A");
 		await git("commit", "-m", "release");
 		await git("tag", "v1.5.0");
@@ -229,5 +238,105 @@ describe("the release formatter and /changelog read the same releases", () => {
 				expect(written.slice(0, written.indexOf(heading))).toContain(note);
 			});
 		}
+	});
+
+	test("a note added since the tag leaves a release whose heading's date was added or changed", async () => {
+		const note = "- A note added after the release went out.";
+		for (const [before, after] of [
+			["## [1.4.0]", "## [1.4.0] - 2026-01-01"],
+			["## 1.4.0", "## 1.4.0 - 2026-01-01"],
+			["## 1.4.0 - 2025-12-31", "## 1.4.0 - 2026-01-01"],
+		]) {
+			const tagged = ["# Changelog", "", "## [Unreleased]", "", before, "", "### Fixed", "", "- Old fix.", ""].join(
+				"\n",
+			);
+			await withChangelogRepo(tagged, async (repoRoot, file, git) => {
+				await Bun.write(file, tagged.replace(before, after).replace("- Old fix.", `- Old fix.\n${note}`));
+				await git("commit", "-am", "date the release and add a note");
+				expect(await versions(file)).toEqual(["1.4.0"]);
+
+				const result = await runChangelogFixer({ repoRoot });
+
+				expect(result.changedFiles.map(changed => changed.promotedItems)).toEqual([1]);
+				expect((await Bun.file(file).text()).split(after)[0]).toContain(note);
+			});
+		}
+	});
+
+	test("a changelog git sees as renamed keeps the releases it was tagged with", async () => {
+		const taggedPath = "packages/old-name/CHANGELOG.md";
+		const note = "- A note added after the release went out.";
+		const released = Array.from({ length: 30 }, (_, index) => `- Shipped fix number ${index}.`).join("\n");
+		const tagged = ["# Changelog", "", "## [Unreleased]", "", "## [1.4.0]", "", "### Fixed", "", released, ""].join(
+			"\n",
+		);
+		await withChangelogRepo(
+			tagged,
+			async (repoRoot, file, git) => {
+				await fs.rm(path.join(repoRoot, taggedPath));
+				await Bun.write(file, tagged.replace(released, `${released}\n${note}`));
+				await git("add", "-A");
+				await git("commit", "-m", "rename the package and add a note");
+				expect((await git("diff", "--name-status", "-M", "v1.5.0")).text()).toMatch(/^R\d+\t/);
+
+				const result = await runChangelogFixer({ repoRoot });
+
+				expect(result.changedFiles.map(changed => changed.promotedItems)).toEqual([1]);
+				const written = await Bun.file(file).text();
+				expect(written.split("## [1.4.0]")[0]).toContain(note);
+				expect(written.split("## [1.4.0]")[1]).toContain("- Shipped fix number 29.");
+			},
+			taggedPath,
+		);
+	});
+
+	test("--recover drops an [Unreleased] note that a tagged release holds", async () => {
+		const note = "- Restart the remote worker.";
+		const tagged = ["# Changelog", "", "## [Unreleased]", "", "## [1.3.0]", "", "### Fixed", "", note, ""].join("\n");
+		const current = ["# Changelog", "", "## [Unreleased]", "", "### Fixed", "", note, ""].join("\n");
+		await withChangelogRepo(tagged, async (repoRoot, file, git) => {
+			await Bun.write(file, current);
+			await git("commit", "-am", "add an unreleased note");
+
+			const result = await runChangelogFixer({ repoRoot, recover: true });
+
+			expect(result.changedFiles.map(changed => changed.droppedReleasedDuplicates)).toEqual([1]);
+			expect((await Bun.file(file).text()).split("## [1.3.0]")[0]).not.toContain(note);
+		});
+	});
+
+	test("--recover takes no note from a tagged section that is no release, to drop or to restore", async () => {
+		const note = "- Restart the remote worker.";
+		const later = "- Drain the queue before an upgrade.";
+		const release = ["## [1.4.0]", "", "### Fixed", "", "- Old fix.", ""];
+		const tagged = ["# Changelog", "", "## [Unreleased]", "", "## Upgrade notes", "", "### Fixed", "", note, ""];
+		const current = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			note,
+			"",
+			"## Upgrade notes",
+			"",
+			"### Fixed",
+			"",
+			note,
+			later,
+			"",
+		];
+		await withChangelogRepo([...tagged, ...release].join("\n"), async (repoRoot, file, git) => {
+			await Bun.write(file, [...current, ...release].join("\n"));
+			await git("commit", "-am", "add an unreleased note and an upgrade note");
+
+			const result = await runChangelogFixer({ repoRoot, recover: true });
+
+			expect(result.changedFiles.map(changed => changed.droppedReleasedDuplicates)).toEqual([]);
+			const written = await Bun.file(file).text();
+			expect(written.split("## Upgrade notes")[0]).toContain(note);
+			expect(written.split("## Upgrade notes")[1]?.split("## [1.4.0]")[0]).toContain(later);
+		});
 	});
 });
