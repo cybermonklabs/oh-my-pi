@@ -110,8 +110,10 @@ export async function waitReady(
  * Best-effort stop before replacing a wedged or endpoint-less daemon. Resolves
  * with the broker's post-stop snapshot when one arrived, so callers that need
  * proof the daemon actually ended can require a terminal state; a rejected,
- * unanswered, or aborted stop resolves `undefined` — like the other quiet
- * helpers here, the RPC failure is logged and absorbed rather than thrown.
+ * unanswered, or aborted stop resolves `undefined`, as does one the broker is
+ * still running at this client's deadline (the name stays its own until that
+ * stop ends) — like the other quiet helpers here, the failure is logged and
+ * absorbed rather than thrown.
  * With `id`, a generation another process started since is left running and
  * its snapshot returned.
  */
