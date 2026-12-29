@@ -25,6 +25,7 @@ it("hands the input decoder a stall probe backed by the watchdog", async () => {
 	const received: InputEvent[] = [];
 	host.driver.onInput(event => received.push(event));
 	try {
+		terminal.feed("\x1b[?2004;2$y"); // the terminal marks pastes: an unmarked burst can be typing
 		terminal.feed("a\rb");
 		// Keys behind an Enter arrive on the turn after it.
 		await Bun.sleep(1);

@@ -114,38 +114,140 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect(h.received).toEqual([]);
 	});
 
-	describe("typing the tty held before raw mode", () => {
-		/** What one read delivers: a key's bytes, or a paste's text. */
-		const read = (h: ReturnType<typeof setup>, text: string) => {
-			h.received.length = 0;
-			h.feed(text);
-			h.clock.advance(20); // past the window that holds a line break for the rest of a paste
-			return h.received.map(event =>
-				event.type === "key" ? event.key.raw : event.type === "paste" ? { paste: event.paste.text } : event.type,
-			);
+	describe("input of the start, before the terminal can mark a paste", () => {
+		/** The input delivered so far: `<send>` for an Enter that submits, line breaks as LF. */
+		const typed = (h: ReturnType<typeof setup>): string =>
+			h.received
+				.map(event => {
+					if (event.type === "paste") return event.paste.text.replace(/\r\n?/g, "\n");
+					if (event.type !== "key") return `<${event.type}>`;
+					return event.key.raw === "\r" ? "<send>" : event.key.raw;
+				})
+				.join("");
+		/** Runs what waits behind an Enter or for the rest of a paste. */
+		const turn = (h: ReturnType<typeof setup>): void => {
+			for (let i = 0; i < 12; i++) h.clock.advance(2);
+		};
+		/** Everything `reads` deliver once the terminal answered the probes. */
+		const start = (reads: readonly string[], options: Partial<ProcessInputOptions> = {}, raw = false): string => {
+			const h = setup(options);
+			h.stdin.isRaw = raw;
+			void h.input.start();
+			for (const read of reads) h.feed(read);
+			h.settle();
+			turn(h);
+			return typed(h);
 		};
 
-		// ICRNL turned the typed Enter into LF, which the composer reads as a line break.
-		it("ends with the Enter that was typed, also when a probe reply shares the read", () => {
-			const h = begin();
-			expect(read(h, "hi\nyo\n\x1b[?2004;1$y")).toEqual(["h", "i", "\n", "y", "o", "\r"]);
-			// Later reads are raw-mode input: a lone LF is Ctrl+J again.
-			expect(read(h, "x\n")).toEqual(["x", "\n"]);
+		// ICRNL turned the Enter that the tty held into LF, which the composer reads as a line break.
+		it("sends one typed line with its Enter, held by the tty or typed since, whatever shares the read", () => {
+			expect(start(["hi\n"])).toBe("hi<send>");
+			expect(start([`hi\n${DA1}`])).toBe("hi<send>");
+			expect(start(["hi\r"])).toBe("hi<send>");
+			expect(start(["h", "i", "\r"])).toBe("hi<send>");
+			expect(start(["hi\r\n"])).toBe("hi<send>"); // a line of the Windows console
 		});
 
-		it("is one paste and an Enter when it holds several lines", () => {
-			expect(read(begin(), "line1\nline2\n\n- bullet a\n- bullet b\n")).toEqual([
-				{ paste: "line1\nline2\n\n- bullet a\n- bullet b" },
-				"\r",
-			]);
+		it.each(["one\ntwo\n", "one\ntwo", "one\n\ntwo\n", "a\nb\nc\n", "\none\n"])(
+			"keeps %j as text, wherever the reads and raw mode cut it, on a free and on a blocked loop",
+			text => {
+				const wrong: unknown[] = [];
+				for (const isLoopStalled of [() => false, () => true]) {
+					for (let first = 0; first <= text.length; first++) {
+						for (let second = first; second <= text.length; second++) {
+							for (let raw = 0; raw <= second; raw += second || 1) {
+								// The tty held the line ends before `raw` as LF; those after it are the CR of the paste.
+								const sent = text.slice(0, raw) + text.slice(raw).replaceAll("\n", "\r");
+								const reads = [sent.slice(0, first), sent.slice(first, second), sent.slice(second)].filter(
+									Boolean,
+								);
+								for (const answered of [reads, [...reads.slice(0, -1), reads.at(-1) + DA1]]) {
+									const got = start(answered, { isLoopStalled });
+									if (got !== text) wrong.push({ reads: answered, got });
+								}
+							}
+						}
+					}
+				}
+				expect(wrong).toEqual([]);
+			},
+		);
+
+		it("keeps 200 pasted lines as text when the tty held the first 4 KB and the loop was blocked", () => {
+			const text = Array.from({ length: 200 }, (_, n) => `pasted line ${n} of a text that nobody sent\n`).join("");
+			const reads = [text.slice(0, 4095)];
+			for (let at = 4095; at < text.length; at += 4095) reads.push(text.slice(at, at + 4095).replaceAll("\n", "\r"));
+			expect(start(reads, { isLoopStalled: () => true })).toBe(text);
 		});
 
-		it("is left alone when the tty was in raw mode already, or when its line ends in CRLF", () => {
-			const raw = setup();
-			raw.stdin.isRaw = true;
-			void raw.input.start();
-			expect(read(raw, "hi\n")).toEqual(["h", "i", "\n"]);
-			expect(read(begin(), "hi\r\n")).toEqual(["h", "i", "\r", "\n"]);
+		it("makes the Enter a line break when more is typed behind it", () => {
+			expect(start(["hi\n", "and more"])).toBe("hi\nand more");
+			expect(start(["hi\r", "and more\r"])).toBe("hi\nand more\n");
+		});
+
+		it("does not hold an Enter for long when the terminal answers nothing", () => {
+			const h = begin({ probeTimeoutMs: 250 });
+			h.feed("hi\r");
+			h.clock.advance(100);
+			expect(typed(h)).toBe("hi");
+			h.clock.advance(200);
+			h.clock.advance(50);
+			expect(typed(h)).toBe("hi<send>");
+		});
+
+		it("reads the rest of a paste before it lets go of an Enter whose time ran out on a blocked loop", () => {
+			const h = begin({ probeTimeoutMs: 250 });
+			h.feed("one\n");
+			h.clock.advance(10); // the read is no longer held for the rest of a paste
+			h.clock.block(1000);
+			h.clock.advance(0);
+			h.feed("two\r");
+			h.clock.advance(500);
+			expect(typed(h)).toBe("one\ntwo\n");
+		});
+
+		it("keeps a paste as text that takes longer to go in than the terminal has time to answer", () => {
+			const text = Array.from({ length: 200 }, (_, n) => `pasted line ${n} of a text that nobody sent\n`).join("");
+			const h = begin({ replyTimeoutMs: 5000 });
+			h.input.onInput(() => h.clock.block(1));
+			// The answer shares the read: it waits behind the text for its turn.
+			h.feed(text.replaceAll("\n", "\r") + DA1);
+			for (let i = 0; i < 1000; i++) h.clock.advance(0);
+			expect(h.clock.now()).toBeGreaterThan(5000);
+			expect(typed(h)).toBe(text);
+			h.feed("\r");
+			h.clock.advance(20);
+			expect(typed(h)).toBe(`${text}<send>`);
+		});
+
+		it("keeps a paste as text that a blocked loop read only after the time to answer", () => {
+			const h = begin({ replyTimeoutMs: 5000 });
+			h.clock.block(6000);
+			h.clock.advance(0);
+			h.feed(`one\rtwo\r${DA1}`);
+			turn(h);
+			expect(typed(h)).toBe("one\ntwo\n");
+		});
+
+		it("sends with Enter again once a terminal that answers nothing had its time", () => {
+			const h = begin({ replyTimeoutMs: 5000 });
+			h.feed("one\rtwo\r");
+			h.clock.advance(5000);
+			h.feed("\r");
+			h.clock.advance(10);
+			expect(typed(h)).toBe("one\ntwo\n<send>");
+		});
+
+		it("leaves a line feed alone when the tty was in raw mode already, and once the start is over", async () => {
+			expect(start(["hi\n"], {}, true)).toBe("hi\n");
+			const h = await started();
+			h.feed("x\n");
+			turn(h);
+			h.feed("y\r");
+			turn(h);
+			h.feed("z\r");
+			turn(h);
+			expect(typed(h)).toBe("x\ny<send>z<send>");
 		});
 	});
 
@@ -531,11 +633,16 @@ describe("ProcessTerminalInput input, resize, title and mouse", () => {
 	it("coalesces an unbracketed burst unless the loop was stalled", () => {
 		let stalled = false;
 		const h = begin({ isLoopStalled: () => stalled });
+		h.settle();
 		h.feed("1. a\r2. b\r3. c");
 		expect(h.received).toEqual([{ type: "paste", paste: { text: "1. a\r2. b\r3. c" } }]);
 		stalled = true;
 		h.received.length = 0;
+		// Until the terminal confirms that it marks pastes, the burst may be one.
 		h.feed("a\rb\rc");
+		expect(h.received).toEqual([{ type: "paste", paste: { text: "a\rb\rc" } }]);
+		h.received.length = 0;
+		h.feed("\x1b[?2004;1$y", "a\rb\rc");
 		h.clock.advance(0);
 		expect(h.ids()).toEqual(["a", "enter", "b", "enter", "c"]);
 	});

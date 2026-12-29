@@ -89,6 +89,11 @@ export class InputDecoder {
 		return this.#main.pending;
 	}
 
+	/** Input that was read waits for its turn behind an Enter, terminal replies in it too. */
+	get waiting(): boolean {
+		return this.#main.waiting || this.#relay.waiting;
+	}
+
 	/** A bracketed paste is open on the main stream. */
 	get inPaste(): boolean {
 		return this.#main.inPaste;

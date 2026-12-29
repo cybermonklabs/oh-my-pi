@@ -26,10 +26,15 @@ export class FakeClock implements Clock {
 				.sort((a, b) => a.at - b.at || a.seq - b.seq)[0];
 			if (!due) break;
 			due.live = false;
-			this.#now = due.at;
+			this.#now = Math.max(this.#now, due.at);
 			due.fn();
 		}
 		this.#timers = this.#timers.filter(timer => timer.live);
-		this.#now = target;
+		this.#now = Math.max(this.#now, target);
+	}
+
+	/** The event loop is blocked: time passes and no timer runs, so the due ones are late. */
+	block(ms: number): void {
+		this.#now += ms;
 	}
 }
