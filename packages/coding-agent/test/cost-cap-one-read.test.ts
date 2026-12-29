@@ -10,21 +10,41 @@
  * - Control: a send that no scope's guard covers — one made under `withSendGates` outside every model-call scope, as
  *   dictation and the sharpshooter make theirs — still meets the hold's own read: past the cap it is refused with
  *   `CostCapError`, and nothing is sent. It fails if the hold stops reading the cap.
+ * - The one read is never skipped across a wait. A registered stream provider that reads the dispatch hold at its own
+ *   wire (`readsDispatchHoldAtWire`) can wait after pi-ai's chokepoint read the guards and handed the request off;
+ *   past the cap crossed in that wait, its own last `dispatchWhenOpen` reads the cap, through the ticket's hold, and
+ *   nothing is sent. Its declaration alone does not leave the read to the chokepoint's earlier one. Controls in the
+ *   same table: the transport fetch it is handed refuses the request; with no guard of the scope reading the cap, the
+ *   ticket's hold refuses it on its own; below the cap the request goes out once.
  *
  * Each request goes to a loopback server through pi-ai's transport fetch, which runs the dispatch holds and reads the
- * model-call guards in the step that sends.
+ * model-call guards in the step that sends, or through the registered provider's own `dispatchWhenOpen`.
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import {
+	addModelCallGuard,
+	ModelCallRefusedError,
+	registerCustomApi,
+	runInModelCallScope,
+	unregisterCustomApis,
+} from "@oh-my-pi/pi-ai";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession, initializeExtensions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { CostCapError, CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
-import { noConversation, sendStream, withSendGates } from "@oh-my-pi/pi-coding-agent/session/provider-send";
+import {
+	installSendGates,
+	noConversation,
+	sendStream,
+	withSendGates,
+} from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { rejectionOf } from "./helpers/rejection";
 
 const KEY = "loopback-key";
@@ -214,3 +234,119 @@ it("control: a send no scope's guard covers is refused past the cap by the ticke
 		await server.stop(true);
 	}
 });
+
+const HELD_AT_WIRE_API = "cost-cap-one-read-held-at-wire";
+
+it.each([
+	["control: through the transport fetch it is handed, past the cap: refused", true, true, true],
+	["control: no guard of the scope reads the cap, past the cap: the ticket's hold refuses it", false, false, true],
+	["control: below the cap, the request goes out once", false, true, false],
+	["past the cap: its own last hold reads the cap and nothing is sent", false, true, true],
+] as const)(
+	"a provider that reads the dispatch hold at its own wire, after a wait past the handoff: %s",
+	async (_label, viaTransport, capGuarded, crossCap) => {
+		const { server, received } = loopback();
+		const heldAtWire = buildModel({
+			api: HELD_AT_WIRE_API,
+			provider: "openai",
+			id: "loopback-held-at-wire",
+			name: "Loopback held at wire",
+			baseUrl: new URL("/v1", server.url).href,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			reasoning: false,
+			contextWindow: 4096,
+			maxTokens: 1024,
+		});
+		const settings = Settings.isolated({ "session.maxCost": 1 });
+		const gate = new CostGate(settings, 0, () => {});
+		const scope = {};
+		// Each read of the cap once the provider has left its wait.
+		let atWire = false;
+		let readsAtWire = 0;
+		const check = gate.check.bind(gate);
+		gate.check = () => {
+			if (atWire) readsAtWire++;
+			return check();
+		};
+		// The session's own cap guard, in its shape: the refusal the cost gate gives (`AgentSession`).
+		const capRefusal = () => gate.check()?.message;
+		const removeGuard = addModelCallGuard({ refuse: capRefusal }, scope, { ownScopeOnly: true });
+		const removeGates = installSendGates(
+			scope,
+			{ costGate: () => gate, settings: () => settings },
+			capGuarded ? { capGuard: capRefusal } : undefined,
+		);
+		const handedOff = Promise.withResolvers<"handed off">();
+		const leaveWait = Promise.withResolvers<void>();
+		registerCustomApi(
+			HELD_AT_WIRE_API,
+			(_model, _context, options) => {
+				const events = new AssistantMessageEventStream();
+				void (async () => {
+					const message = createAssistantMessage("ok");
+					// The wait after the chokepoint's read of the guards: the cap may cross in it.
+					handedOff.resolve("handed off");
+					await leaveWait.promise;
+					try {
+						const url = new URL("/v1/chat/completions", server.url);
+						const init = { method: "POST", body: JSON.stringify({ model: heldAtWire.id }) };
+						const transport = options?.fetch;
+						if (viaTransport && !transport) throw new Error("no transport fetch handed to the provider");
+						const response =
+							viaTransport && transport
+								? await transport(url, init)
+								: await dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => fetch(url, init));
+						await response.text();
+						events.push({ type: "done", reason: "stop", message });
+					} catch (error) {
+						events.push({
+							type: "error",
+							reason: "error",
+							error: { ...message, stopReason: "error", errorMessage: String(error) },
+						});
+					}
+				})();
+				return events;
+			},
+			HELD_AT_WIRE_API,
+			undefined,
+			{ readsDispatchHoldAtWire: true },
+		);
+		try {
+			// A refusal ends the send with an error reply, or rejects it with the cap's refusal: the hold's own
+			// (`CostCapError`) or the guard's, held (`ModelCallRefusedError`).
+			const sent = runInModelCallScope(scope, () =>
+				sendStream(heldAtWire, { messages: [] }, { apiKey: KEY }, noConversation("skill-description")).result(),
+			).then(
+				reply => reply.stopReason,
+				error =>
+					error instanceof CostCapError || error instanceof ModelCallRefusedError
+						? "error"
+						: Promise.reject(error),
+			);
+			expect(await Promise.race([handedOff.promise, sent])).toBe("handed off");
+			expect(received).toEqual([]);
+			if (crossCap) gate.record(2);
+			atWire = true;
+			leaveWait.resolve();
+
+			const stop = await sent;
+			if (crossCap) {
+				expect({ received, stop, readAtWire: readsAtWire > 0 }).toEqual({
+					received: [],
+					stop: "error",
+					readAtWire: true,
+				});
+			} else {
+				expect({ received, stop }).toEqual({ received: ["POST /v1/chat/completions"], stop: "stop" });
+			}
+		} finally {
+			leaveWait.resolve();
+			removeGates();
+			removeGuard();
+			unregisterCustomApis(HELD_AT_WIRE_API);
+			await server.stop(true);
+		}
+	},
+);

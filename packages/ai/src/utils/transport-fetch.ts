@@ -290,6 +290,8 @@ function buildTransportFetch(
 				(async () => {
 					wireInit = await authorize(prepared ?? {});
 				}),
+			// The step above reads the guards first for a POST, so the holds' probes may leave a guard's read to it.
+			() => readsGuards && requestMethod(input, wireInit) === "POST",
 		);
 		return debug ? debug.wrapResponse(response) : response;
 	};

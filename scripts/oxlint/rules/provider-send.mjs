@@ -1167,6 +1167,7 @@ const PI_AI_NON_SENDS = groups({
 			"getStreamMarkupHealingPattern",
 			"getStreamingPartialJson",
 			"getTagSelectedUnionBranch",
+			"guardReadFollows",
 			"guardThinkingLoopStream",
 			"hasConfiguredAwsProfile",
 			"hasVisibleAssistantContent",

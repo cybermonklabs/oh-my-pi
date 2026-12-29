@@ -5729,10 +5729,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				ownScopeOnly: true,
 			}),
 		);
-		// A no-conversation send made in this session's scope (a tool's own model call) meets its gates. The guard above
-		// reads their cost cap in the step that sends, so the send point leaves that read to it (`capGuarded`): one read
-		// of the cap refuses a request there, with the held reply and the one report above.
-		this.addDisposer(installSendGates(this.#modelCallScope, this.#sendGates, { capGuarded: true }));
+		// A no-conversation send made in this session's scope (a tool's own model call) meets its gates. The cap's
+		// refusal above is the send point's read of it too (`capGuard`), so a request it refuses is refused once, in
+		// the step that sends, with the held reply and the one report above, whether that step's own read of the
+		// guards or the ticket's hold makes it.
+		this.addDisposer(
+			installSendGates(this.#modelCallScope, this.#sendGates, {
+				capGuard: () => this.#refuseOverCostCap()?.message,
+			}),
+		);
 		// Restore provider fallback state before conversion, independently of input preparation and recording.
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#providerFallbacks.sync()));
 		this.agent.setRouteHook(
