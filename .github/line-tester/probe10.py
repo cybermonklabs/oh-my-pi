@@ -63,7 +63,7 @@ class Model:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
-def term(name, model, config=None, stored=False):
+def term(name, model, config=None, stored=False, repository=False):
     p4.MORE_CONFIG.clear()
     # Setup is done, unless the case is about the setup: else a fresh start opens its screen and takes the keys.
     p4.MORE_CONFIG.update(config or {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False}})
@@ -74,6 +74,10 @@ def term(name, model, config=None, stored=False):
     f.write_text(json.dumps(m))
     if stored:
         t.stored()
+    if repository:
+        (t.work / "a.txt").write_text("a\n")
+        for c in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one"]):
+            subprocess.run(["git", *c], cwd=t.work, check=True, capture_output=True)
     t.start()
     return t
 
@@ -121,12 +125,12 @@ def settle(t, model, n, seconds, whole=None):
             "lines": len(lines), "lines in no message": sum(x not in got for x in lines), "screen": screen[-9:]}
 
 
-def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None, whole=None):
+def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None, whole=None, repository=False):
     tries = []
     for offset in offsets:
         t = None
         try:
-            t = term(re.sub(r"\W+", "-", f"{case}-{offset}"), model, config, stored)
+            t = term(re.sub(r"\W+", "-", f"{case}-{offset}"), model, config, stored, repository)
             n = len(model.seen)
             model.all.clear()
             began = launch(t, *args)
@@ -255,6 +259,8 @@ def main():
     starts("a prompt and Enter, --continue with a long session", model, typed, args=("--continue",), stored=True, wanted=exactly, seconds=9)
     starts("a prompt and Enter, then more text, --continue with a long session", model, edited, args=("--continue",), stored=True, wanted=never_joined, seconds=9)
     starts("a prompt and Enter, the very first start with its setup", model, typed, config={"setupVersion": 0, "startup": {"setupWizard": True}}, wanted=nothing)
+    ask = {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False}, "worktree": {"onStart": "ask"}}
+    starts("a prompt and Enter, a start that asks about a worktree", model, typed, config=ask, repository=True, wanted=nothing)
     starts("only Enter, --resume with its list of sessions", model, lambda t: t.keys("Enter"), args=("--resume",), stored=True)
     with_draft(model)
     (RES / f"probe10-{VARIANT}.json").write_text(json.dumps(p4.rows, indent=1))
