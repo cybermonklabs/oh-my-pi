@@ -853,16 +853,22 @@ describe("read URL refused for one user agent", () => {
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
-	it("normalizes the media type of a bodyless rate-limited refusal", async () => {
+	it("normalizes the media type of a bodyless rate-limited refusal, and names no wall for it", async () => {
 		const { url, agents } = serveAgents(
 			() =>
-				new Response(null, { status: 503, headers: { "content-type": "Text/Plain; charset=UTF-8", ...counter } }),
+				new Response(null, {
+					status: 503,
+					headers: { "content-type": "Text/Plain; charset=UTF-8", "cf-mitigated": "challenge", ...counter },
+				}),
 		);
 
 		const result = await loadPage(url, { method: "HEAD" });
 
 		expect(result.status).toBe(503);
 		expect(result.contentType).toBe("text/plain");
+		// A counted refusal is read as itself: a wall its header names is reported only where the
+		// rotation saved it, so the bodyless answer carries none of its own.
+		expect(result.blockedBy).toBeUndefined();
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
@@ -1150,7 +1156,10 @@ describe("read URL refused for one user agent", () => {
 			answered = performance.now();
 			return agent.startsWith("curl/")
 				? cloudflareChallenge()
-				: new Response("Too Many Requests", { status: 429, headers: { "retry-after": "0", ...counter } });
+				: new Response("Too Many Requests", {
+						status: 429,
+						headers: { "content-type": "text/plain", "retry-after": "0", ...counter },
+					});
 		});
 		const wait = vi.spyOn(scheduler, "wait");
 
