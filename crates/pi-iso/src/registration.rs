@@ -581,16 +581,27 @@ fn tell_fallback(common_dir: &Path, lock_file: &Path, step: &str, err: &io::Erro
 	}
 }
 
+/// Tell that the registration `admin` cannot be read, and so is left as it
+/// is: its dead writer's intent stays, and a later holder looks again.
+fn cannot_look(admin: &Path, err: &io::Error) {
+	notice(&format!(
+		"cannot read the worktree registration {}: {err}; the next start of the repository looks \
+		 again",
+		git_spelling(admin).display()
+	));
+}
+
 /// Remove each registration of `common_dir` that a holder of the lock left
 /// half written when it died, as its intent names it, then the intents.
 /// `git worktree add` writes `locked` (`initializing`), `gitdir`, `commondir`
 /// and `HEAD`, each created empty and then filled; with the lock held, no omp
 /// step is writing one now, and every `git worktree add` of the repository
 /// dies on one. Only the registrations dead writers' intents name are read;
-/// one locked with a reason of its own stays. The intents whose registration
-/// cannot be removed stay in [`INTENT_FILE`], so that a later holder tries
-/// again (once a permission is given back, or a file let go), and are
-/// returned.
+/// one locked with a reason of its own stays. An intent goes only once its
+/// registration is proven gone, proven whole, or removed: every other end of
+/// the look, a read that fails among them, keeps it in [`INTENT_FILE`], so
+/// that a later holder looks again (once a permission is given back, or a
+/// file let go). The intents kept are returned.
 fn remove_dead_writers_registrations(common_dir: &Path) -> Vec<Intent> {
 	let intent_file = common_dir.join(INTENT_FILE);
 	let intents =
@@ -602,28 +613,54 @@ fn remove_dead_writers_registrations(common_dir: &Path) -> Vec<Intent> {
 		// A name of more than one component names no registration
 		// (`Intent::names` compares the last one with the whole name).
 		let admin = common_dir.join("worktrees").join(&intent.name);
-		if fs::symlink_metadata(&admin).is_ok_and(|meta| meta.is_dir())
-			&& intent.names(&admin)
-			&& let Some(gap) = incomplete(&admin)
-		{
-			match fs::remove_dir_all(&admin) {
-				Ok(()) => {
-					notice(&format!(
-						"removed the incomplete worktree registration {} ({gap}), left by omp process \
-						 {} that died while it wrote it",
-						git_spelling(&admin).display(),
-						intent.pid
-					));
-				},
-				Err(err) => {
-					notice(&format!(
-						"cannot remove the incomplete worktree registration {} ({gap}): {err}; the next \
-						 start of the repository tries again",
-						git_spelling(&admin).display()
-					));
-					kept.push(intent);
-				},
-			}
+		match fs::symlink_metadata(&admin) {
+			// Proven gone: no registration of that name is left.
+			Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+			// The look itself failed (`worktrees/` without search permission,
+			// say). Nothing is proven, so the intent stays.
+			Err(err) => {
+				cannot_look(&admin, &err);
+				kept.push(intent);
+				continue;
+			},
+			// A file of that name is no registration either.
+			Ok(meta) if !meta.is_dir() => continue,
+			Ok(_) => {},
+		}
+		// It names another checkout: not this intent's registration.
+		if !intent.names(&admin) {
+			continue;
+		}
+		let gap = match look(&admin) {
+			// Proven whole, or locked by someone for a reason of their own:
+			// the intent has nothing left to name.
+			Look::Whole => continue,
+			// The registration is there and cannot be read (its directory
+			// without read or search permission, say): the intent stays.
+			Look::Unreadable(err) => {
+				cannot_look(&admin, &err);
+				kept.push(intent);
+				continue;
+			},
+			Look::Incomplete(gap) => gap,
+		};
+		match fs::remove_dir_all(&admin) {
+			Ok(()) => {
+				notice(&format!(
+					"removed the incomplete worktree registration {} ({gap}), left by omp process {} \
+					 that died while it wrote it",
+					git_spelling(&admin).display(),
+					intent.pid
+				));
+			},
+			Err(err) => {
+				notice(&format!(
+					"cannot remove the incomplete worktree registration {} ({gap}): {err}; the next \
+					 start of the repository tries again",
+					git_spelling(&admin).display()
+				));
+				kept.push(intent);
+			},
 		}
 	}
 	// After the registrations: a removal cut short leaves the intents for the
@@ -680,7 +717,7 @@ fn tell_unclaimed_among(
 		}
 		let admin = entry.path();
 		if !told.contains(&admin)
-			&& let Some(gap) = incomplete(&admin)
+			&& let Look::Incomplete(gap) = look(&admin)
 			&& tell_unclaimed(&admin, &gap, again)
 		{
 			told.push(admin);
@@ -840,26 +877,36 @@ const fn process_start(_pid: u32) -> Option<u64> {
 	None
 }
 
-/// What a registration lacks (`commondir is empty`), when it is one an add
-/// was still writing; `None` when it is whole, locked by someone for a reason
-/// of their own, or cannot be read.
-fn incomplete(admin: &Path) -> Option<String> {
+/// What a look at a registration found.
+enum Look {
+	/// An add was still writing it, and it lacks this (`commondir is empty`).
+	Incomplete(String),
+	/// It is whole, or locked by someone for a reason of their own.
+	Whole,
+	/// It cannot be read, so nothing about it is known.
+	Unreadable(io::Error),
+}
+
+/// What a look at the registration `admin` found. A read that fails gives
+/// [`Look::Unreadable`], which proves nothing: the dead writer's intent then
+/// stays, so that a later holder looks again.
+fn look(admin: &Path) -> Look {
 	match fs::read_to_string(admin.join("locked")) {
-		Ok(reason) if !matches!(reason.trim(), "" | "initializing") => return None,
-		Err(err) if err.kind() != io::ErrorKind::NotFound => return None,
+		Ok(reason) if !matches!(reason.trim(), "" | "initializing") => return Look::Whole,
+		Err(err) if err.kind() != io::ErrorKind::NotFound => return Look::Unreadable(err),
 		_ => {},
 	}
 	for name in ["gitdir", "commondir", "HEAD"] {
 		match fs::metadata(admin.join(name)) {
 			Ok(meta) if meta.len() > 0 => {},
-			Ok(_) => return Some(format!("{name} is empty")),
+			Ok(_) => return Look::Incomplete(format!("{name} is empty")),
 			Err(err) if err.kind() == io::ErrorKind::NotFound => {
-				return Some(format!("{name} is missing"));
+				return Look::Incomplete(format!("{name} is missing"));
 			},
-			Err(_) => return None,
+			Err(err) => return Look::Unreadable(err),
 		}
 	}
-	None
+	Look::Whole
 }
 
 impl Drop for RegistrationGuard {
@@ -1730,5 +1777,190 @@ mod tests {
 		slash.push(std::path::MAIN_SEPARATOR_STR);
 		check(Path::new(&slash));
 		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// What [`reader_probe_mode`] answers: whether `HEAD` could not be read
+	/// under the mode (the control), then (both holders took the lock, the
+	/// intents kept after the first, the registration still there after the
+	/// second, the intent file still there after the second), then each
+	/// holder's notices.
+	#[cfg(unix)]
+	type ProbeMode = (bool, (bool, Vec<String>, bool, bool), Vec<String>, Vec<String>);
+
+	/// Reader probe: a dead writer's half-written registration, its dir set
+	/// to `mode` for one holder and then given back (0o755) for the next.
+	#[cfg(unix)]
+	fn reader_probe_mode(label: &str, mode: u32) -> ProbeMode {
+		use std::os::unix::fs::PermissionsExt as _;
+		let dir = scratch(label);
+		let partial = half_written(&dir, "partial");
+		let (pid, start) = killed_process();
+		intent_of(&dir, "partial", pid, start);
+		fs::set_permissions(&partial, fs::Permissions::from_mode(mode)).unwrap();
+		let unreadable = fs::metadata(partial.join("HEAD")).is_err();
+		let (first, blocked) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		let kept: Vec<String> = intents_in(&dir)
+			.into_iter()
+			.map(|intent| intent.name)
+			.collect();
+		fs::set_permissions(&partial, fs::Permissions::from_mode(0o755)).unwrap();
+		let (last, after) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		let outcome =
+			(first.is_ok() && last.is_ok(), kept, partial.exists(), dir.join(INTENT_FILE).exists());
+		let _ = fs::remove_dir_all(&dir);
+		(unreadable, outcome, blocked, after)
+	}
+
+	/// The start of the notice a holder gives for a registration it cannot
+	/// read, and of the one for a registration it cannot remove.
+	#[cfg(unix)]
+	const CANNOT_READ: &str = "cannot read the worktree registration ";
+	#[cfg(unix)]
+	const CANNOT_REMOVE: &str = "cannot remove the incomplete worktree registration ";
+
+	/// Reader probe control: the builder's case (no write permission on the
+	/// registration's dir) through the same steps keeps the intent, and the
+	/// next holder removes the registration.
+	#[cfg(unix)]
+	#[test]
+	fn reader_probe_control_a_read_only_registration_keeps_its_intent() {
+		let (unreadable, outcome, blocked, after) = reader_probe_mode("reader-mode-555", 0o555);
+		assert!(!unreadable, "control: HEAD of a 0o555 registration could not be read");
+		// This one is read, so the holder says it cannot REMOVE it, not that
+		// it cannot read it: the two notices are told apart.
+		assert!(
+			blocked
+				.iter()
+				.any(|notice| notice.starts_with(CANNOT_REMOVE))
+				&& !blocked.iter().any(|notice| notice.starts_with(CANNOT_READ)),
+			"PROBE-MODE-555 the 0o555 holder's notices: {blocked:?}"
+		);
+		assert_eq!(
+			outcome,
+			(true, vec!["partial".to_owned()], false, false),
+			"PROBE-MODE-555 {blocked:?} {after:?}"
+		);
+	}
+
+	/// Reader probe: a registration whose dir has no search permission (its
+	/// files cannot be read, so not removed either) keeps the dead writer's
+	/// intent, and the next holder once the permission is back removes it.
+	#[cfg(unix)]
+	#[test]
+	fn reader_probe_an_unsearchable_registration_keeps_its_dead_writers_intent() {
+		let (unreadable, outcome, blocked, after) = reader_probe_mode("reader-mode-444", 0o444);
+		assert!(unreadable, "control: HEAD of a 0o444 registration could be read (run as root?)");
+		assert!(
+			blocked.iter().any(|notice| notice.starts_with(CANNOT_READ)),
+			"PROBE-MODE-444 the holder said nothing about the registration it could not read: \
+			 {blocked:?}"
+		);
+		assert_eq!(
+			outcome,
+			(true, vec!["partial".to_owned()], false, false),
+			"PROBE-MODE-444 {blocked:?} {after:?}"
+		);
+	}
+
+	/// Reader probe: the same with no permission at all (0o000).
+	#[cfg(unix)]
+	#[test]
+	fn reader_probe_a_registration_with_no_permission_keeps_its_dead_writers_intent() {
+		let (unreadable, outcome, blocked, after) = reader_probe_mode("reader-mode-000", 0o000);
+		assert!(unreadable, "control: HEAD of a 0o000 registration could be read (run as root?)");
+		assert!(
+			blocked.iter().any(|notice| notice.starts_with(CANNOT_READ)),
+			"PROBE-MODE-000 the holder said nothing about the registration it could not read: \
+			 {blocked:?}"
+		);
+		assert_eq!(
+			outcome,
+			(true, vec!["partial".to_owned()], false, false),
+			"PROBE-MODE-000 {blocked:?} {after:?}"
+		);
+	}
+
+	/// Reader probe: after a failed add, the holder does not tell a
+	/// registration whose dead writer's intent it kept (its removal failed
+	/// at the lock) as one that no intent names.
+	#[test]
+	fn reader_probe_a_failed_add_does_not_tell_a_kept_registration_as_unclaimed() {
+		let dir = scratch("reader-kept-after-add");
+		let partial = half_written(&dir, "partial");
+		let (pid, start) = killed_process();
+		intent_of(&dir, "partial", pid, start);
+		let blocked = block_removal(&partial);
+		let prefix = unclaimed_prefix(&partial);
+		let (guard, at_lock) = noticed(Arc::default(), || lock_worktree_registrations(&dir));
+		let mut guard = guard.unwrap();
+		let ((), after) = noticed(Arc::default(), || guard.tell_after_failed_add());
+		drop(guard);
+		drop(blocked);
+		let _ = fs::remove_dir_all(&dir);
+		assert!(
+			at_lock
+				.iter()
+				.any(|notice| notice.starts_with("cannot remove the incomplete worktree registration ")),
+			"control: the removal at the lock did not fail: {at_lock:?}"
+		);
+		assert!(
+			!after.iter().any(|notice| notice.starts_with(&prefix)),
+			"PROBE-AFTERKEPT a failed add told the kept registration as one no intent names: \
+			 {after:?}"
+		);
+	}
+	/// Reader probe: while a dead writer's registration cannot be removed,
+	/// its kept intent stays one record through many later holders, and a
+	/// later holder that died while it wrote adds only its own intent, which
+	/// the next holder clears with its registration; once the registration
+	/// can be removed, the next holder removes it and the intent file goes.
+	#[test]
+	fn reader_probe_kept_intents_do_not_grow_with_later_holders() {
+		let dir = scratch("reader-kept-growth");
+		let partial = half_written(&dir, "partial");
+		let (pid, start) = killed_process();
+		intent_of(&dir, "partial", pid, start);
+		let kept_record = fs::read_to_string(dir.join(INTENT_FILE)).unwrap();
+		let blocked = block_removal(&partial);
+		let names = |dir: &Path| -> Vec<String> {
+			intents_in(dir)
+				.into_iter()
+				.map(|intent| intent.name)
+				.collect()
+		};
+		let mut after_each = Vec::new();
+		for i in 0..20 {
+			let (held, _) = noticed(Arc::default(), || {
+				let mut guard = lock_worktree_registrations(&dir)?;
+				guard
+					.intend(&format!("other{i}"), &dir.join(format!("other{i}")))
+					.unwrap();
+				Ok::<_, RegistrationLockError>(names(dir.as_path()).len())
+			});
+			after_each.push((held.unwrap(), names(dir.as_path()).len()));
+		}
+		// A later holder that died while it wrote its registration `died`
+		// (removable): its intent first, the kept one after it.
+		let died = half_written(&dir, "died");
+		let (pid2, start2) = killed_process();
+		fs::write(
+			dir.join(INTENT_FILE),
+			format!("died\n{pid2}\n{start2}\n{}\n{kept_record}", dir.join("died").display()),
+		)
+		.unwrap();
+		let (next, _) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		let after_died = (next.is_ok(), died.exists(), names(dir.as_path()));
+		drop(blocked);
+		let (last, _) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		let at_end = (last.is_ok(), partial.exists(), dir.join(INTENT_FILE).exists());
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(after_each, vec![(2, 1); 20], "PROBE-GROWTH (while held, after) per holder");
+		assert_eq!(
+			after_died,
+			(true, false, vec!["partial".to_owned()]),
+			"PROBE-GROWTH after a holder that died"
+		);
+		assert_eq!(at_end, (true, false, false), "PROBE-GROWTH once removable");
 	}
 }

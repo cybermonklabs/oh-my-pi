@@ -993,3 +993,92 @@ describe.skipIf(process.platform === "win32")("a half-written registration that 
 		expect(report).toEqual({ results: [failed, failed], notices: [told, told], stockFailed: true });
 	}, 60_000);
 });
+
+describe.skipIf(process.platform !== "linux")(
+	"reader probe: a dead omp writer's registration a start cannot read",
+	() => {
+		for (const [label, target, mode] of [
+			["control: its dir taken read-only (0o555)", "admin", 0o555],
+			["its dir without search permission (0o444)", "admin", 0o444],
+			["the worktrees dir without search permission (0o644)", "worktrees", 0o644],
+		] as const) {
+			it(`keeps the writer's intent while ${label}, and the next start after the permission is back removes it`, async () => {
+				const probe = await makeRepo(PAUSE_GIT);
+				const writer = spawnProbe(probe, "start", "a", {
+					PROBE_PARTIAL: "1",
+					PROBE_REPO: probe.repo,
+					PROBE_HEAD: git(probe, "rev-parse", "HEAD"),
+				});
+				const intentFile = path.join(probe.repo, ".git", "omp-worktree-registrations.intent");
+				const intentNames = async () => ((await readIfExists(intentFile)) ?? "").split("\n").slice(0, 2);
+				let pidOfGit = 0;
+				let chmodded = "";
+				try {
+					await waitUntil(
+						"half-written registration",
+						() => existsSync(path.join(probe.state, "entered")),
+						writer,
+					);
+					pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
+					const name = (await fs.readFile(path.join(probe.state, "partial-name"), "utf8")).trim();
+					const partial = path.join(probe.repo, ".git", "worktrees", name);
+					const partialGitdir = (await fs.readFile(path.join(probe.state, "partial-gitdir"), "utf8")).trim();
+					const writersIntent = await intentNames();
+					writer.process.kill("SIGKILL");
+					await writer.process.exited;
+					await waitUntil("git writer exit", () => !processAlive(pidOfGit));
+					chmodded = target === "admin" ? partial : path.dirname(partial);
+					await fs.chmod(chmodded, mode);
+					// Control: the permission is taken away (the row runs unprivileged).
+					const headStat = await fs.stat(path.join(partial, "HEAD")).then(
+						() => "readable",
+						(error: NodeJS.ErrnoException) => error.code,
+					);
+					const blocked = await spawnProbe(probe, "start", "b").done;
+					const afterBlocked = await intentNames();
+					await fs.chmod(chmodded, 0o755);
+					chmodded = "";
+					const partialAfterRestore = (await readIfExists(path.join(partial, "gitdir")))?.trim() === partialGitdir;
+					const next = await spawnProbe(probe, "start", "c").done;
+					const observed = {
+						headStat,
+						blocked: resultOf(blocked),
+						blockedNotices: noticesOf(blocked).map(notice => notice.notice),
+						afterBlocked,
+						partialAfterRestore,
+						next: resultOf(next),
+						nextNotices: noticesOf(next).map(notice => notice.notice),
+						partialLeft: (await readIfExists(path.join(partial, "gitdir")))?.trim() === partialGitdir,
+						intentLeft: existsSync(intentFile),
+					};
+					console.log("READER-UNREADABLE", label, JSON.stringify(observed));
+					expect(
+						{ writersIntent, headStat },
+						"control: the writer's intent was written and the permission is taken away",
+					).toEqual({
+						writersIntent: [name, String(writer.pid)],
+						headStat: mode === 0o555 ? "readable" : "EACCES",
+					});
+					expect({
+						afterBlocked: observed.afterBlocked,
+						partialAfterRestore,
+						next: observed.next,
+						partialLeft: observed.partialLeft,
+						intentLeft: observed.intentLeft,
+					}).toEqual({
+						afterBlocked: [name, String(writer.pid)],
+						partialAfterRestore: true,
+						next: "ok",
+						partialLeft: false,
+						intentLeft: false,
+					});
+				} finally {
+					if (chmodded) await fs.chmod(chmodded, 0o755);
+					await fs.writeFile(path.join(probe.state, "release"), "");
+					const deadline = Date.now() + 5_000;
+					while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
+				}
+			}, 60_000);
+		}
+	},
+);
