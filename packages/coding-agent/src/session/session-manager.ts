@@ -2217,7 +2217,7 @@ export class SessionManager {
 	 * Every session this manager went on from, by session id: the file it last left that session at,
 	 * and the order mark of that leave. See {@link getLeftSessions}.
 	 */
-	readonly #leftSessions = new Map<string, { file: string; mark: number }>();
+	readonly #leftSessions = new Map<string, { id: string; mark: number }>();
 	/** The order mark of the latest leave recorded in {@link #leftSessions}; 0 before any. */
 	#leftSessionsMark = 0;
 	/**
@@ -6487,6 +6487,7 @@ export class SessionManager {
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		const previousSessionFile = this.#sessionFile;
+		const previousSessionIdBeforeRestore = this.#sessionId;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
@@ -6494,6 +6495,10 @@ export class SessionManager {
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionFile = snapshot.sessionFile;
+		// A restore goes on in another file and leaves the one held here (a branch destination, say). A write this
+		// manager queued there is owed by no other manager, so its close waits for that file too.
+		if (previousSessionFile !== undefined && previousSessionFile !== this.#sessionFile)
+			this.#recordLeftSession(previousSessionIdBeforeRestore, previousSessionFile);
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#oversizedLines = new Set(snapshot.oversizedLines);
 		this.#fileIsCurrent = snapshot.onDisk;
@@ -6658,7 +6663,9 @@ export class SessionManager {
 		const switched: { left?: { id: string; file: string } } = {};
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
-		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
+		// Keyed by the file, and recorded whatever the id: a switch to another file of the SAME session id leaves the
+		// first file behind all the same, and a subagent of it can still write there.
+		if (left) this.#recordLeftSession(left.id, left.file);
 		// The paths this switch left settle before it returns: the session left and each sibling or fork a move off it
 		// made, their writes and the releases of the claims that fence them. A drain of one path waits for that path
 		// alone, so the drains of this manager's current file during the switch no longer cover them; no other
@@ -10196,7 +10203,7 @@ export class SessionManager {
 	 */
 	getLeftSessions(since = 0): Array<{ id: string; file: string }> {
 		const left: Array<{ id: string; file: string; mark: number }> = [];
-		for (const [id, { file, mark }] of this.#leftSessions) if (mark > since) left.push({ id, file, mark });
+		for (const [file, { id, mark }] of this.#leftSessions) if (mark > since) left.push({ id, file, mark });
 		return left.sort((a, b) => a.mark - b.mark).map(({ id, file }) => ({ id, file }));
 	}
 
@@ -10211,7 +10218,9 @@ export class SessionManager {
 			this.#heldAdoptionFile = undefined;
 			return;
 		}
-		this.#leftSessions.set(id, { file, mark: ++this.#leftSessionsMark });
+		// By the FILE, not the id: one id left at two files leaves two files, and a map keyed by the id would keep
+		// only the last of them.
+		this.#leftSessions.set(file, { id, mark: ++this.#leftSessionsMark });
 	}
 
 	getSessionFile(): string | undefined {
