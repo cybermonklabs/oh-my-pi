@@ -2979,6 +2979,36 @@ export class SessionManager {
 		return this.#sessionFile ?? this.#droppedSessionFile;
 	}
 
+	/**
+	 * Every path this manager can still receive a write on, read afresh at each look of the scan a close waits on
+	 * ({@link close}, which lists the handoffs that must enter this set before they yield). The captured key
+	 * `closing` keeps its place whatever happens to the current one: a close waits for the session it closed.
+	 *
+	 * This is the manager's half of the drain invariant that `IndexedSessionStorage.drainSessions` states.
+	 * The store keeps a path's position once it has one; this decides which paths it is given, and a path missing
+	 * here is a write nothing waits for, whatever the store does with the set.
+	 */
+	#pathsStillWritable(closing: string | undefined): string[] {
+		const paths = new Set<string>();
+		if (closing !== undefined) paths.add(closing);
+		// The live key, not only the captured one: a switch during the scan adopts a key whose subagents write at
+		// once, and the close that is running is the last wait those writes have.
+		if (this.#sessionFile !== undefined) paths.add(this.#sessionFile);
+		// A drop ends the current key without leaving a departure for it (see {@link #endDroppedSessionFile}): its
+		// delete, its claim's release and its subagents' writes are all still queued under it.
+		if (this.#droppedSessionFile !== undefined) paths.add(this.#droppedSessionFile);
+		// A move reserves BOTH its keys before it yields (see {@link #moveTo}): from the journal's rename until the
+		// assignment that repoints this manager, the destination tree is already writable while the current key is
+		// still the source.
+		const relocating = this.#sessionFileRelocating;
+		if (relocating) {
+			paths.add(relocating.source);
+			paths.add(relocating.dest);
+		}
+		for (const left of this.getLeftSessions()) paths.add(left.file);
+		return [...paths];
+	}
+
 	/** Whether this manager owes a move off the file it has now ({@link #moveOffOwed}). */
 	#owesMoveOff(): boolean {
 		const owed = this.#moveOffOwed;
@@ -3335,6 +3365,11 @@ export class SessionManager {
 		this.#closeWriterEventually();
 		this.#sessionClaim?.release?.();
 		this.#sessionClaim = undefined;
+		// The old key leaves the current position here, so it enters the drain set here, before the assignment and
+		// before anything can yield: a subagent of this transcript keeps writing under the tree left behind, and
+		// this record is the close's only route to those keys. The fork branch above already does it through
+		// #moveOffSessionFile; this branch, the one that finds the sibling, did not.
+		if (recordLeft) this.#recordLeftSession(this.#sessionId, childFile);
 		this.#sessionFile = next;
 		// The parent's copy holds a copy of this transcript, which this manager goes on in.
 		this.#journal = { copiedFrom: this.#journal };
@@ -6692,7 +6727,21 @@ export class SessionManager {
 		const leftPaths = new Set(this.getLeftSessions(leftMark).map(entry => entry.file));
 		if (previousSessionFile !== undefined && previousSessionFile !== this.#sessionFile)
 			leftPaths.add(previousSessionFile);
-		for (const file of leftPaths) await this.#storage.drain(file).catch(() => undefined);
+		for (const file of leftPaths) {
+			try {
+				await this.#sayWhileWaiting(`the drain of ${file}`, file, () => this.#storage.drain(file));
+			} catch (error) {
+				// The drain TAKES the path's failure and clears it from the store, so this line is its only record:
+				// this manager has gone on in another session and cannot latch it, the store no longer holds it,
+				// and the close that follows drains a path whose refusal is already gone. A switch that swallowed
+				// it left the bytes absent, the store's record gone and the log empty.
+				logger.warn("The session store refused a write to a session this one left", {
+					sessionFile: file,
+					session: this.#sessionId,
+					error: toError(error).message,
+				});
+			}
+		}
 		this.#notifySessionFileChanged(previousSessionFile);
 	}
 
@@ -8014,7 +8063,14 @@ export class SessionManager {
 		}
 	}
 
-	/** End the persistence of `sessionFile`, which {@link dropSession} deleted, when it is still the current file. */
+	/**
+	 * End the persistence of `sessionFile`, which {@link dropSession} deleted, when it is still the current file.
+	 *
+	 * The key is KEPT here, before the current one is cleared, and the drain set reads it whatever this manager
+	 * holds afterwards ({@link #pathsStillWritable}): the delete, the release of its claim and its subagents'
+	 * writes are all still queued under it, and a switch that followed the drop used to take its place in the
+	 * only field a close read.
+	 */
 	#endDroppedSessionFile(sessionFile: string): void {
 		if (this.#sessionFile !== sessionFile) return;
 		this.#droppedSessionFile = sessionFile;
@@ -8383,6 +8439,11 @@ export class SessionManager {
 		// `#diskEpoch` bump, which would cancel any disk task already queued at
 		// the current epoch (e.g. a header-only `ensureOnDisk()` materializing
 		// rewrite) before the drain below runs it.
+		//
+		// It is also the move's entry in the drain set ({@link #pathsStillWritable}), and it is taken HERE, before
+		// the first yield below: from the journal's rename until the assignment that repoints this manager, the
+		// destination tree already takes writes while this manager still names the source, and a close that ran in
+		// that window waited for the source alone.
 		let relocating: SessionFileRelocation | undefined;
 		if (this.#persist && this.#sessionFile) {
 			const source = this.#sessionFile;
@@ -8799,13 +8860,18 @@ export class SessionManager {
 
 	/** {@link #healMissingEntries} on the disk queue, then wait until a deferring backend confirms what it wrote. */
 	async #healMissingEntriesAndSettle(afterSeal = false): Promise<void> {
-		await this.#scheduleDiskWork(async () => this.#healMissingEntries(afterSeal), { ignoreEpoch: true }).catch(
-			() => undefined,
+		const file = this.#sessionFile ?? "this session";
+		await this.#sayWhileWaiting(`the disk-work queue of ${file}`, this.#sessionFile, () =>
+			this.#scheduleDiskWork(async () => this.#healMissingEntries(afterSeal), { ignoreEpoch: true }),
+		).catch(() => undefined);
+		await this.#sayWhileWaiting(`the disk-work queue of ${file}`, this.#sessionFile, () =>
+			this.#scheduleDiskWork(async () => {
+				await this.#storage.drain(this.#sessionFile);
+			}),
+		).catch(() => undefined);
+		await this.#sayWhileWaiting(`the confirmations of ${file}`, this.#sessionFile, () =>
+			Promise.all(this.#pendingAppendConfirmations),
 		);
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
-		}).catch(() => undefined);
-		await Promise.all(this.#pendingAppendConfirmations);
 	}
 
 	/**
@@ -8821,38 +8887,67 @@ export class SessionManager {
 	 * A queued whole rewrite settles first along with any sibling's artifact copy.
 	 */
 	async flush(): Promise<void> {
-		await this.#pendingDrop?.settled.promise;
+		const dropping = this.#pendingDrop;
+		if (dropping)
+			await this.#sayWhileWaiting(
+				`the delete of ${dropping.sessionFile}`,
+				dropping.sessionFile,
+				() => dropping.settled.promise,
+			);
 		// Entries waiting for the store to load the session's directory are written once it has.
-		if (this.#scopeLoad) await this.#scopeSettled();
+		if (this.#scopeLoad)
+			await this.#sayWhileWaiting(
+				`the directory load of ${this.#sessionFile ?? "this session"}`,
+				this.#sessionFile,
+				() => this.#scopeSettled(),
+			);
 		if (!this.#persist || !this.#sessionFile) return;
+		// Every wait below says what it waits for ({@link #sayWhileWaiting}), each under its own name: the pod
+		// hold of 2026-12-29 reached the store through a flush on the route-hold path, and no line of that log
+		// names it. The writer's own flush is the first of them, and it ran before anything said anything.
+		const file = this.#sessionFile;
 		// A refused write found while draining may start a parent follow (see
 		// #followParentMove); its publish in the parent's sibling is flushed too.
 		for (let pass = 0; pass < 4; pass++) {
 			// Failures below are reported through the latch; whether they cost an
 			// entry is decided once everything has settled.
-			await this.#pendingWholeRewrite;
-			await this.#scheduleDiskWork(async () => {
-				const writer = this.#writer;
-				if (writer?.isOpen() && !writer.getError()) await writer.flush();
-			}).catch(() => undefined);
+			await this.#sayWhileWaiting(`the queued rewrite of ${file}`, file, async () => {
+				await this.#pendingWholeRewrite;
+			});
+			await this.#sayWhileWaiting(`the disk-work queue of ${file}`, file, () =>
+				this.#scheduleDiskWork(async () => {
+					const writer = this.#writer;
+					if (writer?.isOpen() && !writer.getError()) await writer.flush();
+				}),
+			).catch(() => undefined);
 			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 			// on IndexedSessionStorage during `flushSync`) so callers relying on
 			// flush() see the write durably visible to readers.
-			// A flush waits for this session alone, and says so while it waits: the pod hold of 2026-12-29 reached
-			// the store through a flush on the route-hold path, and no line of that log names it.
-			await this.#sayWhileWaiting(
-				`the drain of ${this.#sessionFile ?? "this session"}`,
-				this.#sessionFile,
+			// The writer's own flush and close are STORE waits, and the store says those itself ("the drain of the
+			// writer appending to <path>"); what the manager owns here is the wait for its disk-work queue to
+			// reach the task, which a store cannot see, so that is what these lines name.
+			// The wait is the DISK-WORK QUEUE's, not the store's: the store says what its own drain waits for, and
+			// the two lines name different things, so a reader can tell a queue that will not run from a store
+			// that will not answer.
+			await this.#sayWhileWaiting(`the disk-work queue of ${file}`, this.#sessionFile, () =>
 				this.#scheduleDiskWork(async () => {
 					await this.#storage.drain(this.#sessionFile);
 				}),
 			).catch(() => undefined);
-			await Promise.all(this.#pendingAppendConfirmations);
-			await this.#pendingArtifactCopy?.done;
+			await this.#sayWhileWaiting(`the confirmations of ${file}`, file, () =>
+				Promise.all(this.#pendingAppendConfirmations),
+			);
+			await this.#sayWhileWaiting(`the artifact copy of ${file}`, file, async () => {
+				await this.#pendingArtifactCopy?.done;
+			});
 			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle();
 			if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) break;
-			await this.#parentMoveFollow;
-			await this.#queuedConflictRecovery;
+			await this.#sayWhileWaiting(`the parent-move follow of ${file}`, file, async () => {
+				await this.#parentMoveFollow;
+			});
+			await this.#sayWhileWaiting(`the conflict recovery of ${file}`, file, async () => {
+				await this.#queuedConflictRecovery;
+			});
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
@@ -9007,14 +9102,19 @@ export class SessionManager {
 	/**
 	 * Say what a close or a flush is waiting for while `step` runs, from {@link SESSION_WAIT_SAYS_AFTER_MS} on and
 	 * again at every such interval: the wait's name, the path it waits for, how long it has waited, and how many
-	 * paths in the store still hold a write ({@link SessionStorage.pendingWritePaths}).
+	 * paths in the store still hold a write ({@link SessionStorage.pendingWritePaths}). The field names are the
+	 * store's own, so one search of a log reads the lines of both layers.
+	 *
+	 * `step` is a THUNK, and it is called inside the wait: a store call that throws before it returns a promise
+	 * would otherwise be evaluated as this method's argument, so neither this wait nor the caller's `catch` on
+	 * its result would ever see it, and a close would reject with its remaining waits unmade.
 	 *
 	 * A wait that says nothing is the reason the pod hold of 2026-12-29 looked like a slow disk: thirteen sessions
 	 * waited about 96 minutes and not one line names a path, a duration or a session behind it, in a log with 175
 	 * transaction restarts in it. The wait names are the ones the close deadline uses when it gives up, so an
 	 * operator reads the same words while it waits and when it stops waiting.
 	 */
-	async #sayWhileWaiting<T>(wait: string, path: string | undefined, step: Promise<T>): Promise<T> {
+	async #sayWhileWaiting<T>(wait: string, path: string | undefined, step: () => Promise<T>): Promise<T> {
 		const started = Date.now();
 		const timer = setInterval(() => {
 			const pending = this.#storage.pendingWritePaths?.() ?? [];
@@ -9022,14 +9122,14 @@ export class SessionManager {
 				wait,
 				path,
 				waitedMs: Date.now() - started,
-				pendingPaths: pending.length,
-				pending: pending.slice(0, 5),
+				pending: pending.length,
+				pendingPaths: pending.slice(0, 5),
 				sessionFile: this.#sessionFile,
 			});
 		}, sessionWaitSaysAfterMs);
 		timer.unref();
 		try {
-			return await step;
+			return await step();
 		} finally {
 			clearInterval(timer);
 		}
@@ -9052,11 +9152,33 @@ export class SessionManager {
 	 * write queued for this session or for a session this manager left
 	 * ({@link getLeftSessions}), their subagents' transcripts included, since
 	 * the process may exit next; {@link flush} waits for this session alone.
+	 *
+	 * The set it waits on is {@link #pathsStillWritable}, and every handoff this manager makes owes that set an
+	 * entry BEFORE the handoff yields, since each leaves a path writable that this manager no longer names:
+	 * - a move, from the journal's rename to the assignment that repoints this manager, through the relocation
+	 *   record it takes before its first yield ({@link #moveTo});
+	 * - a switch, which adopts its new key while a close is already scanning, through the live key this set reads
+	 *   afresh at each look ({@link setSessionFile});
+	 * - a drop, which ends the current key, through the key it kept ({@link #endDroppedSessionFile});
+	 * - a subagent transcript that follows its parent's move off, through the departure it records before it
+	 *   takes the new key ({@link #runParentMoveFollow}).
+	 * Each of those is one row under one rule; a path missing from the set is a write nothing waits for.
 	 */
 	async close(): Promise<void> {
 		this.#closes++;
-		await this.#pendingDrop?.settled.promise;
-		if (this.#scopeLoad) await this.#scopeSettled();
+		const dropping = this.#pendingDrop;
+		if (dropping)
+			await this.#sayWhileWaiting(
+				`the delete of ${dropping.sessionFile}`,
+				dropping.sessionFile,
+				() => dropping.settled.promise,
+			);
+		if (this.#scopeLoad)
+			await this.#sayWhileWaiting(
+				`the directory load of ${this.#sessionFile ?? "this session"}`,
+				this.#sessionFile,
+				() => this.#scopeSettled(),
+			);
 		if (!this.#persist) {
 			// A clone made without persistence shares its source's store.
 			this.#releaseColdStore();
@@ -9100,16 +9222,24 @@ export class SessionManager {
 			// release reports its own failure, and every write settled above.
 			// Read once: a switch while this drain waits moves the current file; the close waits for the one it closed.
 			const closing = this.#closingPath();
-			// A refusal this drain takes is the only report the store keeps of it, so it is held and logged below
-			// rather than dropped: the whole-store drain that used to log it then has none left to report.
-			let refused: unknown;
-			await this.#sayWhileWaiting(
-				`the drain of ${closing ?? "this session"}`,
-				closing,
+			// Every failure this close took, keyed by the error it took and holding the path it is known to have
+			// failed on. One slot kept the first and dropped every later one, and a drain or a scan TAKES the
+			// failure it reports, so one this close never named was lost for good.
+			const refusals = new Map<unknown, string | undefined>();
+			const takeRefusals = (failures: readonly { path?: string; error: unknown }[]): void => {
+				for (const { path: failed, error } of failures) {
+					// The same error arriving twice (the store's store-wide hint, then the scan's own copy) is one
+					// failure and is named once, under the better path of the two.
+					if (!refusals.has(error) || (failed !== undefined && refusals.get(error) === undefined))
+						refusals.set(error, failed ?? refusals.get(error));
+				}
+			};
+			// The call is INSIDE the wait, as a thunk: a store whose drain throws before it returns a promise would
+			// otherwise reject this close from its own `finally`, past the scan and the fallback below, with the
+			// subagents' writes never waited for.
+			await this.#sayWhileWaiting(`the drain of ${closing ?? "this session"}`, closing, () =>
 				this.#storage.drain(closing),
-			).catch(error => {
-				refused ??= error;
-			});
+			).catch(error => takeRefusals([{ path: closing, error }]));
 			// The transcripts of this session's subagents land too: the process may exit once its owner closed. So
 			// do those of each session this manager left, whose subagents may still write. On SQL such a write has
 			// no claim of its own, so once the left session's claim has gone nothing else at exit waits for it.
@@ -9118,56 +9248,74 @@ export class SessionManager {
 			// drained as a whole. A failure that reports can be another session's, so the close does not fail; the
 			// drain has taken every failure stored, so no later drain reports it, and it is logged here.
 			const closed = [closing].filter(file => file !== undefined);
-			if (this.#storage.drainSessions) {
+			const scan = this.#storage.drainSessions?.bind(this.#storage);
+			if (scan) {
 				// A scan that stopped before its paths went quiet has established nothing, so the store is drained
 				// whole after it, as it is for a store with no scan at all. A failure the scan collected once its
 				// paths were quiet arrives as a SessionScanReportedError, and needs no second drain.
-				// The CALL is inside the try with its await: a store whose drainSessions throws before it returns a
-				// promise would otherwise leave this close with no wait at all.
 				let scanned = false;
 				try {
-					await this.#sayWhileWaiting(
-						"the scan of this session and the sessions it left",
-						closing,
-						this.#storage.drainSessions(() => [...closed, ...this.getLeftSessions().map(left => left.file)]),
+					await this.#sayWhileWaiting("the scan of this session and the sessions it left", closing, () =>
+						scan(() => this.#pathsStillWritable(closing)),
 					);
 					scanned = true;
 				} catch (error) {
-					refused ??= sessionScanFailure(error);
+					// A scan that collected several hands each back with its own path, in `failures`; one that reports
+					// a single failure carries no path, and the key this close drained is all it knows. Read by `in`:
+					// a store that reports one failure has no such property, and this must see that rather than
+					// assume a shape and read `undefined` off either.
+					const reportsEach = error !== null && typeof error === "object" && "failures" in error;
+					const collected = reportsEach
+						? (error.failures as readonly { path: string; error: unknown }[])
+						: undefined;
+					takeRefusals(collected ?? [{ path: closing, error: sessionScanFailure(error) }]);
 					scanned = sessionScanReported(error);
 				}
 				if (!scanned)
-					await this.#sayWhileWaiting("the drain of the whole store", undefined, this.#storage.drain()).catch(
-						error => {
-							refused ??= error;
-						},
-					);
+					await this.#sayWhileWaiting("the drain of the whole store", undefined, () =>
+						this.#storage.drain(),
+					).catch(error => takeRefusals([{ error }]));
 			} else
-				await this.#sayWhileWaiting("the drain of the whole store", undefined, this.#storage.drain()).catch(
-					error => {
-						refused ??= error;
-					},
+				await this.#sayWhileWaiting("the drain of the whole store", undefined, () => this.#storage.drain()).catch(
+					error => takeRefusals([{ error }]),
 				);
 			// A refusal recorded before the scan began sits on a path with nothing queued, so no scan can see it,
 			// and it belongs to the manager that holds that session: its own drain must still report it. This
-			// close says it is there and takes nothing, so the refusal is not silent either way.
-			const held = this.#storage.refusedWritePaths?.() ?? [];
-			if (held.length > 0)
+			// close says EVERY one of them is there, with its path and the store's own message, and takes none: a
+			// line that named five of six paths and no message at all left the sixth session with no record
+			// anywhere. A store that only names paths (no `refusedWrites`) still has each of them named.
+			// Typed here, not in `SessionStorage`: `refusedWrites` is declared in session-storage.ts, which this
+			// member does not change, and a store built before it answers `refusedWritePaths` alone.
+			const store = this.#storage as SessionStorage & {
+				refusedWrites?: () => readonly { path: string; error: unknown }[];
+			};
+			const held: readonly { path: string; error: unknown }[] =
+				store.refusedWrites?.() ??
+				(store.refusedWritePaths?.() ?? []).map(file => ({ path: file, error: undefined }));
+			const named = new Set(refusals.values());
+			const untaken = held.filter(({ path: file }) => !named.has(file));
+			if (untaken.length > 0)
 				logger.warn("The session store still holds a write failure no drain has reported", {
 					closed,
-					paths: held.slice(0, 5),
-					pathCount: held.length,
+					paths: untaken.map(({ path: file }) => file),
+					pathCount: untaken.length,
+					errors: untaken.map(({ error }) => (error === undefined ? undefined : toError(error).message)),
 				});
-			if (refused !== undefined)
+			for (const [error, file] of refusals)
 				logger.warn("The session store refused a write, maybe another session's, before a session closed", {
 					closed,
-					error: toError(refused).message,
+					path: file,
+					error: toError(error).message,
 				});
 			this.#forgetMoveOffs();
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
 		this.#releaseHeldPaths();
-		await SessionManager.#sendRefusedSessions(this.#storage, this);
+		// The last wait of a close, and one the store cannot name: these are other sessions' transcripts, sent
+		// through their own managers.
+		await this.#sayWhileWaiting("the resend of the sessions this store refused", this.#sessionFile, () =>
+			SessionManager.#sendRefusedSessions(this.#storage, this),
+		);
 	}
 
 	#releaseSessionClaim(): void {
@@ -9456,51 +9604,77 @@ export class SessionManager {
 		this.#movedOffFrom.clear();
 	}
 
+	/**
+	 * Every wait here says what it waits for ({@link #sayWhileWaiting}), each under its own name: the close that
+	 * held a pod for 96 minutes reached the store through these phases, which ran before the first wait that said
+	 * anything, so an operator watching the log saw a session that had not started waiting yet.
+	 */
 	async #closeLocked(): Promise<void> {
 		// Failures below are reported through the latch; whether they cost an
 		// entry is decided once everything has settled, as in flush(). A prior
 		// `flushSync` can self-conflict with this manager's own unconfirmed
 		// deferred publish, so the drain still runs and that publish can confirm.
 		// Settle any queued rewrite before healing the tail or closing the writer.
-		await this.#pendingWholeRewrite;
+		const closing = this.#closingPath() ?? "this session";
+		await this.#sayWhileWaiting(`the queued rewrite of ${closing}`, this.#closingPath(), async () => {
+			await this.#pendingWholeRewrite;
+		});
 		if (this.#sessionFile && this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle(true);
-		await this.#scheduleDiskWork(async () => {
-			const hadWriter = this.#writer !== undefined;
-			await this.#closeWriterHandle();
-			// By its key: after a failed load of the file, a synchronous check would throw `SessionIndexScopeError`
-			// in place of the store's own failure.
-			if (hadWriter || (this.#sessionFile && (await this.#storage.exists(this.#sessionFile))))
-				this.#fileIsCurrent = true;
-		}).catch(() => undefined);
-		await this.#pendingArtifactCopy?.done;
-		await this.#dropIfEmptyAndNoDraft();
+		await this.#sayWhileWaiting(`the disk-work queue of ${closing}`, this.#closingPath(), () =>
+			this.#scheduleDiskWork(async () => {
+				const hadWriter = this.#writer !== undefined;
+				await this.#closeWriterHandle();
+				// By its key: after a failed load of the file, a synchronous check would throw `SessionIndexScopeError`
+				// in place of the store's own failure.
+				if (hadWriter || (this.#sessionFile && (await this.#storage.exists(this.#sessionFile))))
+					this.#fileIsCurrent = true;
+			}),
+		).catch(() => undefined);
+		await this.#sayWhileWaiting(`the artifact copy of ${closing}`, this.#closingPath(), async () => {
+			await this.#pendingArtifactCopy?.done;
+		});
+		await this.#sayWhileWaiting(`the empty-draft delete of ${closing}`, this.#closingPath(), () =>
+			this.#dropIfEmptyAndNoDraft(),
+		);
 		// Wait for any queued backing writes (IndexedSessionStorage per-path
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#closingPath());
-		}).catch(() => undefined);
-		await Promise.all(this.#pendingAppendConfirmations);
+		await this.#sayWhileWaiting(`the disk-work queue of ${closing}`, this.#closingPath(), () =>
+			this.#scheduleDiskWork(async () => {
+				await this.#storage.drain(this.#closingPath());
+			}),
+		).catch(() => undefined);
+		await this.#sayWhileWaiting(`the confirmations of ${closing}`, this.#closingPath(), () =>
+			Promise.all(this.#pendingAppendConfirmations),
+		);
 		// A parent follow publishes this transcript in the parent's sibling before the claim goes.
 		for (
 			let pass = 0;
 			(this.#parentMoveFollow || this.#queuedConflictRecovery || this.#pendingWholeRewrite) && pass < 4;
 			pass++
 		) {
-			await this.#parentMoveFollow;
-			await this.#queuedConflictRecovery;
-			await this.#pendingWholeRewrite;
-			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#closingPath());
-			}).catch(() => undefined);
+			await this.#sayWhileWaiting(`the parent-move follow of ${closing}`, this.#closingPath(), async () => {
+				await this.#parentMoveFollow;
+			});
+			await this.#sayWhileWaiting(`the conflict recovery of ${closing}`, this.#closingPath(), async () => {
+				await this.#queuedConflictRecovery;
+			});
+			await this.#sayWhileWaiting(`the queued rewrite of ${closing}`, this.#closingPath(), async () => {
+				await this.#pendingWholeRewrite;
+			});
+			await this.#sayWhileWaiting(`the disk-work queue of ${closing}`, this.#closingPath(), () =>
+				this.#scheduleDiskWork(async () => {
+					await this.#storage.drain(this.#closingPath());
+				}),
+			).catch(() => undefined);
 		}
 		// A deferring backend rejected an append while closing: append the
 		// missing tail again, which needs no full rewrite.
 		if (this.#sessionFile && this.#hasUnsavedEntries()) {
 			await this.#healMissingEntriesAndSettle(true);
-			await this.#scheduleDiskWork(async () => this.#closeWriterHandle(), { ignoreEpoch: true }).catch(
-				() => undefined,
-			);
+			await this.#sayWhileWaiting(`the disk-work queue of ${closing}`, this.#closingPath(), () =>
+				this.#scheduleDiskWork(async () => this.#closeWriterHandle(), { ignoreEpoch: true }),
+			).catch(() => undefined);
 		}
 		const owesTerminalWrite =
 			((this.#diskFailure || this.#closeOwesPublish) && this.#storage.defersSyncPublish) || this.#owesMoveOff();
@@ -9526,13 +9700,17 @@ export class SessionManager {
 			const operationError =
 				this.#diskFailure ?? new Error("Session entries were still unpublished when the session closed.");
 			const sessionFile = this.#sessionFile;
-			await this.#scheduleDiskWork(async () => {
-				await this.#publishAuthoritativeBody(sessionFile, operationError);
-				this.#closeOwesPublish = false;
-			}).catch(() => undefined);
+			await this.#sayWhileWaiting(`the terminal write of ${sessionFile}`, sessionFile, () =>
+				this.#scheduleDiskWork(async () => {
+					await this.#publishAuthoritativeBody(sessionFile, operationError);
+					this.#closeOwesPublish = false;
+				}),
+			).catch(() => undefined);
 		}
 		// A move the terminal publish made copies the artifacts to the sibling in the background: let it land.
-		await this.#pendingArtifactCopy?.done;
+		await this.#sayWhileWaiting(`the artifact copy of ${closing}`, this.#closingPath(), async () => {
+			await this.#pendingArtifactCopy?.done;
+		});
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		// After a terminal release the entries are gone, so a latched failure
 		// cannot be shown harmless.
