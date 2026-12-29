@@ -28,6 +28,7 @@ import {
 	readDomainUnderGate,
 	type SlotRecord,
 	sameIdentity,
+	sealedMode,
 } from "../domain";
 import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "../errors";
 import {
@@ -951,7 +952,7 @@ function objectIntact(dir: string, meta: RetainedMeta): boolean {
 		stat !== undefined &&
 		stat.isFile() &&
 		sameIdentity(identityOfStat(stat), meta.identity) &&
-		Number(stat.mode & 0o777n) === 0o400 &&
+		sealedMode(Number(stat.mode & 0o777n)) &&
 		stat.nlink === 1n &&
 		Number(stat.size) === meta.proof.length
 	);

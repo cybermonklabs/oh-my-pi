@@ -81,6 +81,16 @@ export function identityOfStat(stat: fs.BigIntStats): FileIdentity {
 	return { volume: String(stat.dev), fileId: String(stat.ino) };
 }
 
+/**
+ * Whether `mode` is the one a sealed file keeps: read-only to its owner and writable by nobody. Where the host
+ * carries POSIX modes that is exactly `0o400`. Windows has one read-only attribute, which Node reports as `0o444`
+ * (and `0o666` while the file is writable), so there the check is that no write bit is set.
+ */
+export function sealedMode(mode: number, platform: NodeJS.Platform = process.platform): boolean {
+	const bits = mode & 0o777;
+	return platform === "win32" ? (bits & 0o222) === 0 : bits === 0o400;
+}
+
 function isDirRole(value: unknown): value is DirRole {
 	return typeof value === "string" && Object.hasOwn(DIR_ROLES, value);
 }

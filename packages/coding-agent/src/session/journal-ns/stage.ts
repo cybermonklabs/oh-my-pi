@@ -12,7 +12,7 @@ import * as path from "node:path";
 import { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { createExclusive, identityOfStat, O_NOFOLLOW, rerunCommand, sameIdentity } from "./domain";
+import { createExclusive, identityOfStat, O_NOFOLLOW, rerunCommand, sameIdentity, sealedMode } from "./domain";
 import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import { type FamilyRef, resolveDirectory, tryWithGatesSync, withGatesRetrying } from "./gates";
 import { journalNsHooks } from "./hooks";
@@ -76,8 +76,9 @@ export function stageOwnerWindowsKey(dir: FileIdentity, rid: string): string {
 }
 
 /**
- * Under the gate: the sealed stage of `target`'s directory still has its sealed identity, mode 0o400, length and one
- * link (the stage is private and read-only after sealing, so its proof stands).
+ * Under the gate: the sealed stage of `target`'s directory still has its sealed identity, its sealed mode (`0o400`,
+ * or read-only where the host has one attribute in place of POSIX modes), length and one link (the stage is private
+ * and read-only after sealing, so its proof stands).
  */
 export function checkSealedStage(
 	target: { readonly dirIdentity: FileIdentity },
@@ -100,7 +101,7 @@ export function checkSealedStage(
 	const intact =
 		stat?.isFile() &&
 		sameIdentity(identityOfStat(stat), sealed.identity) &&
-		Number(stat.mode & 0o777n) === 0o400 &&
+		sealedMode(Number(stat.mode & 0o777n)) &&
 		Number(stat.size) === sealed.proof.length &&
 		stat.nlink === 1n;
 	return intact ? state : { kind: "changed", path: state.file, reason: "the stage file changed after sealing" };

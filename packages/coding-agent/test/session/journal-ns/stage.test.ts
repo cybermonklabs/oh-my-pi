@@ -21,6 +21,7 @@ import {
 	tryWithGates,
 } from "../../../src/session/journal-ns";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
+import { sealedMode } from "../../../src/session/journal-ns/domain";
 import { stagePathOf } from "../../../src/session/journal-ns/stage";
 import {
 	mutableFamily,
@@ -44,6 +45,15 @@ function sealed(result: SealedStage | NsRefusal): SealedStage {
 
 function modeOf(file: string): number {
 	return fs.statSync(file).mode & 0o777;
+}
+
+/**
+ * The mode a host keeps for the POSIX mode `posix`. Windows has one read-only attribute in place of POSIX modes, which
+ * Node reports as 0o444 where the owner cannot write and 0o666 where it can.
+ */
+function hostMode(posix: number): number {
+	if (process.platform !== "win32") return posix;
+	return (posix & 0o200) === 0 ? 0o444 : 0o666;
 }
 
 /** Bytes that span several proof blocks. */
@@ -79,8 +89,8 @@ describe("journal-ns private stages", () => {
 		const file = stagePathOf(stage);
 		const stageRoot = path.join(scratch.dir, NS_DIR, "stage");
 		expect(path.dirname(path.dirname(file))).toBe(stageRoot);
-		expect(modeOf(path.dirname(file))).toBe(0o700);
-		expect(modeOf(file)).toBe(0o600);
+		expect(modeOf(path.dirname(file))).toBe(hostMode(0o700));
+		expect(modeOf(file)).toBe(hostMode(0o600));
 		// Neither the stage file nor its private directory resolves as a mutable family or container.
 		expect(resolveFamily(file, "mutate")).toEqual({ kind: "protected", path: file, entry: "ns-metadata" });
 		expect(resolveDirectory(path.dirname(file), "mutate")).toEqual({
@@ -189,7 +199,7 @@ describe("journal-ns private stages", () => {
 		const chmodAsync = spyOn(fs.promises, "chmod");
 		try {
 			const stage = stageIn(scratch.dir);
-			expect(modeOf(path.dirname(stagePathOf(stage)))).toBe(0o700);
+			expect(modeOf(path.dirname(stagePathOf(stage)))).toBe(hostMode(0o700));
 			expect(chmodSync).not.toHaveBeenCalled();
 			expect(chmod).not.toHaveBeenCalled();
 			expect(chmodAsync).not.toHaveBeenCalled();
@@ -212,10 +222,28 @@ describe("journal-ns private stages", () => {
 		const syncSeal = sealed(sealStageSync(viaSync));
 		expect(syncSeal.proof).toEqual(asyncSeal.proof);
 		expect(syncSeal.proof).toEqual(proofOfBytes(bytes));
-		expect(modeOf(stagePathOf(syncSeal))).toBe(0o400);
-		expect(modeOf(stagePathOf(asyncSeal))).toBe(0o400);
+		expect(modeOf(stagePathOf(syncSeal))).toBe(hostMode(0o400));
+		expect(modeOf(stagePathOf(asyncSeal))).toBe(hostMode(0o400));
 		releaseStage(viaAsync);
 		releaseStage(viaSync);
+	});
+
+	it("reads the sealed mode its host keeps, and a writable one as changed", () => {
+		// A publication checks the sealed stage is still read-only. POSIX hosts keep the exact mode sealing set.
+		expect(sealedMode(0o400, "linux")).toBe(true);
+		expect(sealedMode(0o444, "linux")).toBe(false);
+		expect(sealedMode(0o600, "linux")).toBe(false);
+		// Windows has one read-only attribute, so a sealed file reads back 0o444 and a writable one 0o666.
+		expect(sealedMode(0o444, "win32")).toBe(true);
+		expect(sealedMode(0o400, "win32")).toBe(true);
+		expect(sealedMode(0o666, "win32")).toBe(false);
+		expect(sealedMode(0o644, "win32")).toBe(false);
+		// The stage this host sealed answers to its own rule.
+		const stage = stageIn(scratch.dir);
+		fs.writeSync(stage.fd, Buffer.from("{}\n"));
+		const seal = sealed(sealStageSync(stage));
+		expect(sealedMode(modeOf(stagePathOf(seal)))).toBe(true);
+		releaseStage(seal);
 	});
 
 	it("sealStageSync reads its proof from the descriptor", () => {
@@ -249,7 +277,7 @@ describe("journal-ns private stages", () => {
 		expect(turned).toBe(false);
 		expect(result).not.toBeInstanceOf(Promise);
 		expect(sealed(result).proof.length).toBe(300_000);
-		expect(modeOf(stagePathOf(stage))).toBe(0o400);
+		expect(modeOf(stagePathOf(stage))).toBe(hostMode(0o400));
 		releaseStage(stage);
 	});
 
