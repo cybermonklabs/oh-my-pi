@@ -633,8 +633,11 @@ describe("startup prepaint frame", () => {
 		term.type("alpha");
 		await term.settle();
 		mode.composer.submit(); // what a click on the button does
+		// One at a time: two line ends with text behind them in one go are a paste, which the start keeps for the mode.
 		term.press("enter");
+		await term.settle();
 		term.press("enter");
+		await term.settle();
 		if (more) term.type(more);
 		await term.settle();
 		expect(mode.composer.text()).toBe(`alpha\n${more}`);
