@@ -4,7 +4,7 @@
    "id": "static",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
+   "commit": "80dfc41f5217887476dc7585a05ddf92216bcda3",
    "steps": [
     {
      "name": "types",
@@ -23,7 +23,7 @@
      "cmd": [
       "bash",
       "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxlint/bin/oxlint packages/coding-agent/src/modes/controllers/mcp-blocks.tsx packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts packages/coding-agent/src/ui/styles/panels/mcp-add-wizard.ts packages/coding-agent/src/ui/styles/pickers/model-hub.ts packages/coding-agent/test/helpers/ucodingagen13.ts packages/coding-agent/test/modes/controllers/mcp-blocks.test.ts packages/coding-agent/test/reduce-motion.test.ts packages/coding-agent/test/status-line-vcs-refresh.test.ts packages/coding-agent/test/ui/overlays/panels/mcp-add-wizard.test.tsx"
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxlint/bin/oxlint packages/coding-agent/src/modes/controllers/mcp-blocks.tsx packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/src/modes/view-model/chrome/live-board.ts packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts packages/coding-agent/src/ui/print-rows.ts packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts packages/coding-agent/src/ui/styles/panels/mcp-add-wizard.ts packages/coding-agent/src/ui/styles/pickers/model-hub.ts packages/coding-agent/test/helpers/ucodingagen13.ts packages/coding-agent/test/modes/controllers/mcp-blocks.test.ts packages/coding-agent/test/reduce-motion.test.ts packages/coding-agent/test/status-line-vcs-refresh.test.ts packages/coding-agent/test/ui/overlays/panels/mcp-add-wizard.test.tsx"
      ],
      "expect": "exit0"
     },
@@ -32,7 +32,7 @@
      "cmd": [
       "bash",
       "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxfmt/bin/oxfmt packages/coding-agent/src/modes/controllers/mcp-blocks.tsx packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts packages/coding-agent/src/ui/styles/panels/mcp-add-wizard.ts packages/coding-agent/src/ui/styles/pickers/model-hub.ts packages/coding-agent/test/helpers/ucodingagen13.ts packages/coding-agent/test/modes/controllers/mcp-blocks.test.ts packages/coding-agent/test/reduce-motion.test.ts packages/coding-agent/test/status-line-vcs-refresh.test.ts packages/coding-agent/test/ui/overlays/panels/mcp-add-wizard.test.tsx && git diff --exit-code"
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxfmt/bin/oxfmt packages/coding-agent/src/modes/controllers/mcp-blocks.tsx packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/src/modes/view-model/chrome/live-board.ts packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts packages/coding-agent/src/ui/print-rows.ts packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts packages/coding-agent/src/ui/styles/panels/mcp-add-wizard.ts packages/coding-agent/src/ui/styles/pickers/model-hub.ts packages/coding-agent/test/helpers/ucodingagen13.ts packages/coding-agent/test/modes/controllers/mcp-blocks.test.ts packages/coding-agent/test/reduce-motion.test.ts packages/coding-agent/test/status-line-vcs-refresh.test.ts packages/coding-agent/test/ui/overlays/panels/mcp-add-wizard.test.tsx && git diff --exit-code"
      ],
      "expect": "exit0"
     }
@@ -63,7 +63,7 @@
      },
      "tmp": 1,
      "from": [
-      "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
+      "80dfc41f5217887476dc7585a05ddf92216bcda3",
       "packages/coding-agent/test/helpers/ucodingagen13.ts",
       "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
       "packages/coding-agent/test/reduce-motion.test.ts",
@@ -82,12 +82,14 @@
       "fail": [
        "draws the connection wait of /mcp still",
        "draws the health check of the MCP add wizard still",
-       "draws the refresh of a provider in the model picker still"
+       "draws the refresh of a provider in the model picker still",
+       "keeps the live board of omp bench still",
+       "keeps the live board of omp cleanse still"
       ]
      },
      "tmp": 1,
      "from": [
-      "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
+      "80dfc41f5217887476dc7585a05ddf92216bcda3",
       "packages/coding-agent/test/helpers/ucodingagen13.ts",
       "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
       "packages/coding-agent/test/reduce-motion.test.ts",
@@ -105,7 +107,7 @@
      "expect": "pass",
      "tmp": 1,
      "from": [
-      "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
+      "80dfc41f5217887476dc7585a05ddf92216bcda3",
       "packages/coding-agent/test/helpers/ucodingagen13.ts",
       "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
       "packages/coding-agent/test/reduce-motion.test.ts",
@@ -118,7 +120,7 @@
    "id": "green",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
+   "commit": "80dfc41f5217887476dc7585a05ddf92216bcda3",
    "steps": [
     {
      "name": "new: status-line-vcs-refresh",
@@ -374,6 +376,83 @@
      "tmp": 1
     },
     {
+     "name": "new: bench-cache",
+     "cmd": [
+      "bun",
+      "test",
+      "test/bench-cache.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: bench-profiles",
+     "cmd": [
+      "bun",
+      "test",
+      "test/bench-profiles.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: cleanse",
+     "cmd": [
+      "bun",
+      "test",
+      "test/cleanse.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: gallery-cli",
+     "cmd": [
+      "bun",
+      "test",
+      "test/gallery-cli.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: if-bench",
+     "cmd": [
+      "bun",
+      "test",
+      "test/if-bench.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: size-bench",
+     "cmd": [
+      "bun",
+      "test",
+      "test/size-bench.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "new: wm-bench",
+     "cmd": [
+      "bun",
+      "test",
+      "test/wm-bench.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
      "name": "new: ui/overlays/pickers/model-hub.test.tsx",
      "cmd": [
       "bun",
@@ -401,7 +480,7 @@
    "id": "broken",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "280d22a03f77c5f0ea78fdc9d2c04d6b08b4e78b",
+   "commit": "80dfc41f5217887476dc7585a05ddf92216bcda3",
    "steps": [
     {
      "name": "broken: HEAD is not read when an event marks the facts: status-line-vcs-refresh",
@@ -543,7 +622,8 @@
       "fail": [
        "at the floor after a checkout, then holds back again",
        "keeps a one-off slow call at the floor",
-       "shows a newly visible PR during slow-status backoff"
+       "shows a newly visible PR during slow-status backoff",
+       "while HEAD cannot be read"
       ]
      },
      "tmp": 1,
@@ -639,6 +719,42 @@
      "tmp": 1,
      "files": {
       "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-12.ts"
+     }
+    },
+    {
+     "name": "broken: the board counts its repaints: reduce-motion",
+     "cmd": [
+      "bun",
+      "test",
+      "test/reduce-motion.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "keeps the live board of omp bench still"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/view-model/chrome/live-board.ts": "broken-head-13.ts"
+     }
+    },
+    {
+     "name": "broken: the board's nodes ignore the settings: reduce-motion",
+     "cmd": [
+      "bun",
+      "test",
+      "test/reduce-motion.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "keeps the live board of omp cleanse still"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/ui/print-rows.ts": "broken-head-14.ts"
      }
     }
    ]
