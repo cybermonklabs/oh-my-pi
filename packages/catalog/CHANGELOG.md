@@ -8,16 +8,12 @@
 
 ### Added
 
-- `productIdentityKey` (`@oh-my-pi/pi-catalog/identity`) gives one key to a model across its providers, spellings and routes, and separate keys to products that share a class, family and revision; `productIdentityKeys` gives a row the keys of both the id its provider is sent and its own catalog id ([#19682](https://github.com/can1357/oh-my-pi/pull/19682) by [@sjawhar](https://github.com/sjawhar))
 - Added sliced variant collapse, catalog metrics, static fingerprints and cache reads, plus ordered per-provider cache read/merge/write turns
-- `ModelManagerOptions.dynamicInputAuthoritative` and `dynamicReasoningAuthoritative` accept `"described"`: a dynamic row's input and a lack of reasoning replace the fallback only where the row's `endpointDescription` states them, and otherwise merge additively. `DESCRIBED_ENDPOINT_ROWS` sets both, for a manager whose redirected rows all record their description
-- `withEndpointDescription` takes what a list states under its own field names (`OwnFields`), ahead of the table's names and of the row's own `reasoning: false`, and `withTaskEndpointDescription` describes a row that names a task as one that does not reason
 - `fetchGeminiModels` takes `headers` to send with each list request; its `x-goog-api-key` header is always the given `apiKey` ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 
 - At a redirected endpoint (`ModelManagerConfig.redirected`) the Kilo, ZenMux, Vercel AI Gateway, Cloudflare AI Gateway, Xiaomi, vLLM, Ollama, Ollama Cloud, Fireworks, NanoGPT and Wafer Serverless managers record what each listed row states and declare `DESCRIBED_ENDPOINT_ROWS`, so a field the endpoint omits keeps the catalog's value; a Xiaomi Token Plan provider there lists that endpoint instead of its Token Plan clusters
-- At a redirected endpoint the xai-oauth manager adds no curated model the endpoint did not list, and a listed row that states it reasons keeps reasoning over the curated flag
 - At a redirected endpoint, a listed id whose own catalog row is a task (OpenAI's decisions judge, also listed as `openai/gpt-6-luna-decisions`) keeps that row's kind and runner though its list row names no output; its kind is read by the id without the provider's own prefix ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 - A gateway's Gemini list read only in part (a page without a model list, a repeated page token, or the page cap while a next page is named) is no list; Google's own list keeps the pages read, as before ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 - Model cache commits no longer wait for a per-commit fsync on the main thread; WAL checkpoints sync the regenerable cache, and a power loss can discard the latest refresh
@@ -34,17 +30,9 @@
 - Model discovery shares a 10 ms event-loop budget across fetched JSON decoding, parsing, model mapping, resolution and cache writes, with at most one work step of overrun ([#17121](https://github.com/can1357/oh-my-pi/issues/17121))
 - Concurrent refreshes merge each provider's latest cache row in fetch-completion order instead of losing rows or overwriting a later catalog
 - A sliced cache read no longer memoizes or deletes a row another write replaced while it paused
-- The CoreWeave and GMI Cloud managers declare `dynamicModelsAuthoritative`, as their catalog entries do, so a successful listing prunes the bundled models it does not name; their cache namespaces follow the configured endpoint
-- `keepsThinkingWireMode` covers `bedrock-converse-stream`: a discovered Bedrock row with an advertised ladder keeps its catalog thinking mode and lock and ignores a listed `none`, as the built-in `amazon-bedrock` rows do. Claude keeps budget or adaptive thinking instead of taking `effort` mode, which Bedrock sends as the GPT models' `reasoning.effort`, and a model the catalog marks as always thinking (such as `minimax.minimax-m2` or `moonshot.kimi-k2-thinking`) sends its lowest tier on a thinking-off request instead of nothing
 - The Gemini 2.5 thinking budgets and the Gemini 3.7+ Flash and Gemini 4 Argon ladder without `minimal` apply to every provider on the `google-generative-ai` and `google-vertex` APIs, not only to the built-in `google`, `google-vertex` and `opencode-zen`; no bundled row changes
 - Discovered models are sent only under ids the endpoint lists: an effort variant or an alias's target goes out bare when it is listed bare and under the provider's prefix when it is listed only that way; an effort whose variant the endpoint does not list is not offered (a model left with no effort does not reason), an alias whose target it does not list is not offered (at an endpoint whose list is the provider's roster, an alias listed without its target is offered and sent under its own listed id), and a proxy's list carries an authored seed row (Command Code `typesafe/jev`, OpenCode Zen `jev-1.13`) only when it lists it
-- An authored runner (the Decisions judge, a speech model) is sent as its endpoint lists it now, also when the shared catalog is unreachable and the runner comes from the cache
-- An OpenAI-compatible proxy that lists `gpt-6-luna` or `openai/gpt-6-luna` offers the Decisions judge even without a listing for its local selector. Offline resolution preserves the listed target.
 - An API-scoped proxy list applies only to seed models sent there. Judges still served at the vendor keep their vendor URL and wire ID, including after a cache read.
-- Built-in managers treat empty or whitespace-only base URLs as unset. Command Code and OpenAI fetch their vendor model lists, OpenCode Zen keeps its vendor judges, and blank URLs use the same cache as omitted URLs.
-- A model a provider maps from another provider's catalog row (yolo-auto and nanogpt `gpt-5.6-sol-fast`, from Cursor's) is offered and sent under its own listed id instead of that provider's wire ids
-- GMI Cloud retains all five reasoning efforts for `arcee-ai/Trinity-Large`. GMI, Fireworks, LiteLLM and Ollama Cloud can borrow a model's reasoning capabilities without sending requests to another provider's effort-specific model ids.
-- Command Code's discovered models are read back at startup when its base URL is configured without `/v1`
 - A pi-native provider's gateway roster (`piNativeModelManagerOptions`) prunes the bundled models of every kind it does not list, not only chat models: its listing names every kind the gateway routes, so an unlisted judge, image or speech model is no longer offered there
 - OpenAI discovery no longer lists the Chat-Completions-only search models (`gpt-5-search-api`, `*-search-preview`) as Responses models, which OpenAI rejects with "not supported with the Responses API" ([#22594](https://github.com/can1357/oh-my-pi/issues/22594))
 - OpenAI discovery no longer lists the Chat-Completions-only audio models (`gpt-audio`, `gpt-audio-mini` and their snapshots) as Responses models; OpenAI rejects them there with "not supported with the Responses API" ([#23548](https://github.com/can1357/oh-my-pi/pull/23548) by [@sjawhar](https://github.com/sjawhar))
@@ -502,6 +490,34 @@
 ### Fixed
 
 - Morph (`api.morphllm.com`) requests now send `x-session-id`, keeping a conversation on the worker that holds its prompt cache ([#18704](https://github.com/can1357/oh-my-pi/pull/18704) by [@wolfiesch](https://github.com/wolfiesch))
+
+## [18.18.6-sami.20261219-064046] - 2026-12-19
+
+### Added
+
+- `ModelManagerOptions.dynamicInputAuthoritative` and `dynamicReasoningAuthoritative` accept `"described"`: a dynamic row's input and a lack of reasoning replace the fallback only where the row's `endpointDescription` states them, and otherwise merge additively. `DESCRIBED_ENDPOINT_ROWS` sets both, for a manager whose redirected rows all record their description
+- `withEndpointDescription` takes what a list states under its own field names (`OwnFields`), ahead of the table's names and of the row's own `reasoning: false`, and `withTaskEndpointDescription` describes a row that names a task as one that does not reason
+
+### Changed
+
+- At a redirected endpoint the xai-oauth manager adds no curated model the endpoint did not list, and a listed row that states it reasons keeps reasoning over the curated flag
+
+### Fixed
+
+- The CoreWeave and GMI Cloud managers declare `dynamicModelsAuthoritative`, as their catalog entries do, so a successful listing prunes the bundled models it does not name; their cache namespaces follow the configured endpoint
+- `keepsThinkingWireMode` covers `bedrock-converse-stream`: a discovered Bedrock row with an advertised ladder keeps its catalog thinking mode and lock and ignores a listed `none`, as the built-in `amazon-bedrock` rows do. Claude keeps budget or adaptive thinking instead of taking `effort` mode, which Bedrock sends as the GPT models' `reasoning.effort`, and a model the catalog marks as always thinking (such as `minimax.minimax-m2` or `moonshot.kimi-k2-thinking`) sends its lowest tier on a thinking-off request instead of nothing
+- An authored runner (the Decisions judge, a speech model) is sent as its endpoint lists it now, also when the shared catalog is unreachable and the runner comes from the cache
+- An OpenAI-compatible proxy that lists `gpt-6-luna` or `openai/gpt-6-luna` offers the Decisions judge even without a listing for its local selector. Offline resolution preserves the listed target.
+- Built-in managers treat empty or whitespace-only base URLs as unset. Command Code and OpenAI fetch their vendor model lists, OpenCode Zen keeps its vendor judges, and blank URLs use the same cache as omitted URLs.
+- A model a provider maps from another provider's catalog row (yolo-auto and nanogpt `gpt-5.6-sol-fast`, from Cursor's) is offered and sent under its own listed id instead of that provider's wire ids
+- GMI Cloud retains all five reasoning efforts for `arcee-ai/Trinity-Large`. GMI, Fireworks, LiteLLM and Ollama Cloud can borrow a model's reasoning capabilities without sending requests to another provider's effort-specific model ids.
+- Command Code's discovered models are read back at startup when its base URL is configured without `/v1`
+
+## [18.18.6-sami.20261119-125259] - 2026-11-19
+
+### Added
+
+- `productIdentityKey` (`@oh-my-pi/pi-catalog/identity`) gives one key to a model across its providers, spellings and routes, and separate keys to products that share a class, family and revision; `productIdentityKeys` gives a row the keys of both the id its provider is sent and its own catalog id ([#19682](https://github.com/can1357/oh-my-pi/pull/19682) by [@sjawhar](https://github.com/sjawhar))
 
 ## [18.18.6] - 2026-11-09
 

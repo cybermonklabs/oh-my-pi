@@ -24,13 +24,10 @@
 ### Fixed
 
 - A background-colour query still gives up after five seconds without an answer and runs the refresh queued behind it, but its late answer is now dropped instead of switching light/dark detection to a stale colour or being taken as a later query's answer. Ten seconds after the query gave up, at most two such queries still hold a claim; each claim drops the next colour answer, so when a late answer never comes, a later query's own answer is dropped in its place ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
-- The event-loop watchdog logs a block of a second or more that follows another block with no on-time tick between them; it logged only the first block of such a run
 - Fixed `startHost` leaving the event-loop watchdog and JSC's sampling profiler running for the rest of the process when it throws after the driver starts ([#24057](https://github.com/can1357/oh-my-pi/pull/24057) by [@sjawhar](https://github.com/sjawhar)).
-- Space and Enter now dismiss the `/pause` screen on terminals that send keys as xterm `modifyOtherKeys` sequences, such as tmux with extended keys on ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - Fixed stopping the terminal driver after a large write leaving restore bytes queued behind the resume hint, including when raw-mode restoration throws ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed shell cursor placement after discarded output or a quit during an in-place resize ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed a dropped fullscreen close leaving the terminal on its alternate screen with the wrong keyboard protocol ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed long Markdown files and skills being slow to appear in read previews: a collapsed preview now renders only the start of the document, so its footer gives the rows it hides as a minimum (`… 45+ more lines`) ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
 - The debug socket's `quit` operation waits for process cleanup before exiting, including SQL session lease release, even while extensions load.
 - Fixed capped shutdown flushes rendering older blocks that will not be written. Exiting flushes cancel queued destructive replays without erasing committed scrollback, stop at active predecessors, and report the number of skipped older blocks ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
@@ -224,3 +221,21 @@
 - Fixed terminal-row modal sheets allowing interaction with the content behind them, incorrect click and hover targets after scrolling, and mouse settings not being restored after closing fullscreen views.
 - Fixed terminal replies leaking into the shell prompt after returning from a native session, including after fatal errors.
 - Improved handling of large Tern transcript redraws when resuming sessions or returning from a subagent view.
+
+## [18.18.6-sami.20261221-175147] - 2026-12-21
+
+### Fixed
+
+- The event-loop watchdog logs a block of a second or more that follows another block with no on-time tick between them; it logged only the first block of such a run
+
+## [18.16.0-sami.20261103-165105] - 2026-11-03
+
+### Fixed
+
+- Space and Enter now dismiss the `/pause` screen on terminals that send keys as xterm `modifyOtherKeys` sequences, such as tmux with extended keys on ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+
+## [18.4.5-sami.20261001-012147] - 2026-10-01
+
+### Fixed
+
+- Fixed long Markdown files and skills being slow to appear in read previews: a collapsed preview now renders only the start of the document, so its footer gives the rows it hides as a minimum (`… 45+ more lines`) ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).

@@ -4,30 +4,16 @@
 
 ### Breaking Changes
 
-- `AgentBeforeModelCall` takes a third argument, `AgentModelCall` (`model`, the request's route, and `turnBoundary`, true when the request opens a new turn: no turn open, not the run's first request, and not the rest of the turn the last reply left open, such as a `pause_turn` re-sample (also once the paused reply's tool calls ran), a continuation after an output-limit cut or a soft tool requirement's forced turn, whatever steer or aside joins it); `Agent`'s gate composition passes it to the host gate and to every `addBeforeModelCall` gate. A caller that invokes a gate itself must pass it. A gate that stops at a turn boundary ends the run with the turn's input recorded and no turn left open, so a host can go on in a new run on another route.
-- Removed `PruneResult.undo()` from `pruneToolOutputs` and `pruneSupersededToolResults`; persist `PruneResult.pruned` instead of rolling the prune back when saving it fails.
 - Removed `HandoffFromContextOptions.thinkingLevel`: `generateHandoffFromContext` sends the live request's `streamOptions.reasoning`, `disableReasoning` and `thinkingBudgets`; `generateHandoff` still resolves its `thinkingLevel`
 - `Agent.continue()` takes `AgentContinueOptions`: follow-up wake callers pass `{ followUpWake: { accept, onClaimed } }` instead of flat wake fields; `queuedOnly` remains supported
 
 ### Added
 
-- `Agent.withdrawUndeliveredQueuedMessages` can remove matching messages before an abort while leaving other inputs with the run. A filtered withdrawal leaves live steering with the run once the socket sends it. Removing one message from the opening queue batch leaves the rest eligible for the same continuation.
-- `CustomMessage` has an optional `tag`, a caller correlation id that stays with the message ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
 - Added `RepeatedPerCallMessages` and `AgentLoopConfig.repeatedPerCallMessages`, which every `Agent` sets for its own loop; its `settle()` returns the request's messages and a `sent` callback the loop calls once the provider answers the request (its `onResponse`, or equivalent response evidence from legacy streams)
-- Added `AgentLoopConfig.getMissingContextMessages` and `Agent.setMissingContextMessageProvider()`: asked before each model call with the call's context, the messages they return join that turn's input messages, emitted and recorded like the others
-- Added `Agent.normalizeNativeTools()` so session tool additions use the same schema, intent field and description as the main loop.
-- Added `ProviderContextRequest`: `Agent.buildSideRequestContext()` passes `{ sideRequest: true }` as the third argument of `transformProviderContext`, so a transform that keeps state for the conversation's requests can read it there and leave it as the loop's requests left it
-- Added `Agent.declaredToolsFingerprint()`, a hash of the tool definitions the next main request declares as the wire carries them: a withdrawn tool Anthropic keeps declared counts, in declaration order and with deferred loading, while a tool stays on the roster and Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` does not apply (a provider refusal's declaration, which the replay drops, is not read); a tool the request sends with another `strict` or `eager_input_streaming` flag than under default settings counts with the flag it goes out with, read on the model the request goes out as (`wireModel()`: a wrapper transport's inner model, as Factory Droid, GitLab Duo, Kimi Code's Anthropic format and Cloudflare AI Gateway's reroutes send it), on Anthropic's messages API through `anthropicStrictnessHashedTools()` and on an OpenAI API (chat completions, Responses, Codex, OpenRouter) through `openAIStrictnessHashedTools()`, with the strict-tools fallback the provider state keeps for that model (`strictToolsFallbackHolds()`), so turning `PI_NO_STRICT`, that switch or the fallback on or off changes the hash exactly when it changes the tools sent (a tool the provider never sends strict counts as it is), and under default settings the hash is the one earlier releases took (a change of the model's compat between processes is not seen); a definition a tool renders from live settings counts as it is when the hash is taken, under the same tools array; its `tools` argument gives the hash the request would declare with other tools in place of the active ones; with `toolSpecsFingerprint()` over provider-bound tool specs (`strict: null` and `eagerInputStreaming: null` kept apart from unset ones), `toolKeyForPrefix()` and `sameToolKeys()` (the per-tool keys a memo of the definitions compares), `latestToolDeclaration()` and `SentToolDefinitions.inactiveFor()` (none for a request with no active tool) and `revision`
-- Added `Agent.declaredTools()`: the tools the next main request declares, in wire order, the active tools as given and, while a tool stays on the roster, a withdrawn tool Anthropic keeps declared as the agent last sent it
-- Added `kimiApiFormatResolver` to the `Agent` options: the Kimi Code API format read at each main request, which the request goes out in and `declaredToolsFingerprint()` and `declaredTools()` read the model it goes out as in, so a host setting changed mid-session reaches the next request
-- Chat and judgment spans now carry `omp.gen_ai.provider.id` (the provider id before OTel normalization, such as `openai-codex`) and `omp.gen_ai.auth.kind` (`api_key`, `console_oauth`, `subscription_oauth` or `unknown`), so subscription, Console-login and API-key calls can be told apart
-- Chat and judgment spans now split cache writes into `gen_ai.usage.cache_creation.ephemeral_5m_input_tokens` and `gen_ai.usage.cache_creation.ephemeral_1h_input_tokens` when the provider reports cache lifetimes
 - Added `BeforeToolCallResult.deadlineMs` and `ToolCallContext.holdDeadline` for per-call execution deadlines that pause during approval. Expired calls abort, return one error, discard late output and context, and let the loop continue even when the tool ignores its signal. Hosts dispatching outside the loop can use the exported `ToolCallDeadline`.
 - An `AgentRouteHook` (and `AgentLoopConfig.chooseRoute`) may answer at once, not as a `Promise`: a run whose hook keeps its route that way takes no asynchronous step before its first request, as a run without a hook
 - Added `errorDisplayMessage` and `errorRetryAfterMs` to proxy error events, keeping shown diagnostics and header retry timing separate from provider text ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
-- Added `PruneResult.pruned`, a list of exported `ToolResultPrune` records (each blanked tool result's entry id, notice, and `prunedAt`), and `blankToolResult()`, which applies one record to a loaded copy of its tool result.
 - Added `AgentOptions.imagePlaceholder`, `Agent.imagePlaceholderFor()` and `TokenizerOptions.imagePlaceholder` so image-block counts follow the text a request sends instead of pixels.
-- `prepareBranchEntries` takes the summary request's transcript (`BranchTranscript`) and keeps the newest entries whose transcript fits the budget
 - Added `AgentLoopConfig.onToolFreeTurn` and `Agent.toolFreeTurn` so hosts can suppress work triggered by streamed tool calls during a turn that accepts no tools
 - Added `Agent.lastTurnToolChoice` and `AgentContinueOptions.toolChoice` so an empty-turn retry keeps its original tool choice ahead of queued directives
 - Added `Agent.sentToolDefinition()`, `Agent.restoreSentToolDefinitions()` and `SentToolDefinitions.get()` for restoring the exact tool definitions a resumed conversation declared
@@ -44,11 +30,8 @@
 - A model that answers a summary request without text no longer empties the conversation: `compact()`, `generateSummary()` and `generateBranchSummary()` take such an answer for a transient failure, from a local model and from a configured `remoteEndpoint`, instead of returning an empty summary. An Anthropic compaction block with only spaces is a failed native compaction.
 - Every local compaction writes a fresh summary, with the previous one at the head of the conversation, instead of updating the previous summary, which grew at each compaction until the model ran into its output limit. A summary may be as long as the summarizer model's own output limit (16,384 tokens or less when the catalog names none) unless `CompactionSettings.summaryMaxTokens` sets one. The prompt and all the output, with any thinking the provider adds, are fitted to the summarizer's context window by Oh My Pi's own token count, which can differ a little from the provider's: a part of the conversation that leaves too little room is cut smaller before it is sent. After a context overflow the remaining parts keep the cap of `min(0.8 × reserveTokens, 16,384)`, and a retry is smaller than the request it replaces and asks for no more output, or it is not sent. A custom `remoteEndpoint` keeps that cap too and is not held to the session model's window.
 - A request that asks for less than 1,024 output tokens keeps that limit. It was raised to 1,024 before, which could take the prompt and the output of a nearly full context window past that window.
-- OpenAI's `cyber_policy` refusal of a native compaction request ends `compact()` with a `NativeCompactionError` carrying the refusal: the same history is no longer sent again over the other protocol (V1 after V2), before the kept tail, to a configured `remoteEndpoint` or to a local summary. The caller's own walk decides where the compaction goes next. A refusal that arrives inside the V2 stream after its HTTP 200 (a `response.failed` event, or an `error` event, at a retryable status too) counts as well: the V2 failure carries the event's code, read through pi-ai's shared body reader, so it is neither retried nor sent over V1. A call a model-call guard held sent nothing, so it is no refusal whatever its reason names, and `compact()` goes on as for any other native failure
-- The reply of a model call a guard held stays a held call's reply in every copy the agent loop publishes or returns (`message_end`, a streaming update, the run's result and its context): pi-ai's held mark is a field of the reply (`heldByModelCallGuard`), which the loop's snapshot copies with the other fields, so a guard's reason that names a refusal code (`code=cyber_policy`) is never read as OpenAI's refusal
 - Input adopted from a stopped run stays queued until its continuation takes it into a turn: snapshot replacements keep it, and clearing its queue removes it and releases its claim once. A run with nothing to answer at its first request sends no request, including when all opening input was withdrawn, or `Agent.prompt([])` or `agentLoop([], …)` starts on empty history or an assistant reply with no unanswered tool call and no steering queued. It polls for input before ending.
 - Replacing a queue from a pending-view snapshot (`replaceQueue`, `replaceQueues`, `moveFollowUpsToSteering`) keeps input parked for a continuation. `removePendingQueuedMessages` can remove parked records by identity, clearing a queue releases their claims, and `peekUndeliveredQueuedBatches` marks parked batches `handedOff`.
-- Clearing or replacing a queue, including on session reset, removes the priority of partially withdrawn handoff input; new steering and follow-ups keep their normal order. Parked handoff deliveries count as queued until accepted or removed.
 - OpenAI V1 remote compaction removes excess JSON whitespace from oversized stored function-call arguments before checking whether the request fits.
 - Compaction summaries and native OpenAI history serialize tool arguments nested past the native JSON writer's stack.
 - Native V2 compaction retains file-backed user images in replacement history so main and advisor requests can replay them after reopen.
@@ -59,35 +42,19 @@
 - Provider-native compaction with thinking off now forwards `disableReasoning`, rather than reusing the effort earlier requests left in force
 - A context hook that changes the model and thinking settings cannot pair the previous model with the new reasoning, budgets or tier: the request captures them together before the hook
 - Restored failed turns contribute their tool declarations, and omitted-reply provenance survives core message projection and append-only fingerprinting
-- Counting a tool call whose arguments nest more than 40,000 levels deep (a resumed session can hold one) no longer fails with `Maximum call stack size exceeded`, which failed the first prompt after the resume, each turn's end, compaction and every context-usage reading
-- With `provider.appendOnlyContext` on, a request no longer fails with `Maximum call stack size exceeded` when the conversation holds a tool call whose arguments nest more than 40,000 levels deep
-- With full message-content capture on, a request whose history holds a tool call or result nested more than about 40,000 levels deep no longer fails with `Maximum call stack size exceeded` while its input messages are recorded, nor spends 1.5 s or more on each request recording them, and a tool span records such a tool call's arguments and result as JSON instead of `[object Object]`
-- The context figure that the status line, compaction and the rate-limit fallback read now counts `$` Python output, `@file` mentions and a `!` command's terminal images, and no longer counts a `!!` or `$$` output that no request carries
-- Counting a stored custom message whose content is neither text nor blocks no longer throws
 - Branch summaries budget the rendered transcript, including turn labels, separators, image descriptions and app-message conversion, and no longer leave out an answer whose unfinished reasoning the summary request drops.
-- A turn that takes no tool call on an Anthropic Messages model adds its hidden reminder only when its messages hold none after the last reply, so a retry of such a turn whose reply was dropped asks for no tool call once, as the first request did
 - Context counts add the latest answer as the next request replays it, cap generated output at reported usage, and charge native server-tool results only to readers that replay them.
 - Changing image policy invalidates provider-usage anchors that counted images differently, including changes made while a request was in flight.
 - Prune, shake, date reminders and compaction retained tails follow the latest `/clear` boundary and any later compaction's kept history.
-- After a compaction that kept no entry (an Anthropic native compaction that summarizes everything), the prune and shake passes start at that compaction, or at the turns added while it ran, instead of walking, and reading, the whole history on every pass
 - OpenAI V1 remote compaction (`/responses/compact`) omits `configuration_update` items. Append-only models keep tool results intact between compactions.
-- Prepared input and its companions stay together. Live steering defers the whole group when its companions must wait. If a preview goes stale, the loop rebuilds it once without counting a model call. If the new preview is still stale, nothing is sent: the loop records claimed input without the invalid preview and returns undelivered input to its queue.
-- Native turns announce `turn_start` before credential lookup. If the only input is a withdrawable queued message or aside, losing it before request start does not open an empty turn.
 - A thrown provider failure keeps the model identity of the request that failed, even when the agent's selected model changes while that request is in flight.
 - Cancelling a run while its awaited route-change callback is running no longer leaves that unadmitted route installed. The run restores the prior model and effort and sends no provider request.
 - A per-call context message (`markPerCallContextMessage`) that a main request repeats with the bytes the previous main request had at the same position is now sent as history, so Anthropic prompt caching keeps both rolling breakpoints instead of anchoring one before it; side requests (`buildSideRequestContext`) keep the marks as set, and only a request the provider answered (its `onResponse`, or equivalent legacy response evidence) counts as the previous one: one a `beforeModelCall` stop, a refusal inside the stream function (a spend cap checked again as the request goes out, a model check), or an abort before the request reaches the provider (while an extension's `before_provider_request` hook runs) kept from going out does not
-- `streamProxy` now calls `beforeDispatch` before it sends the request, as the pi-ai transports do, and reports the proxy's answer to `onResponse`, as the pi-ai providers do: a refusal there sends nothing to the proxy, and an `Agent` behind a proxy sends a repeated per-call context message as history
-- `Agent` now applies a change of `intentTracing` or `pruneToolDescriptions` from the next model call, as it does the system prompt and tools, instead of from the next prompt run, so a rebuild that changes all of them in the middle of a run changes them at one request and Anthropic prompt caching writes the prompt once; a response's tool calls are still stripped by the switch of the request that produced it
 - Per-call context without a provider answer stays per-call on the next request, including when an abort or re-pause follows an answered dispatch hold, or an async fetch rejects before reaching the provider.
 - Legacy custom stream providers keep repeated per-call notes in cached history without a new mandatory dispatch callback.
 - `streamProxy` returns the current assistant-event stream type when used as an `Agent.streamFn`, while keeping server-owned thinking metadata and dispatch holds unchanged.
 - Steering and follow-ups drained for the next turn now return to their queue when the run is aborted before that turn starts, including while `/pause` holds it or model-call preparation is pending, instead of being recorded with no reply or adding an empty aborted turn ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
-- `AgentPauseGate.dispatchHold` re-parks when the gate closes again while the caller's own hold waits, carries a synchronous `isClosed` probe the transport reads in the same step as the send, and cancels through the whole composed wait with the caller's abort reason ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
-- The main loop's own dispatch hold carries that probe too, and fails an aborted request instead of resolving; the remote compaction requests send inside the same step as their hold check and arm their timeout at the wire, so a transport that holds one again does not spend it ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
-- Remote compaction passes pi-ai's model-call checkpoint (`addModelCallGuard`): OpenAI's `/responses/compact` (V1), V2 streaming compaction (each retry after its backoff included) and a configured `compaction.remoteEndpoint` read the guards before they send, so a request to a route a guard holds (one the model router cooled) sends nothing, and a refusal these requests meet reaches the guards. V2 compaction no longer retries a `cyber_policy` refusal, also when a gateway relays it as a 5xx.
 - Context estimates for Claude and model routers that may select Claude no longer count another model's thinking, including signed and redacted blocks, which requests leave out
-- Native Responses compaction resolves configured request headers, including command-backed headers.
-- A turn that fails with a thrown `CredentialUnavailableError` now carries its transient classification (`errorId`) on the error message, so a host's turn retry can treat it as retryable, and marks the message `credentialUnavailable`, so a resume can go on with the turn ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar)).
 - Synthetic results for tools that never ran now keep provider errors only in metadata, including aborted turns, while preserving local cancellation instructions through replay and custom converters.
 - `Agent.declaredToolsFingerprint()` hashes tool descriptions pruned or kept by the agent's `pruneToolDescriptions` switch, as the main request sends them, not by the side-request `pruneToolDescriptionsFor` policy. A resumed session whose stored prompt pruned tool descriptions, while the live setting no longer does, keeps that prompt instead of releasing it at the first request.
 - The agent loop asks again at most three times in a row after an output-limit (`length`) turn whose tool calls were cut. After that the run ends on that turn, so the session's own length recovery can handle it. Known limits: text of only zero-width characters counts as visible, so it restarts the count; a reply with visible text and a tool call a hook blocks restarts it; and cuts that alternate with paused replies that show text are bounded by neither the cut cap nor the pause cap.
@@ -261,6 +228,103 @@
 
 - Fixed a cursor tool result transform failure being swallowed silently — it is now logged as a warning ([#18654](https://github.com/can1357/oh-my-pi/pull/18654) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
+## [18.18.6-sami.20261219-064046] - 2026-12-19
+
+### Fixed
+
+- OpenAI's `cyber_policy` refusal of a native compaction request ends `compact()` with a `NativeCompactionError` carrying the refusal: the same history is no longer sent again over the other protocol (V1 after V2), before the kept tail, to a configured `remoteEndpoint` or to a local summary. The caller's own walk decides where the compaction goes next. A refusal that arrives inside the V2 stream after its HTTP 200 (a `response.failed` event, or an `error` event, at a retryable status too) counts as well: the V2 failure carries the event's code, read through pi-ai's shared body reader, so it is neither retried nor sent over V1. A call a model-call guard held sent nothing, so it is no refusal whatever its reason names, and `compact()` goes on as for any other native failure
+- The reply of a model call a guard held stays a held call's reply in every copy the agent loop publishes or returns (`message_end`, a streaming update, the run's result and its context): pi-ai's held mark is a field of the reply (`heldByModelCallGuard`), which the loop's snapshot copies with the other fields, so a guard's reason that names a refusal code (`code=cyber_policy`) is never read as OpenAI's refusal
+
+## [18.18.6-sami.20261215-204018] - 2026-12-15
+
+### Fixed
+
+- Remote compaction passes pi-ai's model-call checkpoint (`addModelCallGuard`): OpenAI's `/responses/compact` (V1), V2 streaming compaction (each retry after its backoff included) and a configured `compaction.remoteEndpoint` read the guards before they send, so a request to a route a guard holds (one the model router cooled) sends nothing, and a refusal these requests meet reaches the guards. V2 compaction no longer retries a `cyber_policy` refusal, also when a gateway relays it as a 5xx.
+
+## [18.18.6-sami.20261211-212232] - 2026-12-11
+
+### Fixed
+
+- Clearing or replacing a queue, including on session reset, removes the priority of partially withdrawn handoff input; new steering and follow-ups keep their normal order. Parked handoff deliveries count as queued until accepted or removed.
+
+## [18.18.6-sami.20261209-063202] - 2026-12-09
+
+### Breaking Changes
+
+- `AgentBeforeModelCall` takes a third argument, `AgentModelCall` (`model`, the request's route, and `turnBoundary`, true when the request opens a new turn: no turn open, not the run's first request, and not the rest of the turn the last reply left open, such as a `pause_turn` re-sample (also once the paused reply's tool calls ran), a continuation after an output-limit cut or a soft tool requirement's forced turn, whatever steer or aside joins it); `Agent`'s gate composition passes it to the host gate and to every `addBeforeModelCall` gate. A caller that invokes a gate itself must pass it. A gate that stops at a turn boundary ends the run with the turn's input recorded and no turn left open, so a host can go on in a new run on another route.
+
+## [18.18.6-sami.20261206-053824] - 2026-12-06
+
+### Fixed
+
+- A turn that takes no tool call on an Anthropic Messages model adds its hidden reminder only when its messages hold none after the last reply, so a retry of such a turn whose reply was dropped asks for no tool call once, as the first request did
+
+## [18.18.6-sami.20261204-060243] - 2026-12-04
+
+### Added
+
+- `Agent.withdrawUndeliveredQueuedMessages` can remove matching messages before an abort while leaving other inputs with the run. A filtered withdrawal leaves live steering with the run once the socket sends it. Removing one message from the opening queue batch leaves the rest eligible for the same continuation.
+
+### Fixed
+
+- Prepared input and its companions stay together. Live steering defers the whole group when its companions must wait. If a preview goes stale, the loop rebuilds it once without counting a model call. If the new preview is still stale, nothing is sent: the loop records claimed input without the invalid preview and returns undelivered input to its queue.
+- Native turns announce `turn_start` before credential lookup. If the only input is a withdrawable queued message or aside, losing it before request start does not open an empty turn.
+
+## [18.18.6-sami.20261201-172458] - 2026-12-01
+
+### Added
+
+- Added `Agent.normalizeNativeTools()` so session tool additions use the same schema, intent field and description as the main loop.
+
+## [18.18.6-sami.20261201-121057] - 2026-12-01
+
+### Fixed
+
+- Native Responses compaction resolves configured request headers, including command-backed headers.
+
+## [18.18.6-sami.20261130-031020] - 2026-11-30
+
+### Added
+
+- `prepareBranchEntries` takes the summary request's transcript (`BranchTranscript`) and keeps the newest entries whose transcript fits the budget
+
+## [18.18.6-sami.20261126-222037] - 2026-11-26
+
+### Fixed
+
+- `streamProxy` now calls `beforeDispatch` before it sends the request, as the pi-ai transports do, and reports the proxy's answer to `onResponse`, as the pi-ai providers do: a refusal there sends nothing to the proxy, and an `Agent` behind a proxy sends a repeated per-call context message as history
+
+## [18.18.6-sami.20261125-164517] - 2026-11-25
+
+### Fixed
+
+- Counting a tool call whose arguments nest more than 40,000 levels deep (a resumed session can hold one) no longer fails with `Maximum call stack size exceeded`, which failed the first prompt after the resume, each turn's end, compaction and every context-usage reading
+- With `provider.appendOnlyContext` on, a request no longer fails with `Maximum call stack size exceeded` when the conversation holds a tool call whose arguments nest more than 40,000 levels deep
+- With full message-content capture on, a request whose history holds a tool call or result nested more than about 40,000 levels deep no longer fails with `Maximum call stack size exceeded` while its input messages are recorded, nor spends 1.5 s or more on each request recording them, and a tool span records such a tool call's arguments and result as JSON instead of `[object Object]`
+- The context figure that the status line, compaction and the rate-limit fallback read now counts `$` Python output, `@file` mentions and a `!` command's terminal images, and no longer counts a `!!` or `$$` output that no request carries
+- Counting a stored custom message whose content is neither text nor blocks no longer throws
+- After a compaction that kept no entry (an Anthropic native compaction that summarizes everything), the prune and shake passes start at that compaction, or at the turns added while it ran, instead of walking, and reading, the whole history on every pass
+
+## [18.18.6-sami.20261124-152326] - 2026-11-24
+
+### Added
+
+- Added `AgentLoopConfig.getMissingContextMessages` and `Agent.setMissingContextMessageProvider()`: asked before each model call with the call's context, the messages they return join that turn's input messages, emitted and recorded like the others
+- Added `ProviderContextRequest`: `Agent.buildSideRequestContext()` passes `{ sideRequest: true }` as the third argument of `transformProviderContext`, so a transform that keeps state for the conversation's requests can read it there and leave it as the loop's requests left it
+- Added `Agent.declaredToolsFingerprint()`, a hash of the tool definitions the next main request declares as the wire carries them: a withdrawn tool Anthropic keeps declared counts, in declaration order and with deferred loading, while a tool stays on the roster and Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` does not apply (a provider refusal's declaration, which the replay drops, is not read); a tool the request sends with another `strict` or `eager_input_streaming` flag than under default settings counts with the flag it goes out with, read on the model the request goes out as (`wireModel()`: a wrapper transport's inner model, as Factory Droid, GitLab Duo, Kimi Code's Anthropic format and Cloudflare AI Gateway's reroutes send it), on Anthropic's messages API through `anthropicStrictnessHashedTools()` and on an OpenAI API (chat completions, Responses, Codex, OpenRouter) through `openAIStrictnessHashedTools()`, with the strict-tools fallback the provider state keeps for that model (`strictToolsFallbackHolds()`), so turning `PI_NO_STRICT`, that switch or the fallback on or off changes the hash exactly when it changes the tools sent (a tool the provider never sends strict counts as it is), and under default settings the hash is the one earlier releases took (a change of the model's compat between processes is not seen); a definition a tool renders from live settings counts as it is when the hash is taken, under the same tools array; its `tools` argument gives the hash the request would declare with other tools in place of the active ones; with `toolSpecsFingerprint()` over provider-bound tool specs (`strict: null` and `eagerInputStreaming: null` kept apart from unset ones), `toolKeyForPrefix()` and `sameToolKeys()` (the per-tool keys a memo of the definitions compares), `latestToolDeclaration()` and `SentToolDefinitions.inactiveFor()` (none for a request with no active tool) and `revision`
+- Added `Agent.declaredTools()`: the tools the next main request declares, in wire order, the active tools as given and, while a tool stays on the roster, a withdrawn tool Anthropic keeps declared as the agent last sent it
+- Added `kimiApiFormatResolver` to the `Agent` options: the Kimi Code API format read at each main request, which the request goes out in and `declaredToolsFingerprint()` and `declaredTools()` read the model it goes out as in, so a host setting changed mid-session reaches the next request
+
+### Fixed
+
+- `Agent` now applies a change of `intentTracing` or `pruneToolDescriptions` from the next model call, as it does the system prompt and tools, instead of from the next prompt run, so a rebuild that changes all of them in the middle of a run changes them at one request and Anthropic prompt caching writes the prompt once; a response's tool calls are still stripped by the switch of the request that produced it
+
+## [18.18.6-sami.20261119-162325] - 2026-11-19
+
+### Fixed
+
+- A turn that fails with a thrown `CredentialUnavailableError` now carries its transient classification (`errorId`) on the error message, so a host's turn retry can treat it as retryable, and marks the message `credentialUnavailable`, so a resume can go on with the turn ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [18.18.2] - 2026-11-08
 
 ### Added
@@ -279,6 +343,13 @@
 
 - Added `Agent.queuedMessageGate` to filter queued messages before delivery and observe claimed messages returned undelivered.
 - Added `wireToolsFingerprint()`, returning a hash of the tool specs sent with a request.
+
+## [18.16.0-sami.20261103-165105] - 2026-11-03
+
+### Fixed
+
+- `AgentPauseGate.dispatchHold` re-parks when the gate closes again while the caller's own hold waits, carries a synchronous `isClosed` probe the transport reads in the same step as the send, and cancels through the whole composed wait with the caller's abort reason ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+- The main loop's own dispatch hold carries that probe too, and fails an aborted request instead of resolving; the remote compaction requests send inside the same step as their hold check and arm their timeout at the wire, so a transport that holds one again does not spend it ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 
 ## [18.16.0] - 2026-11-02
 
@@ -388,6 +459,13 @@
 ### Changed
 
 - Tools with `lenientArgValidation` now receive unknown root arguments that their closed schema would otherwise drop, so they can reject them ([#16317](https://github.com/can1357/oh-my-pi/issues/16317))
+
+## [18.12.2-sami.20261025-033333] - 2026-10-25
+
+### Added
+
+- Chat and judgment spans now carry `omp.gen_ai.provider.id` (the provider id before OTel normalization, such as `openai-codex`) and `omp.gen_ai.auth.kind` (`api_key`, `console_oauth`, `subscription_oauth` or `unknown`), so subscription, Console-login and API-key calls can be told apart
+- Chat and judgment spans now split cache writes into `gen_ai.usage.cache_creation.ephemeral_5m_input_tokens` and `gen_ai.usage.cache_creation.ephemeral_1h_input_tokens` when the provider reports cache lifetimes
 
 ## [18.12.2] - 2026-10-18
 
@@ -516,6 +594,12 @@
 - Added support for warm-cache-aware conversation pruning, keeping pruned history within the model’s prompt-cache lookback window while preserving Anthropic prompt-cache efficiency.
 - Added `AgentLoopConfig.hasQueuedAsides` (also available on `Agent`) to allow interruptible waits to detect queued asides without consuming them or signaling other tools.
 
+## [18.8.3-sami.20261008-071803] - 2026-10-08
+
+### Added
+
+- `CustomMessage` has an optional `tag`, a caller correlation id that stays with the message ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
+
 ## [18.8.1] - 2026-10-07
 
 ### Added
@@ -598,6 +682,16 @@
 
 - `streamProxy` no longer finalizes a cut-off tool-call argument buffer into an executable auto-closed preview; such a call gets the parse-error arguments, so the tool is not run and the model receives the parse error ([#13868](https://github.com/can1357/oh-my-pi/pull/13868) by [@alphastorm](https://github.com/alphastorm))
 - OpenAI remote compaction no longer sends stored native tool calls whose names are blank, longer than 128 characters, or contain whitespace or control characters. The outputs that answer those calls are dropped as well ([#13985](https://github.com/can1357/oh-my-pi/pull/13985) by [@Xytronix](https://github.com/Xytronix)).
+
+## [18.4.8-sami.20261001-164705] - 2026-10-01
+
+### Breaking Changes
+
+- Removed `PruneResult.undo()` from `pruneToolOutputs` and `pruneSupersededToolResults`; persist `PruneResult.pruned` instead of rolling the prune back when saving it fails.
+
+### Added
+
+- Added `PruneResult.pruned`, a list of exported `ToolResultPrune` records (each blanked tool result's entry id, notice, and `prunedAt`), and `blankToolResult()`, which applies one record to a loaded copy of its tool result.
 
 ## [18.4.6] - 2026-10-01
 
