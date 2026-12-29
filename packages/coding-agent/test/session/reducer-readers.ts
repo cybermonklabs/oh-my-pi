@@ -65,9 +65,11 @@ import {
 	describePendingToolCalls,
 	hasRestorableTurn,
 	interruptedTurnAbortOf,
+	type PendingToolCallDiagnostic,
 	readSessionExit,
 	restorableTurnReducer,
 	sessionExitFollowsLastMessage,
+	summarizeToolArguments,
 	turnTailReducer,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { modelMentionsReducer, readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
@@ -166,6 +168,13 @@ export interface ReducerCase {
 }
 
 const one = () => ({ "": undefined });
+
+/** `calls` as the turn tail's state keeps them: of a call's arguments only what a warning names, cut to its length. */
+function inShortForm(calls: readonly PendingToolCallDiagnostic[]): PendingToolCallDiagnostic[] {
+	return calls.map(call =>
+		call.args === undefined || call.args === null ? call : { ...call, args: summarizeToolArguments(call.args) ?? {} },
+	);
+}
 
 /** `forEachActiveModelUsage` of session-stats.ts, as the usage reducer replaced it. */
 export function activeModelUsage(branch: readonly SessionEntry[]): Usage[] {
@@ -348,11 +357,18 @@ export const CASES: readonly ReducerCase[] = [
 		reducer: turnTailReducer as unknown as AnySessionReducer,
 		queries: () => ({ "process-exit": "process-exit", fork: "fork" }),
 		reference: ({ path, now }, name) => ({
-			pendingToolCalls: collectPendingToolCalls(path),
+			pendingToolCalls: inShortForm(collectPendingToolCalls(path)),
 			pendingWarning: describePendingToolCalls(path),
 			interruptedToolResults: createInterruptedToolResults(path, name as "process-exit" | "fork", now),
 			exitFollowsLastMessage: sessionExitFollowsLastMessage(path),
-			exit: path.map(readSessionExit).findLast(exit => exit),
+			exit: path
+				.map(readSessionExit)
+				.filter(exit => exit !== undefined)
+				.map(exit => ({
+					...exit,
+					pendingToolCalls: exit.pendingToolCalls && inShortForm(exit.pendingToolCalls),
+				}))
+				.at(-1),
 		}),
 		project: answer => answer,
 	},
