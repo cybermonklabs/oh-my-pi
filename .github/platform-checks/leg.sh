@@ -90,21 +90,30 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 		sudo chmod o+x "$d" || fail "cannot open $d to every user"
 		d=$(dirname "$d")
 	done
-	# The probe runs the binary: a file this user can stat, and can even see as executable, may
-	# still fail to run (a file whose interpreter is missing exits 127), so only `obash --version`
-	# returning 0 reads as "reaches". Anything else is no reading of the path and reads UNKNOWN:
-	# an archive of another crate carries no obash, and GitHub's runner user cannot write
-	# /proc/self/uid_map, so the user legs read UNKNOWN there (the tests that need such a
-	# namespace skip themselves on those legs; the root legs are the ones this opens the path
-	# for, and a leg whose own tests say nothing about the path is not failed for the probe).
+	# The probe execs the binary itself (python3's os.execv) under a time bound, and reads
+	# "reaches" only when it exits 0 and prints obash's own version line: a file this user can
+	# stat, and can even see as executable, may still fail to run (a file whose interpreter is
+	# missing exits 127). `timeout` alone did not say so, because its execvp falls back to
+	# /bin/sh where execve gives ENOEXEC, so an empty mode-0755 obash exited 0 through that shell
+	# and read "reaches"; and a program that ignores TERM held the probe past its 20 seconds,
+	# which the -k kill now ends. Anything else is no reading of the path and reads UNKNOWN: an
+	# archive of another crate carries no obash, and GitHub's runner user cannot write
+	# /proc/self/uid_map, so the user legs read UNKNOWN there. Such a leg does not pass: the
+	# tests that need the namespace return early on it, so pc.py reads this reach= line back out
+	# of meta.env and makes the leg UNKNOWN rather than count those early returns as passes.
 	bin=$CARGO_TARGET_DIR/debug/obash
 	d=$CARGO_TARGET_DIR/debug dirs=
 	while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
 	if [ -e "$bin" ]; then
 		# shellcheck disable=SC2016 # the inner sh expands $1
 		ns=$(as_who unshare --user --map-root-user /bin/sh -c \
-			'out=$(timeout 20 "$1" --version 2>&1); rc=$?
-if [ "$rc" = 0 ]; then echo "reaches $1: $out"; else echo "does not reach $1: exit $rc: ${out:-$(ls -l "$1" 2>&1)}"; fi' \
+			'out=$(timeout -k 2 20 python3 -c "import os,sys
+try: os.execv(sys.argv[1], [sys.argv[1], \"--version\"])
+except OSError as e: sys.exit(\"the kernel refused it: %s\" % e)" "$1" 2>&1); rc=$?
+case $out in *"GNU bash, version "*) v=yes ;; *) v=no ;; esac
+if [ "$rc" = 0 ] && [ "$v" = yes ]; then echo "reaches $1: $out"
+elif [ "$rc" = 0 ]; then echo "does not reach $1: it exited 0 with no version line of its own: ${out:-no output}"
+else echo "does not reach $1: exit $rc: ${out:-$(ls -l "$1" 2>&1)}"; fi' \
 			sh "$bin" 2>&1 | tr '\n' ' ')
 	else
 		ns="no obash in this archive"
