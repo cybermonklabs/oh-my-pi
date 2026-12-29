@@ -1908,6 +1908,27 @@ interface InstanceChangeState {
 	next: string;
 }
 
+/** What a prompt's dispatch takes beside its message and that message's expanded text (`AgentSession.#promptWithMessage`). */
+interface PromptDispatchOptions extends Pick<
+	PromptOptions,
+	"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+> {
+	prependMessages?: AgentMessage[];
+	skipPostPromptRecoveryWait?: boolean;
+	/** A caller's prompt: the usage check's refusal ends this prompt's run (`AgentSession.#runUsageAwarePreflight`). */
+	refusalEndsRun?: boolean;
+	acceptTerminalEmptyStop?: boolean;
+	/** Follow-ups held until this run goes live; queued behind it then. */
+	followUpBatch?: PromptFollowUps;
+	/** A hidden drain's take shares this run's claim but is released by the drain's own finally. */
+	queuedTake?: NextTurnTake;
+	/**
+	 * Scheduled follow-up work's claim boundary ({@link TurnRecovery.promptAgentWithIdleRetry}): checked right
+	 * before each claim; false claims nothing. A caller's own prompt passes none.
+	 */
+	mayClaim?: () => boolean;
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -2804,6 +2825,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #sender = new SessionSender(ticket => this.#checkTicketBinding(ticket), this.#sendGates);
 	/** The ticket each run's latest model-call admission took, by run ordinal, for the provider call it admitted. */
 	readonly #modelCallTickets = new Map<number | undefined, SessionRequestTicket>();
+	/**
+	 * The ticket the main loop's latest model call took ({@link takeModelCallTicket}). A prompt reads the stale
+	 * refusal the send point met with it ({@link #staleModelCallRefusal}) once its run has ended.
+	 */
+	#lastModelCallTicket: SessionRequestTicket | undefined;
 	/** The agent's newest run ordinal when the dispose began ({@link beginDispose}): a run up to it was already started. */
 	#runsBeforeDispose: number | undefined;
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
@@ -14557,7 +14583,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				`A model call of the agent's run reached the provider without a ticket from the session's request builder, so nothing checked that it sends what the journal holds. Known request paths: ${Object.keys(SESSION_REQUEST_PATHS).join(", ")}.`,
 			);
 		}
+		this.#lastModelCallTicket = ticket;
 		return ticket;
+	}
+
+	/**
+	 * The stale refusal the main loop's latest model call met at the send point, if it met one: the request was built
+	 * from a conversation a transition has moved since, so nothing of it was sent ({@link StaleRequestError}). A
+	 * prompt reads it once its run has ended and builds its request once more from the committed conversation
+	 * ({@link #promptWithMessage}).
+	 */
+	#staleModelCallRefusal(): StaleRequestError | undefined {
+		const ticket = this.#lastModelCallTicket;
+		return ticket === undefined ? undefined : refusalOf(ticket);
 	}
 
 	/**
@@ -17329,28 +17367,70 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/**
+	 * Dispatch `message` as a prompt, and build its request once more from the committed conversation when the send
+	 * point refused the main loop's model call as stale: a transition committed after that request was built, so
+	 * nothing of it was sent ({@link StaleRequestError}) and the prompt would otherwise end on the refusal. The second
+	 * dispatch sends what that transition committed, under a ticket of its own. A second stale refusal ends the prompt
+	 * with the refusal as its error, cause included, as any refused model call does.
+	 */
 	async #promptWithMessage(
 		message: AgentMessage,
 		expandedText: string,
-		options?: Pick<
-			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
-		> & {
-			prependMessages?: AgentMessage[];
-			skipPostPromptRecoveryWait?: boolean;
-			/** A caller's prompt: the usage check's refusal ends this prompt's run ({@link #runUsageAwarePreflight}). */
-			refusalEndsRun?: boolean;
-			acceptTerminalEmptyStop?: boolean;
-			/** Follow-ups held until this run goes live; queued behind it then. */
-			followUpBatch?: PromptFollowUps;
-			/** A hidden drain's take shares this run's claim but is released by the drain's own finally. */
-			queuedTake?: NextTurnTake;
-			/**
-			 * Scheduled follow-up work's claim boundary ({@link TurnRecovery.promptAgentWithIdleRetry}): checked right
-			 * before each claim; false claims nothing. A caller's own prompt passes none.
-			 */
-			mayClaim?: () => boolean;
-		},
+		options?: PromptDispatchOptions,
+	): Promise<boolean | CostCapRefusal> {
+		this.#lastModelCallTicket = undefined;
+		const dispatched = await this.#dispatchPromptWithMessage(message, expandedText, options);
+		if (dispatched !== true || this.#staleModelCallRefusal() === undefined) return dispatched;
+		// The run ended on that refusal: a turn that recovered (a retry, a later request that went out) is this
+		// prompt's outcome, and the refusal an earlier request of it met decides nothing.
+		if (this.#findLastAssistantMessage()?.stopReason !== "error") return dispatched;
+		if (!this.#rebuildCommittedConversationFor(message)) return dispatched;
+		this.#lastModelCallTicket = undefined;
+		return await this.#dispatchPromptWithMessage(message, expandedText, {
+			...options,
+			// The first dispatch owns each of these: the prompt was admitted there, and its follow-ups and its take
+			// were released by the run it claimed.
+			onPromptAdmitted: undefined,
+			followUpBatch: undefined,
+			queuedTake: undefined,
+		});
+	}
+
+	/**
+	 * Install the conversation the latest transition committed, for a prompt dispatched again after a stale refusal,
+	 * with that prompt's own message left out of the live history: the dispatch that follows appends its own copy, and
+	 * the journal keeps the one it holds. False when the rebuild could not run, which leaves the refusal as the
+	 * prompt's error.
+	 */
+	#rebuildCommittedConversationFor(message: AgentMessage): boolean {
+		if (this.agent.state.isStreaming) return false;
+		try {
+			this.#installContextAfterCommit(() => {
+				const key = sessionMessagePersistenceKey(message);
+				const rebuilt = this.buildDisplaySessionContext().messages;
+				this.replaceMessagesFromSessionContext(
+					key === undefined
+						? rebuilt
+						: rebuilt.filter(
+								candidate =>
+									sessionMessagePersistenceKey(candidate) !== key || !sameMessageContent(candidate, message),
+							),
+				);
+			});
+		} catch (error) {
+			logger.warn("Rebuilding the committed conversation for a refused prompt failed", {
+				error: describeThrown(error),
+			});
+			return false;
+		}
+		return true;
+	}
+
+	async #dispatchPromptWithMessage(
+		message: AgentMessage,
+		expandedText: string,
+		options?: PromptDispatchOptions,
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
 		// or false for another pre-dispatch drop. The caller can hand back the unsent prompt.

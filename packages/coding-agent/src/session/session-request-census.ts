@@ -80,7 +80,8 @@ export const SESSION_REQUEST_PATHS = {
 	"model-call": {
 		source: "run",
 		sends: "each model call of a run: the history the run took at its start",
-		refused: "the turn ends with the refusal as its error, cause included; the next prompt rebuilds the history",
+		refused:
+			"a prompt builds once more from the committed conversation and dispatches again; a second refusal, and a refusal of a run no prompt dispatched, ends the turn with the refusal as its error, cause included",
 	},
 	"cache-warm": {
 		source: "run",

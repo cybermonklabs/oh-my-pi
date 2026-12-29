@@ -367,12 +367,12 @@ describe("the send point checks each request's ticket as the last step before it
 		});
 	});
 
-	// Row (a) for a model call of the main loop: the call was built from A's whole branch and admitted (its `model-call`
-	// ticket issued); a `/tree` whose install fails commits while it waits at `/pause`. Nothing of A's later turn
-	// leaves: the send point refuses the ticket, and the turn ends with the refusal's cause (a refused model call is not
-	// built again; the next prompt is). The next prompt sends the root branch the move landed on. The control sends
-	// A's whole branch, and its next prompt one request: the first reply opened an Anthropic thread, so that request
-	// carries only the new message.
+	// Row (a) for a model call of the main loop: the call was built from A's whole branch and admitted (its
+	// `model-call` ticket issued); a `/tree` whose install fails commits while it waits at `/pause`. Nothing of A's
+	// later turn leaves: the send point refuses the ticket, and the prompt builds its request once more from the
+	// branch the move landed on and sends that one, so the turn ends on its reply. The control sends A's whole branch
+	// once, and its next prompt one request: the first reply opened an Anthropic thread, so that request carries only
+	// the new message.
 	it.each([false, true])("model-call: a /tree whose install fails at /pause (moved: %p)", async move => {
 		using tempDir = TempDir.createSync("@omp-send-point-main-pause-");
 		const previousNoTitle = Bun.env.PI_NO_TITLE;
@@ -410,14 +410,11 @@ describe("the send point checks each request's ticket as the last step before it
 			}).toEqual({
 				sentBefore: 0,
 				moved: move ? MOVED : undefined,
-				cause: move
-					? expect.stringContaining("a session transition committed after the request was built")
-					: expect.stringMatching(/^ran:/),
-				sentByFirst: move ? [] : [[A_ROOT, A_LATER, C_TEXT]],
+				cause: expect.stringMatching(/^ran:/),
+				sentByFirst: move ? [[A_ROOT, C_TEXT]] : [[A_ROOT, A_LATER, C_TEXT]],
 				next: "ran:",
 				sentByNext: 1,
 			});
-			if (move) expect(sent).toEqual([[A_ROOT]]);
 		} finally {
 			agentPauseGate.resume();
 			if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
@@ -425,10 +422,10 @@ describe("the send point checks each request's ticket as the last step before it
 		}
 	});
 
-	// Row (h): a model call of the main loop refused at the send point (here the session moved to another branch while
-	// the call sat in the Anthropic payload hook) ends the turn with the refusal as its error, cause included. Nothing
-	// of it is sent, and the next prompt sends.
-	it("model-call: a refused call ends the turn with its cause, and the next prompt sends", async () => {
+	// Row (h): a model call of the main loop refused at the send point (here every check reads a new branch selection,
+	// so the request the prompt builds again is refused too) ends the turn with the refusal as its error, cause
+	// included. Nothing of it is sent, and the next prompt sends.
+	it("model-call: a call refused after its one rebuild ends the turn with its cause, and the next prompt sends", async () => {
 		using tempDir = TempDir.createSync("@omp-send-point-main-");
 		const previousNoTitle = Bun.env.PI_NO_TITLE;
 		// No title request beside the turn's: every Anthropic request the stub sees is the main loop's.
@@ -442,8 +439,9 @@ describe("the send point checks each request's ticket as the last step before it
 				async () => {
 					const manager = live.session?.sessionManager;
 					if (!manager) return;
-					const version = manager.getBranchSelectionVersion();
-					moved = spyOn(manager, "getBranchSelectionVersion").mockReturnValue(version + 1);
+					// Every later check reads a new branch selection: the request the prompt builds again is refused too.
+					let version = manager.getBranchSelectionVersion();
+					moved = spyOn(manager, "getBranchSelectionVersion").mockImplementation(() => ++version);
 				},
 			);
 			const session = await openSession(tempDir);
@@ -539,8 +537,8 @@ describe("the send point checks each request's ticket as the last step before it
 	// Rows (g), rule 9: each guard whose removal no round-8 row could tell has a row here that fails without it.
 
 	// Row (g1), the main loop's guard: a request built and admitted (its `model-call` ticket issued) waits in a hook of
-	// its admission when a `/tree` commits. The send point refuses its ticket: nothing of A's later turn leaves, and the
-	// turn ends with the refusal's cause. The control sends A's whole branch.
+	// its admission when a `/tree` commits. The send point refuses its ticket: nothing of A's later turn leaves, and
+	// the prompt sends the branch the move landed on, built again. The control sends A's whole branch.
 	it.each(["none", "installed", "install-failed"] as const)(
 		"model-call: a /tree while an admitted request waits in its admission (%s)",
 		async transition => {
@@ -574,11 +572,8 @@ describe("the send point checks each request's ticket as the last step before it
 				expect({ builtFrom, moved, cause, sent }).toEqual({
 					builtFrom: A_WHOLE,
 					moved: transition === "none" ? undefined : MOVED,
-					cause:
-						transition === "none"
-							? expect.stringMatching(/^ran:/)
-							: expect.stringContaining("a session transition committed after the request was built"),
-					sent: transition === "none" ? [A_WHOLE] : [],
+					cause: expect.stringMatching(/^ran:/),
+					sent: transition === "none" ? [A_WHOLE] : [[A_ROOT]],
 				});
 			} finally {
 				if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
