@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -24,10 +24,30 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, createTestSession, type TestSessionContext, userMsg } from "./utilities";
 
 type AbortPoint = { at: "hook"; hookSummary?: string } | { at: "key read" };
+
+/** The store's own refusal: an append under an entry the session does not hold, refused before anything is written. */
+function storeRefusal(sessionManager: SessionManager): unknown {
+	try {
+		sessionManager.appendMessageToBranch(userMsg("refused"), "missing-entry");
+	} catch (error) {
+		return error;
+	}
+	throw new Error("UNKNOWN: the store wrote an append under an entry it does not hold");
+}
+
+/** A lost Bash result as the flush logs it. */
+function isLostResult(fields: unknown): fields is { command: string; error: string } {
+	return typeof fields === "object" && fields !== null && "command" in fields && "error" in fields;
+}
+
+/** The commands of the Bash results in an agent's context. */
+function bashCommandsIn(messages: readonly AgentMessage[]): string[] {
+	return messages.flatMap(message => (message.role === "bashExecution" ? [message.command] : []));
+}
 
 describe("a branch summary abort before the summary request", () => {
 	let ctx: TestSessionContext | undefined;
@@ -1131,8 +1151,15 @@ describe("an abort that lands inside one step of the navigation", () => {
 		ctx = undefined;
 	});
 
-	/** What happens as the flush appends the first of two queued Bash results (each append writes, then this). */
-	type FirstAppend = "nothing" | "the abort lands" | "the abort lands and the append throws" | "the append throws";
+	/** What happens as the flush appends the first of two queued Bash results. */
+	type FirstAppend =
+		| "nothing"
+		| "the abort lands"
+		| "the abort lands and the append throws"
+		| "the append throws"
+		| "the abort lands and the store refuses it before writing"
+		| "the store refuses it before writing"
+		| "the abort lands and the append fails before writing";
 
 	/** A navigation that flushed two queued Bash results, and each `bashExecution` append it made. */
 	interface FlushedBash {
@@ -1143,6 +1170,11 @@ describe("an abort that lands inside one step of the navigation", () => {
 		session: TestSessionContext["session"];
 		sessionManager: TestSessionContext["sessionManager"];
 		target: string;
+		oldLeaf: string;
+		/** The lost Bash results logged at error level. */
+		lostLogged: () => { command: string; error: string }[];
+		/** The commands of the Bash results in the agent's context. */
+		agentResults: () => string[];
 	}
 
 	/**
@@ -1180,11 +1212,26 @@ describe("an abort that lands inside one step of the navigation", () => {
 		streaming = false;
 		expect(session.hasPendingBashMessages, "UNKNOWN: no Bash result was queued").toBe(true);
 		let aborted = false;
+		const beforeWriting = first.endsWith("before writing");
+		const appends: string[] = [];
 		const writes: { command: string; afterAbort: boolean; entry: string }[] = [];
+		const errorLogs = vi.spyOn(logger, "error").mockImplementation(() => {});
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const append = sessionManager.appendMessage.bind(sessionManager);
 		vi.spyOn(sessionManager, "appendMessage").mockImplementation(message => {
-			const entry = append(message);
 			if (message.role === "bashExecution") {
+				const attempt = appends.push(message.command);
+				if (attempt === 1 && first.startsWith("the abort lands and") && beforeWriting) {
+					aborted = true;
+					session.abortBranchSummary();
+				}
+				if (attempt === 1 && first.endsWith("the store refuses it before writing")) {
+					throw storeRefusal(sessionManager);
+				}
+				if (attempt === 1 && first.endsWith("the append fails before writing")) {
+					throw new Error("the append failed before writing");
+				}
+				const entry = append(message);
 				writes.push({ command: message.command, afterAbort: aborted, entry });
 				if (writes.length === 1 && first === "the abort lands") {
 					queueMicrotask(() => {
@@ -1198,15 +1245,31 @@ describe("an abort that lands inside one step of the navigation", () => {
 					throw "the append failed after the abort";
 				}
 				if (writes.length === 1 && first === "the append throws") throw new Error("the append failed");
+				return entry;
 			}
-			return entry;
+			return append(message);
 		});
 		const result = await session
 			.navigateTree(target, { summarize: true })
 			.catch((error: unknown) => ({ threw: error instanceof Error ? error.message : error }));
-		expect(writes[0]?.command, "UNKNOWN: no queued Bash result was appended").toBe("first Bash command");
-		expect(sessionManager.getEntry(writes[0].entry)?.parentId).toBe(oldLeaf);
-		return { result, aborted, writes, session, sessionManager, target };
+		if (!beforeWriting) {
+			expect(writes[0]?.command, "UNKNOWN: no queued Bash result was appended").toBe("first Bash command");
+			expect(sessionManager.getEntry(writes[0].entry)?.parentId).toBe(oldLeaf);
+		} else {
+			expect(appends, "UNKNOWN: the first Bash result's append was not attempted").toEqual(["first Bash command"]);
+			expect(writes, "UNKNOWN: an append that failed before writing still wrote").toEqual([]);
+		}
+		return {
+			result,
+			aborted,
+			writes,
+			session,
+			sessionManager,
+			target,
+			oldLeaf,
+			lostLogged: () => errorLogs.mock.calls.flatMap(([, fields]) => (isLostResult(fields) ? [fields] : [])),
+			agentResults: () => bashCommandsIn(session.agent.state.messages),
+		};
 	}
 
 	it("control: without an abort, the flush appends both results on the old branch and the summary commits", async () => {
@@ -1245,10 +1308,13 @@ describe("an abort that lands inside one step of the navigation", () => {
 		expect(row.session.hasPendingBashMessages).toBe(false);
 	}
 
-	it("keeps the next Bash result queued when the first append throws after the abort", async () => {
+	it("names the lost Bash result when the first append throws after the abort, and logs it", async () => {
 		const row = await flushTwoBashResults("the abort lands and the append throws");
 		expect(row.aborted, "UNKNOWN: the abort never landed in the flush").toBe(true);
-		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		// The abort keeps the append's error from the caller, so the cancellation names the result it dropped.
+		const lost = { command: "first Bash command", error: "the append failed after the abort" };
+		expect(row.result).toEqual({ cancelled: true, aborted: true, lostBashResult: lost });
+		expect(row.lostLogged()).toEqual([lost]);
 		await expectNextResultKeptOnce(row);
 	});
 
@@ -1256,6 +1322,47 @@ describe("an abort that lands inside one step of the navigation", () => {
 		const row = await flushTwoBashResults("the append throws");
 		expect(row.result).toEqual({ threw: "the append failed" });
 		await expectNextResultKeptOnce(row);
+	});
+
+	/** A result the store refused before writing stays queued: the next flush appends both, in order, on their branch. */
+	async function expectRefusedResultKept(row: FlushedBash) {
+		expect(row.writes).toEqual([]);
+		expect(row.session.hasPendingBashMessages).toBe(true);
+		await row.session.flushToDisk();
+		expect(row.writes.map(write => write.command)).toEqual(["first Bash command", "second Bash command"]);
+		expect(row.sessionManager.getEntry(row.writes[0].entry)?.parentId).toBe(row.oldLeaf);
+		expect(row.sessionManager.getEntry(row.writes[1].entry)?.parentId).toBe(row.writes[0].entry);
+		expect(row.session.hasPendingBashMessages).toBe(false);
+		// The agent's context took each result once: none before the refusal, both at the flush that wrote them.
+		expect(row.agentResults()).toEqual(["first Bash command", "second Bash command"]);
+		expect(row.lostLogged()).toEqual([]);
+	}
+
+	it("keeps a Bash result the store refused before writing when the abort lands with it", async () => {
+		const row = await flushTwoBashResults("the abort lands and the store refuses it before writing");
+		expect(row.aborted, "UNKNOWN: the abort never landed in the flush").toBe(true);
+		// Nothing of it was written, so it is kept rather than named as lost: the next flush writes it.
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		await expectRefusedResultKept(row);
+	});
+
+	it("keeps a Bash result the store refused before writing with no abort, and shows the refusal", async () => {
+		const row = await flushTwoBashResults("the store refuses it before writing");
+		expect(row.result).toEqual({ threw: "Entry missing-entry not found" });
+		await expectRefusedResultKept(row);
+	});
+
+	it("names a Bash result whose append failed before writing as the abort landed, with no proof of it", async () => {
+		const row = await flushTwoBashResults("the abort lands and the append fails before writing");
+		expect(row.aborted, "UNKNOWN: the abort never landed in the flush").toBe(true);
+		// Only the store's refusal shows nothing was written; any other failure is named as lost and not retried.
+		const lost = { command: "first Bash command", error: "the append failed before writing" };
+		expect(row.result).toEqual({ cancelled: true, aborted: true, lostBashResult: lost });
+		expect(row.lostLogged()).toEqual([lost]);
+		await row.session.flushToDisk();
+		expect(row.writes.map(write => write.command)).toEqual(["second Bash command"]);
+		expect(row.sessionManager.getEntry(row.writes[0].entry)?.parentId).toBe(row.oldLeaf);
+		expect(row.session.hasPendingBashMessages).toBe(false);
 	});
 
 	/**
@@ -1514,6 +1621,108 @@ describe("a queued Bash result after a branch change", () => {
 				["first", "old branch"],
 				["second", "first"],
 			],
+		});
+	});
+});
+
+/**
+ * A queued Bash result the store refuses before writing any of it stays queued, ahead of the results after it, and a
+ * later flush writes it on the branch it ran on. A second refusal of it is a loss, logged at error level, so a refusal
+ * that persists (a parent entry gone for good) never holds the results after it.
+ */
+describe("a queued Bash result the store refuses before writing it", () => {
+	let ctx: TestSessionContext | undefined;
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await ctx?.cleanup();
+		ctx = undefined;
+	});
+
+	/**
+	 * Queues two results on the old branch, moves to another branch, and flushes until nothing is queued (three
+	 * flushes at most); the store refuses the first result `refusals` times, each time before writing any of it.
+	 */
+	async function refuseFirst(refusals: number) {
+		ctx = await createTestSession({ inMemory: true });
+		const { session, sessionManager } = ctx;
+		const newLeaf = sessionManager.appendMessage(userMsg("new branch"));
+		const oldLeaf = sessionManager.appendMessage(userMsg("old branch"));
+		const runner = new BashRunner({
+			agent: session.agent,
+			sessionManager,
+			settings: session.settings,
+			extensionRunner: () => undefined,
+			isStreaming: () => true,
+		});
+		for (const command of ["first", "second"]) {
+			runner.recordBashResult(command, {
+				output: command,
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				totalLines: 1,
+				totalBytes: command.length,
+				outputLines: 1,
+				outputBytes: command.length,
+			});
+		}
+		runner.withBranchTransition(() => sessionManager.branch(newLeaf));
+		const errors = vi.spyOn(logger, "error").mockImplementation(() => {});
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const appendToBranch = sessionManager.appendMessageToBranch.bind(sessionManager);
+		let refused = 0;
+		// The store's own refusal: the append is sent under an entry the session does not hold.
+		vi.spyOn(sessionManager, "appendMessageToBranch").mockImplementation((message, parentId, options) => {
+			const refuse = message.role === "bashExecution" && message.command === "first" && refused < refusals;
+			if (refuse) refused++;
+			return appendToBranch(message, refuse ? "missing-entry" : parentId, options);
+		});
+		const flushes: string[] = [];
+		for (let flush = 0; flush < 3 && runner.hasPendingMessages; flush++) {
+			const outcome = await runner.flushPending().then(
+				() => "flushed",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			flushes.push(outcome);
+		}
+		expect(refused, "UNKNOWN: the store refused the first result fewer times than asked").toBe(refusals);
+		const entries = sessionManager.getEntries();
+		const first = entries.find(entry => entry.type === "message" && entry.message.role === "bashExecution");
+		const parentName = (id: string | null) => (id === oldLeaf ? "old branch" : id === first?.id ? "first" : id);
+		return {
+			flushes,
+			queued: runner.hasPendingMessages,
+			leafStayed: sessionManager.getLeafId() === newLeaf,
+			results: entries.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "bashExecution"
+					? [[entry.message.command, parentName(entry.parentId)]]
+					: [],
+			),
+			lost: errors.mock.calls.flatMap(([, fields]) => (isLostResult(fields) ? [fields] : [])),
+		};
+	}
+
+	it("writes a refused result at the next flush, ahead of the one after it, on its own branch", async () => {
+		expect(await refuseFirst(1)).toEqual({
+			flushes: ["Entry missing-entry not found", "flushed"],
+			queued: false,
+			leafStayed: true,
+			results: [
+				["first", "old branch"],
+				["second", "first"],
+			],
+			lost: [],
+		});
+	});
+
+	it("logs a result refused twice as lost, and writes the one after it at the next flush", async () => {
+		expect(await refuseFirst(2)).toEqual({
+			flushes: ["Entry missing-entry not found", "Entry missing-entry not found", "flushed"],
+			queued: false,
+			leafStayed: true,
+			results: [["second", "old branch"]],
+			lost: [{ command: "first", error: "Entry missing-entry not found" }],
 		});
 	});
 });
