@@ -71,8 +71,12 @@ impl Tty {
 	/// The editing terminal: job control's SHTTY; `None` without one (not
 	/// interactive on a terminal: no line editor).
 	pub fn open(k: &Kernel) -> Option<Self> {
-		let file = jobctl::shtty_file(k)?;
-		Some(Self {
+		jobctl::shtty_file(k).map(Self::on)
+	}
+
+	/// The editing terminal on `file`, in no mode of the editor's yet.
+	pub(super) fn on(file: FdRef) -> Self {
+		Self {
 			file,
 			out: Vec::new(),
 			unsettled: crate::bash::Unsettled::default(),
@@ -81,7 +85,7 @@ impl Tty {
 			fetch: false,
 			size: (80, 24),
 			caps: None,
-		})
+		}
 	}
 
 	/// zsh `zsetterm`: the shell's normal modes, sanitized (canonical
@@ -214,11 +218,13 @@ impl Tty {
 
 	/// One byte typed, if one is there (`Ok(None)`: nothing yet, the
 	/// engine's waker is registered); `Err` at end of file
-	/// (`UnexpectedEof`) or on a read error.
+	/// (`UnexpectedEof`) or on a read error. A key read
+	/// ([`crate::bash::File::poll_read_key`]): it does not wait in the kernel
+	/// for a key the terminal dropped for a `^C` since it was seen.
 	pub fn read_byte(&self, k: &Kernel) -> std::io::Result<Option<u8>> {
 		let mut tcx = Context::from_waker(&k.waker);
 		let mut b = [0u8; 1];
-		match self.file.poll_read(&mut tcx, &mut b) {
+		match self.file.poll_read_key(&mut tcx, &mut b) {
 			Poll::Ready(Ok(1)) => Ok(Some(b[0])),
 			Poll::Ready(Ok(_)) => Err(std::io::ErrorKind::UnexpectedEof.into()),
 			Poll::Ready(Err(e)) => Err(e),
