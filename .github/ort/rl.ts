@@ -233,7 +233,7 @@ function waits(reqs: any[]) {
 	const real = reqs.filter(r => !r.warm);
 	const gaps: { after: string; stated: number; gapS: number }[] = [];
 	for (let i = 0; i + 1 < real.length; i++) {
-		if (real[i].status === 429 || real[i].kind === "mid-refuse") gaps.push({ after: real[i].model, stated: real[i].stated, gapS: Math.round((real[i + 1].dt - real[i].dt) * 10) / 10 });
+		if (real[i].status === 429 || String(real[i].kind).startsWith("mid-refuse")) gaps.push({ after: real[i].model, stated: real[i].stated, gapS: Math.round((real[i + 1].dt - real[i].dt) * 10) / 10 });
 	}
 	return { gaps, sumS: Math.round(gaps.reduce((s, g) => s + g.gapS, 0) * 10) / 10 };
 }
@@ -617,6 +617,28 @@ await withCase("abort-5xx", { retries: 3, maxDelay: 15000, total: 30000 }, async
 	await c.turn("waits-529", S("PID:p4 SEQ=x529:3,a"));
 	await c.turn("after", S("PID:p5 again"));
 });
+// A4 (RPC): `/shake thinking` during the wait (the reviewer's finding against 4f4b9855757e). The client sends the
+// prompt, `/shake thinking` 2 s later (during the wait) and the abort 3.5 s after the prompt; then a plain prompt.
+// abort-think: a's answer stops mid-stream (rate_limit_error stating 14 s) after a thinking block and some text; no
+// shake (the control). abort-shake: the same with the shake. abort-shake-429: a plain 429 stating 14 s, with a thinking
+// block in the earlier answer, and the shake.
+for (const [name, good, plan, shake] of [
+	["abort-think", "PID:p1 hello", "SEQ=mt14,a", false],
+	["abort-shake", "PID:p1 hello", "SEQ=mt14,a", true],
+	["abort-shake-429", "PID:p1 THINK hello", "RL=a:1/14", true],
+] as const)
+	if (via === "rpc")
+		await withCase(name, { retries: 3, maxDelay: 15000, total: 30000 }, async c => {
+			await c.turn("good", S(good));
+			const aborted = c.turn("aborted", S(`PID:p2 ${plan}`), { cancelAfterMs: 3500, ms: 60_000 });
+			if (shake) {
+				await sleep(2000);
+				await c.turn("shake", "/shake thinking", { ms: 10_000 });
+			}
+			await aborted;
+			await sleep(1000);
+			await c.turn("after", S("PID:p3 again"));
+		});
 
 // Extension commands, only by name, with ORT_EXT naming .github/ort/ext/ort-commands.ts (aaba69ed2a19: an RPC prompt
 // sent while an extension's command runs is answered at once). Each case writes every frame, with its time, to

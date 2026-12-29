@@ -1,9 +1,10 @@
 name: omp repairs tester, abort in a retry wait
 
-# Scratch branch infra-8609/omp-repairs-tester only (INFRA-8609, tester OmpRepairsTester). 4ec624dad4a0 ("report a
-# prompt aborted during a retry wait as aborted") against its parent 334bd0c8de76 and the published release
+# Scratch branch infra-8609/omp-repairs-tester only (INFRA-8609, tester OmpRepairsTester). The abort-stop series
+# ("report a prompt aborted during a retry wait as aborted") against its parent 334bd0c8de76 and the published release
 # v18.18.6-sami.20261226-171551 (edb9d6efb0a4): real omp (acp and rpc), with retry.rateLimitMaxTotalDelayMs off and on,
-# against the scripted model rl-model.ts. Gates nothing.
+# against the scripted model rl-model.ts. Trees: stop1 = 4f4b9855757e (a stopped attempt matched by its content too),
+# parent = 334bd0c8de76, published. The abort-think/abort-shake cases send `/shake thinking` during the wait. Gates nothing.
 on:
   push:
     branches: [infra-8609/omp-repairs-tester]
@@ -31,10 +32,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tree: [commit, parent, published]
+        tree: [stop1, parent, published]
         via: [acp, rpc]
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,9 +45,9 @@ jobs:
         if: matrix.tree != 'published'
         with:
           path: tree
-          ref: ${{ matrix.tree == 'commit' && '4ec624dad4a018266630f4b890c12965df716d86' || '334bd0c8de76cf0ce74b22ed72c5c30b0ae8a1ed' }}
+          ref: ${{ matrix.tree == 'stop1' && '4f4b9855757e593a7be1596dbccf216713ed5cc4' || '334bd0c8de76cf0ce74b22ed72c5c30b0ae8a1ed' }}
           persist-credentials: false
-      # The addon that a run of sami-checks.yml built at 8938a50b2cf5: neither commit changes the addon's code.
+      # The addon that a run of sami-checks.yml built at 8938a50b2cf5: no tree here changes the addon's code.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.tree != 'published'
         with:
@@ -66,7 +67,8 @@ jobs:
             echo "TREE_PUBLISHED=$exe" >> "$GITHUB_ENV"
           else
             bash tool/.github/ort/setup.sh "$GITHUB_WORKSPACE/tree"
-            echo "TREE_${{ matrix.tree == 'commit' && 'COMMIT' || 'PARENT' }}=$GITHUB_WORKSPACE/tree" >> "$GITHUB_ENV"
+            tree=${{ matrix.tree }}
+            echo "TREE_${tree^^}=$GITHUB_WORKSPACE/tree" >> "$GITHUB_ENV"
           fi
           sudo ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
           mkdir -p "$RUNS"
@@ -74,7 +76,7 @@ jobs:
         working-directory: tool/.github/ort
         run: |
           for setting in off on; do
-            CASES=abort-wait,abort-at-end,abort-5xx timeout 1200 bun rl.ts ${{ matrix.tree }} ${{ matrix.via }} "$setting" 2>&1 | tee "$RUNS/abort-${{ matrix.tree }}-${{ matrix.via }}-$setting.log" || true
+            CASES=abort-wait,abort-at-end,abort-5xx,abort-think,abort-shake,abort-shake-429 timeout 1500 bun rl.ts ${{ matrix.tree }} ${{ matrix.via }} "$setting" 2>&1 | tee "$RUNS/abort-${{ matrix.tree }}-${{ matrix.via }}-$setting.log" || true
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}

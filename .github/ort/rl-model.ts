@@ -3,10 +3,11 @@
 // directives (all optional) script the answers:
 //   RL=a:2/3,b:-1/3   per prompt and model: refuse the first n requests (-1: every one) with HTTP 429 stating s s.
 //   SEQ=r3,t,m3,a     per prompt, over its successive requests to any model: r<s> 429 stating s; m<s> a text that
-//                     stops with a mid-stream rate_limit_error stating s; t a tool call; a an answer;
+//                     stops with a mid-stream rate_limit_error stating s (mt<s>: a thinking block first); t a tool call; a an answer;
 //                     x<code>:<s> HTTP <code> (529 overloaded_error, else api_error) stating s (none without :<s>).
 //                     Then answers.
 //   SLOW=ms           an answer to this prompt sends its first event at once and the rest ms later.
+//   THINK             an answer to this prompt has a thinking block (with a signature) before its text.
 //   COOL=a:14#k       global: from the first request that carries COOL...#k, model a refuses every request for 14 s,
 //                     stating the time left (whole seconds, rounded up). Shared by every session and process.
 //   SUB=<pid> SUBRL=<plan>  the prompt's first request answers with a call of the `task` tool whose assignment is
@@ -92,11 +93,22 @@ const server = Bun.serve({
 				const plain = () => Response.json({ ...start.message, content: [{ type: "text", text }], stop_reason: "end_turn" });
 				return !slow || warm ? plain() : Bun.sleep(slow).then(plain);
 			}
+			// THINK in the prompt: a thinking block (with its signature) comes before the text.
+			const think = !warm && !summary && /\bTHINK\b/.test(prompt);
+			const at = think ? 1 : 0;
 			const events = [
 				start,
-				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
-				{ type: "content_block_stop", index: 0 },
+				...(think
+					? [
+							{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } },
+							{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: `thinking about ${pid}` } },
+							{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: `sig-${pid}-${no}` } },
+							{ type: "content_block_stop", index: 0 },
+						]
+					: []),
+				{ type: "content_block_start", index: at, content_block: { type: "text", text: "" } },
+				{ type: "content_block_delta", index: at, delta: { type: "text_delta", text } },
+				{ type: "content_block_stop", index: at },
 				{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { ...usage, output_tokens: 3 } },
 				{ type: "message_stop" },
 			];
@@ -156,13 +168,24 @@ const server = Bun.serve({
 					);
 				}
 				if (step.startsWith("m")) {
-					const s = Number(step.slice(1));
-					log(200, "mid-refuse", s);
+					// mt<s>: the partial answer starts with a thinking block (with its signature), then the text.
+					const thinking = step.startsWith("mt");
+					const s = Number(step.slice(thinking ? 2 : 1));
+					log(200, thinking ? "mid-refuse-thinking" : "mid-refuse", s);
+					const textAt = thinking ? 1 : 0;
 					return sse(
 						[
 							start,
-							{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-							{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial answer before the refusal" } },
+							...(thinking
+								? [
+										{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } },
+										{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: `thinking about ${pid} before the refusal` } },
+										{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: `sig-${pid}-${no}` } },
+										{ type: "content_block_stop", index: 0 },
+									]
+								: []),
+							{ type: "content_block_start", index: textAt, content_block: { type: "text", text: "" } },
+							{ type: "content_block_delta", index: textAt, delta: { type: "text_delta", text: "partial answer before the refusal" } },
 						],
 						`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: `Rate limited. Please retry after ${s} seconds.` } })}\n\n`,
 					);
