@@ -35,6 +35,17 @@ def run_it(program, fd):
         return None
 
 
+def identity(st):
+    """What must not change between the hash and the run: the file, its length and the moment its
+    metadata last changed. A write moves st_ctime_ns, and no user call sets it back, so an edit
+    that is reverted before the second read still shows here."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns)
+
+
+def said(what):
+    return f"device {what[0]} inode {what[1]}, {what[2]} bytes, ctime {what[3]}"
+
+
 def reading(path, want):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -54,7 +65,13 @@ def reading(path, want):
                 break
             digest.update(block)
     got = digest.hexdigest()
-    if want and got != want:
+    if not want:
+        # An empty expected digest used to skip the comparison, so a leg whose sha256sum failed
+        # read "reaches" for any file at that path and pc.py credited a PASS.
+        return "no expected digest: this leg recorded no sha256 for the binary it built"
+    if len(want) != 64 or any(c not in "0123456789abcdef" for c in want.lower()):
+        return f"the expected digest is no sha256: {want[:80]!r}"
+    if got != want:
         return f"it is not the obash this job built: it holds sha256 {got}, the build wrote {want}"
     # The program run is the descriptor that was hashed, /proc/<pid>/fd/N of this process, which
     # needs the descriptor open past the fork (pass_fds), so no second open by name can put another
@@ -63,21 +80,48 @@ def reading(path, want):
     # path itself and reads the descriptor again afterwards: the bytes it hashed are still the
     # bytes of that inode, and the line says which of the two routes ran.
     by = "descriptor"
+    before = os.fstat(fd)
     try:
         r = run_it(f"/proc/{os.getpid()}/fd/{fd}", fd)
     except OSError:
         by = "name"
+        # The name route runs the absolute path of the file that was hashed, never a bare name a
+        # PATH lookup could answer with another program, and it runs it only while that path still
+        # holds the hashed file: the reader watched this route run a different inode from the one
+        # the digest came from.
+        program = os.path.abspath(path)
         try:
-            r = run_it(path, fd)
+            at = os.stat(program, follow_symlinks=False)
         except OSError as e:
             os.close(fd)
             return f"the kernel refused it: {e}"
+        if (at.st_dev, at.st_ino) != (before.st_dev, before.st_ino):
+            os.close(fd)
+            return (f"the path no longer holds the file that was hashed: {program} is "
+                    f"device {at.st_dev} inode {at.st_ino}, the hashed descriptor is "
+                    f"device {before.st_dev} inode {before.st_ino}")
+        try:
+            r = run_it(program, fd)
+        except OSError as e:
+            os.close(fd)
+            return f"the kernel refused it: {e}"
+        try:
+            after_path = os.stat(program, follow_symlinks=False)
+        except OSError as e:
+            os.close(fd)
+            return f"the path could not be read after it ran: {e}"
+        if (after_path.st_dev, after_path.st_ino) != (before.st_dev, before.st_ino):
+            os.close(fd)
+            return (f"the path changed while it ran: {program} was "
+                    f"device {before.st_dev} inode {before.st_ino}, it is now "
+                    f"device {after_path.st_dev} inode {after_path.st_ino}")
     except subprocess.TimeoutExpired:
         os.close(fd)
         return f"it did not answer --supported within {BOUND} s"
     if r is None:
         os.close(fd)
         return f"it did not answer --supported within {BOUND} s"
+    after = os.fstat(fd)
     again = hashlib.sha256()
     os.lseek(fd, 0, os.SEEK_SET)
     while True:
@@ -86,6 +130,10 @@ def reading(path, want):
             break
         again.update(block)
     os.close(fd)
+    if identity(after) != identity(before):
+        # ctime, not the bytes: an edit written and put back while it ran leaves the two samples
+        # equal, and only the moment of the metadata change says it happened.
+        return f"the file changed while it ran: {said(identity(before))} became {said(identity(after))}"
     if again.hexdigest() != got:
         return f"the file changed while it ran: {got} became {again.hexdigest()}"
     out = (r.stdout or "") + (r.stderr or "")

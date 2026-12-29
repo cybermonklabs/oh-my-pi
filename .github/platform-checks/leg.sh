@@ -112,8 +112,13 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 	d=$CARGO_TARGET_DIR/debug dirs=
 	while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
 	if [ -e "$bin" ]; then
-		# The digest of the binary the build left here, taken before this leg runs anything.
-		built=$(sha256sum "$bin" | cut -d' ' -f1)
+		# The digest of the binary the build left here, taken before this leg runs anything. A
+		# sha256sum that fails leaves it empty, and an answer that is not 64 hex digits is
+		# emptied here: the probe refuses an empty expected digest, so a leg that could not
+		# take the digest reads "does not reach" rather than certifying any file at this path.
+		built=$(sha256sum "$bin" 2>/dev/null | cut -d' ' -f1) || built=
+		case $built in *[!0-9a-f]* | "") built= ;; esac
+		[ "${#built}" -eq 64 ] || built=
 		echo "obash_sha256=$built" >> "$meta"
 		probe=$(cd "$(dirname "$0")" && pwd)/reach-probe.py
 		ns=$(as_who unshare --user --map-root-user python3 "$probe" "$bin" "$built" 2>&1 | tr '\n' ' ')
