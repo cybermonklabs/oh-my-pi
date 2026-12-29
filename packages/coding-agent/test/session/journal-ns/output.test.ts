@@ -279,16 +279,27 @@ describe("journal-ns ordinary output", () => {
 		admitted(path.join(ownerless, "a", "b.txt"));
 	});
 
-	// N.3 and O: a target spelled with `..` after a directory link names what the kernel resolves, not its lexical fold.
+	// N.3 and O: a target spelled with `..` after a directory link names what the host's own walk of the spelling
+	// reaches, never a fold the module makes of it. A POSIX kernel follows the link before it walks the `..`, so the
+	// spelling reaches the parent of the link's target. Windows removes each `..`, with the name before it, from a route
+	// before it opens anything (Win32 path normalization), so there the lexical fold is the route the host walks.
 	it("admission classifies the kernel's route of a target spelled with .. after a directory link into .omp-ns", () => {
 		const registry = path.join(dir, NS_DIR, "registry");
 		const hop = path.join(plain, "hop");
 		fs.symlinkSync(path.join(dir, NS_DIR, "tmp"), hop, "dir");
 		const target = [hop, "..", "registry"].join(path.sep);
-		// Setup: the kernel resolves the spelling to the registry; the lexical form names plain/registry.
-		expect(fs.statSync(target).ino).toBe(fs.statSync(registry).ino);
-		expect(path.resolve(target)).toBe(path.join(plain, "registry"));
-		expect(refusalOf(target)).toMatchObject({ kind: "protected", entry: "ns-metadata" });
+		const folded = path.join(plain, "registry");
+		expect(path.resolve(target)).toBe(folded);
+		if (process.platform === "win32") {
+			// Setup: the host resolves the spelling to its lexical fold, an ordinary name in the plain directory.
+			fs.writeFileSync(folded, "plain");
+			expect(fs.statSync(target, { bigint: true }).ino).toBe(fs.statSync(folded, { bigint: true }).ino);
+			admitted(target);
+		} else {
+			// Setup: the kernel resolves the spelling to the registry; the lexical form names plain/registry.
+			expect(fs.statSync(target).ino).toBe(fs.statSync(registry).ino);
+			expect(refusalOf(target)).toMatchObject({ kind: "protected", entry: "ns-metadata" });
+		}
 	});
 
 	it("a caller writing its spelled target with .. after a directory link leaves the registry intact", () => {
@@ -309,8 +320,19 @@ describe("journal-ns ordinary output", () => {
 		const hop = path.join(plain, "hop2");
 		fs.symlinkSync(path.join(unit, "a"), hop, "dir");
 		const target = [hop, "..", "notes.md"].join(path.sep);
-		expect(fs.statSync(target).ino).toBe(fs.statSync(path.join(unit, "notes.md")).ino);
-		expect(refusalOf(target)).toMatchObject({ kind: "protected", entry: "local-root" });
+		if (process.platform === "win32") {
+			// Windows walks the lexical fold (N.3 and O, above the first `..` row): the spelling names plain/notes.md,
+			// never the local root's notes, so it is ordinary output and the local root is untouched.
+			const folded = path.join(plain, "notes.md");
+			fs.writeFileSync(folded, "plain");
+			expect(fs.statSync(target, { bigint: true }).ino).toBe(fs.statSync(folded, { bigint: true }).ino);
+			expect(commitOrdinaryOutput(admitted(target), () => replaceFile(target, "output"))).toBe("replaced");
+			expect(fs.readFileSync(folded, "utf8")).toBe("output");
+			expect(fs.readFileSync(path.join(unit, "notes.md"), "utf8")).toBe("note");
+		} else {
+			expect(fs.statSync(target).ino).toBe(fs.statSync(path.join(unit, "notes.md")).ino);
+			expect(refusalOf(target)).toMatchObject({ kind: "protected", entry: "local-root" });
+		}
 
 		// Controls: the same links spelled without `..` are refused, and `..` with no link before it is ordinary output.
 		const hop1 = path.join(plain, "hop");

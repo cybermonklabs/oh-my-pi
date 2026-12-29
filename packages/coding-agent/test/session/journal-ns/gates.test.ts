@@ -454,22 +454,36 @@ say(ns.isRefusal(ref) ? ref : ns.tryWithGates([ref], () => "ran"));`);
 	});
 
 	it("the gate-only recheck runs after the ready views, against the gated ancestor view", () => {
-		// Gates are taken in identity order. The gate-only directory must sort before its ancestor, so that a recheck
-		// inside the per-directory loop would run before the ancestor's view: find a ready domain whose identity sorts
-		// after a plain directory made before it, then move that directory under the domain.
-		const plain = [0, 1, 2, 3].map(n => path.join(scratch.root, `plain-${n}`));
-		for (const dir of plain) fs.mkdirSync(dir);
-		const ino = (dir: string): bigint => fs.statSync(dir, { bigint: true }).ino;
+		// Gates are taken in identity order (volume, then file ID). The gate-only directory must sort before its
+		// ancestor, so that a recheck inside the per-directory loop would run before the ancestor's view. The row needs
+		// a pair of a plain directory and a ready domain whose identities sort that way, so that the plain one can move
+		// under the domain and keep its identity. Which pairs do is the host's own answer: many POSIX file systems hand
+		// out inodes in creation order, while NTFS hands out file IDs from free records in no order a row can rely on.
+		// So the row makes plain directories and domains in turn and tries every pair of them.
+		const sortsBefore = (a: string, b: string): boolean => {
+			const [first, second] = [fs.statSync(a, { bigint: true }), fs.statSync(b, { bigint: true })];
+			return first.dev !== second.dev ? first.dev < second.dev : first.ino < second.ino;
+		};
+		const plain: string[] = [];
+		const domains: string[] = [];
 		let pair: { readonly ancestor: string; readonly moved: string } | undefined;
-		for (let n = 0; n < 4 && !pair; n++) {
-			const candidate = scratch.domain(`ancestor-${n}`).dir;
-			const moved = plain.find(dir => ino(dir) < ino(candidate));
-			if (moved) pair = { ancestor: candidate, moved };
+		for (let n = 0; n < 8 && !pair; n++) {
+			const made = path.join(scratch.root, `plain-${n}`);
+			fs.mkdirSync(made);
+			plain.push(made);
+			domains.push(scratch.domain(`ancestor-${n}`).dir);
+			pair = domains
+				.flatMap(ancestor => plain.map(moved => ({ ancestor, moved })))
+				.find(({ ancestor, moved }) => sortsBefore(moved, ancestor));
 		}
-		if (!pair) throw new Error("no plain directory sorts before a ready domain made after it");
+		if (!pair) {
+			throw new Error(`no plain directory of ${plain.length} sorts before any domain of ${domains.length}`);
+		}
 		const { ancestor } = pair;
 		const sub = path.join(ancestor, "tools");
 		fs.renameSync(pair.moved, sub);
+		// Setup: the move kept the identity, so the gate-only directory still sorts first.
+		expect(sortsBefore(sub, ancestor)).toBe(true);
 		fs.writeFileSync(path.join(sub, "0.bash.log"), "output");
 		const gateOnly = directoryRef(sub);
 		const ancestorRef = directoryRef(ancestor);
