@@ -1178,8 +1178,8 @@ describe("session blobs in the SQL session storage", () => {
 			// reserved connection's 2 s `lock_wait_timeout` is what ends it. On a pooled connection, at a pool of
 			// one, the open's 10 s cutoff released the step while its statement kept the only connection, and
 			// everything after queued behind it for that whole wait. The open now runs on a connection of its own,
-			// bounded there and closed when it ends, so at one connection the store opens and deletes with the
-			// table locked.
+			// bounded there and given back with its waits set back when it ends, so at one connection the store opens
+			// and deletes with the table locked.
 			it.skipIf(adapter !== "mysql")(
 				"opens and deletes at a one-connection pool while another client holds the kept table locked",
 				async () => {
@@ -1218,6 +1218,47 @@ describe("session blobs in the SQL session storage", () => {
 					// The lock is gone, so the kept table can be read: the open recorded nothing, since its probe
 					// could not write the table.
 					expect(await keptHashes(db)).toEqual([]);
+				},
+				60_000,
+			);
+
+			// The kept open sets its reserved connection's two lock waits to 2 s, so it reads them first and sets them
+			// back before it gives the connection back to the pool: the pool's next caller gets the connection as the
+			// client left it. Closed instead, a client's one connection came back new, at the server's defaults, and
+			// lost what the client had set on it: a READ COMMITTED connection read at REPEATABLE READ after a store
+			// started on it, and a wait the client had shortened was the server's again.
+			it.skipIf(adapter !== "mysql")(
+				"gives a one-connection pool its connection back with the client's own lock waits and isolation level",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					await db.open();
+					const client = new SQL({ url: db.dsn, max: 1 });
+					const session = async (): Promise<Record<string, string>> => {
+						const [row] = (await client.unsafe(
+							"SELECT CONNECTION_ID() AS id, @@SESSION.innodb_lock_wait_timeout AS innodb_wait, " +
+								"@@SESSION.lock_wait_timeout AS lock_wait, @@SESSION.transaction_isolation AS level",
+						)) as Array<Record<string, unknown>>;
+						return Object.fromEntries(Object.entries(row ?? {}).map(([key, value]) => [key, String(value)]));
+					};
+					try {
+						await client.unsafe("SET SESSION innodb_lock_wait_timeout = 7");
+						await client.unsafe("SET SESSION lock_wait_timeout = 11");
+						await client.unsafe("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+						const before = await session();
+						await SqlSessionStorage.create({
+							client,
+							table: db.table,
+							leaseTable: db.leaseTable,
+							createTable: false,
+							claims: false,
+						});
+						expect({ before, after: await session() }).toEqual({
+							before: { id: before.id, innodb_wait: "7", lock_wait: "11", level: "READ-COMMITTED" },
+							after: before,
+						});
+					} finally {
+						await client.end();
+					}
 				},
 				60_000,
 			);
