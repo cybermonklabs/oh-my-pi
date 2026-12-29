@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTes
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
-import { getActiveRules } from "@oh-my-pi/pi-coding-agent/capability/rule";
+import { getActiveRules, setActiveRules } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
@@ -12,7 +12,7 @@ import type {
 	ModeChangedEvent,
 	SessionModeResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { getActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { getActiveSkills, type Skill, setActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -176,24 +176,40 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	 * A real SDK session over `extension`; `cleanups` receives what releases it, in creation order. The SDK's
 	 * startup writes process-wide state, so a startup whose case has `ended` while its settings loaded stops there,
 	 * and the session takes `Main` only while no other session holds it, so a startup that outlives its file cannot
-	 * replace the next file's `Main`.
+	 * replace the next file's `Main`. `startup.skills` is the skill list it publishes; `startup.afterPublish` runs
+	 * at its first history admission after that publication, before it registers `Main`.
 	 */
 	async function startSession(
 		cleanups: CaseLifetime["cleanups"],
 		extension: ExtensionFactory,
 		settings: Record<string, unknown> = {},
 		ended = () => false,
+		startup: { skills?: Skill[]; afterPublish?: () => Promise<void> } = {},
 	) {
 		const dir = TempDir.createSync("omp-session-modes-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		if (ended()) throw new Error(CASE_ENDED);
+		const skills = startup.skills ?? [];
+		const sessionManager = SessionManager.create(dir.path(), dir.path());
+		const { afterPublish } = startup;
+		if (afterPublish) {
+			const admitHistory = sessionManager.admitHistory.bind(sessionManager);
+			let held = false;
+			sessionManager.admitHistory = async () => {
+				if (!held && getActiveSkills() === skills) {
+					held = true;
+					await afterPublish();
+				}
+				return await admitHistory();
+			};
+		}
 		const { session } = await createAgentSession({
 			cwd: dir.path(),
 			agentDir: dir.path(),
 			modelRegistry: registry,
 			model: getBundledModel("openai", "gpt-4o-mini"),
-			sessionManager: SessionManager.create(dir.path(), dir.path()),
+			sessionManager,
 			settings: Settings.isolated({
 				"plan.enabled": true,
 				"goal.enabled": true,
@@ -203,7 +219,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			}),
 			disableExtensionDiscovery: true,
 			extensions: [extension],
-			skills: [],
+			skills,
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
@@ -787,6 +803,162 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			}
 		},
 	);
+
+	/**
+	 * A startup of `Main` held in its extension factory (before the SDK publishes its skill and rule snapshots) and
+	 * again at its first history admission after that publication (before it registers `Main`). Its registration
+	 * fails while another session holds `Main`.
+	 */
+	function heldStartup(skills: Skill[] = [], holdInFactory = true) {
+		const inFactory = Promise.withResolvers<void>();
+		const factoryGate = Promise.withResolvers<void>();
+		const published = Promise.withResolvers<void>();
+		const publishedGate = Promise.withResolvers<void>();
+		if (!holdInFactory) factoryGate.resolve();
+		const outcome = start((cleanups, ended) =>
+			startSession(
+				cleanups,
+				async () => {
+					inFactory.resolve();
+					await factoryGate.promise;
+				},
+				{},
+				ended,
+				{
+					skills,
+					afterPublish: async () => {
+						published.resolve();
+						await publishedGate.promise;
+					},
+				},
+			),
+		).then(
+			() => "unexpected successful startup",
+			(error: Error) => error.constructor.name,
+		);
+		return {
+			outcome,
+			inFactory: inFactory.promise,
+			/** Lets it publish; resolves with the snapshots it published, while it waits before its registration. */
+			async publish() {
+				factoryGate.resolve();
+				await published.promise;
+				return { skills: getActiveSkills(), rules: getActiveRules() };
+			},
+			/** Lets it go on to its registration; resolves with the name of what that threw. */
+			fail() {
+				publishedGate.resolve();
+				return outcome;
+			},
+			release() {
+				factoryGate.resolve();
+				publishedGate.resolve();
+			},
+		};
+	}
+
+	/** The session holding `Main` and the snapshots it published. */
+	async function liveMain() {
+		const live = await createSession(() => {});
+		expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(live.session);
+		return { session: live.session, skills: getActiveSkills(), rules: getActiveRules() };
+	}
+
+	it.each(["older first", "newer first"] as const)(
+		"two startups denied Main leave the live session's snapshots when they fail %s",
+		async order => {
+			const older = heldStartup();
+			const newer = heldStartup();
+			try {
+				await Promise.all([older.inFactory, newer.inFactory]);
+				const live = await liveMain();
+				const olderPublished = await older.publish();
+				const newerPublished = await newer.publish();
+				expect(newerPublished.skills).not.toBe(olderPublished.skills);
+				expect(newerPublished.rules).not.toBe(olderPublished.rules);
+				const [first, second] = order === "older first" ? [older, newer] : [newer, older];
+				expect(await first.fail()).toBe("AgentIdOwnedError");
+				// The other startup has not failed yet: its snapshots are the newest no failed startup published.
+				const pending = order === "older first" ? newerPublished : olderPublished;
+				expect(getActiveSkills()).toBe(pending.skills);
+				expect(getActiveRules()).toBe(pending.rules);
+				expect(await second.fail()).toBe("AgentIdOwnedError");
+				expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(live.session);
+				expect(getActiveSkills()).toBe(live.skills);
+				expect(getActiveRules()).toBe(live.rules);
+			} finally {
+				older.release();
+				newer.release();
+				await Promise.allSettled([older.outcome, newer.outcome]);
+			}
+		},
+	);
+
+	it("a startup denied Main leaves the live session's snapshots when it published after them", async () => {
+		const late = heldStartup();
+		try {
+			await late.inFactory;
+			const live = await liveMain();
+			await late.publish();
+			expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(getActiveSkills()).toBe(live.skills);
+			expect(getActiveRules()).toBe(live.rules);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
+
+	it("a startup denied Main leaves the snapshots of the session that published after it", async () => {
+		const late = heldStartup([], false);
+		try {
+			await late.publish();
+			const live = await liveMain();
+			expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(getActiveSkills()).toBe(live.skills);
+			expect(getActiveRules()).toBe(live.rules);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
+
+	it("a startup denied Main leaves the live session's skills when both pass the same skill list", async () => {
+		const shared: Skill[] = [];
+		const late = heldStartup(shared, false);
+		try {
+			expect((await late.publish()).skills).toBe(shared);
+			const live = await start((cleanups, ended) => startSession(cleanups, () => {}, {}, ended, { skills: shared }));
+			const liveRules = getActiveRules();
+			expect(live.session.skills).toBe(shared);
+			expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(live.session);
+			expect(getActiveSkills()).toBe(shared);
+			expect(getActiveRules()).toBe(liveRules);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
+
+	it("a startup denied Main leaves snapshots set after its publication", async () => {
+		const late = heldStartup();
+		try {
+			await late.inFactory;
+			await liveMain();
+			await late.publish();
+			const reloadedSkills: Skill[] = [];
+			const reloadedRules = [...getActiveRules()];
+			setActiveSkills(reloadedSkills);
+			setActiveRules(reloadedRules);
+			expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(getActiveSkills()).toBe(reloadedSkills);
+			expect(getActiveRules()).toBe(reloadedRules);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
 
 	it("keeps the next TUI's presenter when a stopped startup hook resumes", async () => {
 		const entered = Promise.withResolvers<void>();

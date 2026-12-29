@@ -5,6 +5,7 @@
  * Translated to a canonical shape regardless of source format.
  */
 import { logger } from "@oh-my-pi/pi-utils";
+import { PublishedSnapshot, type SnapshotPublication } from "../utils/published-snapshot";
 import { defineCapability } from ".";
 import type { SourceMeta } from "./types";
 
@@ -370,12 +371,10 @@ export function compileRuleCondition(pattern: string): RegExp {
 	return optimizeRuleCondition(new RegExp(pattern));
 }
 
-let activeRules: readonly Rule[] = [];
-
-/** Observers of {@link setActiveRules} ({@link onActiveRulesChange}). */
+/** Observers of the active rule snapshot ({@link onActiveRulesChange}). */
 const activeRulesListeners = new Set<() => void>();
 
-/** Calls `listener` after the active rule snapshot is replaced; returns the unsubscribe. */
+/** Calls `listener` after the active rule snapshot changes; returns the unsubscribe. */
 export function onActiveRulesChange(listener: () => void): () => void {
 	activeRulesListeners.add(listener);
 	return () => {
@@ -393,24 +392,32 @@ function notifyActiveRulesListeners(): void {
 	}
 }
 
+const activeRules = new PublishedSnapshot<readonly Rule[]>([], notifyActiveRulesListeners);
+
 /**
  * Process-global snapshot of rules the active session loaded.
  * Read by internal URL protocol handlers (rule://).
  */
 export function getActiveRules(): readonly Rule[] {
-	return activeRules;
+	return activeRules.value;
 }
 
-/** Replace the active rule snapshot. Called once per top-level session. */
+/** Replace the active rule snapshot: the live session's, after a reload. */
 export function setActiveRules(value: readonly Rule[]): void {
-	activeRules = value;
-	notifyActiveRulesListeners();
+	activeRules.set(value);
+}
+
+/**
+ * Publish a top-level startup's rule snapshot before it knows it starts: it commits the handle when it starts and
+ * withdraws it when it fails, so a failed startup's rules never stay published ({@link PublishedSnapshot}).
+ */
+export function publishActiveRules(value: readonly Rule[]): SnapshotPublication {
+	return activeRules.publish(value);
 }
 
 /** Reset the active rule snapshot. Test-only. */
 export function resetActiveRulesForTests(): void {
-	activeRules = [];
-	notifyActiveRulesListeners();
+	activeRules.set([]);
 }
 
 export const ruleCapability = defineCapability<Rule>({

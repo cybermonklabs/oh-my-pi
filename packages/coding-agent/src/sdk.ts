@@ -58,8 +58,8 @@ import { createAutoresearchExtension } from "./autoresearch";
 import { autoresearchControlReducer } from "./autoresearch/state";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
-	getActiveRules,
 	MAIN_AGENT_RULE_NAME,
+	publishActiveRules,
 	type Rule,
 	ruleCapability,
 	setActiveRules,
@@ -158,12 +158,11 @@ import {
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
-	getActiveSkills,
 	type LoadSkillsOptions,
 	loadSkills as loadSkillsInternal,
+	publishActiveSkills,
 	type Skill,
 	type SkillWarning,
-	setActiveSkills,
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
@@ -384,6 +383,7 @@ import { EventBus } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-tui/chrome/local-date";
 import { normalizePromptPath } from "./utils/prompt-path";
+import type { SnapshotPublication } from "./utils/published-snapshot";
 import { buildNamedToolChoice } from "./utils/tool-choice";
 import { VibeSessionRegistry } from "./vibe/runtime";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
@@ -3196,22 +3196,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// which collapses to the parent's dir for subagents (they adopt the
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
+		// This startup's publications of the skill and rule snapshots, committed when it starts (below, at the end).
+		const snapshotPublications: SnapshotPublication[] = [];
 		if (!options.parentTaskPrefix) {
-			const previousSkills = getActiveSkills();
-			const previousRules = getActiveRules();
-			setActiveSkills(skills);
 			// Include TTSR rules so `rule://<name>` can resolve them too. They are
 			// registered with the manager and bucketed out before rulebook/always,
 			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
 			// addressable and `rule://` reports "Available: none".
-			const publishedRules = [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()];
-			setActiveRules(publishedRules);
+			snapshotPublications.push(
+				publishActiveSkills(skills),
+				publishActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]),
+			);
 			// A startup that fails after this (`Main` registered by another session while this one waited, as for a
-			// startup that outlived its caller) hands each snapshot it still holds back to the one it replaced, so
-			// `skill://` and `rule://` keep reading the live session's.
+			// startup that outlived its caller) withdraws its publications, whatever their order with other startups'
+			// publications and failures: `skill://` and `rule://` then read the newest snapshot no failed startup
+			// published, the live session's, and never a failed startup's.
 			startupCleanup.defer(() => {
-				if (getActiveSkills() === skills) setActiveSkills(previousSkills);
-				if (getActiveRules() === publishedRules) setActiveRules(previousRules);
+				for (const publication of snapshotPublications) publication.withdraw();
 			});
 			if (asyncJobManager && !AsyncJobManager.instance()) AsyncJobManager.setInstance(asyncJobManager);
 		}
@@ -6758,6 +6759,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		startDeferredMCPDiscovery?.(session);
 
+		for (const publication of snapshotPublications) publication.commit();
 		startupCleanup.move();
 		return {
 			session,
