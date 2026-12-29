@@ -403,18 +403,22 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
 /**
  * A content write to `path` was refused because its lease check on session
  * `sessionId` waited past its bound for another transaction's lock of the
- * lease row (PostgreSQL's `lock_timeout`, SQLSTATE 55P03, the `cause`). The
+ * lease row (PostgreSQL's `lock_timeout`, SQLSTATE 55P03, the `cause`), or
+ * because the write's claim did so while the row still names this process. The
  * check did not complete, so ownership is unconfirmed rather than lost: the
  * write changed nothing and the claim stands. It is a temporary store refusal
  * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
- * its pending changes, and its next write checks the lease again.
+ * its pending changes, and sends them again until {@link retryUntil}, each
+ * time under a new lease check.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
 	readonly path: string;
 	readonly sessionId: string;
+	/** When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write. */
+	readonly retryUntil: number | undefined;
 
-	constructor(path: string, sessionId: string, cause: unknown) {
+	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number) {
 		super(
 			`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
 			{ cause },
@@ -422,6 +426,7 @@ export class SessionLeaseFenceTimeoutError extends Error {
 		this.name = "SessionLeaseFenceTimeoutError";
 		this.path = path;
 		this.sessionId = sessionId;
+		this.retryUntil = retryUntil;
 	}
 }
 
@@ -1197,7 +1202,10 @@ export interface SessionStorage {
 	 * {@link claimSession} for a session being opened, which answers only once
 	 * the claim is known held or refused: `null` when another process holds
 	 * it (after waiting up to `options.waitMs` for that holder's lease to go or
-	 * expire) or when `sessionPath` now holds a different session. Only SQL
+	 * expire) or when `sessionPath` now holds a different session. A claim that
+	 * got no answer (the store is unreachable, or a lock outlasts the wait while
+	 * the lease still names this process) is not refused: the session's next
+	 * write claims again, and goes out only once that succeeds. Only SQL
 	 * storage implements it; `SessionManager` claims an opened session through
 	 * it before anything else runs, and through `claimSession` at the first
 	 * write on other backends (or at open, for a launcher-named session that
@@ -1223,6 +1231,14 @@ export interface SessionStorage {
 	 * launcher-named session that must stop says who holds it.
 	 */
 	sessionClaimHolder?(sessionId: string): Promise<SessionClaimHolder | undefined>;
+	/**
+	 * End each write to `sessionPath`'s wait for its claim by `until`, a `performance.now()` time, or as before with
+	 * `undefined`. After its wait for a lapsed claim's next heartbeat the write runs, and the lease check in its
+	 * transaction still decides; after its wait for a lock that keeps an unanswered claim out it is refused. It lets a
+	 * session that sends a refused write again end by one deadline (see {@link SessionLeaseFenceTimeoutError}). Only
+	 * backends whose claims can lapse implement it.
+	 */
+	boundLeaseWait?(sessionPath: string, until: number | undefined): void;
 	/**
 	 * Whether another live process holds the claim (see `claimSession`) on the
 	 * session journaled at `sessionPath`, observed without taking it, so the

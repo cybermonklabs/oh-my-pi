@@ -89,6 +89,9 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- On PostgreSQL, entries that a lock of the session's lease row kept out are sent again by themselves for 30 s, and the session reports that it could not save only after that. `flush()`, `close()` and `appendEntriesAtomically()` wait for those sends. A close no longer reports a failure for entries it stored.
+- A session on PostgreSQL or MySQL/MariaDB keeps its ID when its claim waits too long for a lock but the lease row still names this process, and saves its entries once the claim succeeds. Before, it moved to a new ID.
+- On PostgreSQL, a rewrite refused at the session's lease lock no longer waits at the same lock again to remove its unpublished staged parts.
 - ACP opens on an externally provisioned SQL store use the id index without a whole-store fallback, including on a miss, while preserving eligible own-directory copies and the existing fallback where no id table is available.
 - Repository-scoped session pickers and single-session debug reports load only their indexed scopes. Pickers retain removed worktrees under relative sessions roots; reports include subagents under the session directory's own, normalized, absolute and working-directory-relative spellings, but omit other SDK-only spellings from transcripts and session-log selection even if already loaded.
 - A session on SQL storage keeps its ID, and under `OMP_SESSION_EXCLUSIVE=1` its process keeps running, when another writer changed its stored transcript and the database does not answer the read that follows. The failure is reported, and the next write, `flush()` or `close()` reads the transcript again. Before, the session moved to a new ID, or the process stopped.

@@ -1354,8 +1354,8 @@ const postgresLeaseUrl = ROW_LEASE_BACKENDS.find(({ adapter }) => adapter === "p
  * Session {@link ID} resumed in a store of `db` with one more turn saved: the stored row then, and `edit`,
  * which sets its first user turn's text in place, as a maintenance pass edits a stored entry.
  */
-async function resumedWithSavedTurn(db: LeaseDb) {
-	const storage = await db.open({ lease: STILL });
+async function resumedWithSavedTurn(db: LeaseDb, lease = STILL) {
+	const storage = await db.open({ lease });
 	const file = sessionFile(db);
 	await storage.writeText(file, transcript(ID, "original user turn"));
 	await storage.drain();
@@ -1393,7 +1393,8 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 				const fences: Array<{ form: "opening" | "standalone"; error: unknown }> = [];
 				let holder: string | undefined;
 				const storage = await db.open({
-					lease: STILL,
+					// A refused append's flush waits one lease expiry for the lock.
+					lease: write === "append" && !missingHolder ? SHORT : STILL,
 					// Observe the server's answer before storage can translate it into a lease loss.
 					wrap: client => ({
 						options: client.options,
@@ -1591,7 +1592,8 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 	// If this regresses, Ctrl+C's synchronous flush reports a failure instead of appending the turn.
 	it("appends a turn in flushSync while a rewrite refused by a lock timeout is owed", async () => {
 		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
-		const { file, manager, edit } = await resumedWithSavedTurn(db);
+		// The flush below waits one lease expiry for the lock.
+		const { file, manager, edit } = await resumedWithSavedTurn(db, SHORT);
 		const pending = "change waiting on the lease fence";
 		const nextTurn = "turn flushed synchronously";
 		try {
@@ -1628,7 +1630,7 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 		} finally {
 			await manager.close().catch(() => undefined);
 		}
-	}, 30_000);
+	}, 60_000);
 
 	// If this regresses, a write of another session rewrites a session after its manager closed and gave its claim up.
 	it("leaves the store's retry queue once its close lands, so another session's write does not rewrite it", async () => {
